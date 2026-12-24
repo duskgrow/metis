@@ -1,6 +1,7 @@
 import {
   extractToolBrief,
   isFileModifyingToolName,
+  isSubagentDelegationToolName,
   mapDshPermissionPreset,
   type MetisMcpSemanticKind,
   type MetisToolKind,
@@ -518,6 +519,12 @@ export interface StreamGuardHooks {
     result: ReconcileActiveSessionResult,
   ) => void;
   readonly onMessagesMutated?: (sessionId: string) => void;
+  readonly onDelegationToolActivity?: (
+    nodeId: string,
+    sessionId: string,
+    phase: "call" | "result",
+    delegatedChildSessionId?: string,
+  ) => void;
 }
 
 export interface StreamHooks extends StreamGuardHooks {
@@ -2614,6 +2621,7 @@ interface ResolvedToolResultInfo {
   readonly mcpServer?: string;
   readonly mcpTool?: string;
   readonly mcpSemanticKind?: MetisMcpSemanticKind;
+  readonly delegatedChildSessionId?: string;
 }
 
 function resolveToolResultInfo(
@@ -2677,6 +2685,9 @@ function resolveToolResultInfo(
     ...(matchedTool?.mcpTool ? { mcpTool: matchedTool.mcpTool } : {}),
     ...(matchedTool?.mcpSemanticKind
       ? { mcpSemanticKind: matchedTool.mcpSemanticKind }
+      : {}),
+    ...(matchedTool?.delegatedChildSessionId
+      ? { delegatedChildSessionId: matchedTool.delegatedChildSessionId }
       : {}),
   };
 }
@@ -2992,6 +3003,19 @@ export function applySessionEvent(
       serverTime ?? eventTimestamp,
     );
     hooks?.onMessagesMutated?.(sessionId);
+    if (
+      session?.hostId &&
+      (isSubagentDelegationToolName(tool.name) ||
+        (tool.mcpServer?.trim().toLowerCase() === "metis-agents" &&
+          Boolean(tool.mcpTool && isSubagentDelegationToolName(tool.mcpTool))))
+    ) {
+      hooks?.onDelegationToolActivity?.(
+        session.hostId,
+        sessionId,
+        "call",
+        tool.delegatedChildSessionId,
+      );
+    }
     return true;
   }
   if (kind === "tool/result" || kind === "tool_result") {
@@ -3031,6 +3055,22 @@ export function applySessionEvent(
     );
     if (applied) hooks?.onMessagesMutated?.(sessionId);
     const toolInfo = resolveToolResultInfo(state, sessionId, payload, callId);
+    if (
+      session?.hostId &&
+      (toolInfo.delegatedChildSessionId ||
+        (toolInfo.name && isSubagentDelegationToolName(toolInfo.name)) ||
+        (toolInfo.mcpServer?.trim().toLowerCase() === "metis-agents" &&
+          Boolean(
+            toolInfo.mcpTool && isSubagentDelegationToolName(toolInfo.mcpTool),
+          )))
+    ) {
+      hooks?.onDelegationToolActivity?.(
+        session.hostId,
+        sessionId,
+        "result",
+        toolInfo.delegatedChildSessionId,
+      );
+    }
     let diffBumped = false;
     if (
       toolInfo.name &&

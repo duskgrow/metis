@@ -81,6 +81,10 @@ import {
   recomputeHostCounts,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
+import {
+  collectSubagentDescendantIds,
+  isBusySessionStatus,
+} from "./session-tree";
 
 export { cloneDesktopSnapshotShallow };
 import type {
@@ -112,6 +116,9 @@ export interface ElectronBridgeOptions {
 }
 
 const DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS = 4_000;
+const MAX_CONCURRENT_SUBAGENT_POLLS = 8;
+const MISSING_SUBAGENT_HYDRATE_COOLDOWN_MS = 1_500;
+const DELEGATION_DISCOVERY_DELAY_MS = 450;
 
 function sessionMatchesTargetWorkspace(
   session: SessionItem,
@@ -169,6 +176,16 @@ export function createElectronBridge(
     Promise<{ dataUrl: string } | null>
   >();
   const backgroundHydrationInFlight = new Map<string, Promise<void>>();
+  const autoPolledSubagentIds = new Set<string>();
+  const lastMissingChildHydrateAtByNode = new Map<string, number>();
+  const missingSubagentHydrateTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  const delegationDiscoveryTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
   const followSnapshotGraceMs =
     opts?.followSnapshotGraceMs ?? DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS;
@@ -467,7 +484,142 @@ export function createElectronBridge(
       if (target) void refreshCommandsForSession(target);
     },
     onMessagesMutated: markMessagesDirty,
+    onEventsApplied: () => {
+      syncActiveSubagentPolling();
+    },
+    onMissingSubagentChildren: (nodeId) => {
+      scheduleHydrateForMissingSubagents(nodeId);
+    },
   });
+
+  const isHostOnlineAndVisible = (nodeId: string): boolean => {
+    const host = state.hosts.find((h) => h.id === nodeId);
+    return !host || (host.status === "online" && host.lifecycle !== "hidden");
+  };
+
+  /**
+   * Keep active descendant subagents of the currently focused session streaming
+   * live via unified `runtime:sessionEvents` (`acpPoller`), and stop background
+   * child pollers cleanly once a child settles or the user switches away.
+   */
+  const syncActiveSubagentPolling = (): void => {
+    if (!api.runtime?.sessionEvents) return;
+    const activeId = state.activeSessionId;
+    const desiredIds = new Set<string>();
+    if (activeId && !activeId.startsWith("draft:")) {
+      const descendants = collectSubagentDescendantIds(state.sessions, activeId);
+      const byId = new Map(state.sessions.map((s) => [s.id, s]));
+      for (const childId of descendants) {
+        if (desiredIds.size >= MAX_CONCURRENT_SUBAGENT_POLLS) break;
+        const child = byId.get(childId);
+        if (!child || child.archived) {
+          continue;
+        }
+        if (!isBusySessionStatus(child.status)) continue;
+        if (!child.hostId || !isHostOnlineAndVisible(child.hostId)) continue;
+        desiredIds.add(child.id);
+        if (!acpPoller.isPolling?.(child.id)) {
+          const cached = sessionHistoryCache.getSync(child.hostId, child.id);
+          if (cached && !acpPoller.isHydrated?.(child.id)) {
+            acpPoller.seedFromCache?.(child.id, cached);
+          }
+          acpPoller.startPolling(child.hostId, child.id);
+        }
+        autoPolledSubagentIds.add(child.id);
+      }
+    }
+
+    for (const sid of [...autoPolledSubagentIds]) {
+      if (desiredIds.has(sid)) continue;
+      if (sid === activeId) {
+        // Ownership moved to the active session itself: keep ACP poller if
+        // active is an ACP session, stop if active is followed over DSH WS.
+        if (!isAcpSessionId(sid)) {
+          acpPoller.stopPolling(sid);
+        }
+        autoPolledSubagentIds.delete(sid);
+        continue;
+      }
+      acpPoller.stopPolling(sid);
+      autoPolledSubagentIds.delete(sid);
+    }
+  };
+
+  const clearDelegationDiscoveryTimer = (nodeId?: string): void => {
+    if (nodeId !== undefined) {
+      const t = delegationDiscoveryTimers.get(nodeId);
+      if (t) {
+        clearTimeout(t);
+        delegationDiscoveryTimers.delete(nodeId);
+      }
+      const trailing = missingSubagentHydrateTimers.get(nodeId);
+      if (trailing) {
+        clearTimeout(trailing);
+        missingSubagentHydrateTimers.delete(nodeId);
+      }
+      return;
+    }
+    for (const t of delegationDiscoveryTimers.values()) clearTimeout(t);
+    delegationDiscoveryTimers.clear();
+    for (const t of missingSubagentHydrateTimers.values()) clearTimeout(t);
+    missingSubagentHydrateTimers.clear();
+  };
+
+  const scheduleHydrateForMissingSubagents = (nodeId: string): void => {
+    if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
+    const nowMs = now();
+    const last = lastMissingChildHydrateAtByNode.get(nodeId) ?? 0;
+    const elapsed = nowMs - last;
+    if (elapsed < MISSING_SUBAGENT_HYDRATE_COOLDOWN_MS) {
+      if (!missingSubagentHydrateTimers.has(nodeId)) {
+        const remainingMs = Math.max(1, MISSING_SUBAGENT_HYDRATE_COOLDOWN_MS - elapsed);
+        const timer = setTimeout(() => {
+          missingSubagentHydrateTimers.delete(nodeId);
+          if (!isHostOnlineAndVisible(nodeId)) return;
+          lastMissingChildHydrateAtByNode.set(nodeId, now());
+          void hydrateAndSync(nodeId);
+        }, remainingMs);
+        if (typeof timer === "object" && timer !== null && "unref" in timer) {
+          (timer as { unref?: () => void }).unref?.();
+        }
+        missingSubagentHydrateTimers.set(nodeId, timer);
+      }
+      return;
+    }
+    const existingTrailing = missingSubagentHydrateTimers.get(nodeId);
+    if (existingTrailing) {
+      clearTimeout(existingTrailing);
+      missingSubagentHydrateTimers.delete(nodeId);
+    }
+    lastMissingChildHydrateAtByNode.set(nodeId, nowMs);
+    void hydrateAndSync(nodeId);
+  };
+
+  const scheduleDelegationChildDiscovery = (
+    nodeId: string,
+    phase: "call" | "result",
+    delegatedChildSessionId?: string,
+  ): void => {
+    if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
+    if (
+      delegatedChildSessionId &&
+      !state.sessions.some((s) => s.id === delegatedChildSessionId)
+    ) {
+      scheduleHydrateForMissingSubagents(nodeId);
+      return;
+    }
+    if (phase === "call") {
+      if (delegationDiscoveryTimers.has(nodeId)) return;
+      const timer = setTimeout(() => {
+        delegationDiscoveryTimers.delete(nodeId);
+        scheduleHydrateForMissingSubagents(nodeId);
+      }, DELEGATION_DISCOVERY_DELAY_MS);
+      if (typeof timer === "object" && timer !== null && "unref" in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
+      delegationDiscoveryTimers.set(nodeId, timer);
+    }
+  };
   const runtimeRegistry = createDefaultSessionRuntimeRegistry({
     api,
     acpPoller,
@@ -713,8 +865,11 @@ export function createElectronBridge(
         await acpPoller.pollOnce(nodeId, sessionId);
         prefetchScheduler.scheduleHost(nodeId);
       }
+      syncActiveSubagentPolling();
       return;
     }
+
+    syncActiveSubagentPolling();
 
     if (cached) {
       cachedHydratedBySession.set(sessionId, cached);
@@ -847,6 +1002,8 @@ export function createElectronBridge(
           sessionId: next.id,
         });
       }
+    } else {
+      syncActiveSubagentPolling();
     }
   };
 
@@ -888,6 +1045,7 @@ export function createElectronBridge(
         onSessionsRemoved: (removedHostId, removedIds) => {
           for (const id of removedIds) {
             acpPoller.stopPolling(id);
+            autoPolledSubagentIds.delete(id);
             cachedHydratedBySession.delete(id);
             markMessagesDirty(id);
             void sessionHistoryCache.delete(removedHostId, id);
@@ -904,6 +1062,7 @@ export function createElectronBridge(
       if (transition.changed) {
         transitionActiveSession(transition);
       }
+      syncActiveSubagentPolling();
       emit();
 
       // Avoid duplicate commands:list when transitionActiveSession already triggered refreshCommandsForSession.
@@ -1034,6 +1193,7 @@ export function createElectronBridge(
       if (prevStatus !== h.status) {
         acpPoller.onHostStatusChanged?.(h.id, h.status);
         if (h.status !== "online") {
+          clearDelegationDiscoveryTimer(h.id);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(h.id);
         }
@@ -1127,8 +1287,11 @@ export function createElectronBridge(
     },
     onActiveSessionTransition: transitionActiveSession,
     onHostRemoved: (hostId) => {
+      clearDelegationDiscoveryTimer(hostId);
+      lastMissingChildHydrateAtByNode.delete(hostId);
       prefetchScheduler.clearHost(hostId);
       void sessionHistoryCache.clearHost(hostId);
+      syncActiveSubagentPolling();
     },
   });
   const sessionActions = createElectronSessionActions({
@@ -1158,8 +1321,13 @@ export function createElectronBridge(
       void refreshCommandsForSession(target);
     },
     onActiveSessionTransition: transitionActiveSession,
+    onActiveSessionChanged: () => {
+      syncActiveSubagentPolling();
+    },
     onSessionsDeleted: (hostId, sessionIds) => {
       for (const id of sessionIds) {
+        acpPoller.stopPolling(id);
+        autoPolledSubagentIds.delete(id);
         cachedHydratedBySession.delete(id);
         void sessionHistoryCache.delete(hostId, id);
       }
@@ -1203,6 +1371,8 @@ export function createElectronBridge(
       },
       onSessionRemoved: (sessionId, nodeId) => {
         unfollowSession(nodeId, sessionId);
+        acpPoller.stopPolling(sessionId);
+        autoPolledSubagentIds.delete(sessionId);
         cachedHydratedBySession.delete(sessionId);
         const hostId = nodeId ?? nodeIdFor(sessionId);
         if (hostId) {
@@ -1255,14 +1425,21 @@ export function createElectronBridge(
         }
         acpPoller.onHostStatusChanged?.(nodeId, nextStatus);
         if (nextStatus !== "online") {
+          clearDelegationDiscoveryTimer(nodeId);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(nodeId);
         }
       },
       onActiveSessionTransition: transitionActiveSession,
       onMessagesMutated: markMessagesDirty,
+      onDelegationToolActivity: (nodeId, _sessionId, phase, childId) => {
+        scheduleDelegationChildDiscovery(nodeId, phase, childId);
+      },
     });
-    if (changed) emit();
+    if (changed) {
+      syncActiveSubagentPolling();
+      emit();
+    }
   });
 
   void refreshLiveState();
@@ -1304,6 +1481,7 @@ export function createElectronBridge(
         state.draftSession = null;
       }
       state.activeSessionId = sessionId;
+      syncActiveSubagentPolling();
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) {
         clearSessionUnreadOnSelect(state.sessions, target);
@@ -1401,6 +1579,7 @@ export function createElectronBridge(
       }
       state.activeSessionId = "";
       state.activeWorkspace = nextWorkspace;
+      syncActiveSubagentPolling();
       emit();
       if (ctx.hostId && targetCwd) {
         void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, { mode: "head" });
@@ -2082,7 +2261,18 @@ export function createElectronBridge(
     },
     async ensureSessionMessagesLoaded(sessionId) {
       if (!sessionId || sessionId.startsWith("draft:")) return;
-      if (hasRealSessionMessages(sessionId)) return;
+      const existingTarget = state.sessions.find((s) => s.id === sessionId);
+      const isBusy = Boolean(
+        existingTarget &&
+          !existingTarget.archived &&
+          isBusySessionStatus(existingTarget.status),
+      );
+      if (
+        hasRealSessionMessages(sessionId) &&
+        (!isBusy || acpPoller.isPolling?.(sessionId))
+      ) {
+        return;
+      }
       const existingFlight = backgroundHydrationInFlight.get(sessionId);
       if (existingFlight) {
         await existingFlight;
@@ -2097,15 +2287,54 @@ export function createElectronBridge(
         if (host && (host.status === "offline" || host.lifecycle === "hidden")) {
           return;
         }
+        const targetBusy = Boolean(
+          target && !target.archived && isBusySessionStatus(target.status),
+        );
 
         const cached =
           sessionHistoryCache.getSync(nodeId, sessionId) ??
           (await sessionHistoryCache.get(nodeId, sessionId));
         if (cached && hydrateSessionFromCache(sessionId, cached)) {
           emit();
-          if (isCacheWatermarkFresh(cached, target)) {
+          if (!targetBusy && isCacheWatermarkFresh(cached, target)) {
             return;
           }
+        }
+
+        if (targetBusy && api.runtime?.sessionEvents) {
+          const latestTarget = state.sessions.find((s) => s.id === sessionId);
+          const stillBusy = Boolean(
+            latestTarget &&
+              !latestTarget.archived &&
+              isBusySessionStatus(latestTarget.status),
+          );
+          const activeId = state.activeSessionId;
+          const stillFocusedOrDescendant = Boolean(
+            activeId &&
+              !activeId.startsWith("draft:") &&
+              (sessionId === activeId ||
+                collectSubagentDescendantIds(state.sessions, activeId).includes(
+                  sessionId,
+                )),
+          );
+          if (
+            !stillBusy ||
+            !isHostOnlineAndVisible(nodeId) ||
+            !stillFocusedOrDescendant
+          ) {
+            return;
+          }
+          if (cached && !acpPoller.isHydrated?.(sessionId)) {
+            acpPoller.seedFromCache?.(sessionId, cached);
+          }
+          if (
+            latestTarget?.origin === "subagent" &&
+            sessionId !== state.activeSessionId
+          ) {
+            autoPolledSubagentIds.add(sessionId);
+          }
+          acpPoller.startPolling(nodeId, sessionId);
+          return;
         }
 
         const isAcp =

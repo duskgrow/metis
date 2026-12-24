@@ -2,7 +2,9 @@ import {
   extractConfigModelAndEffort,
   extractToolBrief,
   isFileModifyingToolName,
-  isSubagentToolName,
+  isMetisAgentsMcpServer,
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
   normalizeSubagentMode,
   sanitizeExternalElicitationUrl,
   type HostEngineProtocol,
@@ -130,6 +132,11 @@ export interface ApplyMetisSessionEventsOptions {
     sessionId?: string,
   ) => void;
   readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
+  readonly onMissingSubagentChildren?: (
+    nodeId: string,
+    sessionId: string,
+    missingChildIds: readonly string[],
+  ) => void;
   readonly onPermissionOptions?: (
     requestId: string,
     options: ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>,
@@ -601,10 +608,8 @@ function formatSubagentToolSummary(
 ): string | undefined {
   const inputRec = parseInputRecord(rawInput);
   if (!inputRec) return undefined;
-  const normName = toolName.trim().toLowerCase();
   const isSubagent =
-    Boolean(isSubagentTool) ||
-    (isSubagentToolName(toolName) && !normName.includes("manage"));
+    Boolean(isSubagentTool) || isSubagentDelegationToolName(toolName);
   const role = str(inputRec.Role) ?? str(inputRec.role);
   const typeName = str(inputRec.TypeName) ?? str(inputRec.typeName);
   if (role && typeName) {
@@ -2053,22 +2058,46 @@ function applyToolCallEvent(
       ? normalizedOriginChildId
       : undefined;
 
-  const normalizedDelegatedChildId = event.delegatedChildSessionId
-    ? toChildSessionId(
-        event.delegatedChildSessionId,
-        sessionId,
-        session?.provider,
-        event.protocol,
-      )
-    : undefined;
-  const normalizedLegacyChildId = event.childSessionId
-    ? toChildSessionId(
-        event.childSessionId,
-        sessionId,
-        session?.provider,
-        event.protocol,
-      )
-    : undefined;
+  const effectiveHintName =
+    str(event.name) && str(event.name) !== "tool"
+      ? str(event.name)
+      : found?.existingTool?.name;
+  const effectiveHintMcpServer =
+    str(event.mcpServer) ?? found?.existingTool?.mcpServer;
+  const effectiveHintMcpTool =
+    str(event.mcpTool) ?? found?.existingTool?.mcpTool;
+  const effectiveHintMcpToolLower = effectiveHintMcpTool?.trim().toLowerCase();
+  const isMetisDelegationToolHint = Boolean(
+    (isMetisAgentsMcpServer(effectiveHintMcpServer) &&
+      (effectiveHintMcpToolLower === "agent_spawn" ||
+        effectiveHintMcpToolLower === "agent_send")) ||
+      (effectiveHintName &&
+        /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(effectiveHintName.trim())),
+  );
+  const resolveToolChildSessionId = (rawId: string | undefined): string | undefined => {
+    const trimmed = str(rawId);
+    if (!trimmed) return undefined;
+    if (
+      isMetisDelegationToolHint ||
+      state.sessions.some((s) => s.id === trimmed) ||
+      session?.subagentChildren?.some((c) => c.id === trimmed)
+    ) {
+      return trimmed;
+    }
+    return toChildSessionId(
+      trimmed,
+      sessionId,
+      session?.provider,
+      event.protocol,
+    );
+  };
+
+  const normalizedDelegatedChildId = resolveToolChildSessionId(
+    event.delegatedChildSessionId,
+  );
+  const normalizedLegacyChildId = resolveToolChildSessionId(
+    event.childSessionId,
+  );
 
   const isUpdatingExistingDelegation = Boolean(
     found?.existingTool &&
@@ -3475,11 +3504,24 @@ function findUnlinkedDelegationToolForSubagent(
       allTools.push(...(msg.toolCalls ?? msg.tools ?? []));
     }
     for (const tool of allTools) {
-      if (seenIds.has(tool.id)) continue;
+      if (!tool.id || seenIds.has(tool.id)) continue;
       seenIds.add(tool.id);
       if (tool.id.startsWith(SYNTHETIC_SUBAGENT_PREFIX)) continue;
       if (tool.delegatedChildSessionId || tool.subagentSessionId) continue;
-      if (tool.toolKind === "subagent" || isSubagentToolName(tool.name)) {
+      const mcpToolLower = tool.mcpTool?.trim().toLowerCase();
+      if (
+        isSubagentManagementToolName(tool.name) ||
+        (isMetisAgentsMcpServer(tool.mcpServer) &&
+          (mcpToolLower === "agent_status" || mcpToolLower === "agent_cancel"))
+      ) {
+        continue;
+      }
+      if (
+        tool.toolKind === "subagent" ||
+        isSubagentDelegationToolName(tool.name) ||
+        (isMetisAgentsMcpServer(tool.mcpServer) &&
+          (mcpToolLower === "agent_spawn" || mcpToolLower === "agent_send"))
+      ) {
         candidates.push(tool);
       }
     }
@@ -3508,17 +3550,21 @@ function applySubagentEvent(
   const { state, session, nodeId, sessionId, track, nowMs, isHistoricalReplay } =
     ctx;
   const payloadRec = isRec(event.payload) ? event.payload : undefined;
-  const rawChildId =
-    (payloadRec ? str(payloadRec.childMetisSessionId) : undefined) ??
-    str(event.childSessionId);
+  const explicitMetisChildId = payloadRec
+    ? str(payloadRec.childMetisSessionId)
+    : undefined;
+  const rawChildId = explicitMetisChildId ?? str(event.childSessionId);
   if (!rawChildId) return false;
 
-  const childId = toChildSessionId(
-    rawChildId,
-    sessionId,
-    session?.provider,
-    event.protocol,
-  );
+  const childId =
+    explicitMetisChildId || event.source === "metis-delegation"
+      ? rawChildId
+      : toChildSessionId(
+          rawChildId,
+          sessionId,
+          session?.provider,
+          event.protocol,
+        );
   const title = str(event.title);
   const description = str(event.description);
   const eventErrorMessage =
@@ -3539,6 +3585,16 @@ function applySubagentEvent(
     (payloadRec && isRec(payloadRec.usage)
       ? (payloadRec.usage as HostSessionUsageSummary)
       : undefined);
+  const payloadEngine = payloadRec ? str(payloadRec.engine) : undefined;
+  const payloadTiming =
+    payloadRec &&
+    isRec(payloadRec.subagentTiming) &&
+    typeof payloadRec.subagentTiming.settledMs === "number" &&
+    Number.isFinite(payloadRec.subagentTiming.settledMs)
+      ? cloneSubagentTiming(
+          payloadRec.subagentTiming as unknown as HostSubagentTimingSummary,
+        )
+      : undefined;
   const eventSubagentMode = narrowSessionSubagentMode(
     event.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
   );
@@ -3551,7 +3607,63 @@ function applySubagentEvent(
     event.protocol === "acp"
       ? extractAcpDriverId(sessionId, session?.provider)
       : undefined;
+  const resolvedChildProvider = payloadEngine
+    ? payloadEngine
+    : session?.provider
+      ? session.provider
+      : driverId
+        ? `acp:${driverId}`
+        : undefined;
+  const resolvedChildEngineLabel = payloadEngine
+    ? payloadEngine.startsWith("acp:")
+      ? payloadEngine.slice("acp:".length)
+      : payloadEngine
+    : (session?.engineLabel ?? driverId);
   const host = state.hosts.find((h) => h.id === nodeId);
+
+  const deriveFallbackTiming = (
+    prev: SessionItem["subagentTiming"],
+  ): SessionItem["subagentTiming"] => {
+    if (payloadTiming) return payloadTiming;
+    if (
+      event.state === "running" ||
+      event.state === "approval" ||
+      event.state === "question"
+    ) {
+      if (prev?.active) {
+        return {
+          settledMs: prev.settledMs,
+          active: {
+            since: prev.active.since,
+            through: Math.max(prev.active.through, ts),
+          },
+        };
+      }
+      return {
+        settledMs: prev?.settledMs ?? 0,
+        active: { since: ts, through: ts },
+      };
+    }
+    if (event.state === "idle" || event.state === "error") {
+      if (prev?.active) {
+        const delta = Math.max(0, ts - prev.active.since);
+        return {
+          settledMs: prev.settledMs + delta,
+          lastTurnCompleted: event.state === "idle",
+        };
+      }
+      const payloadElapsedMs = payloadRec
+        ? (num(payloadRec.durationMs) ?? num(payloadRec.elapsedMs))
+        : undefined;
+      if (payloadElapsedMs !== undefined && payloadElapsedMs >= 0) {
+        return {
+          settledMs: Math.max(prev?.settledMs ?? 0, Math.round(payloadElapsedMs)),
+          lastTurnCompleted: event.state === "idle",
+        };
+      }
+    }
+    return prev;
+  };
 
   const existingChild = state.sessions.find((s) => s.id === childId);
   if (existingChild) {
@@ -3590,6 +3702,17 @@ function applySubagentEvent(
     if (payloadUsage) {
       applyHostUsageToTelemetry(existingChild.telemetry, payloadUsage);
     }
+    const nextExistingTiming = deriveFallbackTiming(existingChild.subagentTiming);
+    if (nextExistingTiming) {
+      existingChild.subagentTiming = nextExistingTiming;
+    }
+    if (resolvedChildProvider && !existingChild.provider) {
+      existingChild.provider = resolvedChildProvider;
+    }
+    if (resolvedChildEngineLabel && !existingChild.engineLabel) {
+      (existingChild as { engineLabel?: string }).engineLabel =
+        resolvedChildEngineLabel;
+    }
     if (event.state !== undefined && !existingChild.archived) {
       existingChild.status = childStatus;
       existingChild.hostState = event.state;
@@ -3620,6 +3743,10 @@ function applySubagentEvent(
       existingChild.lastTurnError = eventErrorMessage;
     }
     existingChild.updatedLabel = formatRelativeTime(ts, nowMs);
+    (existingChild as { updatedAtMs?: number }).updatedAtMs = Math.max(
+      existingChild.updatedAtMs ?? 0,
+      ts,
+    );
   } else {
     const childCwd = eventCwd ?? session?.cwd ?? "";
     const childProject =
@@ -3669,6 +3796,9 @@ function applySubagentEvent(
       ...(event.canCancel !== undefined
         ? { subagentCanCancel: event.canCancel }
         : {}),
+      ...(deriveFallbackTiming(undefined)
+        ? { subagentTiming: deriveFallbackTiming(undefined) }
+        : {}),
       status: session?.archived ? "archived" : childStatus,
       hostState: session?.archived ? "archived" : childHostState,
       ...(eventErrorMessage ? { lastTurnError: eventErrorMessage } : {}),
@@ -3680,16 +3810,10 @@ function applySubagentEvent(
         : {}),
       updatedLabel: formatRelativeTime(ts, nowMs),
       updatedAtMs: ts,
-      ...(session?.engineLabel
-        ? { engineLabel: session.engineLabel }
-        : driverId
-          ? { engineLabel: driverId }
-          : {}),
-      ...(session?.provider
-        ? { provider: session.provider }
-        : driverId
-          ? { provider: `acp:${driverId}` }
-          : {}),
+      ...(resolvedChildEngineLabel
+        ? { engineLabel: resolvedChildEngineLabel }
+        : {}),
+      ...(resolvedChildProvider ? { provider: resolvedChildProvider } : {}),
       ...(childModel ? { model: childModel } : {}),
       ...(childEffort ? { effort: childEffort } : {}),
       telemetry: childTelemetry,
@@ -3700,7 +3824,7 @@ function applySubagentEvent(
   if (session) {
     upsertSubagentChildEntry(session, {
       id: childId,
-      mode: existingChild?.subagentMode ?? event.subagentMode ?? "one-shot",
+      mode: existingChild?.subagentMode ?? eventSubagentMode ?? event.subagentMode ?? "one-shot",
       createdAt: ts,
       ...(title ? { label: title } : {}),
       ...(description ? { name: description } : {}),
@@ -4454,7 +4578,14 @@ export function applyMetisSessionEventsToDesktopState(
   let appliedEvents = 0;
 
   for (const event of response.events) {
-    if (!truncated && event.seq <= prevAppliedSeq) continue;
+    if (
+      !truncated &&
+      (event.seq < prevAppliedSeq ||
+        (event.seq === prevAppliedSeq &&
+          !(event.kind === "subagent" && event.source === "metis-delegation")))
+    ) {
+      continue;
+    }
     if (event.timestampMs > 0) {
       track.lastEventTs = event.timestampMs;
     }
@@ -4606,6 +4737,18 @@ export function applyMetisSessionEventsToDesktopState(
       ) {
         session.subagentChildren = clonedChildren;
         changed = true;
+      }
+      if (opts?.onMissingSubagentChildren) {
+        const missingIds: string[] = [];
+        for (const child of clonedChildren) {
+          if (child.mode === "external") continue;
+          if (!state.sessions.some((s) => s.id === child.id)) {
+            missingIds.push(child.id);
+          }
+        }
+        if (missingIds.length > 0) {
+          opts.onMissingSubagentChildren(nodeId, sessionId, missingIds);
+        }
       }
     }
 

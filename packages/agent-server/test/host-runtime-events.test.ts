@@ -3357,3 +3357,348 @@ test('normalizeDshEventsToMetis maps standalone and piggybacked METIS_CHILD_NOTI
     assert.equal(edgeEvents[1].label, 'system-reminder')
   }
 })
+
+test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis link metis-agents agent_spawn/agent_send to child_session_id while keeping agent_status/agent_cancel as mcp', () => {
+  const acpRaw = [
+    {
+      seq: 1,
+      timestamp: 10_000,
+      event: {
+        kind: 'tool_call',
+        sessionId: 'drv-parent',
+        tool: {
+          toolCallId: 'tc-spawn-acp',
+          name: 'mcp_metis-agents_f40692af_agent_spawn',
+          title: 'Spawn explorer',
+          kind: 'other',
+          status: 'completed',
+          rawInput: { role: 'explorer', title: 'Repo Map', prompt: 'Map repo' },
+          textContent: JSON.stringify({
+            child_session_id: 'ses-dsh-cross-engine-1',
+            status: 'running',
+          }),
+        },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 10_500,
+      event: {
+        kind: 'tool_call',
+        sessionId: 'drv-parent',
+        tool: {
+          toolCallId: 'tc-send-lazy',
+          name: 'call_mcp_tool',
+          title: 'Follow-up child',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: {
+            ServerName: 'metis-agents',
+            ToolName: 'agent_send',
+            Arguments: {
+              child_session_id: 'acp-agy-child-2',
+              prompt: 'Check tests',
+            },
+          },
+        },
+      },
+    },
+    {
+      seq: 3,
+      timestamp: 11_000,
+      event: {
+        kind: 'tool_call',
+        sessionId: 'drv-parent',
+        tool: {
+          toolCallId: 'tc-cancel',
+          name: 'mcp_metis-agents_agent_cancel',
+          title: 'Cancel child',
+          kind: 'other',
+          status: 'completed',
+          rawInput: { child_session_id: 'acp-agy-child-2' },
+          textContent: JSON.stringify({ child_session_id: 'acp-agy-child-2', cancelled: true }),
+        },
+      },
+    },
+    {
+      seq: 4,
+      timestamp: 11_200,
+      event: {
+        kind: 'subagent',
+        sessionId: 'drv-parent',
+        childSessionId: 'ses-dsh-cross-engine-1',
+        source: 'metis-delegation',
+        title: 'Repo Map',
+        role: 'explorer',
+        state: 'running',
+        mode: 'continuable',
+        canCancel: true,
+        payload: {
+          childMetisSessionId: 'ses-dsh-cross-engine-1',
+          engine: 'dsh',
+        },
+      },
+    },
+  ]
+
+  const acpEvents = normalizeAcpEventsToMetis('acp-agy-parent', acpRaw, () => 20_000, {
+    driverId: 'agy',
+  })
+  assert.equal(acpEvents.length, 4)
+
+  // 1. AGY hashed agent_spawn -> subagent with verbatim cross-engine DSH child_session_id (no acp-agy-sub- mangling)
+  assert.equal(acpEvents[0]?.kind, 'tool_call')
+  if (acpEvents[0]?.kind === 'tool_call') {
+    assert.equal(acpEvents[0].toolKind, 'subagent')
+    assert.equal(acpEvents[0].isSubagent, true)
+    assert.equal(acpEvents[0].mcpServer, 'metis-agents')
+    assert.equal(acpEvents[0].mcpTool, 'agent_spawn')
+    assert.equal(acpEvents[0].delegatedChildSessionId, 'ses-dsh-cross-engine-1')
+  }
+
+  // 2. Lazy call_mcp_tool(metis-agents, agent_send) -> extracts child_session_id from rawInput immediately
+  assert.equal(acpEvents[1]?.kind, 'tool_call')
+  if (acpEvents[1]?.kind === 'tool_call') {
+    assert.equal(acpEvents[1].toolKind, 'subagent')
+    assert.equal(acpEvents[1].isSubagent, true)
+    assert.equal(acpEvents[1].mcpServer, 'metis-agents')
+    assert.equal(acpEvents[1].mcpTool, 'agent_send')
+    assert.equal(acpEvents[1].delegatedChildSessionId, 'acp-agy-child-2')
+  }
+
+  // 3. agent_cancel -> stays toolKind='mcp' with mcpSemanticKind='subagent', never hijacks as delegation
+  assert.equal(acpEvents[2]?.kind, 'tool_call')
+  if (acpEvents[2]?.kind === 'tool_call') {
+    assert.equal(acpEvents[2].toolKind, 'mcp')
+    assert.equal(acpEvents[2].mcpSemanticKind, 'subagent')
+    assert.equal(acpEvents[2].isSubagent, undefined)
+    assert.equal(acpEvents[2].delegatedChildSessionId, undefined)
+  }
+
+  // 4. metis-delegation subagent event preserves exact cross-engine childSessionId
+  assert.equal(acpEvents[3]?.kind, 'subagent')
+  if (acpEvents[3]?.kind === 'subagent') {
+    assert.equal(acpEvents[3].childSessionId, 'ses-dsh-cross-engine-1')
+    assert.equal(acpEvents[3].state, 'running')
+    assert.equal(acpEvents[3].subagentMode, 'continuable')
+  }
+
+  // DSH parent: tool/call (agent_send) & tool/result (agent_spawn) extract child_session_id
+  const dshRaw = [
+    {
+      seq: 1,
+      timestamp: 1_000,
+      type: 'tool/call',
+      data: {
+        callId: 'dsh-tc-spawn',
+        name: 'mcp_metis-agents_agent_spawn',
+        input: { role: 'explorer', prompt: 'Inspect repo' },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 1_500,
+      type: 'tool/result',
+      data: {
+        callId: 'dsh-tc-spawn',
+        name: 'mcp_metis-agents_agent_spawn',
+        content: JSON.stringify({ child_session_id: 'acp-agy-child-99', status: 'running' }),
+      },
+    },
+    {
+      seq: 3,
+      timestamp: 2_000,
+      type: 'tool/call',
+      data: {
+        callId: 'dsh-tc-send',
+        name: 'mcp_metis-agents_agent_send',
+        input: { child_session_id: 'acp-agy-child-99', prompt: 'Next step' },
+      },
+    },
+  ]
+  const dshEvents = normalizeDshEventsToMetis('dsh-parent-1', dshRaw)
+  assert.equal(dshEvents.length, 3)
+  assert.equal(dshEvents[1]?.kind, 'tool_call')
+  if (dshEvents[1]?.kind === 'tool_call') {
+    assert.equal(dshEvents[1].delegatedChildSessionId, 'acp-agy-child-99')
+    assert.equal(dshEvents[1].isSubagent, true)
+  }
+  assert.equal(dshEvents[2]?.kind, 'tool_call')
+  if (dshEvents[2]?.kind === 'tool_call') {
+    assert.equal(dshEvents[2].delegatedChildSessionId, 'acp-agy-child-99')
+    assert.equal(dshEvents[2].isSubagent, true)
+  }
+
+  // P1 #2: incremental ACP tool_call_update omitting name preserves explicit cross-engine DSH delegatedChildSessionId verbatim
+  const incrementalUpdate = normalizeAcpEventsToMetis(
+    'acp-agy-parent',
+    [
+      {
+        seq: 2,
+        timestamp: 12_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-parent',
+          tool: {
+            toolCallId: 'tc-spawn-acp',
+            status: 'completed',
+            isSubagentTool: true,
+            delegatedChildSessionId: 'ses-dsh-child-42',
+          },
+        },
+      },
+    ],
+    () => 20_000,
+    { driverId: 'agy' },
+  )
+  assert.equal(incrementalUpdate.length, 1)
+  assert.equal(incrementalUpdate[0]?.kind, 'tool_call')
+  if (incrementalUpdate[0]?.kind === 'tool_call') {
+    assert.equal(incrementalUpdate[0].delegatedChildSessionId, 'ses-dsh-child-42')
+    assert.equal(incrementalUpdate[0].childSessionId, 'ses-dsh-child-42')
+    assert.equal(incrementalUpdate[0].isSubagent, true)
+  }
+
+  // P2 #7: DSH lazy call_mcp_tool(metis-agents, agent_spawn) extracts child_session_id on tool/result
+  const dshLazy = normalizeDshEventsToMetis('dsh-parent-lazy', [
+    {
+      seq: 1,
+      timestamp: 1_000,
+      type: 'tool/call',
+      data: {
+        callId: 'dsh-lazy-1',
+        name: 'call_mcp_tool',
+        input: {
+          ServerName: 'metis-agents',
+          ToolName: 'agent_spawn',
+          Arguments: { role: 'explorer', prompt: 'Inspect' },
+        },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 1_500,
+      type: 'tool/result',
+      data: {
+        callId: 'dsh-lazy-1',
+        name: 'call_mcp_tool',
+        content: JSON.stringify({ child_session_id: 'acp-agy-lazy-88', status: 'running' }),
+      },
+    },
+    {
+      seq: 3,
+      timestamp: 2_000,
+      type: 'tool/call',
+      data: {
+        callId: 'dsh-lazy-send',
+        name: 'call_mcp_tool',
+        input: {
+          ServerName: 'metis-agents',
+          ToolName: 'agent_send',
+          Arguments: { child_session_id: 'acp-agy-lazy-88', prompt: 'More' },
+        },
+      },
+    },
+  ])
+  assert.equal(dshLazy[1]?.kind, 'tool_call')
+  if (dshLazy[1]?.kind === 'tool_call') {
+    assert.equal(dshLazy[1].delegatedChildSessionId, 'acp-agy-lazy-88')
+    assert.equal(dshLazy[1].isSubagent, true)
+  }
+  assert.equal(dshLazy[2]?.kind, 'tool_call')
+  if (dshLazy[2]?.kind === 'tool_call') {
+    assert.equal(dshLazy[2].delegatedChildSessionId, 'acp-agy-lazy-88')
+    assert.equal(dshLazy[2].isSubagent, true)
+  }
+})
+
+test('DshEngineRuntime.emitSubagentUpdate delivers incremental subagent updates via metaVersion without multi-consumer stealing', async () => {
+  const { createDshEngineRuntime } = await import('../src/host-runtime.ts')
+  const dshRuntime = createDshEngineRuntime({
+    agents: {
+      list: () => [],
+      get: () => undefined,
+    },
+    sessionController: {
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'dsh-p1',
+            updatedAt: 5_000,
+            running: true,
+            cwd: '/repo',
+            projections: {
+              kind: 'cached',
+              asOfSeq: 10,
+              values: { title: 'Parent' },
+            },
+          },
+        ],
+      }),
+      events: async () => ({
+        records: [
+          {
+            type: 'event',
+            event: {
+              type: 'user/message',
+              seq: 10,
+              time: 5_000,
+              data: { message: { id: 'u1', content: 'hi' } },
+            },
+          },
+        ],
+        cursor: 10,
+        hasMore: false,
+      }),
+    },
+  })
+
+  // Initial poll from two independent UI clients (Client A & Client B)
+  const initA = await dshRuntime.getSessionEvents({ sessionId: 'dsh-p1', sinceSeq: 0 })
+  const initB = await dshRuntime.getSessionEvents({ sessionId: 'dsh-p1', sinceSeq: 0 })
+  assert.equal(initA.lastSeq, 10)
+  assert.ok(initA.metaVersion)
+  assert.equal(initA.metaVersion, initB.metaVersion)
+
+  // Emit delegated subagent update at seq 10
+  dshRuntime.emitSubagentUpdate?.('dsh-p1', {
+    childSessionId: 'acp-agy-child-5',
+    title: 'Scout',
+    roleId: 'explorer',
+    subagentMode: 'one-shot',
+    state: 'running',
+    engine: 'acp:agy',
+  })
+
+  // Internal delegation read must NOT steal updates
+  const internalPoll = await dshRuntime.getSessionEvents(
+    { sessionId: 'dsh-p1', sinceSeq: 10 },
+    undefined,
+    { skipSyntheticSubagentConsume: true },
+  )
+  assert.equal(internalPoll.events.filter((e) => e.kind === 'subagent').length, 0)
+
+  // Both Client A and Client B receive the update independently via their own metaVersion
+  const nextA = await dshRuntime.getSessionEvents({
+    sessionId: 'dsh-p1',
+    sinceSeq: 10,
+    metaVersion: initA.metaVersion,
+  })
+  const nextB = await dshRuntime.getSessionEvents({
+    sessionId: 'dsh-p1',
+    sinceSeq: 10,
+    metaVersion: initB.metaVersion,
+  })
+  assert.equal(nextA.events.filter((e) => e.kind === 'subagent').length, 1)
+  assert.equal(nextB.events.filter((e) => e.kind === 'subagent').length, 1)
+  assert.notEqual(nextA.metaVersion, initA.metaVersion)
+
+  // Follow-up poll with updated metaVersion receives 0 duplicate subagent events (no busy-spin)
+  const quietA = await dshRuntime.getSessionEvents({
+    sessionId: 'dsh-p1',
+    sinceSeq: 10,
+    metaVersion: nextA.metaVersion,
+  })
+  assert.equal(quietA.events.length, 0)
+  assert.equal(quietA.metaVersion, nextA.metaVersion)
+})

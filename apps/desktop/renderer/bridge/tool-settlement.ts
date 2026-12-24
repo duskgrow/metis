@@ -1,4 +1,4 @@
-import { isSubagentToolName } from "@metis/protocol/runtime";
+import { isSubagentDelegationToolName } from "@metis/protocol/runtime";
 import type {
   AssistantBlock,
   MessageItem,
@@ -44,7 +44,7 @@ function isSubagentLikeTool(tool: ToolCallItem): boolean {
       tool.delegatedChildSessionId ||
       tool.subagentSessionId ||
       tool.id.startsWith(SYNTHETIC_SUBAGENT_TOOL_PREFIX) ||
-      isSubagentToolName(tool.name),
+      isSubagentDelegationToolName(tool.name),
   );
 }
 

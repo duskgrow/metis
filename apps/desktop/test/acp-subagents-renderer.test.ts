@@ -1248,3 +1248,637 @@ test("SessionRuntimeRegistry dispatches DSH, ACP, and newly registered custom RP
   await piAdapter.stopSession("local", "pi-session-42");
   assert.deepEqual(stopped, ["pi-session-42"]);
 });
+
+test("metis-agents delegation tools render as subagent drilldowns while agent_status/agent_cancel stay mcp and never hijack matching", async () => {
+  const { resolveToolRenderIntent, shouldAutoExpandStreamingTool } =
+    await import("../renderer/components/ToolCallCards.tsx");
+  const { applyToolResultToMessages } = await import(
+    "../renderer/bridge/dsh-event-normalizers.ts"
+  );
+
+  // Delegation tools recognized across eager, hashed, and lazy forms
+  for (const name of [
+    "agent_spawn",
+    "agent_send",
+    "mcp_metis-agents_agent_spawn",
+    "mcp_metis-agents_agent_send",
+    "mcp_metis-agents_f40692af_agent_spawn",
+    "mcp_metis-agents_f40692af_agent_send",
+  ]) {
+    assert.equal(isSubagentToolName(name), true, `expected ${name} to be subagent tool`);
+    assert.equal(
+      resolveToolRenderIntent({
+        id: `tc-${name}`,
+        name,
+        summary: "spawn",
+        status: "running",
+        durationMs: 0,
+        toolKind: "mcp",
+        mcpServer: "metis-agents",
+        mcpTool: name.endsWith("agent_send") ? "agent_send" : "agent_spawn",
+        mcpSemanticKind: "subagent",
+      }),
+      "subagent",
+    );
+  }
+
+  // Lazy call_mcp_tool(metis-agents, agent_spawn) routes to subagent
+  assert.equal(
+    resolveToolRenderIntent({
+      id: "tc-lazy-spawn",
+      name: "call_mcp_tool",
+      summary: "spawn",
+      status: "running",
+      durationMs: 0,
+      toolKind: "mcp",
+      mcpServer: "metis-agents",
+      mcpTool: "agent_spawn",
+      mcpSemanticKind: "subagent",
+    }),
+    "subagent",
+  );
+
+  const parentSession = makeSession("acp-agy-parent-1", {
+    provider: "acp:agy",
+    status: "running",
+  });
+
+  // Management/status tools stay non-drilldown MCP cards
+  for (const name of [
+    "agent_status",
+    "agent_cancel",
+    "mcp_metis-agents_agent_status",
+    "mcp_metis-agents_agent_cancel",
+    "mcp_metis-agents_f40692af_agent_status",
+    "mcp_metis-agents_f40692af_agent_cancel",
+  ]) {
+    assert.equal(isSubagentToolName(name), false, `expected ${name} NOT to be subagent tool`);
+    const mgmtTool: ToolCallItem = {
+      id: `tc-${name}`,
+      name,
+      summary: "check",
+      status: "done",
+      durationMs: 12,
+      toolKind: "mcp",
+      mcpServer: "metis-agents",
+      mcpTool: name.endsWith("agent_cancel") ? "agent_cancel" : "agent_status",
+      mcpSemanticKind: "subagent",
+      inputPreview: JSON.stringify({ child_session_id: "acp-agy-child-1" }),
+    };
+    assert.equal(resolveToolRenderIntent(mgmtTool), "mcp");
+    assert.equal(
+      matchSubagentChildForTool(mgmtTool, parentSession, [
+        makeSession("acp-agy-child-1", {
+          origin: "subagent",
+          parentSessionId: "acp-agy-parent-1",
+          subagentLabel: "Scout",
+        }),
+      ]),
+      null,
+    );
+  }
+
+  // snake_case child_session_id and lowercase role match child session cleanly
+  const child = makeSession("acp-agy-child-1", {
+    origin: "subagent",
+    parentSessionId: "acp-agy-parent-1",
+    subagentLabel: "explorer",
+    subagentName: "explorer",
+    status: "running",
+  });
+  const spawnTool: ToolCallItem = {
+    id: "tc-spawn-match",
+    name: "mcp_metis-agents_agent_spawn",
+    summary: "spawn",
+    status: "running",
+    durationMs: 0,
+    inputPreview: JSON.stringify({ role: "explorer", prompt: "Inspect project" }),
+  };
+  assert.equal(matchSubagentChildForTool(spawnTool, parentSession, [child])?.id, child.id);
+
+  const sendTool: ToolCallItem = {
+    id: "tc-send-match",
+    name: "mcp_metis-agents_agent_send",
+    summary: "send",
+    status: "running",
+    durationMs: 0,
+    inputPreview: JSON.stringify({ child_session_id: child.id, prompt: "Follow up" }),
+  };
+  assert.equal(matchSubagentChildForTool(sendTool, parentSession, [child])?.id, child.id);
+
+  // Active subagent tool auto-expands when linked to a child session
+  assert.equal(
+    shouldAutoExpandStreamingTool(
+      { ...spawnTool, delegatedChildSessionId: child.id, subagentSessionId: child.id },
+      "subagent",
+    ),
+    true,
+  );
+
+  // DSH live tool/result extracts child_session_id from mcp_metis-agents_agent_spawn JSON output
+  const dshMessages: DesktopSnapshot["messagesBySession"][string] = [
+    {
+      id: "a-1",
+      seq: 1,
+      role: "assistant",
+      content: "",
+      timestamp: "10:00",
+      toolCalls: [
+        {
+          id: "dsh-spawn-1",
+          name: "mcp_metis-agents_agent_spawn",
+          summary: "spawn",
+          status: "running",
+          durationMs: 0,
+          toolKind: "mcp",
+          mcpServer: "metis-agents",
+          mcpTool: "agent_spawn",
+          mcpSemanticKind: "subagent",
+        },
+      ],
+    },
+  ];
+  const patched = applyToolResultToMessages(dshMessages, {
+    type: "tool/result",
+    data: {
+      callId: "dsh-spawn-1",
+      content: JSON.stringify({ child_session_id: "acp-agy-child-dsh-1", status: "running" }),
+    },
+  });
+  assert.equal(patched, true);
+  assert.equal(dshMessages[0]?.toolCalls?.[0]?.delegatedChildSessionId, "acp-agy-child-dsh-1");
+  assert.equal(dshMessages[0]?.toolCalls?.[0]?.subagentSessionId, "acp-agy-child-dsh-1");
+});
+
+test("metis-delegation subagent event populates Sidebar forest, preserves cross-engine DSH IDs, and links to running agent_spawn before completion", async () => {
+  const { applyMetisSessionEventsToDesktopState } = await import(
+    "../renderer/bridge/runtime-events.ts"
+  );
+  const { buildSubagentForest, selectVisibleSubagentChildren } = await import(
+    "../renderer/components/sidebar-subagent-utils.ts"
+  );
+
+  const parentId = "acp-agy-parent-live-1";
+  const crossEngineChildId = "ses-dsh-child-live-9";
+  const state = makeSnapshot({
+    hosts: [makeHost()],
+    sessions: [
+      makeSession(parentId, {
+        provider: "acp:agy",
+        status: "running",
+      }),
+    ],
+    activeSessionId: parentId,
+  });
+
+  // 1. Live agent_spawn tool starts (still in_progress while wait_ms blocks), followed immediately by metis-delegation subagent event
+  const applied = applyMetisSessionEventsToDesktopState(
+    state,
+    "local",
+    {
+      sessionId: parentId,
+      protocol: "acp",
+      lastSeq: 2,
+      hasMore: false,
+      state: "running",
+      events: [
+        {
+          seq: 1,
+          sessionId: parentId,
+          protocol: "acp",
+          timestampMs: 50_000,
+          kind: "tool_call",
+          callId: "tc-spawn-live",
+          name: "mcp_metis-agents_agent_spawn",
+          summary: "Spawn explorer",
+          status: "running",
+          toolKind: "subagent",
+          isSubagent: true,
+          mcpServer: "metis-agents",
+          mcpTool: "agent_spawn",
+          inputPreview: JSON.stringify({ role: "explorer", title: "Repo Structure" }),
+        },
+        {
+          seq: 2,
+          sessionId: parentId,
+          protocol: "acp",
+          timestampMs: 50_100,
+          kind: "subagent",
+          childSessionId: crossEngineChildId,
+          source: "metis-delegation",
+          title: "Repo Structure",
+          description: "explorer",
+          state: "running",
+          subagentMode: "one-shot",
+          canCancel: true,
+          payload: {
+            childMetisSessionId: crossEngineChildId,
+            engine: "dsh",
+            model: "deepseek-chat",
+          },
+        },
+      ],
+    },
+    { now: () => 50_200 },
+  );
+
+  assert.equal(applied.changed, true);
+
+  // Child exists in state.sessions with exact cross-engine ID (not acp-agy-sub-...)
+  const child = state.sessions.find((s) => s.id === crossEngineChildId);
+  assert.ok(child, "expected metis-delegation subagent event to upsert child in state.sessions");
+  assert.equal(child.origin, "subagent");
+  assert.equal(child.parentSessionId, parentId);
+  assert.equal(child.status, "running");
+  assert.equal(child.provider, "dsh");
+  assert.equal(child.subagentTiming?.active?.since, 50_100);
+
+  // Running agent_spawn tool was automatically linked to the child before agent_spawn returned
+  const parentTool = state.messagesBySession[parentId]
+    ?.flatMap((m) => m.toolCalls ?? [])
+    .find((t) => t.id === "tc-spawn-live");
+  assert.equal(parentTool?.delegatedChildSessionId, crossEngineChildId);
+  assert.equal(parentTool?.subagentSessionId, crossEngineChildId);
+
+  // Sidebar forest immediately contains the child and Active Peek surfaces it even when collapsed
+  const forest = buildSubagentForest(state.sessions);
+  const directChildren = forest.childrenByParent.get(parentId) ?? [];
+  assert.equal(directChildren.length, 1);
+  assert.equal(directChildren[0]?.id, crossEngineChildId);
+  const visible = selectVisibleSubagentChildren(parentId, forest, {
+    activeSessionId: parentId,
+  });
+  assert.equal(visible.visibleChildren.length, 1);
+  assert.equal(visible.visibleChildren[0]?.id, crossEngineChildId);
+
+  // P0 #1: Completing tool_call with cross-engine DSH delegatedChildSessionId must NOT mangle it to acp-agy-sub-...
+  applyMetisSessionEventsToDesktopState(
+    state,
+    "local",
+    {
+      sessionId: parentId,
+      protocol: "acp",
+      lastSeq: 3,
+      hasMore: false,
+      state: "idle",
+      events: [
+        {
+          seq: 3,
+          sessionId: parentId,
+          protocol: "acp",
+          timestampMs: 51_000,
+          kind: "tool_call",
+          callId: "tc-spawn-live",
+          name: "tool",
+          status: "done",
+          isSubagent: true,
+          delegatedChildSessionId: crossEngineChildId,
+          outputPreview: JSON.stringify({ child_session_id: crossEngineChildId, status: "completed" }),
+        },
+      ],
+    },
+    { now: () => 51_100 },
+  );
+  const completedTool = state.messagesBySession[parentId]
+    ?.flatMap((m) => m.toolCalls ?? [])
+    .find((t) => t.id === "tc-spawn-live");
+  assert.equal(
+    completedTool?.delegatedChildSessionId,
+    crossEngineChildId,
+    "ACP parent tool_call completion must preserve cross-engine DSH delegatedChildSessionId verbatim",
+  );
+  assert.equal(completedTool?.subagentSessionId, crossEngineChildId);
+
+  // P1 #3 Desktop half: DSH incremental poll with same-seq synthetic metis-delegation subagent event is NOT dropped
+  const dshParentId = "ses-dsh-parent-1";
+  state.sessions.push(makeSession(dshParentId, { provider: "dsh", status: "running" }));
+  applyMetisSessionEventsToDesktopState(
+    state,
+    "local",
+    {
+      sessionId: dshParentId,
+      protocol: "dsh",
+      lastSeq: 10,
+      hasMore: false,
+      state: "running",
+      events: [
+        {
+          seq: 10,
+          sessionId: dshParentId,
+          protocol: "dsh",
+          timestampMs: 60_000,
+          kind: "user_message",
+          text: "Spawn child",
+        },
+      ],
+    },
+    { now: () => 60_100 },
+  );
+  const dshSubApplied = applyMetisSessionEventsToDesktopState(
+    state,
+    "local",
+    {
+      sessionId: dshParentId,
+      protocol: "dsh",
+      lastSeq: 10,
+      hasMore: false,
+      state: "running",
+      events: [
+        {
+          seq: 10,
+          sessionId: dshParentId,
+          protocol: "dsh",
+          timestampMs: 60_200,
+          kind: "subagent",
+          childSessionId: "acp-agy-from-dsh-1",
+          source: "metis-delegation",
+          title: "Cross Engine ACP Child",
+          description: "explorer",
+          state: "running",
+          subagentMode: "one-shot",
+          canCancel: true,
+          payload: { childMetisSessionId: "acp-agy-from-dsh-1", engine: "acp:agy" },
+        },
+      ],
+    },
+    { now: () => 60_300 },
+  );
+  assert.equal(dshSubApplied.changed, true);
+  assert.ok(
+    state.sessions.some(
+      (s) => s.id === "acp-agy-from-dsh-1" && s.parentSessionId === dshParentId,
+    ),
+    "expected same-seq metis-delegation subagent event on DSH incremental poll not to be dropped",
+  );
+});
+
+test("createElectronBridge auto-polls active descendant subagents for live progress and stops cleanly on settle or session switch", async () => {
+  const { createElectronBridge } = await import(
+    "../renderer/bridge/electron-bridge.ts"
+  );
+
+  const parentId = "acp-agy-parent-stream-1";
+  const childId = "acp-agy-child-stream-1";
+  const otherId = "acp-agy-other-1";
+  let childPollCount = 0;
+  let childSettled = false;
+
+  const api = {
+    workbench: {
+      snapshot: async () => ({
+        ok: true,
+        data: {
+          nodes: [
+            {
+              id: "local",
+              name: "本机",
+              local: true,
+              status: "online",
+              endpoint: "http://127.0.0.1:43123",
+            },
+          ],
+          hubConnected: false,
+        },
+      }),
+    },
+    config: { get: async () => ({ ok: true, data: {} }) },
+    view: { getZoom: async () => ({ ok: true, data: { zoomFactor: 1 } }) },
+    workspaces: {
+      list: async () => ({
+        ok: true,
+        data: [{ id: "ws-metis", name: "metis", path: "/work/metis" }],
+      }),
+    },
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
+      sessionsList: async () => ({
+        ok: true,
+        data: {
+          sessions: [
+            {
+              sessionId: parentId,
+              engineId: "acp:agy",
+              provider: "acp:agy",
+              protocol: "acp",
+              cwd: "/work/metis",
+              title: "Parent",
+              state: "running",
+              archived: false,
+              lastSeq: 1,
+            },
+            {
+              sessionId: otherId,
+              engineId: "acp:agy",
+              provider: "acp:agy",
+              protocol: "acp",
+              cwd: "/work/metis",
+              title: "Other",
+              state: "idle",
+              archived: false,
+              lastSeq: 0,
+            },
+          ],
+        },
+      }),
+      sessionEvents: async (req: { sessionId: string; sinceSeq?: number }) => {
+        if (req.sessionId === parentId) {
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: childSettled ? "idle" : "running",
+              events:
+                (req.sinceSeq ?? 0) === 0
+                  ? [
+                      {
+                        seq: 1,
+                        sessionId: parentId,
+                        protocol: "acp",
+                        timestampMs: 100_000,
+                        kind: "tool_call",
+                        callId: "tc-spawn-stream",
+                        name: "mcp_metis-agents_agent_spawn",
+                        summary: "Spawn scout",
+                        status: "running",
+                        toolKind: "subagent",
+                        isSubagent: true,
+                      },
+                      {
+                        seq: 2,
+                        sessionId: parentId,
+                        protocol: "acp",
+                        timestampMs: 100_100,
+                        kind: "subagent",
+                        childSessionId: childId,
+                        source: "metis-delegation",
+                        title: "Scout",
+                        description: "explorer",
+                        state: childSettled ? "idle" : "running",
+                        subagentMode: "one-shot",
+                        canCancel: true,
+                        payload: { childMetisSessionId: childId },
+                      },
+                    ]
+                  : [],
+            },
+          };
+        }
+        if (req.sessionId === childId) {
+          childPollCount += 1;
+          return {
+            ok: true,
+            data: {
+              sessionId: childId,
+              protocol: "acp",
+              lastSeq: childSettled ? 2 : 1,
+              hasMore: false,
+              state: childSettled ? "idle" : "running",
+              events:
+                (req.sinceSeq ?? 0) === 0
+                  ? [
+                      {
+                        seq: 1,
+                        sessionId: childId,
+                        protocol: "acp",
+                        timestampMs: 100_200,
+                        kind: "tool_call",
+                        callId: "child-tc-1",
+                        name: "search_files",
+                        summary: "List workspace files",
+                        status: "done",
+                        toolKind: "search",
+                      },
+                    ]
+                  : childSettled && (req.sinceSeq ?? 0) < 2
+                    ? [
+                        {
+                          seq: 2,
+                          sessionId: childId,
+                          protocol: "acp",
+                          timestampMs: 100_500,
+                          kind: "assistant_message",
+                          text: "Workspace structure summary",
+                        },
+                      ]
+                    : [],
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            sessionId: req.sessionId,
+            protocol: "acp",
+            lastSeq: 0,
+            hasMore: false,
+            state: "idle",
+            events: [],
+          },
+        };
+      },
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: [] }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const bridge = createElectronBridge(api, {
+    activePollIntervalMs: 25,
+    longPollWaitMs: 0,
+    prefetch: { enabled: false },
+  });
+
+  await bridge.refreshLiveState();
+  await bridge.selectSession(parentId);
+
+  // Wait for parent event to materialize child and auto-poll child's live tool step
+  for (let i = 0; i < 40; i += 1) {
+    const snap = await bridge.getSnapshot();
+    const childMsgs = snap.messagesBySession[childId] ?? [];
+    if (childMsgs.some((m) => (m.toolCalls ?? []).some((t) => t.id === "child-tc-1"))) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  const snapLive = await bridge.getSnapshot();
+  assert.ok(
+    snapLive.sessions.some((s) => s.id === childId && s.parentSessionId === parentId),
+    "expected child session in snapshot sessions for sidebar",
+  );
+  assert.ok(
+    (snapLive.messagesBySession[childId] ?? []).some((m) =>
+      (m.toolCalls ?? []).some((t) => t.id === "child-tc-1"),
+    ),
+    "expected live child tool step to stream into messagesBySession[childId]",
+  );
+  assert.ok(childPollCount >= 1);
+
+  // Switching to an unrelated session must stop auto-polling the child
+  await bridge.selectSession(otherId);
+  const countAtSwitch = childPollCount;
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    childPollCount,
+    countAtSwitch,
+    "expected child auto-polling to stop after switching active session away",
+  );
+
+  // P1 #6: Switching to a new draft session ("+ New Chat") must also stop auto-polling the child
+  await bridge.selectSession(parentId);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(childPollCount > countAtSwitch);
+  await bridge.createSession("local", "ws-metis");
+  const countAtDraft = childPollCount;
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    childPollCount,
+    countAtDraft,
+    "expected child auto-polling to stop cleanly when opening a new draft session",
+  );
+
+  // P1 #6: Calling ensureSessionMessagesLoaded on an unfocused child while switched away must NOT leak polling
+  await bridge.selectSession(otherId);
+  const countBeforeUnfocusedEnsure = childPollCount;
+  await bridge.ensureSessionMessagesLoaded(childId);
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    childPollCount,
+    countBeforeUnfocusedEnsure,
+    "expected ensureSessionMessagesLoaded not to start polling a child that is no longer under activeSessionId",
+  );
+
+  // Switching back and settling child stops polling after final reply arrives
+  childSettled = true;
+  await bridge.selectSession(parentId);
+  await bridge.ensureSessionMessagesLoaded(childId);
+  for (let i = 0; i < 40; i += 1) {
+    const snap = await bridge.getSnapshot();
+    if (
+      snap.sessions.find((s) => s.id === childId)?.status === "idle" &&
+      (snap.messagesBySession[childId] ?? []).some((m) =>
+        m.content.includes("Workspace structure summary"),
+      )
+    ) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const snapFinal = await bridge.getSnapshot();
+  assert.equal(snapFinal.sessions.find((s) => s.id === childId)?.status, "idle");
+  assert.ok(
+    (snapFinal.messagesBySession[childId] ?? []).some((m) =>
+      m.content.includes("Workspace structure summary"),
+    ),
+  );
+  const countAtSettle = childPollCount;
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    childPollCount,
+    countAtSettle,
+    "expected child polling to stop cleanly once child settles to idle",
+  );
+});

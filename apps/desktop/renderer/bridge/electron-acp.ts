@@ -872,6 +872,12 @@ export interface AcpPollerDeps {
   ) => void;
   readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
   readonly onMessagesMutated?: (sessionId: string) => void;
+  readonly onEventsApplied?: (nodeId: string, sessionId: string) => void;
+  readonly onMissingSubagentChildren?: (
+    nodeId: string,
+    sessionId: string,
+    missingChildIds: readonly string[],
+  ) => void;
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
   readonly longPollWaitMs?: number;
@@ -919,6 +925,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     onGitRefresh,
     onCommandsChanged,
     onMessagesMutated,
+    onEventsApplied,
+    onMissingSubagentChildren,
   } = deps;
   const now = deps.now ?? (() => Date.now());
   const isSessionAborting = (sessionId: string): boolean => {
@@ -1012,6 +1020,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
   };
 
+  const cacheProtocolForSession = (sessionId: string): "acp" | "dsh" => {
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    return isAcpSessionId(sessionId) ||
+      sessionId.startsWith("acp:") ||
+      isAcpProvider(sess?.provider)
+      ? "acp"
+      : "dsh";
+  };
+
   const persistSessionCacheNow = (
     nodeId: string,
     sessionId: string,
@@ -1033,13 +1050,20 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return;
     }
     const sess = state.sessions.find((s) => s.id === sessionId);
+    const protocol = cacheProtocolForSession(sessionId);
     const entry = buildSessionHistoryCacheEntry({
       hostId: nodeId,
       sessionId,
-      protocol: "acp",
+      protocol,
       messages: msgs,
-      lastSeq,
-      ...(committedLastSeq !== undefined ? { committedLastSeq } : {}),
+      ...(protocol === "acp"
+        ? {
+            lastSeq,
+            ...(committedLastSeq !== undefined ? { committedLastSeq } : {}),
+          }
+        : {
+            asOfSeq: lastSeq,
+          }),
       updatedAtMs: sess?.updatedAtMs,
       now,
     });
@@ -1325,6 +1349,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         onPermissionCleared: (requestId) => {
           permOptionsByRequest.delete(requestId);
         },
+        ...(onMissingSubagentChildren ? { onMissingSubagentChildren } : {}),
       },
     );
     if (applied.appliedEvents > 0 || cacheInvalidated || forceCleanRebuild) {
@@ -1471,6 +1496,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       backfilledModels
     ) {
       emit();
+    }
+    if (applied.changed || applied.appliedEvents > 0 || historyStatusChanged) {
+      onEventsApplied?.(nodeId, sessionId);
     }
   };
 

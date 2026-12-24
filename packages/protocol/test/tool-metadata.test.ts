@@ -25,6 +25,8 @@ import {
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
   isSubagentToolName,
   mapDshPermissionPreset,
   normalizeSubagentMode,
@@ -1419,5 +1421,80 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
         `expected ${invalid} not to fold`,
       )
     }
+  })
+
+  it('distinguishes subagent delegation tools from management tools across bare, prefixed, and AGY hashed names', () => {
+    const delegationNames = [
+      'agent_spawn',
+      'agent_send',
+      'default_api:agent_spawn',
+      'default_api:agent_send',
+      'mcp_metis-agents_agent_spawn',
+      'mcp_metis-agents_agent_send',
+      'mcp__metis_agents__agent_spawn',
+      'mcp__metis_agents__agent_send',
+      'mcp_metis-agents_f40692af_agent_spawn',
+      'mcp_metis-agents_f40692af_agent_send',
+      'metis-agents/agent_spawn',
+      'metis-agents/agent_send',
+      'spawn_subagent',
+      'Agent',
+    ]
+    for (const name of delegationNames) {
+      assert.equal(isSubagentToolName(name), true, `expected isSubagentToolName(${name})`)
+      assert.equal(
+        isSubagentDelegationToolName(name),
+        true,
+        `expected isSubagentDelegationToolName(${name})`,
+      )
+      assert.equal(
+        isSubagentManagementToolName(name),
+        false,
+        `expected !isSubagentManagementToolName(${name})`,
+      )
+    }
+
+    const managementNames = [
+      'agent_status',
+      'agent_cancel',
+      'manage_subagents',
+      'list_subagents',
+      'default_api:agent_status',
+      'default_api:agent_cancel',
+      'mcp_metis-agents_agent_status',
+      'mcp_metis-agents_agent_cancel',
+      'mcp__metis_agents__agent_status',
+      'mcp__metis_agents__agent_cancel',
+      'mcp_metis-agents_f40692af_agent_status',
+      'mcp_metis-agents_f40692af_agent_cancel',
+      'metis-agents/agent_status',
+      'metis-agents/agent_cancel',
+    ]
+    for (const name of managementNames) {
+      assert.equal(
+        isSubagentManagementToolName(name),
+        true,
+        `expected isSubagentManagementToolName(${name})`,
+      )
+      assert.equal(
+        isSubagentDelegationToolName(name),
+        false,
+        `expected !isSubagentDelegationToolName(${name})`,
+      )
+    }
+
+    // Prefixed metis-agents MCP forms keep toolKind='mcp' unless isSubagent/delegatedChildSessionId is set
+    assert.equal(classifyMetisToolKind({ name: 'mcp_metis-agents_agent_spawn' }), 'mcp')
+    assert.equal(
+      classifyMetisToolKind({ name: 'mcp_metis-agents_agent_spawn', isSubagent: true }),
+      'subagent',
+    )
+    assert.equal(
+      classifyMetisToolKind({
+        name: 'mcp_metis-agents_agent_spawn',
+        delegatedChildSessionId: 'acp-agy-child-1',
+      }),
+      'subagent',
+    )
   })
 })

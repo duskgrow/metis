@@ -121,6 +121,7 @@ import type { InternalCapabilityBridge } from './internal-capability-bridge.ts'
 import type {
   DelegationHostRuntimeLike,
   DelegationPiggybackUpdates,
+  DelegationSubagentUpdateInput,
   DelegationSystemNoticeInput,
   DelegationWakeupNotificationInput,
 } from './metis-delegation-service.ts'
@@ -277,6 +278,8 @@ export interface HostEngineRuntime {
     input: DelegationWakeupNotificationInput,
   ): Promise<HostSessionPromptResponse>
   emitSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
+  emitSubagentUpdate?(parentSessionId: string, input: DelegationSubagentUpdateInput): void
+  getSubagentUpdateVersion?(sessionId: string): number
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
@@ -287,6 +290,7 @@ export interface HostEngineRuntime {
   getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
+    internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
   ): Promise<HostSessionEventsResponse>
   getEventBus?(): SessionEventBus | undefined
   getPermissionMode?(sessionId: string): Promise<HostPermissionMode | undefined>
@@ -1120,6 +1124,7 @@ export interface AcpEngineServiceLike {
     sessionId: string,
     artifacts: readonly MetisSessionArtifact[],
   ): void
+  emitSubagentUpdate?(parentSessionId: string, input: DelegationSubagentUpdateInput): void
   ensurePersistedSessionsLoaded?(): Promise<void>
   getEventBus?(): SessionEventBus
 }
@@ -2502,6 +2507,23 @@ function computeHostResponseMetaVersion(
   })
 }
 
+const SUBAGENT_META_VERSION_SUFFIX_RE = /:sub=(\d+)$/
+
+function parseSubagentMetaVersion(metaVersion: string | undefined): number | undefined {
+  if (typeof metaVersion !== 'string') return undefined
+  const trimmed = metaVersion.trim()
+  if (!trimmed) return undefined
+  const match = SUBAGENT_META_VERSION_SUFFIX_RE.exec(trimmed)
+  if (!match?.[1]) return 0
+  const parsed = Number.parseInt(match[1], 10)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
+}
+
+function appendSubagentMetaVersion(baseMetaVersion: string, subagentVersion: number): string {
+  const stripped = baseMetaVersion.replace(SUBAGENT_META_VERSION_SUFFIX_RE, '')
+  return subagentVersion > 0 ? `${stripped}:sub=${subagentVersion}` : stripped
+}
+
 function mergeKnownMcpServers(
   ...sources: ReadonlyArray<readonly string[] | undefined>
 ): readonly string[] {
@@ -2552,6 +2574,22 @@ export function createDshEngineRuntime(
       }>
       nextVersion: number
       lastEmittedVersion: number
+    }
+  >()
+  const syntheticSubagentUpdates = new Map<
+    string,
+    {
+      readonly byChild: Map<
+        string,
+        {
+          readonly version: number
+          readonly anchorSeq: number
+          readonly timestampMs: number
+          readonly input: DelegationSubagentUpdateInput
+        }
+      >
+      nextVersion: number
+      lastFallbackEmittedVersion: number
     }
   >()
   const lastObservedSeqBySession = new Map<string, number>()
@@ -3690,6 +3728,36 @@ export function createDshEngineRuntime(
       eventBus?.notify(sessionId)
     },
 
+    emitSubagentUpdate(parentSessionId: string, input: DelegationSubagentUpdateInput): void {
+      const childId = optStr(input.childSessionId)
+      if (!childId) return
+      let state = syntheticSubagentUpdates.get(parentSessionId)
+      if (!state) {
+        state = { byChild: new Map(), nextVersion: 0, lastFallbackEmittedVersion: 0 }
+        syntheticSubagentUpdates.set(parentSessionId, state)
+      }
+      state.nextVersion += 1
+      // Re-insert so Map iteration order tracks most-recent updates.
+      state.byChild.delete(childId)
+      state.byChild.set(childId, {
+        version: state.nextVersion,
+        anchorSeq: lastObservedSeqBySession.get(parentSessionId) ?? 0,
+        timestampMs: Date.now(),
+        input,
+      })
+      if (state.byChild.size > 64) {
+        const oldestKey = state.byChild.keys().next().value
+        if (oldestKey !== undefined) {
+          state.byChild.delete(oldestKey)
+        }
+      }
+      eventBus?.notify(parentSessionId)
+    },
+
+    getSubagentUpdateVersion(sessionId: string): number {
+      return syntheticSubagentUpdates.get(sessionId)?.nextVersion ?? 0
+    },
+
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
       if (req.isSubagent) {
         const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
@@ -3741,12 +3809,14 @@ export function createDshEngineRuntime(
           })
           syntheticArtifactUpdates.delete(req.sessionId)
           syntheticSystemNotices.delete(req.sessionId)
+          syntheticSubagentUpdates.delete(req.sessionId)
           lastObservedSeqBySession.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           if (archivedRes && Array.isArray(archivedRes.archivedSessionIds)) {
             for (const archivedId of archivedRes.archivedSessionIds) {
               syntheticArtifactUpdates.delete(archivedId)
               syntheticSystemNotices.delete(archivedId)
+              syntheticSubagentUpdates.delete(archivedId)
               lastObservedSeqBySession.delete(archivedId)
               options.sessionPolicyRegistry?.clearGrants(archivedId)
             }
@@ -3779,6 +3849,7 @@ export function createDshEngineRuntime(
           )
           syntheticArtifactUpdates.delete(req.sessionId)
           syntheticSystemNotices.delete(req.sessionId)
+          syntheticSubagentUpdates.delete(req.sessionId)
           lastObservedSeqBySession.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
@@ -3859,6 +3930,7 @@ export function createDshEngineRuntime(
     async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
       syntheticArtifactUpdates.delete(req.sessionId)
       syntheticSystemNotices.delete(req.sessionId)
+      syntheticSubagentUpdates.delete(req.sessionId)
       lastObservedSeqBySession.delete(req.sessionId)
       throw new HostRuntimeError(
         400,
@@ -4067,7 +4139,11 @@ export function createDshEngineRuntime(
       }
     },
 
-    async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+    async getSessionEvents(
+      query: HostSessionEventsQuery,
+      _signal?: AbortSignal,
+      internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
+    ): Promise<HostSessionEventsResponse> {
       const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(query.sessionId)
       const liveSession = readLiveAgentSession(liveAgent)
@@ -4182,6 +4258,32 @@ export function createDshEngineRuntime(
       if (syntheticNoticeState && noticesToEmit.length > 0 && sinceSeq > 0) {
         syntheticNoticeState.lastEmittedVersion = syntheticNoticeState.nextVersion
       }
+      const syntheticSubagentState = syntheticSubagentUpdates.get(query.sessionId)
+      const clientSubagentVer = parseSubagentMetaVersion(query.metaVersion)
+      const subagentUpdatesToEmit =
+        syntheticSubagentState !== undefined && !hasMoreByLimit
+          ? sinceSeq === 0
+            ? [...syntheticSubagentState.byChild.values()]
+            : clientSubagentVer !== undefined
+              ? // Stateless per-client watermark via metaVersion: multi-consumer safe with zero stealing.
+                [...syntheticSubagentState.byChild.values()].filter(
+                  (entry) => entry.version > clientSubagentVer,
+                )
+              : internalOpts?.skipSyntheticSubagentConsume
+                ? []
+                : [...syntheticSubagentState.byChild.values()].filter(
+                    (entry) => entry.version > syntheticSubagentState.lastFallbackEmittedVersion,
+                  )
+          : []
+      if (
+        syntheticSubagentState &&
+        subagentUpdatesToEmit.length > 0 &&
+        sinceSeq > 0 &&
+        clientSubagentVer === undefined &&
+        !internalOpts?.skipSyntheticSubagentConsume
+      ) {
+        syntheticSubagentState.lastFallbackEmittedVersion = syntheticSubagentState.nextVersion
+      }
       const syntheticTailEvents: MetisSessionEvent[] = []
       if (shouldEmitSyntheticArtifact) {
         syntheticTailEvents.push({
@@ -4211,6 +4313,43 @@ export function createDshEngineRuntime(
           detail: notice.detail,
           subagentRole: 'system',
           ...(notice.senderSessionId ? { senderSessionId: notice.senderSessionId } : {}),
+        })
+      }
+      for (const subUpdate of subagentUpdatesToEmit) {
+        const boundedSeq = Math.min(Math.max(subUpdate.anchorSeq, 0), actualMaxSeq)
+        const inp = subUpdate.input
+        syntheticTailEvents.push({
+          seq: boundedSeq,
+          timestampMs: subUpdate.timestampMs,
+          sessionId: query.sessionId,
+          protocol: 'dsh',
+          kind: 'subagent',
+          childSessionId: inp.childSessionId,
+          ...(optStr(inp.title) ? { title: optStr(inp.title) } : {}),
+          ...(optStr(inp.description) ? { description: optStr(inp.description) } : {}),
+          ...(optStr(inp.cwd) ? { cwd: optStr(inp.cwd) } : {}),
+          state: inp.state,
+          ...(inp.subagentMode ? { subagentMode: inp.subagentMode } : {}),
+          ...(optStr(inp.stopReason) ? { stopReason: optStr(inp.stopReason) } : {}),
+          ...(optStr(inp.errorMessage) ? { errorMessage: optStr(inp.errorMessage) } : {}),
+          canCancel: inp.canCancel ?? true,
+          source: 'metis-delegation',
+          ...(optStr(inp.model) ? { model: optStr(inp.model) } : {}),
+          ...(optStr(inp.effort) ? { effort: optStr(inp.effort) } : {}),
+          ...(inp.usage ? { usage: inp.usage } : {}),
+          payload: {
+            childSessionId: inp.childSessionId,
+            childMetisSessionId: inp.childSessionId,
+            ...(optStr(inp.roleId) ? { role: optStr(inp.roleId) } : {}),
+            ...(optStr(inp.engine) ? { engine: optStr(inp.engine) } : {}),
+            ...(inp.subagentMode ? { subagentMode: inp.subagentMode } : {}),
+            ...(optStr(inp.model) ? { model: optStr(inp.model) } : {}),
+            ...(optStr(inp.effort) ? { effort: optStr(inp.effort) } : {}),
+            ...(inp.usage ? { usage: inp.usage } : {}),
+            ...(inp.subagentTiming ? { subagentTiming: inp.subagentTiming } : {}),
+            ...(inp.elapsedMs !== undefined ? { elapsedMs: inp.elapsedMs } : {}),
+            state: inp.state,
+          },
         })
       }
       const eventsOut =
@@ -4259,7 +4398,10 @@ export function createDshEngineRuntime(
       }
       return {
         ...baseResponse,
-        metaVersion: computeHostResponseMetaVersion(baseResponse),
+        metaVersion: appendSubagentMetaVersion(
+          computeHostResponseMetaVersion(baseResponse),
+          syntheticSubagentState?.nextVersion ?? 0,
+        ),
       }
     },
 
@@ -5564,6 +5706,10 @@ export function createAcpEngineRuntime(
 
     emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
       acpService.appendSystemNotice?.(sessionId, input)
+    },
+
+    emitSubagentUpdate(parentSessionId: string, input: DelegationSubagentUpdateInput): void {
+      acpService.emitSubagentUpdate?.(parentSessionId, input)
     },
 
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
@@ -7298,6 +7444,16 @@ export class MetisHostRuntime {
     runtime?.emitSystemNotice?.(sessionId, input)
   }
 
+  /**
+   * Emit a host-owned delegated subagent lifecycle update onto `parentSessionId`'s
+   * event stream so clients update the sidebar and live delegation card immediately.
+   */
+  emitSubagentUpdate(parentSessionId: string, input: DelegationSubagentUpdateInput): void {
+    const runtime = this.runtimes.find((candidate) => candidate.ownsSession(parentSessionId))
+    runtime?.emitSubagentUpdate?.(parentSessionId, input)
+    this.getEventBus()?.notify(parentSessionId)
+  }
+
   async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     this.delegationService?.pauseParentAutoWakeup?.(req.sessionId, 'user_cancelled')
@@ -7389,6 +7545,7 @@ export class MetisHostRuntime {
   async getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
+    internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
   ): Promise<HostSessionEventsResponse> {
     const runtime = this.resolveRuntimeForSession(query.sessionId)
     const sinceSeq =
@@ -7400,7 +7557,7 @@ export class MetisHostRuntime {
     const eventBus = runtime.getEventBus?.() ?? this.getEventBus()
 
     const readNormalized = async (): Promise<HostSessionEventsResponse> => {
-      const rawRes = await runtime.getSessionEvents(query, signal)
+      const rawRes = await runtime.getSessionEvents(query, signal, internalOpts)
       const extraArtifacts = this.fileArtifactStore
         ? await this.fileArtifactStore.listArtifacts(query.sessionId).catch(() => [])
         : undefined
@@ -7441,9 +7598,16 @@ export class MetisHostRuntime {
       if (!overlaid && res.metaVersion) return res
       const quotaRev =
         typeof runtime.getQuotaRevision === 'function' ? runtime.getQuotaRevision() : undefined
+      const subagentUpdateVer =
+        typeof runtime.getSubagentUpdateVersion === 'function'
+          ? runtime.getSubagentUpdateVersion(query.sessionId)
+          : 0
       return {
         ...res,
-        metaVersion: computeHostResponseMetaVersion(res, quotaRev),
+        metaVersion: appendSubagentMetaVersion(
+          computeHostResponseMetaVersion(res, quotaRev),
+          subagentUpdateVer,
+        ),
       }
     }
 
@@ -9376,11 +9540,15 @@ export function createDelegationHostRuntimeAdapter(
     emitSystemNotice: (sessionId, input) => {
       hostRuntime.emitSystemNotice(sessionId, input)
     },
+    emitSubagentUpdate: (parentSessionId, input) => {
+      hostRuntime.emitSubagentUpdate(parentSessionId, input)
+    },
     cancelSession: async (sessionId) => {
       await hostRuntime.cancelDelegatedSession(sessionId)
     },
     getSessionSummary: (sessionId) => hostRuntime.getSessionSummary(sessionId),
-    getSessionEvents: (input) => hostRuntime.getSessionEvents(input),
+    getSessionEvents: (input) =>
+      hostRuntime.getSessionEvents(input, undefined, { skipSyntheticSubagentConsume: true }),
     listSessionArtifacts: (sessionId) => hostRuntime.listSessionArtifacts(sessionId),
     readSessionArtifact: (sessionId, target) => hostRuntime.readSessionArtifact(sessionId, target),
     emitArtifactUpdate: (sessionId, artifacts) =>

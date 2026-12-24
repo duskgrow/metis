@@ -1,4 +1,8 @@
-import { isSubagentToolName } from '@metis/protocol/runtime'
+import {
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
+  isSubagentToolName,
+} from '@metis/protocol/runtime'
 import type {
   AcpAgentCapabilities,
   AcpAuthAccount,
@@ -1567,7 +1571,9 @@ export function normalizeSessionUpdate(
       const textContent = extractToolTextContent(rawUpdate.content)
       const uuidPrefixMatch = UUID_PREFIXED_TOOL_CALL_RE.exec(toolCallId)
       const originChildDriverSessionId = uuidPrefixMatch ? uuidPrefixMatch[1] : undefined
-      const isSubagentTool = isSubagentToolName(name) || toolKind?.toLowerCase() === 'subagent'
+      const isSubagentTool =
+        !isSubagentManagementToolName(name) &&
+        (isSubagentDelegationToolName(name) || toolKind?.toLowerCase() === 'subagent')
 
       const tool: AcpToolCallSnapshot = {
         toolCallId,

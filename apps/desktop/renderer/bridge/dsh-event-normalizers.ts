@@ -1,5 +1,6 @@
 import {
   isLazyMcpToolName,
+  isSubagentDelegationToolName,
   parseMetisCommandCategory,
   parseMetisPromptContentParts,
   type MetisPromptContentPart,
@@ -339,7 +340,14 @@ export function extractContentText(
         : (str(block.delegatedChildSessionId) ??
           str(meta?.delegatedChildSessionId) ??
           str(meta?.childSessionId) ??
-          str(block.childSessionId));
+          str(block.childSessionId) ??
+          (isDelegationToolItem(
+            name,
+            str(block.mcpServer),
+            str(block.mcpTool),
+          )
+            ? extractDelegatedChildIdFromPayload(rawIn)
+            : undefined));
       const isSubagent = rawOriginChildId
         ? false
         : block.isSubagent === true ||
@@ -662,6 +670,47 @@ interface ToolResultEnrichment {
   readonly mcpSemanticKind?: string;
   readonly knownMcpServers?: readonly string[];
   readonly meta?: Rec;
+}
+
+function extractDelegatedChildIdFromPayload(raw: unknown): string | undefined {
+  let obj: Rec | undefined;
+  if (isRec(raw)) {
+    obj = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRec(parsed)) obj = parsed;
+      } catch {
+        // Not valid JSON; ignore.
+      }
+    }
+  }
+  if (!obj) return undefined;
+  return (
+    str(obj.child_session_id) ??
+    str(obj.childSessionId) ??
+    str(obj.subagent_session_id) ??
+    str(obj.subagentSessionId) ??
+    str(obj.delegatedChildSessionId)
+  );
+}
+
+function isDelegationToolItem(
+  name: string,
+  mcpServer?: string,
+  mcpTool?: string,
+): boolean {
+  if (isSubagentDelegationToolName(name)) return true;
+  if (
+    mcpServer?.trim().toLowerCase() === "metis-agents" &&
+    mcpTool &&
+    isSubagentDelegationToolName(mcpTool)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function withToolResultPatch(
@@ -1032,13 +1081,30 @@ export function applyToolResultToMessages(
       : list.length - 1;
     const hit = hitIdx >= 0 ? list[hitIdx] : undefined;
     if (hit) {
+      let effectiveEnrichment = resultEnrichment;
+      if (
+        !rawOriginChildId &&
+        !resultEnrichment.delegatedChildSessionId &&
+        isDelegationToolItem(hit.name, hit.mcpServer, hit.mcpTool)
+      ) {
+        const extractedChildId =
+          extractDelegatedChildIdFromPayload(extractedRaw) ??
+          extractDelegatedChildIdFromPayload(rawOut);
+        if (extractedChildId) {
+          effectiveEnrichment = {
+            ...resultEnrichment,
+            isSubagent: true,
+            delegatedChildSessionId: extractedChildId,
+          };
+        }
+      }
       const patched = withToolResultPatch(
         hit,
         status,
         outputPreview,
         dur,
         exitCode,
-        resultEnrichment,
+        effectiveEnrichment,
       );
       list[hitIdx] = patched;
       if (msg.tools && msg.toolCalls)
@@ -1050,7 +1116,7 @@ export function applyToolResultToMessages(
         outputPreview,
         dur,
         exitCode,
-        resultEnrichment,
+        effectiveEnrichment,
       );
       patchToolBlocks(
         msg.committedBlocks,
@@ -1059,7 +1125,7 @@ export function applyToolResultToMessages(
         outputPreview,
         dur,
         exitCode,
-        resultEnrichment,
+        effectiveEnrichment,
       );
       if (patched.delegatedChildSessionId) {
         mergeSyntheticSubagentCardIntoRealTool(

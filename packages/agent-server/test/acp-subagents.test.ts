@@ -1510,4 +1510,195 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
     assert.deepEqual(finalTool.event.tool.rawInput, { CommandLine: 'pnpm test' })
     assert.equal(finalTool.event.tool.exitCode, 0)
   })
+
+  it('emitSubagentUpdate broadcasts host-delegated ACP and cross-engine DSH children onto parent stream and correlates metis-agents delegation tools', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-delegation-subagent-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+    let clock = 1_700_600_000_000
+    const parentDriverId = 'parent-deleg-1'
+    const ctrl = createFakeSubagentAcpController(parentDriverId)
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+    })
+
+    try {
+      const parent = await service.createSession({ driverId: 'agy', cwd: workDir })
+
+      // 1. Tool call for AGY hashed mcp_metis-agents_agent_spawn starts before output arrives
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-deleg-spawn',
+          name: 'mcp_metis-agents_f40692af_agent_spawn',
+          title: 'Spawn explorer',
+          status: 'in_progress',
+          rawInput: { role: 'explorer', title: 'Codebase Scout', prompt: 'Inspect repo' },
+        },
+      })
+      // 2. Host delegation broadcasts running cross-engine DSH child immediately
+      clock += 200
+      service.emitSubagentUpdate(parent.sessionId, {
+        childSessionId: 'ses-dsh-child-42',
+        roleId: 'explorer',
+        title: 'Codebase Scout',
+        subagentMode: 'one-shot',
+        state: 'running',
+        cwd: workDir,
+        engine: 'dsh',
+        model: 'deepseek-chat',
+        canCancel: true,
+        createdAtMs: clock,
+      })
+
+      // 3. Tool call completes with {"child_session_id": "ses-dsh-child-42"}
+      clock += 300
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-deleg-spawn',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: JSON.stringify({
+                  child_session_id: 'ses-dsh-child-42',
+                  status: 'completed',
+                  reply: 'Mapped all modules.',
+                }),
+              },
+            },
+          ],
+        },
+      })
+
+      // 3b. Lazy call_mcp_tool(metis-agents, agent_spawn) whose completion update omits rawInput
+      clock += 50
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-lazy-spawn',
+          name: 'call_mcp_tool',
+          title: 'Spawn lazy',
+          status: 'in_progress',
+          rawInput: {
+            ServerName: 'metis-agents',
+            ToolName: 'agent_spawn',
+            Arguments: { role: 'explorer', prompt: 'Lazy check' },
+          },
+        },
+      })
+      clock += 50
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-lazy-spawn',
+          name: 'call_mcp_tool',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: JSON.stringify({ child_session_id: 'ses-dsh-lazy-7', status: 'running' }),
+              },
+            },
+          ],
+        },
+      })
+
+      // 4. Management tool (agent_status) even with referencedSessionIds + kind:'subagent' must NOT become isSubagentTool
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-deleg-status',
+          name: 'mcp_metis-agents_f40692af_agent_status',
+          kind: 'subagent',
+          title: 'Check status',
+          status: 'completed',
+          rawInput: { child_session_id: 'ses-dsh-child-42' },
+          content: [
+            { type: 'session', sessionId: 'ses-dsh-child-42' },
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: JSON.stringify({
+                  child_session_id: 'ses-dsh-child-42',
+                  status: 'completed',
+                }),
+              },
+            },
+          ],
+        },
+      })
+
+      await new Promise((r) => setTimeout(r, 20))
+
+      const feed = service.getSessionEvents(parent.sessionId)
+      // Parent subagentChildren includes the cross-engine DSH child
+      assert.ok(
+        feed.session.subagentChildren?.some(
+          (c) => c.id === 'ses-dsh-child-42' && c.label === 'Codebase Scout',
+        ),
+        'expected emitSubagentUpdate to upsert child into parent.subagentChildren',
+      )
+
+      const subagentEv = feed.events.find((e) => e.event.kind === 'subagent')
+      assert.ok(subagentEv && subagentEv.event.kind === 'subagent')
+      assert.equal(subagentEv.event.childSessionId, 'ses-dsh-child-42')
+      assert.equal(subagentEv.event.source, 'metis-delegation')
+      assert.equal(subagentEv.event.state, 'running')
+      assert.equal(
+        (subagentEv.event.payload as { childMetisSessionId?: string } | undefined)
+          ?.childMetisSessionId,
+        'ses-dsh-child-42',
+      )
+
+      const spawnToolEv = [...feed.events]
+        .reverse()
+        .find(
+          (e) => e.event.kind === 'tool_call' && e.event.tool.toolCallId === 'tc-deleg-spawn',
+        )
+      assert.ok(spawnToolEv && spawnToolEv.event.kind === 'tool_call')
+      assert.equal(spawnToolEv.event.tool.isSubagentTool, true)
+      assert.equal(
+        spawnToolEv.event.tool.delegatedChildSessionId,
+        'ses-dsh-child-42',
+        'cross-engine DSH child_session_id must be preserved verbatim without acp-agy-sub- mangling',
+      )
+
+      const lazyToolEv = [...feed.events]
+        .reverse()
+        .find(
+          (e) => e.event.kind === 'tool_call' && e.event.tool.toolCallId === 'tc-lazy-spawn',
+        )
+      assert.ok(lazyToolEv && lazyToolEv.event.kind === 'tool_call')
+      assert.equal(lazyToolEv.event.tool.isSubagentTool, true)
+      assert.equal(lazyToolEv.event.tool.delegatedChildSessionId, 'ses-dsh-lazy-7')
+
+      const statusToolEv = [...feed.events]
+        .reverse()
+        .find(
+          (e) => e.event.kind === 'tool_call' && e.event.tool.toolCallId === 'tc-deleg-status',
+        )
+      assert.ok(statusToolEv && statusToolEv.event.kind === 'tool_call')
+      assert.notEqual(statusToolEv.event.tool.isSubagentTool, true)
+      assert.equal(statusToolEv.event.tool.delegatedChildSessionId, undefined)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })

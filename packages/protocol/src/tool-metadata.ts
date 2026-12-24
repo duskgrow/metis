@@ -445,7 +445,16 @@ export interface IsFileModifyingToolNameOptions {
 }
 
 const SUBAGENT_TOOL_SUFFIX_RE =
-  /(?:^|[:/._-])(invoke_subagent|manage_subagents|spawn_agent|spawnagent|spawn_subagent|dispatch_agent|subagent|sub_agent)$/
+  /(?:^|[:/._-])(invoke_subagent|manage_subagents|spawn_agent|spawnagent|spawn_subagent|dispatch_agent|subagent|sub_agent|agent_spawn|agent_send|agent_status|agent_cancel)$/
+const SUBAGENT_MANAGEMENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'manage_subagents',
+  'manage_subagent',
+  'list_subagents',
+  'agent_status',
+  'agent_cancel',
+])
+const SUBAGENT_MANAGEMENT_TOOL_SUFFIX_RE =
+  /(?:^|[:/._-])(manage_subagents|manage_subagent|list_subagents|agent_status|agent_cancel)$/
 const SKILL_TOOL_SUFFIX_RE =
   /(?:^|[:/._-])(load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/
 const FILE_MODIFYING_TOOL_NAME_RE =
@@ -1194,6 +1203,38 @@ export function isSubagentToolName(name: string | undefined): boolean {
   }
   const strippedLower = stripToolNamespace(trimmed).toLowerCase()
   return SUBAGENT_TOOL_NAMES.has(strippedLower) || SUBAGENT_TOOL_SUFFIX_RE.test(strippedLower)
+}
+
+/**
+ * Return true when `name` refers to a non-drilldown subagent management/status tool
+ * (`manage_subagents`, `list_subagents`, `agent_status`, `agent_cancel`, and their MCP/namespaced forms).
+ */
+export function isSubagentManagementToolName(name: string | undefined): boolean {
+  if (!name) return false
+  const trimmed = name.trim()
+  if (!trimmed) return false
+  const lowerFull = trimmed.toLowerCase()
+  if (
+    SUBAGENT_MANAGEMENT_TOOL_NAMES.has(lowerFull) ||
+    SUBAGENT_MANAGEMENT_TOOL_SUFFIX_RE.test(lowerFull)
+  ) {
+    return true
+  }
+  const strippedLower = stripToolNamespace(trimmed).toLowerCase()
+  return (
+    SUBAGENT_MANAGEMENT_TOOL_NAMES.has(strippedLower) ||
+    SUBAGENT_MANAGEMENT_TOOL_SUFFIX_RE.test(strippedLower)
+  )
+}
+
+/**
+ * Return true when `name` refers to a subagent delegation/execution tool that spawns
+ * or drives a child session (`agent_spawn`, `agent_send`, `invoke_subagent`, etc.,
+ * including MCP-prefixed and AGY-hashed forms), excluding read/management tools like
+ * `agent_status`, `agent_cancel`, and `manage_subagents`.
+ */
+export function isSubagentDelegationToolName(name: string | undefined): boolean {
+  return isSubagentToolName(name) && !isSubagentManagementToolName(name)
 }
 
 /**

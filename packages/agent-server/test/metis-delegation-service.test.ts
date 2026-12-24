@@ -22,6 +22,7 @@ import {
   type DelegationHostRuntimeLike,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
+  type DelegationSubagentUpdateInput,
   type DelegationSystemNoticeInput,
   type DelegationWakeupNotificationInput,
 } from '../src/metis-delegation-service.ts'
@@ -60,6 +61,10 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
   readonly systemNotices: Array<{
     readonly sessionId: string
     readonly input: DelegationSystemNoticeInput
+  }> = []
+  readonly subagentUpdates: Array<{
+    readonly parentSessionId: string
+    readonly input: DelegationSubagentUpdateInput
   }> = []
   eventBus?: SessionEventBus
   private nextId = 1
@@ -223,6 +228,13 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
 
   emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
     this.systemNotices.push({ sessionId, input })
+  }
+
+  emitSubagentUpdate(
+    parentSessionId: string,
+    input: DelegationSubagentUpdateInput,
+  ): void {
+    this.subagentUpdates.push({ parentSessionId, input })
   }
 
   async cancelSession(sessionId: string): Promise<void> {
@@ -2250,6 +2262,193 @@ describe('MetisDelegationService', () => {
       assert.ok(
         toctouWakeups.some((n) => n.input.text.includes('Completed after approval!')),
         'completed outcome must never be dropped when upgrading from waiting_permission mid-flush',
+      )
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('broadcasts live subagent lifecycle updates before wait_ms completes, during blocked transitions, on agent_send, and on cancel', async () => {
+    const root = makeTempDir('metis-delegation-live-subagent-')
+    const workspace = join(root, 'ws')
+    mkdirSync(workspace, { recursive: true })
+    const eventBus = new SessionEventBus()
+
+    try {
+      const hostRuntime = new MockHostRuntime()
+      hostRuntime.eventBus = eventBus
+      const sessionMetaStore = new InMemorySessionMetaStore()
+      const metisHome = join(root, 'metis-home')
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const fileArtifactStore = new MetisFileArtifactStore({
+        metisHome,
+      })
+      const service = new MetisDelegationService({
+        hostRuntime,
+        roleRegistry,
+        sessionMetaStore,
+        fileArtifactStore,
+        eventBus,
+      })
+
+      sessionMetaStore.set({
+        sessionId: 'acp-agy-parent-live',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'acp:agy',
+        delegationDepth: 0,
+      })
+      hostRuntime.registerSession({
+        sessionId: 'acp-agy-parent-live',
+        engineId: 'acp:agy',
+        provider: 'acp:agy',
+        protocol: 'acp',
+        cwd: workspace,
+        state: 'running',
+        archived: false,
+        roleId: 'orchestrator',
+        lastSeq: 1,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      })
+
+      let sawRunningWhileBlocked = false
+      let spawnedChildId = ''
+      // Keep child running during initial wait_ms, emit approval -> running -> idle while waiter is active.
+      const spawnPromise = service.callTool(
+        { sessionId: 'acp-agy-parent-live', cwd: workspace },
+        'agent_spawn',
+        {
+          role: 'explorer',
+          title: 'Project Structure Scout',
+          mode: 'continuable',
+          prompt: 'Map the workspace structure',
+          wait_ms: 400,
+        },
+      )
+
+      // Poll briefly until sendPrompt fires and initial 'running' broadcast arrives BEFORE spawnPromise resolves
+      for (let i = 0; i < 40; i += 1) {
+        const runningUpdate = hostRuntime.subagentUpdates.find(
+          (u) => u.parentSessionId === 'acp-agy-parent-live' && u.input.state === 'running',
+        )
+        if (runningUpdate) {
+          sawRunningWhileBlocked = true
+          spawnedChildId = runningUpdate.input.childSessionId
+          break
+        }
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      assert.equal(
+        sawRunningWhileBlocked,
+        true,
+        'expected running subagent update to broadcast immediately before wait_ms resolves',
+      )
+      assert.ok(spawnedChildId)
+
+      // Emit an intermediate 'approval' state transition while wait_ms is still blocking
+      hostRuntime.setSessionState(spawnedChildId, 'approval')
+      const spawnRes = await spawnPromise
+      assert.equal((spawnRes.result as { status: string }).status, 'waiting_permission')
+      assert.ok(
+        hostRuntime.subagentUpdates.some(
+          (u) =>
+            u.parentSessionId === 'acp-agy-parent-live' &&
+            u.input.childSessionId === spawnedChildId &&
+            u.input.state === 'approval',
+        ),
+        'expected blocked approval transition to broadcast while waiter was active',
+      )
+
+      // Complete turn 1 -> should broadcast 'idle'
+      hostRuntime.pushAssistantReply(spawnedChildId, 'Structure mapped.')
+      await new Promise((r) => setTimeout(r, 40))
+      const idleAfterTurn1 = hostRuntime.subagentUpdates.filter(
+        (u) =>
+          u.parentSessionId === 'acp-agy-parent-live' &&
+          u.input.childSessionId === spawnedChildId &&
+          u.input.state === 'idle',
+      )
+      assert.equal(idleAfterTurn1.length, 1, 'expected exactly one deduped idle broadcast')
+
+      // Redundant eventBus notify with same idle state must NOT spam duplicate updates
+      eventBus.notify(spawnedChildId)
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(
+        hostRuntime.subagentUpdates.filter(
+          (u) =>
+            u.parentSessionId === 'acp-agy-parent-live' &&
+            u.input.childSessionId === spawnedChildId &&
+            u.input.state === 'idle',
+        ).length,
+        1,
+      )
+
+      // Turn 2 via continuable agent_send -> broadcasts 'running', then cancel -> broadcasts 'idle' + stopReason='cancelled'
+      await service.callTool(
+        { sessionId: 'acp-agy-parent-live', cwd: workspace },
+        'agent_send',
+        {
+          child_session_id: spawnedChildId,
+          prompt: 'Inspect tests next',
+        },
+      )
+      const runningUpdates = hostRuntime.subagentUpdates.filter(
+        (u) =>
+          u.parentSessionId === 'acp-agy-parent-live' &&
+          u.input.childSessionId === spawnedChildId &&
+          u.input.state === 'running',
+      )
+      assert.ok(runningUpdates.length >= 2, 'expected second running broadcast on agent_send')
+
+      await service.callTool(
+        { sessionId: 'acp-agy-parent-live', cwd: workspace },
+        'agent_cancel',
+        { child_session_id: spawnedChildId },
+      )
+      const cancelledUpdate = hostRuntime.subagentUpdates.find(
+        (u) =>
+          u.parentSessionId === 'acp-agy-parent-live' &&
+          u.input.childSessionId === spawnedChildId &&
+          u.input.stopReason === 'cancelled',
+      )
+      assert.ok(cancelledUpdate, 'expected cancelled lifecycle broadcast on agent_cancel')
+      assert.equal(cancelledUpdate.input.state, 'idle')
+
+      // P1 #4a: Late async eventBus notify after agent_cancel must NOT clobber cancelled state with plain idle
+      const countAfterCancel = hostRuntime.subagentUpdates.length
+      eventBus.notify(spawnedChildId)
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(
+        hostRuntime.subagentUpdates.length,
+        countAfterCancel,
+        'late post-cancel eventBus notify must not emit a plain idle overwriting stopReason=cancelled',
+      )
+
+      // P1 #4b: Fast completion before sendPrompt resolves (async wait:false) must NOT get stuck in 'running'
+      hostRuntime.onPrompt = (sid) => {
+        hostRuntime.pushAssistantReply(sid, 'Instant finish during sendPrompt')
+      }
+      const fastSpawn = await service.callTool(
+        { sessionId: 'acp-agy-parent-live', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', title: 'Fast Scout', prompt: 'Instant task' },
+      )
+      hostRuntime.onPrompt = undefined
+      const fastChildId = (fastSpawn.result as { child_session_id: string }).child_session_id
+      await new Promise((r) => setTimeout(r, 40))
+      const fastUpdates = hostRuntime.subagentUpdates.filter(
+        (u) => u.input.childSessionId === fastChildId,
+      )
+      assert.equal(
+        fastUpdates[fastUpdates.length - 1]?.input.state,
+        'idle',
+        'fast-completing async child must reconcile to idle instead of staying stuck in running',
       )
 
       service.dispose()

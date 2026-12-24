@@ -406,7 +406,7 @@ export type NormalizedSessionEvent =
       readonly stopReason?: string
       readonly errorMessage?: string
       readonly canCancel?: boolean
-      readonly source?: 'protocol' | 'agy-brain'
+      readonly source?: 'protocol' | 'agy-brain' | 'metis-delegation'
       readonly payload: unknown
     }
   | {

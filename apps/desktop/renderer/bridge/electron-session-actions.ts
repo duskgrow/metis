@@ -153,6 +153,7 @@ export interface ElectronSessionActionDeps {
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
+  readonly onActiveSessionChanged?: () => void;
   readonly onSessionsDeleted?: (
     hostId: string,
     sessionIds: readonly string[],
@@ -828,6 +829,7 @@ export function createElectronSessionActions(
     onWorktreeListRefresh,
     onRefreshCommands,
     onActiveSessionTransition,
+    onActiveSessionChanged,
     onMessagesMutated,
     onDraftMaterializedForWork,
   } = deps;
@@ -1257,6 +1259,7 @@ export function createElectronSessionActions(
       }
       state.draftSession = draft;
       state.activeSessionId = null;
+      onActiveSessionChanged?.();
       state.activeWorkspace = {
         hostId: draft.hostId,
         project: draft.project,

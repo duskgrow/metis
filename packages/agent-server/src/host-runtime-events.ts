@@ -10,8 +10,11 @@ import {
   extractToolCommand,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisAgentsMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
   isSubagentToolName,
   isValidMetisCapabilityId,
   mapDshPermissionPreset,
@@ -3562,27 +3565,63 @@ export function normalizeAcpEventsToMetis(
                   !matchesOwnDriverSession(item),
               )
             : []
+          const mcpToolLower = mcpTool?.trim().toLowerCase()
+          const isMetisDelegationMcp = Boolean(
+            isMetisAgentsMcpServer(mcpServer) &&
+              (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send'),
+          )
+          const isMetisManagementMcp = Boolean(
+            isMetisAgentsMcpServer(mcpServer) &&
+              (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'),
+          )
+          const isManagementTool = isMetisManagementMcp || isSubagentManagementToolName(name)
+          const isBareMetisDelegation =
+            !isManagementTool &&
+            Boolean(
+              isMetisDelegationMcp || /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(name.trim()),
+            )
           const isDelegationNamed =
-            tool.isSubagentTool === true ||
-            ev.isSubagent === true ||
-            isSubagentToolName(name) ||
-            rawToolKind?.toLowerCase() === 'subagent'
-          const rawDelegatedId =
-            optStr(tool.delegatedChildSessionId) ??
-            optStr(ev.delegatedChildSessionId) ??
-            refs[0] ??
-            optStr(ev.childSessionId) ??
-            (isDelegationNamed
-              ? extractDelegatedChildIdFromOutput(
-                  rawOutput ?? textContent ?? tool.content ?? ev.content,
-                  ownDriverSessionId,
-                )
-              : undefined)
-          if (tool.isSubagentTool === true || ev.isSubagent === true || rawDelegatedId !== undefined) {
-            isSubagent = true
-            if (rawDelegatedId) {
-              delegatedChildSessionId = resolveAcpChildSessionId(rawDelegatedId, context?.driverId)
-              childSessionId = delegatedChildSessionId
+            !isManagementTool &&
+            (tool.isSubagentTool === true ||
+              ev.isSubagent === true ||
+              isMetisDelegationMcp ||
+              isSubagentDelegationToolName(name) ||
+              rawToolKind?.toLowerCase() === 'subagent')
+          if (!isManagementTool) {
+            const explicitDelegatedId =
+              optStr(tool.delegatedChildSessionId) ?? optStr(ev.delegatedChildSessionId)
+            const inputDelegatedId =
+              isDelegationNamed &&
+              (mcpToolLower === 'agent_send' || /(?:^|[:/._-])agent_send$/i.test(name.trim()))
+                ? extractDelegatedChildIdFromOutput(effectiveStructuredInput, ownDriverSessionId)
+                : undefined
+            const rawDerivedDelegatedId =
+              refs[0] ??
+              optStr(ev.childSessionId) ??
+              (isDelegationNamed
+                ? (extractDelegatedChildIdFromOutput(
+                    rawOutput ?? textContent ?? tool.content ?? ev.content,
+                    ownDriverSessionId,
+                  ) ?? inputDelegatedId)
+                : undefined)
+            const hasDelegatedId = Boolean(explicitDelegatedId || rawDerivedDelegatedId)
+            if (
+              tool.isSubagentTool === true ||
+              ev.isSubagent === true ||
+              isBareMetisDelegation ||
+              hasDelegatedId
+            ) {
+              isSubagent = true
+              if (explicitDelegatedId) {
+                // Already canonicalized by acp-service (verbatim for cross-engine Metis IDs).
+                delegatedChildSessionId = explicitDelegatedId.trim()
+                childSessionId = delegatedChildSessionId
+              } else if (rawDerivedDelegatedId) {
+                delegatedChildSessionId = isBareMetisDelegation
+                  ? rawDerivedDelegatedId.trim()
+                  : resolveAcpChildSessionId(rawDerivedDelegatedId, context?.driverId)
+                childSessionId = delegatedChildSessionId
+              }
             }
           }
         }
@@ -4132,7 +4171,7 @@ export function normalizeAcpEventsToMetis(
           ? (parseHostSessionState(rawState) ?? mapAcpTrackedStateToHostState(rawState))
           : undefined
         const subagentMode = normalizeSubagentMode(
-          ev.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
+          ev.subagentMode ?? ev.mode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
         )
         const stopReason = optStr(ev.stopReason)
         const errorMessage = optStr(ev.errorMessage)
@@ -5078,16 +5117,34 @@ export function normalizeDshEventsToMetis(
           isSubagent = false
           childSessionId = rawOriginChildId
         } else {
-          const rawDelegatedId =
-            optStr(data.delegatedChildSessionId) ??
-            optStr(meta?.delegatedChildSessionId) ??
-            optStr(meta?.childSessionId) ??
-            optStr(data.childSessionId)
-          if (data.isSubagent === true || meta?.isSubagent === true || rawDelegatedId !== undefined) {
-            isSubagent = true
-            if (rawDelegatedId) {
-              delegatedChildSessionId = rawDelegatedId
-              childSessionId = rawDelegatedId
+          const mcpToolLower = mcpTool?.trim().toLowerCase()
+          const isDshManagement =
+            isSubagentManagementToolName(name) ||
+            (isMetisAgentsMcpServer(mcpServer) &&
+              (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'))
+          const isAgentSendInput =
+            !isDshManagement &&
+            (/(?:^|[:/._-])agent_send$/i.test(name.trim()) ||
+              (isMetisAgentsMcpServer(mcpServer) && mcpToolLower === 'agent_send'))
+          if (!isDshManagement) {
+            const rawDelegatedId =
+              optStr(data.delegatedChildSessionId) ??
+              optStr(meta?.delegatedChildSessionId) ??
+              optStr(meta?.childSessionId) ??
+              optStr(data.childSessionId) ??
+              (isAgentSendInput
+                ? extractDelegatedChildIdFromOutput(effectiveStructuredInput, undefined)
+                : undefined)
+            if (
+              data.isSubagent === true ||
+              meta?.isSubagent === true ||
+              rawDelegatedId !== undefined
+            ) {
+              isSubagent = true
+              if (rawDelegatedId) {
+                delegatedChildSessionId = rawDelegatedId
+                childSessionId = rawDelegatedId
+              }
             }
           }
         }
@@ -5265,6 +5322,19 @@ export function normalizeDshEventsToMetis(
         const parentToolCallId = optStr(meta?.parentToolCallId) ?? optStr(data.parentToolCallId)
         const priorCtx = toolContextByCallId.get(callId)
 
+        const { explicitServer, explicitTool, meta: rawToolMeta } = extractMcpToolCallMeta(data)
+        const parsedMcp = parseMcpToolCall({
+          name,
+          ...(explicitServer ? { explicitServer } : {}),
+          ...(explicitTool ? { explicitTool } : {}),
+          ...(rawToolMeta ? { meta: rawToolMeta } : {}),
+          knownMcpServers: opts.knownMcpServers ?? BUILTIN_KNOWN_MCP_SERVERS,
+        })
+        const mcpServer = parsedMcp.mcpServer ?? priorCtx?.mcpServer
+        const mcpTool = parsedMcp.mcpTool ?? priorCtx?.mcpTool
+        const mcpToolLower = mcpTool?.trim().toLowerCase()
+        const isLazyCall = parsedMcp.isLazyCall || priorCtx?.isLazyCall === true
+
         const rawOriginChildId =
           optStr(meta?.originChildSessionId) ?? optStr(data.originChildSessionId)
         let isSubagent: boolean | undefined
@@ -5277,32 +5347,36 @@ export function normalizeDshEventsToMetis(
           isSubagent = false
           childSessionId = rawOriginChildId
         } else {
-          const rawDelegatedId =
-            optStr(meta?.delegatedChildSessionId) ??
-            optStr(data.delegatedChildSessionId) ??
-            optStr(meta?.childSessionId) ??
-            optStr(meta?.sessionId) ??
-            optStr(data.childSessionId)
-          if (meta?.isSubagent === true || data.isSubagent === true || rawDelegatedId !== undefined) {
-            isSubagent = true
-            if (rawDelegatedId) {
-              delegatedChildSessionId = rawDelegatedId
-              childSessionId = rawDelegatedId
+          const isDshManagement =
+            isSubagentManagementToolName(name) ||
+            (isMetisAgentsMcpServer(mcpServer) &&
+              (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'))
+          const isDshDelegation =
+            !isDshManagement &&
+            (isSubagentDelegationToolName(name) ||
+              (isMetisAgentsMcpServer(mcpServer) &&
+                (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send')))
+          if (!isDshManagement) {
+            const rawDelegatedId =
+              optStr(meta?.delegatedChildSessionId) ??
+              optStr(data.delegatedChildSessionId) ??
+              optStr(meta?.childSessionId) ??
+              optStr(meta?.sessionId) ??
+              optStr(data.childSessionId) ??
+              (isDshDelegation ? extractDelegatedChildIdFromOutput(rawOutput, undefined) : undefined)
+            if (
+              meta?.isSubagent === true ||
+              data.isSubagent === true ||
+              rawDelegatedId !== undefined
+            ) {
+              isSubagent = true
+              if (rawDelegatedId) {
+                delegatedChildSessionId = rawDelegatedId
+                childSessionId = rawDelegatedId
+              }
             }
           }
         }
-
-        const { explicitServer, explicitTool, meta: rawToolMeta } = extractMcpToolCallMeta(data)
-        const parsedMcp = parseMcpToolCall({
-          name,
-          ...(explicitServer ? { explicitServer } : {}),
-          ...(explicitTool ? { explicitTool } : {}),
-          ...(rawToolMeta ? { meta: rawToolMeta } : {}),
-          knownMcpServers: opts.knownMcpServers ?? BUILTIN_KNOWN_MCP_SERVERS,
-        })
-        const mcpServer = parsedMcp.mcpServer ?? priorCtx?.mcpServer
-        const mcpTool = parsedMcp.mcpTool ?? priorCtx?.mcpTool
-        const isLazyCall = parsedMcp.isLazyCall || priorCtx?.isLazyCall === true
         const rawToolKind = optStr(data.toolKind) ?? optStr(meta?.toolKind)
         const isMcpCall =
           parsedMcp.isMcp ||

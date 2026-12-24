@@ -23,6 +23,8 @@ import {
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
   isSubagentToolName,
   isValidRoleId,
   parseMcpToolCall,
@@ -53,6 +55,7 @@ import {
   type HostQuotasResponse,
   type HostSessionForkResponse,
   type HostSessionRewindResponse,
+  type HostSessionState,
   type MetisCapabilityId,
   type MetisElicitationAction,
   type MetisNoticeSeverity,
@@ -134,6 +137,7 @@ import type {
   MetisTerminalOutputChunkEvent,
   MetisTerminalService,
 } from './metis-terminal-service.ts'
+import type { DelegationSubagentUpdateInput } from './metis-delegation-service.ts'
 import type { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
@@ -252,7 +256,7 @@ export type AcpTrackedSessionState =
   | 'error'
 export type AcpSubagentMode = 'one-shot' | 'continuable' | 'unknown'
 export type AcpSubagentChildMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
-export type AcpSubagentSource = 'protocol' | 'agy-brain'
+export type AcpSubagentSource = 'protocol' | 'agy-brain' | 'metis-delegation'
 
 export interface AcpSubagentTiming {
   readonly settledMs: number
@@ -470,10 +474,29 @@ export interface AcpToolCallSessionEvent {
   readonly tool: AcpEnrichedToolCallSnapshot
 }
 
+export interface AcpSubagentSessionEvent {
+  readonly kind: 'subagent'
+  readonly sessionId: string
+  readonly childSessionId?: string
+  readonly title?: string | null
+  readonly description?: string | null
+  readonly cwd?: string | null
+  readonly state?: AcpSubagentState | HostSessionState
+  readonly stopReason?: string
+  readonly errorMessage?: string
+  readonly canCancel?: boolean
+  readonly source?: AcpSubagentSource
+  readonly payload: unknown
+}
+
 export type AcpSessionEvent =
-  | Exclude<NormalizedSessionEvent, { readonly kind: 'tool_call' | 'message_chunk' | 'terminal_output' }>
+  | Exclude<
+      NormalizedSessionEvent,
+      { readonly kind: 'tool_call' | 'message_chunk' | 'terminal_output' | 'subagent' }
+    >
   | AcpMessageChunkSessionEvent
   | AcpToolCallSessionEvent
+  | AcpSubagentSessionEvent
   | AcpBroadcastQuotaUpdateEvent
   | AcpQuestionRequestSessionEvent
   | AcpQuestionResolvedSessionEvent
@@ -5475,6 +5498,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         })
       }
       await this.ensureEnginePermissionBaseline(tracked)
+      if (tracked.origin === 'subagent' && tracked.parentSessionId) {
+        const parent = this.trackedSessions.get(tracked.parentSessionId)
+        if (parent && this.upsertParentSubagentChild(parent, tracked)) {
+          this.scheduleSessionFlush(parent.sessionId)
+          this.eventBus.notify(parent.sessionId)
+        }
+      }
       this.flushSessionNow(tracked)
       this.eventBus.notify(sessionKey)
       return this.toSessionSummary(tracked)
@@ -5629,6 +5659,85 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       false,
     )
     this.scheduleSessionFlush(tracked.sessionId)
+  }
+
+  /**
+   * Emit a host-driven `subagent` lifecycle event onto a tracked ACP parent session's
+   * stream and synchronize its `subagentChildren` catalog (supports both ACP and cross-engine
+   * DSH children spawned via `MetisDelegationService`).
+   */
+  emitSubagentUpdate(
+    parentSessionId: string,
+    input: DelegationSubagentUpdateInput,
+  ): void {
+    const parent = this.trackedSessions.get(parentSessionId)
+    if (!parent) return
+    const childId = optStr(input.childSessionId)
+    if (!childId) return
+    const ts = this.now()
+    const trackedChild = this.trackedSessions.get(childId)
+    if (trackedChild) {
+      this.upsertParentSubagentChild(parent, trackedChild)
+    } else {
+      const mode: AcpSubagentChildMode =
+        input.subagentMode === 'continuable' ||
+        input.subagentMode === 'one-shot' ||
+        input.subagentMode === 'external' ||
+        input.subagentMode === 'unknown'
+          ? input.subagentMode
+          : 'one-shot'
+      const existingList = parent.subagentChildren ?? []
+      const idx = existingList.findIndex((c) => c.id === childId)
+      const label = optStr(input.title)
+      const name = optStr(input.description)
+      const nextEntry: AcpSubagentChildSummary = {
+        id: childId,
+        createdAt: idx >= 0 ? (existingList[idx]?.createdAt ?? input.createdAtMs ?? ts) : (input.createdAtMs ?? ts),
+        mode,
+        ...(label ? { label } : idx >= 0 && existingList[idx]?.label ? { label: existingList[idx]!.label } : {}),
+        ...(name ? { name } : idx >= 0 && existingList[idx]?.name ? { name: existingList[idx]!.name } : {}),
+      }
+      if (idx === -1) {
+        parent.subagentChildren = [...existingList, nextEntry]
+      } else {
+        const nextList = [...existingList]
+        nextList[idx] = nextEntry
+        parent.subagentChildren = nextList
+      }
+    }
+
+    this.appendTrackedEvent(
+      parent,
+      {
+        kind: 'subagent',
+        sessionId: parent.sessionId,
+        childSessionId: childId,
+        ...(optStr(input.title) ? { title: optStr(input.title) } : {}),
+        ...(optStr(input.description) ? { description: optStr(input.description) } : {}),
+        ...(optStr(input.cwd) ? { cwd: optStr(input.cwd) } : {}),
+        state: input.state,
+        ...(optStr(input.stopReason) ? { stopReason: optStr(input.stopReason) } : {}),
+        ...(optStr(input.errorMessage) ? { errorMessage: optStr(input.errorMessage) } : {}),
+        canCancel: input.canCancel ?? true,
+        source: 'metis-delegation',
+        payload: {
+          childSessionId: childId,
+          childMetisSessionId: childId,
+          ...(optStr(input.roleId) ? { role: optStr(input.roleId) } : {}),
+          ...(optStr(input.engine) ? { engine: optStr(input.engine) } : {}),
+          ...(input.subagentMode ? { subagentMode: input.subagentMode } : {}),
+          ...(optStr(input.model) ? { model: optStr(input.model) } : {}),
+          ...(optStr(input.effort) ? { effort: optStr(input.effort) } : {}),
+          ...(input.usage ? { usage: input.usage } : {}),
+          ...(input.subagentTiming ? { subagentTiming: input.subagentTiming } : {}),
+          ...(input.elapsedMs !== undefined ? { elapsedMs: input.elapsedMs } : {}),
+          state: input.state,
+        },
+      },
+      ts,
+      false,
+    )
+    this.flushSessionNow(parent)
   }
 
   async readSessionArtifact(
@@ -5886,8 +5995,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.delegatedInitialPromptConsumed = true
     }
     const startSeq = tracked.nextSeq
+    const promptStartTs = this.now()
     tracked.state = 'running'
-    tracked.lastActivityMs = this.now()
+    tracked.lastActivityMs = promptStartTs
+    if (tracked.origin === 'subagent') {
+      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, 'running', promptStartTs)
+    }
     this.eventBus.notify(params.sessionId)
     const forwardInternalOpts =
       allowInitialDelegatedPrompt || internalOpts
@@ -5929,6 +6042,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           current.pendingElicitations.size === 0
         ) {
           current.state = 'idle'
+          if (current.origin === 'subagent') {
+            current.subagentTiming = updateSubagentTiming(current.subagentTiming, 'idle', this.now())
+          }
           this.eventBus.notify(params.sessionId)
         }
         this.flushSessionNow(current)
@@ -8791,7 +8907,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       const isDelegation =
         tool.isSubagentTool === true ||
-        isSubagentToolName(tool.name) ||
+        isSubagentDelegationToolName(tool.name) ||
         tool.kind?.toLowerCase() === 'subagent'
       if (isDelegation) {
         unlinkedDelegations.push(tool)
@@ -8939,24 +9055,83 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     // Genuine parent delegation tool via referencedSessionIds or output conversationId.
-    const firstRef = effectiveTool.referencedSessionIds?.find(
-      (id) =>
-        id.trim().length > 0 &&
-        (!tracked.driverSessionId ||
-          id.trim().toLowerCase() !== tracked.driverSessionId.toLowerCase()),
+    const knownMcpServers = normalizeMcpServerNames([
+      ...(tracked.mcpServerNames ?? []),
+      ...(tracked.inlineMcpServers?.map((s) => s.name) ?? []),
+      ...BUILTIN_KNOWN_MCP_SERVERS,
+    ])
+    const parsedMcp = parseMcpToolCall({
+      name: effectiveTool.name,
+      rawInput: effectiveTool.rawInput,
+      knownMcpServers,
+      ...(tracked.driverId === 'agy' && tracked.attachedBuiltinMcpServers?.length
+        ? { hashedBuiltinMcpServers: tracked.attachedBuiltinMcpServers }
+        : {}),
+    })
+    let parsedMcpToolLower = parsedMcp.mcpTool?.trim().toLowerCase()
+    let isMetisDelegationMcp = Boolean(
+      isMetisAgentsMcpServer(parsedMcp.mcpServer) &&
+        (parsedMcpToolLower === 'agent_spawn' || parsedMcpToolLower === 'agent_send'),
     )
+    let isMetisManagementMcp = Boolean(
+      isMetisAgentsMcpServer(parsedMcp.mcpServer) &&
+        (parsedMcpToolLower === 'agent_status' || parsedMcpToolLower === 'agent_cancel'),
+    )
+    let isManagementTool =
+      isMetisManagementMcp || isSubagentManagementToolName(effectiveTool.name)
+    let isBareMetisDelegation = Boolean(
+      isMetisDelegationMcp ||
+        (effectiveTool.name &&
+          /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(effectiveTool.name.trim())),
+    )
+
     let isDelegationTool =
-      effectiveTool.isSubagentTool === true ||
-      isSubagentToolName(effectiveTool.name) ||
-      effectiveTool.kind?.toLowerCase() === 'subagent'
-    if (!isDelegationTool && !effectiveTool.name) {
+      !isManagementTool &&
+      (effectiveTool.isSubagentTool === true ||
+        isMetisDelegationMcp ||
+        isSubagentDelegationToolName(effectiveTool.name) ||
+        effectiveTool.kind?.toLowerCase() === 'subagent')
+    if (!effectiveTool.name || (parsedMcp.isLazyCall && !parsedMcp.mcpServer)) {
       for (let i = tracked.events.length - 1; i >= 0; i -= 1) {
         const prevEv = tracked.events[i]?.event
         if (prevEv?.kind === 'tool_call' && prevEv.tool.toolCallId === effectiveTool.toolCallId) {
+          if (prevEv.tool.name) {
+            const prevParsedMcp = parseMcpToolCall({
+              name: prevEv.tool.name,
+              rawInput: prevEv.tool.rawInput,
+              knownMcpServers,
+              ...(tracked.driverId === 'agy' && tracked.attachedBuiltinMcpServers?.length
+                ? { hashedBuiltinMcpServers: tracked.attachedBuiltinMcpServers }
+                : {}),
+            })
+            const prevMcpToolLower = prevParsedMcp.mcpTool?.trim().toLowerCase()
+            if (prevMcpToolLower && !parsedMcpToolLower) {
+              parsedMcpToolLower = prevMcpToolLower
+            }
+            if (
+              isMetisAgentsMcpServer(prevParsedMcp.mcpServer) &&
+              (prevMcpToolLower === 'agent_status' || prevMcpToolLower === 'agent_cancel')
+            ) {
+              isMetisManagementMcp = true
+              isManagementTool = true
+            } else if (isSubagentManagementToolName(prevEv.tool.name)) {
+              isManagementTool = true
+            }
+            if (
+              !isManagementTool &&
+              ((isMetisAgentsMcpServer(prevParsedMcp.mcpServer) &&
+                (prevMcpToolLower === 'agent_spawn' || prevMcpToolLower === 'agent_send')) ||
+                /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(prevEv.tool.name.trim()))
+            ) {
+              isMetisDelegationMcp = true
+              isBareMetisDelegation = true
+            }
+          }
           if (
-            prevEv.tool.isSubagentTool === true ||
-            isSubagentToolName(prevEv.tool.name) ||
-            prevEv.tool.kind?.toLowerCase() === 'subagent'
+            !isManagementTool &&
+            (prevEv.tool.isSubagentTool === true ||
+              isSubagentDelegationToolName(prevEv.tool.name) ||
+              prevEv.tool.kind?.toLowerCase() === 'subagent')
           ) {
             isDelegationTool = true
           }
@@ -8964,19 +9139,65 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
     }
+
+    if (isManagementTool) {
+      if (
+        effectiveTool.isSubagentTool === true ||
+        effectiveTool.delegatedChildSessionId !== undefined
+      ) {
+        const {
+          isSubagentTool: _clearedSubagent,
+          delegatedChildSessionId: _clearedDelegated,
+          ...restTool
+        } = effectiveTool
+        return {
+          ...event,
+          tool: restTool,
+        }
+      }
+      return effectiveTool !== tool ? { ...event, tool: effectiveTool } : event
+    }
+
+    const firstRef = effectiveTool.referencedSessionIds?.find(
+      (id) =>
+        id.trim().length > 0 &&
+        (!tracked.driverSessionId ||
+          id.trim().toLowerCase() !== tracked.driverSessionId.toLowerCase()),
+    )
     const outputChildId = isDelegationTool
       ? extractDelegatedChildIdFromToolOutput(effectiveTool, tracked.driverSessionId)
       : undefined
-    const delegatedRawId = firstRef ?? outputChildId
+    const inputChildId =
+      isDelegationTool &&
+      (parsedMcpToolLower === 'agent_send' ||
+        (effectiveTool.name && /(?:^|[:/._-])agent_send$/i.test(effectiveTool.name.trim())))
+        ? extractDelegatedChildIdFromValue(
+            parsedMcp.isLazyCall ? parsedMcp.unwrappedInput : effectiveTool.rawInput,
+            tracked.driverSessionId,
+          )
+        : undefined
+    const delegatedRawId = firstRef ?? outputChildId ?? inputChildId
 
     if (delegatedRawId) {
-      const delegatedChildSessionId = this.resolveChildMetisSessionId(tracked, delegatedRawId)
+      const delegatedChildSessionId = isBareMetisDelegation
+        ? delegatedRawId.trim()
+        : this.resolveChildMetisSessionId(tracked, delegatedRawId)
       return {
         ...event,
         tool: {
           ...effectiveTool,
           isSubagentTool: true,
           delegatedChildSessionId,
+        },
+      }
+    }
+
+    if (isBareMetisDelegation && effectiveTool.isSubagentTool !== true) {
+      return {
+        ...event,
+        tool: {
+          ...effectiveTool,
+          isSubagentTool: true,
         },
       }
     }
@@ -10367,7 +10588,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const subagentCanCancel =
       typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
     const subagentSource: AcpSubagentSource | undefined =
-      raw.subagentSource === 'protocol' || raw.subagentSource === 'agy-brain'
+      raw.subagentSource === 'protocol' ||
+      raw.subagentSource === 'agy-brain' ||
+      raw.subagentSource === 'metis-delegation'
         ? raw.subagentSource
         : undefined
     const restoredState: AcpTrackedSessionState =

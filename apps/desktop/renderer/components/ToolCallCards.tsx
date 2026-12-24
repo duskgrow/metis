@@ -38,6 +38,9 @@ import {
   extractToolBrief,
   extractToolCommand,
   isLazyMcpToolName,
+  isMetisAgentsMcpServer,
+  isSubagentDelegationToolName,
+  isSubagentManagementToolName,
   isSubagentToolName as isProtocolSubagentToolName,
   parseMcpToolCall,
   stripMcpSyntheticInputKeys,
@@ -156,7 +159,35 @@ const SUBAGENT_NON_DRILLDOWN_TOOLS = new Set([
   "manage_subagents",
   "manage_subagent",
   "list_subagents",
+  "agent_status",
+  "agent_cancel",
 ]);
+
+function isNonDrilldownSubagentTool(
+  tool: Pick<ToolCallItem, "name" | "mcpServer" | "mcpTool">,
+): boolean {
+  const norm = tool.name.trim().toLowerCase();
+  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm) || isSubagentManagementToolName(tool.name)) {
+    return true;
+  }
+  const mcpToolLower = tool.mcpTool?.trim().toLowerCase();
+  return Boolean(
+    isMetisAgentsMcpServer(tool.mcpServer) &&
+      (mcpToolLower === "agent_status" || mcpToolLower === "agent_cancel"),
+  );
+}
+
+function isDelegationSubagentTool(
+  tool: Pick<ToolCallItem, "name" | "mcpServer" | "mcpTool">,
+): boolean {
+  if (isNonDrilldownSubagentTool(tool)) return false;
+  if (isSubagentDelegationToolName(tool.name)) return true;
+  const mcpToolLower = tool.mcpTool?.trim().toLowerCase();
+  return Boolean(
+    isMetisAgentsMcpServer(tool.mcpServer) &&
+      (mcpToolLower === "agent_spawn" || mcpToolLower === "agent_send"),
+  );
+}
 
 const TOOL_FILE_PATH_KEYS: readonly string[] = [
   "file_path",
@@ -208,7 +239,12 @@ const TAIL_DISENGAGE_THRESHOLD_PX = 24;
 export function isSubagentToolName(toolName: string): boolean {
   const norm = toolName.trim().toLowerCase();
   if (!norm) return false;
-  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm)) return false;
+  if (
+    SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm) ||
+    isSubagentManagementToolName(toolName)
+  ) {
+    return false;
+  }
   return isProtocolSubagentToolName(toolName);
 }
 
@@ -307,7 +343,7 @@ export function matchSubagentChildForTool(
   allSessions: readonly SessionItem[],
 ): MatchedSubagentTarget | null {
   if (!parentSession) return null;
-  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(tool.name.trim().toLowerCase())) {
+  if (isNonDrilldownSubagentTool(tool)) {
     return null;
   }
 
@@ -379,16 +415,22 @@ export function matchSubagentChildForTool(
   const idFields = [
     ...extractStringFields(outputRec, [
       "childSessionId",
+      "child_session_id",
       "subagentSessionId",
+      "subagent_session_id",
       "sessionId",
+      "session_id",
       "subagentId",
       "agentId",
       "id",
     ]),
     ...extractStringFields(inputRec, [
       "childSessionId",
+      "child_session_id",
       "subagentSessionId",
+      "subagent_session_id",
       "sessionId",
+      "session_id",
       "subagentId",
       "agentId",
     ]),
@@ -411,12 +453,13 @@ export function matchSubagentChildForTool(
     }
   }
 
-  if (!isSubagentToolName(tool.name)) return null;
+  if (!isDelegationSubagentTool(tool)) return null;
 
   // 2. Match by label / name / title / Role (and TypeName as lower-priority fallback)
   const primaryHints = [
     ...extractStringFields(inputRec, [
       "Role",
+      "role",
       "Name",
       "Label",
       "Title",
@@ -430,6 +473,7 @@ export function matchSubagentChildForTool(
     ]),
     ...extractStringFields(outputRec, [
       "Role",
+      "role",
       "Name",
       "Label",
       "Title",
@@ -878,22 +922,23 @@ export function resolveToolRenderIntent(
   tool: ToolCallItem,
   matchedSubagent: MatchedSubagentTarget | null = null,
 ): ToolRenderIntent {
-  const lowerName = tool.name.trim().toLowerCase();
+  const kind = resolveToolEffectiveKind(tool);
+  if (isNonDrilldownSubagentTool(tool)) {
+    return kind === "mcp" || Boolean(tool.mcpServer) ? "mcp" : "generic";
+  }
+
   const hasExplicitDelegation = Boolean(
     tool.delegatedChildSessionId ||
       tool.subagentSessionId ||
       tool.subagentProgress ||
-      matchedSubagent,
+      matchedSubagent ||
+      isDelegationSubagentTool(tool),
   );
   if (hasExplicitDelegation) {
     return "subagent";
   }
 
-  const kind = resolveToolEffectiveKind(tool);
   if (kind === "subagent") {
-    if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(lowerName)) {
-      return "generic";
-    }
     return "subagent";
   }
 
@@ -935,6 +980,17 @@ export function shouldAutoExpandStreamingTool(
 ): boolean {
   if (tool.status !== "running") return false;
   if (tool.streaming === true) return true;
+  if (
+    resolvedKind === "subagent" &&
+    Boolean(
+      tool.delegatedChildSessionId ||
+        tool.subagentSessionId ||
+        tool.subagentProgress?.recentSteps.length ||
+        tool.nestedToolCalls?.length,
+    )
+  ) {
+    return true;
+  }
   if (
     (resolvedKind === "edit" || resolvedKind === "execute") &&
     Boolean(tool.viewPayload || tool.outputTail || tool.diff)
@@ -4010,12 +4066,22 @@ export function SubagentDelegationBlock({
   const requestedLoadForRef = useRef<string | null>(null);
   useEffect(() => {
     const targetId = pres.targetSessionId;
-    if (!isExpanded || !targetId || !onEnsureSubagentLoaded) return;
-    if (childMessages && childMessages.length > 0) return;
-    if (requestedLoadForRef.current === targetId) return;
-    requestedLoadForRef.current = targetId;
+    if (!targetId || !onEnsureSubagentLoaded) return;
+    const needsLiveStream = canonical.isActive;
+    const needsSettledHydration =
+      isExpanded && (!childMessages || childMessages.length === 0);
+    if (!needsLiveStream && !needsSettledHydration) return;
+    const requestKey = `${targetId}:${needsLiveStream ? "live" : "settled"}`;
+    if (requestedLoadForRef.current === requestKey) return;
+    requestedLoadForRef.current = requestKey;
     onEnsureSubagentLoaded(targetId);
-  }, [isExpanded, pres.targetSessionId, childMessages, onEnsureSubagentLoaded]);
+  }, [
+    isExpanded,
+    canonical.isActive,
+    pres.targetSessionId,
+    childMessages,
+    onEnsureSubagentLoaded,
+  ]);
 
   const projectedChild = useMemo(
     () => projectSubagentStepsFromChildMessages(childMessages),

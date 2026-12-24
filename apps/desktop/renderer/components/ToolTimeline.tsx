@@ -238,16 +238,6 @@ export function ToolTimeline({
           }
 
           const { tool, resolvedKind } = entry;
-          const autoLiveExpanded = shouldAutoExpandStreamingTool(
-            tool,
-            resolvedKind,
-          );
-          const defaultExpanded =
-            tool.status === "error" || autoLiveExpanded
-              ? true
-              : baseDefaultExpanded;
-          const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
-
           const childId =
             entry.matchedSubagent?.id ||
             tool.delegatedChildSessionId?.trim() ||
@@ -255,6 +245,22 @@ export function ToolTimeline({
           const matchedSubagentSession =
             entry.matchedSubagent?.session ??
             (childId ? (sessionById.get(childId) ?? null) : null);
+          const childIsActive = Boolean(
+            entry.intent === "subagent" &&
+              childId &&
+              matchedSubagentSession &&
+              !matchedSubagentSession.archived &&
+              (matchedSubagentSession.status === "running" ||
+                matchedSubagentSession.status === "approval" ||
+                matchedSubagentSession.status === "question"),
+          );
+          const autoLiveExpanded =
+            shouldAutoExpandStreamingTool(tool, resolvedKind) || childIsActive;
+          const defaultExpanded =
+            tool.status === "error" || autoLiveExpanded
+              ? true
+              : baseDefaultExpanded;
+          const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
           const childMessages = childId
             ? effectiveMessagesBySession?.[childId]
             : undefined;
@@ -294,11 +300,6 @@ export function ToolTimeline({
     }
 
     const { tool, resolvedKind } = entry;
-    const autoLiveExpanded = shouldAutoExpandStreamingTool(tool, resolvedKind);
-    const defaultExpanded =
-      tool.status === "error" || autoLiveExpanded ? true : baseDefaultExpanded;
-    const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
-
     const childId =
       entry.matchedSubagent?.id ||
       tool.delegatedChildSessionId?.trim() ||
@@ -306,6 +307,20 @@ export function ToolTimeline({
     const matchedSubagentSession =
       entry.matchedSubagent?.session ??
       (childId ? (sessionById.get(childId) ?? null) : null);
+    const childIsActive = Boolean(
+      entry.intent === "subagent" &&
+        childId &&
+        matchedSubagentSession &&
+        !matchedSubagentSession.archived &&
+        (matchedSubagentSession.status === "running" ||
+          matchedSubagentSession.status === "approval" ||
+          matchedSubagentSession.status === "question"),
+    );
+    const autoLiveExpanded =
+      shouldAutoExpandStreamingTool(tool, resolvedKind) || childIsActive;
+    const defaultExpanded =
+      tool.status === "error" || autoLiveExpanded ? true : baseDefaultExpanded;
+    const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
     const childMessages = childId
       ? effectiveMessagesBySession?.[childId]
       : undefined;
