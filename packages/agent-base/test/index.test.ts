@@ -1485,17 +1485,38 @@ test('agent/created registers role-gated native delegation and config tools and 
     'cwd',
     'mode',
     'model',
+    'notify_on_complete',
     'output_path',
     'prompt',
     'role',
     'timeout_ms',
     'title',
     'wait',
+    'wait_ms',
   ])
   assert.deepEqual(spawnProps.mode?.enum, ['one_shot', 'continuable'])
   assert.deepEqual((sendTool.parameters as { required: string[] }).required, [
     'child_session_id',
     'prompt',
+  ])
+  const sendProps = (sendTool.parameters as { properties: Record<string, Record<string, unknown>> })
+    .properties
+  assert.deepEqual(Object.keys(sendProps).sort(), [
+    'child_session_id',
+    'notify_on_complete',
+    'prompt',
+    'timeout_ms',
+    'wait',
+    'wait_ms',
+  ])
+  const statusProps = (statusTool.parameters as { properties: Record<string, Record<string, unknown>> })
+    .properties
+  assert.deepEqual(Object.keys(statusProps).sort(), [
+    'child_session_id',
+    'include_completed',
+    'limit_bytes',
+    'offset',
+    'wait_ms',
   ])
   assert.deepEqual((cancelTool.parameters as { required: string[] }).required, ['child_session_id'])
   assert.deepEqual((configReadTool.parameters as { required: string[] }).required, ['target'])

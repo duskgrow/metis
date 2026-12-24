@@ -5603,6 +5603,34 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.scheduleSessionFlush(tracked.sessionId)
   }
 
+  /**
+   * Append a passive host-driven system notice (`role: 'system'`) onto a tracked ACP
+   * session's stream without starting a new model turn (zero LLM calls).
+   */
+  appendSystemNotice(
+    sessionId: string,
+    input: { readonly detail: string; readonly senderSessionId?: string },
+  ): void {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked || tracked.archived) return
+    const detail = input.detail.trim()
+    if (!detail) return
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'session_message',
+        sessionId: tracked.sessionId,
+        role: 'system',
+        messageId: `notice-${randomUUID()}`,
+        text: detail,
+        ...(input.senderSessionId ? { senderSessionId: input.senderSessionId } : {}),
+      },
+      this.now(),
+      false,
+    )
+    this.scheduleSessionFlush(tracked.sessionId)
+  }
+
   async readSessionArtifact(
     sessionId: string,
     query: {
@@ -5779,13 +5807,22 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     )
   }
 
-  startPromptAsync(params: {
-    readonly sessionId: string
-    readonly text?: string
-    readonly blocks?: readonly AcpPromptBlock[]
-    readonly contentParts?: readonly MetisPromptContentPart[]
-    readonly idempotencyKey?: string
-  }): { readonly accepted: true } {
+  startPromptAsync(
+    params: {
+      readonly sessionId: string
+      readonly text?: string
+      readonly blocks?: readonly AcpPromptBlock[]
+      readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly idempotencyKey?: string
+    },
+    internalOpts?: {
+      readonly promptOrigin?: 'user' | 'delegation_wakeup'
+      readonly wakeupDisplayText?: string
+      readonly wakeupSenderSessionId?: string
+      readonly wirePrefixText?: string
+      readonly onAsyncFailure?: () => void
+    },
+  ): { readonly accepted: true } {
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
@@ -5814,6 +5851,26 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话已归档，请先恢复后再发送消息',
       )
     }
+    if (
+      internalOpts?.promptOrigin === 'delegation_wakeup' &&
+      tracked.activePrompts > 0
+    ) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话当前处于活跃状态，稍后重试后台子代理通知',
+      )
+    }
+    if (
+      internalOpts?.promptOrigin === 'delegation_wakeup' &&
+      this.isTrackedSessionBusy(tracked)
+    ) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话当前处于活跃状态，稍后重试后台子代理通知',
+      )
+    }
     const blocks = resolvePromptBlocks(params)
     if (blocks.length === 0) {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
@@ -5832,11 +5889,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.state = 'running'
     tracked.lastActivityMs = this.now()
     this.eventBus.notify(params.sessionId)
-    void this.sendPrompt(
-      params,
-      allowInitialDelegatedPrompt ? { initialDelegatedPromptAuthorized: true } : undefined,
-    )
+    const forwardInternalOpts =
+      allowInitialDelegatedPrompt || internalOpts
+        ? {
+            ...(allowInitialDelegatedPrompt ? { initialDelegatedPromptAuthorized: true } : {}),
+            ...(internalOpts ?? {}),
+          }
+        : undefined
+    void this.sendPrompt(params, forwardInternalOpts)
       .catch((err) => {
+        try {
+          internalOpts?.onAsyncFailure?.()
+        } catch {
+          // Best-effort rollback hook.
+        }
         const current = this.trackedSessions.get(params.sessionId)
         if (!current) return
         const alreadyEmittedIdle = current.events.some(
@@ -5881,6 +5947,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     },
     internalOpts?: {
       readonly initialDelegatedPromptAuthorized?: boolean
+      readonly promptOrigin?: 'user' | 'delegation_wakeup'
+      readonly wakeupDisplayText?: string
+      readonly wakeupSenderSessionId?: string
+      readonly wirePrefixText?: string
+      readonly onAsyncFailure?: () => void
     },
   ): Promise<{
     readonly turnId: string
@@ -5930,6 +6001,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话已归档，请先恢复后再发送消息',
       )
     }
+    if (
+      internalOpts?.promptOrigin === 'delegation_wakeup' &&
+      tracked.activePrompts > 0
+    ) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话当前处于活跃状态，稍后重试后台子代理通知',
+      )
+    }
     const blocks = resolvePromptBlocks(params)
     if (blocks.length === 0) {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
@@ -5953,21 +6034,54 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       userContentParts.some((part) => part.type !== 'text') ||
       userContentParts.length > 1
     const turnStartTs = this.now()
-    this.appendTrackedEvent(
-      tracked,
-      {
-        kind: 'message_chunk',
-        sessionId: tracked.sessionId,
-        role: 'user',
-        messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
-        text: userText,
-        ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
-        ...(shouldEmitContentParts && userContentParts.length > 0
-          ? { contentParts: userContentParts }
-          : {}),
-      },
-      turnStartTs,
-    )
+    if (internalOpts?.promptOrigin === 'delegation_wakeup') {
+      this.appendTrackedEvent(
+        tracked,
+        {
+          kind: 'session_message',
+          sessionId: tracked.sessionId,
+          role: 'system',
+          messageId: params.idempotencyKey ?? `wakeup-${randomUUID()}`,
+          text: internalOpts.wakeupDisplayText ?? userText,
+          ...(internalOpts.wakeupSenderSessionId
+            ? { senderSessionId: internalOpts.wakeupSenderSessionId }
+            : {}),
+        },
+        turnStartTs,
+      )
+    } else {
+      if (internalOpts?.wirePrefixText?.trim()) {
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'session_message',
+            sessionId: tracked.sessionId,
+            role: 'system',
+            messageId: `piggyback-${randomUUID()}`,
+            text: internalOpts.wakeupDisplayText ?? internalOpts.wirePrefixText.trim(),
+            ...(internalOpts.wakeupSenderSessionId
+              ? { senderSessionId: internalOpts.wakeupSenderSessionId }
+              : {}),
+          },
+          turnStartTs,
+        )
+      }
+      this.appendTrackedEvent(
+        tracked,
+        {
+          kind: 'message_chunk',
+          sessionId: tracked.sessionId,
+          role: 'user',
+          messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
+          text: userText,
+          ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+          ...(shouldEmitContentParts && userContentParts.length > 0
+            ? { contentParts: userContentParts }
+            : {}),
+        },
+        turnStartTs,
+      )
+    }
     const turnStartSeq = tracked.nextSeq
     tracked.state = 'running'
     this.appendTrackedEvent(
@@ -5994,16 +6108,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     params.signal?.addEventListener('abort', onAbort, { once: true })
     try {
       const initialRolePreamble = tracked.pendingInitialRolePrompt
+      const wirePrefixParts: string[] = []
+      if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
+      const wirePrefixText = internalOpts?.wirePrefixText?.trim()
+      if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
       let wireBlocks: readonly AcpPromptBlock[] = blocks
-      if (initialRolePreamble) {
+      if (wirePrefixParts.length > 0) {
+        const combinedPrefix = wirePrefixParts.join('\n\n')
         const firstBlock = blocks[0]
         if (firstBlock && firstBlock.type === 'text') {
           wireBlocks = [
-            { type: 'text', text: `${initialRolePreamble}\n\n${firstBlock.text}` },
+            { type: 'text', text: `${combinedPrefix}\n\n${firstBlock.text}` },
             ...blocks.slice(1),
           ]
         } else {
-          wireBlocks = [{ type: 'text', text: initialRolePreamble }, ...blocks]
+          wireBlocks = [{ type: 'text', text: combinedPrefix }, ...blocks]
         }
       }
       const res = await this.supervisor.sendPrompt(

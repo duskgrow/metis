@@ -1641,7 +1641,9 @@ export function apply(
     }
   }
 
+  let metisDelegationServiceRef: MetisDelegationService | undefined;
   const disposeHostResources = (): void => {
+    metisDelegationServiceRef?.dispose();
     sessionEventBus.dispose();
     projectEnvResolver.dispose();
     void acpService.dispose();
@@ -1684,7 +1686,9 @@ export function apply(
     roleRegistry,
     sessionMetaStore: sessionPolicyRegistry,
     fileArtifactStore,
+    eventBus: sessionEventBus,
   });
+  metisDelegationServiceRef = metisDelegationService;
   hostRuntime.setDelegationService(metisDelegationService);
   internalCapabilityBridge.setAgentsHandler(
     createInternalAgentsCapabilityHandler(metisDelegationService),

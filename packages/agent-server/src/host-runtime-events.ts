@@ -104,6 +104,11 @@ const MAX_TOOL_LOCATIONS = 8
 const MAX_TOOL_DIFF_CHARS = 8_000
 const MAX_LCS_MATRIX_CELLS = 40_000
 const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi
+const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i
+const METIS_CHILD_NOTIFICATION_BLOCK_RE =
+  /<METIS_CHILD_NOTIFICATION\s+count="\d+"(?:\s+mode="piggyback")?>([\s\S]*?)<\/METIS_CHILD_NOTIFICATION>/gi
+const METIS_CHILD_NOTIFICATION_STRICT_ENVELOPE_RE =
+  /^\s*<METIS_CHILD_NOTIFICATION\s+count="\d+"(?:\s+mode="piggyback")?>[\s\S]*<\/METIS_CHILD_NOTIFICATION>\s*$/i
 const UUID_PREFIXED_TOOL_CALL_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
 const DELEGATED_CHILD_ID_TEXT_RE =
@@ -4525,7 +4530,7 @@ function extractContentPartsFromDshContent(
   }
   for (const block of content) {
     if (typeof block === 'string') {
-      const cleaned = block.includes('<system-reminder>')
+      const cleaned = SYSTEM_REMINDER_OPEN_RE.test(block)
         ? block.replace(SYSTEM_REMINDER_RE, '').trim()
         : block
       if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
@@ -4533,7 +4538,7 @@ function extractContentPartsFromDshContent(
     }
     if (!isRecord(block)) continue
     if (block.type === 'text' && typeof block.text === 'string') {
-      const cleaned = block.text.includes('<system-reminder>')
+      const cleaned = SYSTEM_REMINDER_OPEN_RE.test(block.text)
         ? block.text.replace(SYSTEM_REMINDER_RE, '').trim()
         : block.text
       if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
@@ -4704,6 +4709,22 @@ function extractSystemReminderText(text: string): string | undefined {
   return matches.join('\n')
 }
 
+function formatMetisChildNotificationDetail(reminderText: string): string {
+  METIS_CHILD_NOTIFICATION_BLOCK_RE.lastIndex = 0
+  const blocks: string[] = []
+  let match: RegExpExecArray | null
+  while ((match = METIS_CHILD_NOTIFICATION_BLOCK_RE.exec(reminderText)) !== null) {
+    const inner = match[1]?.trim()
+    if (inner) blocks.push(inner)
+  }
+  if (blocks.length > 0) {
+    return blocks.join('\n\n')
+  }
+  return reminderText
+    .replace(/<\/?METIS_CHILD_NOTIFICATION\b[^>]*>/gi, '')
+    .trim()
+}
+
 /**
  * Normalize DSH session log events (raw `SessionEvent` or `SessionEventEntry`
  * `{ type: 'event', event }` wrappers) into unified `MetisSessionEvent` items.
@@ -4777,18 +4798,39 @@ export function normalizeDshEventsToMetis(
 
         // System reminder wrapped in <system-reminder> tags -> system_notice
         let userText = rawText
-        if (trimmed.includes('<system-reminder>')) {
+        if (SYSTEM_REMINDER_OPEN_RE.test(trimmed)) {
           const stripped = trimmed.replace(SYSTEM_REMINDER_RE, '').trim()
           const reminderDetail = extractSystemReminderText(trimmed) ?? trimmed
+          const isChildNotification =
+            METIS_CHILD_NOTIFICATION_STRICT_ENVELOPE_RE.test(reminderDetail)
           if (!stripped) {
+            if (isChildNotification) {
+              out.push({
+                ...base,
+                kind: 'system_notice',
+                label: 'system',
+                detail: formatMetisChildNotificationDetail(reminderDetail),
+                subagentRole: 'system',
+              })
+            } else {
+              out.push({
+                ...base,
+                kind: 'system_notice',
+                label: sourceKind ?? 'system-reminder',
+                detail: reminderDetail,
+                form: sourceForm ?? 'notice',
+              })
+            }
+            break
+          }
+          if (isChildNotification) {
             out.push({
               ...base,
               kind: 'system_notice',
-              label: sourceKind ?? 'system-reminder',
-              detail: reminderDetail,
-              form: sourceForm ?? 'notice',
+              label: 'system',
+              detail: formatMetisChildNotificationDetail(reminderDetail),
+              subagentRole: 'system',
             })
-            break
           }
           userText = stripped
         }

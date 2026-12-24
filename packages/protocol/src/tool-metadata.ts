@@ -657,6 +657,23 @@ function hasExactOrUnderscoredKnownServer(
   return false
 }
 
+function matchAuthorizedHashedBuiltinServer(
+  rawServer: string,
+  configuredKnownServers: readonly string[],
+  allowedHashedBuiltins: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (!allowedHashedBuiltins) return undefined
+  if (hasExactOrUnderscoredKnownServer(rawServer, configuredKnownServers)) {
+    return undefined
+  }
+  const match = HASHED_BUILTIN_MCP_SERVER_RE.exec(rawServer)
+  if (!match || !match[1] || !match[2] || !LOWER_HEX8_RE.test(match[2])) {
+    return undefined
+  }
+  const canonical = canonicalizeMcpServer(match[1], BUILTIN_KNOWN_MCP_SERVERS)
+  return allowedHashedBuiltins.has(canonical) ? canonical : undefined
+}
+
 /**
  * Resolve an AGY-disambiguated built-in MCP server alias (`<builtin>_<8 lowercase hex>`)
  * back to its canonical built-in name when explicitly authorized by `hashedBuiltinMcpServers`
@@ -674,15 +691,7 @@ export function resolveHashedBuiltinMcpServerAlias(
   const allowed = buildAllowedHashedBuiltinSet(opts?.hashedBuiltinMcpServers)
   if (!allowed) return undefined
   const configuredKnown = collectKnownMcpServers(opts?.knownMcpServers)
-  if (hasExactOrUnderscoredKnownServer(trimmed, configuredKnown)) {
-    return undefined
-  }
-  const match = HASHED_BUILTIN_MCP_SERVER_RE.exec(trimmed)
-  if (!match || !match[1] || !match[2] || !LOWER_HEX8_RE.test(match[2])) {
-    return undefined
-  }
-  const canonical = canonicalizeMcpServer(match[1], BUILTIN_KNOWN_MCP_SERVERS)
-  return allowed.has(canonical) ? canonical : undefined
+  return matchAuthorizedHashedBuiltinServer(trimmed, configuredKnown, allowed)
 }
 
 function canonicalizeMcpServer(
@@ -698,13 +707,12 @@ function canonicalizeMcpServer(
   for (const known of knownServers) {
     if (toUnderscoredServerPrefix(known.toLowerCase()) === rawUnderscored) return known
   }
-  if (allowedHashedBuiltins) {
-    const match = HASHED_BUILTIN_MCP_SERVER_RE.exec(rawServer)
-    if (match && match[1] && match[2] && LOWER_HEX8_RE.test(match[2])) {
-      const canonical = canonicalizeMcpServer(match[1], BUILTIN_KNOWN_MCP_SERVERS)
-      if (allowedHashedBuiltins.has(canonical)) return canonical
-    }
-  }
+  const hashedCanonical = matchAuthorizedHashedBuiltinServer(
+    rawServer,
+    knownServers,
+    allowedHashedBuiltins,
+  )
+  if (hashedCanonical !== undefined) return hashedCanonical
   return rawServer
 }
 
@@ -967,19 +975,14 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
           if (restLower.startsWith(`${entry.prefix}_`) && rest.length > entry.prefix.length + 1) {
             if (allowedHashedBuiltins && isAnyBuiltinMcpServer(entry.canonicalServer)) {
               const hashedMatch = HASHED_BUILTIN_MCP_TOOL_RE.exec(rest)
-              if (
-                hashedMatch &&
-                hashedMatch[1] &&
-                hashedMatch[2] &&
-                hashedMatch[3] &&
-                LOWER_HEX8_RE.test(hashedMatch[2])
-              ) {
+              if (hashedMatch && hashedMatch[1] && hashedMatch[2] && hashedMatch[3]) {
                 const rawAlias = `${hashedMatch[1]}_${hashedMatch[2]}`
-                const canonical = canonicalizeMcpServer(hashedMatch[1], BUILTIN_KNOWN_MCP_SERVERS)
-                if (
-                  allowedHashedBuiltins.has(canonical) &&
-                  !hasExactOrUnderscoredKnownServer(rawAlias, configuredKnownServers)
-                ) {
+                const canonical = matchAuthorizedHashedBuiltinServer(
+                  rawAlias,
+                  configuredKnownServers,
+                  allowedHashedBuiltins,
+                )
+                if (canonical !== undefined) {
                   parsedServer = canonical
                   parsedTool = hashedMatch[3]
                   matchedKnown = true

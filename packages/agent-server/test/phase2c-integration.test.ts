@@ -1619,4 +1619,387 @@ describe('Phase 2C full integration wiring', () => {
       safeRemoveTree(rootDir)
     }
   })
+
+  it('wires end-to-end ACP reactive wakeup, user-cancel pause with passive system_notice, and clean human-turn piggyback without polluting user chat bubbles', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-wakeup-e2e-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(metisHome, 'roles'),
+      hostConfigDir: join(metisHome, 'host'),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+      metisDelegationEnabled: true,
+    })
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+
+    const receivedPrompts: Array<{ readonly driverSessionId: string; readonly promptText: string }> = []
+    let releaseChild2: (() => void) | undefined
+    const harness = createFakeAgyHarness({
+      onPrompt: async ({ driverSessionId, promptText }) => {
+        receivedPrompts.push({ driverSessionId, promptText })
+        if (promptText.includes('DEFERRED_CHILD_2')) {
+          await new Promise<void>((resolve) => {
+            releaseChild2 = resolve
+          })
+          return 'Child 2 finished after user cancel.'
+        }
+        return `ACK: ${promptText.slice(0, 48)}`
+      },
+    })
+
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      eventBus,
+      roleRegistry,
+      sessionPolicyRegistry,
+      spawnImpl: harness.spawnImpl,
+    })
+    const hostRuntime = new MetisHostRuntime(
+      [createAcpEngineRuntime(acpService, { roleRegistry, sessionPolicyRegistry })],
+      {
+        eventBus,
+        roleRegistry,
+        sessionPolicyRegistry,
+        fileArtifactStore,
+      },
+    )
+    const delegationService = new MetisDelegationService({
+      hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
+      roleRegistry,
+      sessionMetaStore: sessionPolicyRegistry,
+      fileArtifactStore,
+      eventBus,
+      wakeupCoalesceMs: 30,
+      wakeupBusyRetryMs: 40,
+    })
+    hostRuntime.setDelegationService(delegationService)
+
+    try {
+      const parentCreated = await hostRuntime.createSession({
+        provider: 'acp:agy',
+        cwd: workspaceDir,
+        roleId: 'orchestrator',
+      })
+      const parentId = parentCreated.sessionId
+      const parentDriverId = harness.latestDriverSessionId()
+
+      // 1. Spawn async child 1 -> finishes -> host auto-wakes parent via system_notice (no forged user_message)
+      const spawn1 = await delegationService.callTool(
+        { sessionId: parentId, cwd: workspaceDir },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'CHILD_1_FAST' },
+      )
+      assert.equal(spawn1.isError, undefined)
+
+      const waitWakeupDeadline = Date.now() + 3_000
+      while (
+        !receivedPrompts.some(
+          (p) => p.driverSessionId === parentDriverId && p.promptText.includes('<METIS_CHILD_NOTIFICATION'),
+        ) &&
+        Date.now() < waitWakeupDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.ok(
+        receivedPrompts.some(
+          (p) => p.driverSessionId === parentDriverId && p.promptText.includes('<METIS_CHILD_NOTIFICATION'),
+        ),
+        'expected parent ACP driver to receive automatic wakeup notification',
+      )
+
+      const waitParentIdle = Date.now() + 2_000
+      while (
+        (await hostRuntime.getSessionSummary(parentId))?.state !== 'idle' &&
+        Date.now() < waitParentIdle
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+
+      const afterWakeupEvents = await hostRuntime.getSessionEvents({ sessionId: parentId, sinceSeq: 0 })
+      const wakeupNotice = afterWakeupEvents.events.find(
+        (ev) => ev.kind === 'system_notice' && ev.subagentRole === 'system' && ev.label === 'system',
+      )
+      assert.ok(wakeupNotice, 'expected normalized system_notice with subagentRole=system for wakeup')
+      assert.equal(
+        afterWakeupEvents.events.some((ev) => ev.kind === 'user_message'),
+        false,
+        'automatic wakeup must NEVER forge a human user_message bubble',
+      )
+
+      // 2. Spawn async child 2, human cancels parent -> child 2 finishes -> NO new LLM wakeup, passive notice appears
+      const spawn2 = await delegationService.callTool(
+        { sessionId: parentId, cwd: workspaceDir },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'DEFERRED_CHILD_2' },
+      )
+      assert.equal(spawn2.isError, undefined)
+      const waitChild2Ready = Date.now() + 2_000
+      while (!releaseChild2 && Date.now() < waitChild2Ready) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      assert.ok(releaseChild2)
+
+      const parentPromptCountBeforeCancel = receivedPrompts.filter(
+        (p) => p.driverSessionId === parentDriverId,
+      ).length
+      await hostRuntime.cancelSession({ sessionId: parentId })
+      releaseChild2()
+
+      await new Promise((r) => setTimeout(r, 120))
+      assert.equal(
+        receivedPrompts.filter((p) => p.driverSessionId === parentDriverId).length,
+        parentPromptCountBeforeCancel,
+        'paused parent must not start a spontaneous wakeup LLM turn after user cancel',
+      )
+      const afterPauseEvents = await hostRuntime.getSessionEvents({ sessionId: parentId, sinceSeq: 0 })
+      assert.ok(
+        afterPauseEvents.events.some(
+          (ev) =>
+            ev.kind === 'system_notice' &&
+            ev.subagentRole === 'system' &&
+            (ev.detail ?? '').includes('会话已由用户停止'),
+        ),
+        'expected passive system_notice informing human that child completed while auto-wakeup paused',
+      )
+
+      // 3. Human sends next prompt -> piggyback injects child 2 outcome on wire while keeping human bubble 100% clean
+      await hostRuntime.sendPrompt({ sessionId: parentId, text: '我回来了，继续吧' })
+      const waitPiggybackDeadline = Date.now() + 2_000
+      while (
+        !receivedPrompts.some(
+          (p) => p.driverSessionId === parentDriverId && p.promptText.includes('我回来了，继续吧'),
+        ) &&
+        Date.now() < waitPiggybackDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      const piggybackedWire = receivedPrompts.find(
+        (p) => p.driverSessionId === parentDriverId && p.promptText.includes('我回来了，继续吧'),
+      )
+      assert.ok(piggybackedWire, 'expected wire prompt to reach parent ACP driver')
+      assert.match(piggybackedWire.promptText, /mode="piggyback"/)
+      assert.match(piggybackedWire.promptText, /Child 2 finished after user cancel\./)
+
+      const finalEvents = await hostRuntime.getSessionEvents({ sessionId: parentId, sinceSeq: 0 })
+      const humanBubbles = finalEvents.events.filter((ev) => ev.kind === 'user_message')
+      assert.equal(humanBubbles.length, 1)
+      assert.equal(humanBubbles[0]?.kind === 'user_message' ? humanBubbles[0].text : '', '我回来了，继续吧')
+    } finally {
+      delegationService.dispose()
+      await acpService.dispose()
+      eventBus.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('wires DSH sendWakeupNotification, emitSystemNotice version tracking, and human-turn wirePrefixText piggyback cleanly', async () => {
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    const sentDshPrompts: Array<{ readonly sessionId: string; readonly content: unknown }> = []
+    const dshCtx: DshHostContextLike = {
+      sessionController: {
+        list: async () => ({
+          items: [
+            {
+              sessionId: 'dsh-parent-1',
+              cwd: '/workspace',
+              createdAt: 1000,
+              updatedAt: 1000,
+              running: false,
+            },
+          ],
+        }),
+        events: async () => ({
+          records: [{ seq: 1, timestamp: 1000, type: 'user/message', data: { text: 'Initial' } }],
+          cursor: 1,
+          hasMore: false,
+        }),
+        prompt: async (input) => {
+          sentDshPrompts.push({ sessionId: input.sessionId, content: input.content })
+          return { accepted: true }
+        },
+      },
+    }
+
+    const dshRuntime = createDshEngineRuntime(dshCtx, { eventBus })
+    try {
+      // 1. sendWakeupNotification wraps notification inside <system-reminder> and neutralizes embedded </system-reminder>
+      await dshRuntime.sendWakeupNotification!('dsh-parent-1', {
+        text: '<METIS_CHILD_NOTIFICATION count="1">\nchild done </system-reminder> safe\n</METIS_CHILD_NOTIFICATION>',
+        displayText: '收到 1 条后台子代理完成通知',
+        childSessionIds: ['child-1'],
+        senderSessionId: 'child-1',
+      })
+      assert.equal(sentDshPrompts.length, 1)
+      const wakeupBlocks = sentDshPrompts[0]!.content as Array<{ type: string; text: string }>
+      assert.equal(wakeupBlocks.length, 1)
+      assert.match(wakeupBlocks[0]!.text, /^<system-reminder>\n<METIS_CHILD_NOTIFICATION/)
+      assert.match(wakeupBlocks[0]!.text, /&lt;\/system-reminder>/)
+      assert.equal(wakeupBlocks[0]!.text.match(/<\/system-reminder>/gi)?.length, 1)
+
+      // 2. sendPrompt with internal wirePrefixText prepends <system-reminder> block before user text
+      await dshRuntime.sendPrompt(
+        { sessionId: 'dsh-parent-1', text: '继续执行' },
+        undefined,
+        {
+          promptOrigin: 'user',
+          wirePrefixText:
+            '<METIS_CHILD_NOTIFICATION count="1" mode="piggyback">\nchild done\n</METIS_CHILD_NOTIFICATION>',
+        },
+      )
+      assert.equal(sentDshPrompts.length, 2)
+      const piggyBlocks = sentDshPrompts[1]!.content as Array<{ type: string; text: string }>
+      assert.equal(piggyBlocks.length, 2)
+      assert.match(piggyBlocks[0]!.text, /^<system-reminder>\n<METIS_CHILD_NOTIFICATION/)
+      assert.equal(piggyBlocks[1]!.text, '继续执行')
+
+      // 3. emitSystemNotice keeps seq <= lastSeq, full snapshot (sinceSeq=0) never swallows incremental polls
+      // Prime lastObservedSeq with an initial poll first
+      await dshRuntime.getSessionEvents({ sessionId: 'dsh-parent-1', sinceSeq: 0 })
+      dshRuntime.emitSystemNotice!('dsh-parent-1', {
+        detail: '后台有 1 个子代理已完成（自动唤醒已暂停）',
+        senderSessionId: 'child-1',
+      })
+      const snapshotPoll = await dshRuntime.getSessionEvents({ sessionId: 'dsh-parent-1', sinceSeq: 0 })
+      assert.equal(snapshotPoll.lastSeq, 1)
+      const snapshotNotices = snapshotPoll.events.filter((e) => e.kind === 'system_notice')
+      assert.equal(snapshotNotices.length, 1)
+      assert.ok(snapshotNotices[0]!.seq <= snapshotPoll.lastSeq, 'synthetic notice seq must never exceed lastSeq')
+      assert.equal(snapshotNotices[0]?.kind === 'system_notice' ? snapshotNotices[0].subagentRole : undefined, 'system')
+      assert.equal(snapshotNotices[0]?.kind === 'system_notice' ? snapshotNotices[0].label : undefined, 'system')
+
+      // Incremental poller (sinceSeq > 0) still receives the notice even after a sinceSeq=0 snapshot read
+      const incPoll1 = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-parent-1',
+        sinceSeq: snapshotPoll.lastSeq,
+      })
+      assert.equal(incPoll1.events.filter((e) => e.kind === 'system_notice').length, 1)
+      assert.ok(incPoll1.events[0]!.seq <= incPoll1.lastSeq)
+
+      // Next incremental poll does NOT re-emit the same notice
+      const incPoll2 = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-parent-1',
+        sinceSeq: incPoll1.lastSeq,
+      })
+      assert.equal(incPoll2.events.length, 0)
+    } finally {
+      eventBus.dispose()
+    }
+  })
+
+  it('invokes ACP piggyback rollback via onAsyncFailure when detached sendPrompt fails asynchronously', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-acp-async-rollback-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(metisHome, 'roles'),
+      hostConfigDir: join(metisHome, 'host'),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+      metisDelegationEnabled: true,
+    })
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+
+    let failParentPromptOnce = true
+    const parentDriverPrompts: string[] = []
+    let parentDrvId = ''
+    const harness = createFakeAgyHarness({
+      onPrompt: async ({ driverSessionId, promptText }) => {
+        if (driverSessionId === parentDrvId) {
+          parentDriverPrompts.push(promptText)
+          if (failParentPromptOnce) {
+            failParentPromptOnce = false
+            throw new Error('transient detached ACP send failure')
+          }
+          return 'Recovered turn reply'
+        }
+        return 'Child result that must survive rollback'
+      },
+    })
+
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      eventBus,
+      roleRegistry,
+      sessionPolicyRegistry,
+      spawnImpl: harness.spawnImpl,
+    })
+    const hostRuntime = new MetisHostRuntime(
+      [createAcpEngineRuntime(acpService, { roleRegistry, sessionPolicyRegistry })],
+      {
+        eventBus,
+        roleRegistry,
+        sessionPolicyRegistry,
+        fileArtifactStore,
+      },
+    )
+    const delegationService = new MetisDelegationService({
+      hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
+      roleRegistry,
+      sessionMetaStore: sessionPolicyRegistry,
+      fileArtifactStore,
+      eventBus,
+      wakeupCoalesceMs: 30,
+    })
+    hostRuntime.setDelegationService(delegationService)
+
+    try {
+      const parentCreated = await hostRuntime.createSession({
+        provider: 'acp:agy',
+        cwd: workspaceDir,
+        roleId: 'orchestrator',
+      })
+      const parentId = parentCreated.sessionId
+      parentDrvId = harness.latestDriverSessionId()
+
+      // Spawn child, pause parent via cancel so child result queues for piggyback
+      await delegationService.callTool(
+        { sessionId: parentId, cwd: workspaceDir },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'background work' },
+      )
+      await hostRuntime.cancelSession({ sessionId: parentId })
+      await new Promise((r) => setTimeout(r, 100))
+
+      // First human prompt fails asynchronously inside detached ACP sendPrompt -> rollback restores pending child!
+      await hostRuntime.sendPrompt({ sessionId: parentId, text: 'Attempt 1' })
+      const waitFailIdle = Date.now() + 2_000
+      while (
+        (parentDriverPrompts.length < 1 || (await hostRuntime.getSessionSummary(parentId))?.state !== 'idle') &&
+        Date.now() < waitFailIdle
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.match(parentDriverPrompts[0] ?? '', /Child result that must survive rollback/)
+
+      // Second human prompt STILL receives the rolled-back piggyback update!
+      await hostRuntime.sendPrompt({ sessionId: parentId, text: 'Attempt 2' })
+      const waitRetryIdle = Date.now() + 2_000
+      while (
+        (parentDriverPrompts.length < 2 || (await hostRuntime.getSessionSummary(parentId))?.state !== 'idle') &&
+        Date.now() < waitRetryIdle
+      ) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.match(parentDriverPrompts[1] ?? '', /Child result that must survive rollback/)
+      assert.match(parentDriverPrompts[1] ?? '', /Attempt 2/)
+    } finally {
+      delegationService.dispose()
+      await acpService.dispose()
+      eventBus.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
 })

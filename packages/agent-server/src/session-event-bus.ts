@@ -244,6 +244,7 @@ export class SessionEventBus {
   private readonly cancelTimeout: (handle: unknown) => void
   private readonly waiters = new Map<string, Set<WaiterEntry>>()
   private readonly coalesceTimers = new Map<string, unknown>()
+  private readonly listeners = new Set<(sessionId: string) => void>()
   private disposed = false
 
   constructor(options: SessionEventBusOptions = {}) {
@@ -260,11 +261,35 @@ export class SessionEventBus {
       })
   }
 
+  /**
+   * Subscribe to raw `notify(sessionId)` signals without coalescing delay.
+   * Listener exceptions are isolated so long-poll waiters are never affected.
+   */
+  subscribe(listener: (sessionId: string) => void): () => void {
+    if (this.disposed) return () => {}
+    this.listeners.add(listener)
+    let removed = false
+    return () => {
+      if (removed) return
+      removed = true
+      this.listeners.delete(listener)
+    }
+  }
+
   /** Signal that `sessionId` has new events or metadata changes. */
   notify(sessionId: string): void {
     if (this.disposed) return
     const key = sessionId.trim()
     if (!key) return
+    if (this.listeners.size > 0) {
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(key)
+        } catch {
+          // Isolate listener failures from long-poll waiters and other subscribers.
+        }
+      }
+    }
     const set = this.waiters.get(key)
     if (!set || set.size === 0) return
 
@@ -389,10 +414,11 @@ export class SessionEventBus {
     return this.coalesceTimers.size
   }
 
-  /** Abort all active waiters and clear all internal timers and maps. */
+  /** Abort all active waiters and clear all internal timers, listeners, and maps. */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.listeners.clear()
 
     for (const timer of this.coalesceTimers.values()) {
       this.cancelTimeout(timer)

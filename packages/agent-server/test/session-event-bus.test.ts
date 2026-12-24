@@ -233,6 +233,49 @@ describe('SessionEventBus', () => {
     assert.equal(await bus.waitForChange('s-c', { waitMs: 1_000 }), 'aborted')
   })
 
+  it('supports subscribe() lifecycle listeners even with 0 waiters, isolates errors, and clears on dispose()', () => {
+    const fake = createFakeTimerHarness()
+    const bus = new SessionEventBus({
+      setTimeout: fake.setTimeout,
+      clearTimeout: fake.clearTimeout,
+    })
+
+    const receivedA: string[] = []
+    const receivedB: string[] = []
+    const unsubThrow = bus.subscribe(() => {
+      throw new Error('listener boom')
+    })
+    const unsubA = bus.subscribe((sid) => receivedA.push(sid))
+    const unsubB = bus.subscribe((sid) => receivedB.push(sid))
+
+    // Zero long-poll waiters registered, yet subscribers still fire synchronously on notify()
+    assert.equal(bus.pendingWaiterCount(), 0)
+    bus.notify('sess-1')
+    bus.notify('sess-2')
+    assert.deepEqual(receivedA, ['sess-1', 'sess-2'])
+    assert.deepEqual(receivedB, ['sess-1', 'sess-2'])
+
+    // Idempotent unsubscribe
+    unsubA()
+    unsubA()
+    unsubThrow()
+    bus.notify('sess-3')
+    assert.deepEqual(receivedA, ['sess-1', 'sess-2'])
+    assert.deepEqual(receivedB, ['sess-1', 'sess-2', 'sess-3'])
+
+    // dispose() clears remaining subscribers and rejects future subscriptions gracefully
+    bus.dispose()
+    bus.notify('sess-4')
+    assert.deepEqual(receivedB, ['sess-1', 'sess-2', 'sess-3'])
+
+    const receivedAfterDispose: string[] = []
+    const unsubLate = bus.subscribe((sid) => receivedAfterDispose.push(sid))
+    bus.notify('sess-5')
+    unsubLate()
+    assert.deepEqual(receivedAfterDispose, [])
+    unsubB()
+  })
+
   it('clamps waitMs to [0, 25_000] and changes metaVersion when covered metadata fields mutate', () => {
     assert.equal(clampSessionEventsWaitMs(undefined), 0)
     assert.equal(clampSessionEventsWaitMs(-100), 0)

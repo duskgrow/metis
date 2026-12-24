@@ -11,7 +11,7 @@ export type CapabilityMcpServerKind =
 export const CAPABILITY_MCP_PROTOCOL_VERSION = '2024-11-05'
 export const MAX_TERMINAL_TOOLS_SCHEMA_BYTES = 2_200
 export const MAX_SEARCH_TOOLS_SCHEMA_BYTES = 1_400
-export const MAX_AGENTS_TOOLS_SCHEMA_BYTES = 1_700
+export const MAX_AGENTS_TOOLS_SCHEMA_BYTES = 2_000
 export const MAX_CONFIG_TOOLS_SCHEMA_BYTES = 1_100
 export const MAX_CAPABILITY_TOOL_OUTPUT_BYTES = 9_200
 export const DEFAULT_MAX_SHIM_LINE_BYTES = 1024 * 1024
@@ -184,14 +184,16 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        role: { type: 'string', description: 'Roster role ID.' },
+        role: { type: 'string', description: 'Role ID.' },
         prompt: { type: 'string', description: '6-field brief.' },
         title: { type: 'string' },
         cwd: { type: 'string' },
-        wait: { type: 'boolean', description: 'Default false.' },
+        wait: { type: 'boolean' },
+        wait_ms: { type: 'integer', description: 'Soft wait ms.' },
         timeout_ms: { type: 'integer' },
-        mode: { type: 'string', enum: ['one_shot', 'continuable'], description: 'Default one_shot.' },
-        output_path: { type: 'string', description: 'Artifact path.' },
+        notify_on_complete: { type: 'boolean' },
+        mode: { type: 'string', enum: ['one_shot', 'continuable'] },
+        output_path: { type: 'string' },
         model: { type: 'string' },
       },
       required: ['role', 'prompt'],
@@ -207,8 +209,10 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
       properties: {
         child_session_id: { type: 'string' },
         prompt: { type: 'string' },
-        wait: { type: 'boolean', description: 'Default false.' },
+        wait: { type: 'boolean' },
+        wait_ms: { type: 'integer', description: 'Soft wait ms.' },
         timeout_ms: { type: 'integer' },
+        notify_on_complete: { type: 'boolean' },
       },
       required: ['child_session_id', 'prompt'],
       additionalProperties: false,
@@ -217,12 +221,15 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   },
   {
     name: 'agent_status',
-    description: 'Inspect child status and outputs.',
+    description: 'Inspect or wait for child status and output.',
     inputSchema: {
       type: 'object',
       properties: {
         child_session_id: { type: 'string' },
         include_completed: { type: 'boolean' },
+        wait_ms: { type: 'integer', description: 'Wait ms.' },
+        offset: { type: 'integer', description: 'Byte offset.' },
+        limit_bytes: { type: 'integer', description: 'Max bytes.' },
       },
       additionalProperties: false,
     },

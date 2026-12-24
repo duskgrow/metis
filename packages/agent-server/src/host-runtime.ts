@@ -102,6 +102,7 @@ import {
   type MetisRoleSpec,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
+  type MetisSessionEvent,
   type MetisSessionGrant,
   type MetisTurnTelemetry,
   type MetisUpdateEnvSettingsRequest,
@@ -117,7 +118,12 @@ import {
 } from '@metis/protocol'
 import type { EnvSettingsStore } from './env-settings.ts'
 import type { InternalCapabilityBridge } from './internal-capability-bridge.ts'
-import type { DelegationHostRuntimeLike } from './metis-delegation-service.ts'
+import type {
+  DelegationHostRuntimeLike,
+  DelegationPiggybackUpdates,
+  DelegationSystemNoticeInput,
+  DelegationWakeupNotificationInput,
+} from './metis-delegation-service.ts'
 import type { MetisFileArtifactStore } from './metis-file-artifact-store.ts'
 import type { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
@@ -226,6 +232,14 @@ export interface HostSlashCommandExecuteResult extends SlashCommandExecuteResult
   readonly compactedSummary?: string
 }
 
+export interface HostPromptInternalOptions {
+  readonly promptOrigin?: 'user' | 'delegation_wakeup'
+  readonly wakeupDisplayText?: string
+  readonly wakeupSenderSessionId?: string
+  readonly wirePrefixText?: string
+  readonly onAsyncFailure?: () => void
+}
+
 /**
  * Unified server-side engine runtime SPI hosted by `MetisHostRuntime`.
  * Built-in DSH and external ACP runtimes implement this contract as peers.
@@ -253,7 +267,16 @@ export interface HostEngineRuntime {
   listSessions(): Promise<readonly HostSessionSummary[]>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | undefined>
   createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
-  sendPrompt(req: HostSessionPromptRequest, signal?: AbortSignal): Promise<HostSessionPromptResponse>
+  sendPrompt(
+    req: HostSessionPromptRequest,
+    signal?: AbortSignal,
+    internalOpts?: HostPromptInternalOptions,
+  ): Promise<HostSessionPromptResponse>
+  sendWakeupNotification?(
+    sessionId: string,
+    input: DelegationWakeupNotificationInput,
+  ): Promise<HostSessionPromptResponse>
+  emitSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
@@ -1047,13 +1070,17 @@ export interface AcpEngineServiceLike {
         readonly requestId: string
         readonly action: MetisElicitationAction
       }>
-  startPromptAsync(params: {
-    readonly sessionId: string
-    readonly text: string
-    readonly blocks?: readonly AcpPromptBlockLike[]
-    readonly contentParts?: readonly MetisPromptContentPart[]
-    readonly idempotencyKey?: string
-  }): { readonly accepted: true } | Promise<{ readonly accepted: true }>
+  startPromptAsync(
+    params: {
+      readonly sessionId: string
+      readonly text: string
+      readonly blocks?: readonly AcpPromptBlockLike[]
+      readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly idempotencyKey?: string
+    },
+    internalOpts?: HostPromptInternalOptions,
+  ): { readonly accepted: true } | Promise<{ readonly accepted: true }>
+  appendSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
   cancelSession?(sessionId: string): void | Promise<void>
   archiveSession?(sessionId: string, opts?: { readonly force?: boolean }): Promise<unknown>
   restoreSession?(sessionId: string): Promise<unknown>
@@ -2512,6 +2539,26 @@ export function createDshEngineRuntime(
       lastEmittedArtifactVersion: number
     }
   >()
+  const syntheticSystemNotices = new Map<
+    string,
+    {
+      readonly entries: Array<{
+        readonly id: string
+        readonly version: number
+        readonly anchorSeq: number
+        readonly timestampMs: number
+        readonly detail: string
+        readonly senderSessionId?: string
+      }>
+      nextVersion: number
+      lastEmittedVersion: number
+    }
+  >()
+  const lastObservedSeqBySession = new Map<string, number>()
+
+  function sanitizeDshSystemReminderBody(text: string): string {
+    return text.replace(/<\/system-reminder\s*>/gi, '&lt;/system-reminder>')
+  }
 
   async function resolveDshKnownMcpServers(
     sessionServerNames?: readonly string[],
@@ -3435,6 +3482,7 @@ export function createDshEngineRuntime(
     async sendPrompt(
       req: HostSessionPromptRequest,
       signal?: AbortSignal,
+      internalOpts?: HostPromptInternalOptions,
     ): Promise<HostSessionPromptResponse> {
       if (getArchivedSet().has(req.sessionId)) {
         throw new HostRuntimeError(
@@ -3446,7 +3494,17 @@ export function createDshEngineRuntime(
       const effectiveSignal = signal ?? new AbortController().signal
       const delivery: 'queue' | 'steer' = req.mode === 'steer' ? 'steer' : 'queue'
       const requestId = optStr(req.requestId) ?? nextId()
-      const content = buildDshPromptContent(req.text, req.attachments, req.contentParts)
+      const baseContent = buildDshPromptContent(req.text, req.attachments, req.contentParts)
+      const wirePrefixText = internalOpts?.wirePrefixText?.trim()
+      const content: DshPromptContentPartLike[] = wirePrefixText
+        ? [
+            {
+              type: 'text',
+              text: `<system-reminder>\n${sanitizeDshSystemReminderBody(wirePrefixText)}\n</system-reminder>`,
+            },
+            ...baseContent,
+          ]
+        : baseContent
 
       if (req.isSubagent) {
         if (req.subagentMode === 'one-shot') {
@@ -3508,6 +3566,130 @@ export function createDshEngineRuntime(
       }
     },
 
+    async sendWakeupNotification(
+      sessionId: string,
+      input: DelegationWakeupNotificationInput,
+    ): Promise<HostSessionPromptResponse> {
+      if (getArchivedSet().has(sessionId)) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档，请先恢复后再发送消息',
+        )
+      }
+      const summary = await getDshSessionSummaryPassive(sessionId)
+      if (!summary) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 DSH 会话 ${sessionId}`)
+      }
+      if (summary.archived) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档，请先恢复后再发送消息',
+        )
+      }
+      if (
+        summary.state === 'running' ||
+        summary.state === 'approval' ||
+        summary.state === 'question'
+      ) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_BUSY',
+          '会话当前处于活跃状态，稍后重试后台子代理通知',
+        )
+      }
+
+      const content: DshPromptContentPartLike[] = [
+        {
+          type: 'text',
+          text: `<system-reminder>\n${sanitizeDshSystemReminderBody(input.text)}\n</system-reminder>`,
+        },
+      ]
+      const requestId = nextId()
+      const signal = new AbortController().signal
+
+      if (summary.origin === 'subagent') {
+        if (summary.subagentMode !== 'continuable') {
+          throw new HostRuntimeError(
+            400,
+            'SUBAGENT_READ_ONLY',
+            '一次性子代理会话不支持继续发送消息',
+          )
+        }
+        const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
+        if (typeof subagents?.prompt !== 'function') {
+          throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 子代理消息服务不可用')
+        }
+        try {
+          const receipt = await subagents.prompt(
+            {
+              requestId,
+              childSessionId: sessionId,
+              delivery: 'queue',
+              content,
+            },
+            signal,
+          )
+          const turnId = optStr(receipt?.messageId)
+          return {
+            ok: true,
+            accepted: true,
+            sessionId,
+            ...(turnId ? { turnId } : {}),
+          }
+        } catch (err) {
+          rethrowDshError(err, `发送 DSH 子代理唤醒通知失败`)
+        }
+      }
+
+      const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+      if (typeof controller?.prompt !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 会话消息服务不可用')
+      }
+      try {
+        const res = await controller.prompt(
+          {
+            requestId,
+            sessionId,
+            mode: 'queue',
+            content,
+          },
+          signal,
+        )
+        return {
+          ok: true,
+          accepted: res?.accepted !== false,
+          sessionId,
+        }
+      } catch (err) {
+        rethrowDshError(err, `发送 DSH 会话唤醒通知失败`)
+      }
+    },
+
+    emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
+      const detail = input.detail.trim()
+      if (!detail) return
+      let state = syntheticSystemNotices.get(sessionId)
+      if (!state) {
+        state = { entries: [], nextVersion: 0, lastEmittedVersion: 0 }
+        syntheticSystemNotices.set(sessionId, state)
+      }
+      state.nextVersion += 1
+      state.entries.push({
+        id: `notice-${nextId()}`,
+        version: state.nextVersion,
+        anchorSeq: lastObservedSeqBySession.get(sessionId) ?? 0,
+        timestampMs: Date.now(),
+        detail,
+        ...(input.senderSessionId ? { senderSessionId: input.senderSessionId } : {}),
+      })
+      if (state.entries.length > 20) {
+        state.entries.splice(0, state.entries.length - 20)
+      }
+      eventBus?.notify(sessionId)
+    },
+
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
       if (req.isSubagent) {
         const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
@@ -3558,10 +3740,14 @@ export function createDshEngineRuntime(
             ...(req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : {}),
           })
           syntheticArtifactUpdates.delete(req.sessionId)
+          syntheticSystemNotices.delete(req.sessionId)
+          lastObservedSeqBySession.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           if (archivedRes && Array.isArray(archivedRes.archivedSessionIds)) {
             for (const archivedId of archivedRes.archivedSessionIds) {
               syntheticArtifactUpdates.delete(archivedId)
+              syntheticSystemNotices.delete(archivedId)
+              lastObservedSeqBySession.delete(archivedId)
               options.sessionPolicyRegistry?.clearGrants(archivedId)
             }
           }
@@ -3592,6 +3778,8 @@ export function createDshEngineRuntime(
             req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : undefined,
           )
           syntheticArtifactUpdates.delete(req.sessionId)
+          syntheticSystemNotices.delete(req.sessionId)
+          lastObservedSeqBySession.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
           const summary = rawSummary
@@ -3670,6 +3858,8 @@ export function createDshEngineRuntime(
 
     async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
       syntheticArtifactUpdates.delete(req.sessionId)
+      syntheticSystemNotices.delete(req.sessionId)
+      lastObservedSeqBySession.delete(req.sessionId)
       throw new HostRuntimeError(
         400,
         'UNSUPPORTED_OPERATION',
@@ -3959,6 +4149,7 @@ export function createDshEngineRuntime(
       const hasMoreByLimit = cut < filtered.length
       const maxNormalizedSeq = normalized.reduce((acc, ev) => Math.max(acc, ev.seq), 0)
       const actualMaxSeq = Math.max(pageCursor ?? 0, maxNormalizedSeq)
+      lastObservedSeqBySession.set(query.sessionId, actualMaxSeq)
       const lastSeq = hasMoreByLimit
         ? sliced[sliced.length - 1]!.seq
         : actualMaxSeq
@@ -3977,22 +4168,53 @@ export function createDshEngineRuntime(
       if (shouldEmitSyntheticArtifact) {
         syntheticArt.lastEmittedArtifactVersion = syntheticArt.artifactVersion
       }
-      const eventsOut = shouldEmitSyntheticArtifact
-        ? [
-            ...sliced,
-            {
-              seq: actualMaxSeq + 1,
-              timestampMs: syntheticArt.timestampMs,
-              sessionId: query.sessionId,
-              protocol: 'dsh' as const,
-              kind: 'artifact_update' as const,
-              artifacts: syntheticArt.artifacts,
-              ...(syntheticArt.changedIds.length > 0
-                ? { changedIds: syntheticArt.changedIds }
-                : {}),
-            },
-          ]
-        : sliced
+      const syntheticNoticeState = syntheticSystemNotices.get(query.sessionId)
+      const noticesToEmit =
+        syntheticNoticeState !== undefined && !hasMoreByLimit
+          ? sinceSeq === 0
+            ? syntheticNoticeState.entries
+            : syntheticNoticeState.entries.filter(
+                (entry) => entry.version > syntheticNoticeState.lastEmittedVersion,
+              )
+          : []
+      // Only advance incremental watermark on incremental polls (sinceSeq > 0) so full-snapshot
+      // readers (e.g. delegation inspection or secondary clients) never swallow notices for live pollers.
+      if (syntheticNoticeState && noticesToEmit.length > 0 && sinceSeq > 0) {
+        syntheticNoticeState.lastEmittedVersion = syntheticNoticeState.nextVersion
+      }
+      const syntheticTailEvents: MetisSessionEvent[] = []
+      if (shouldEmitSyntheticArtifact) {
+        syntheticTailEvents.push({
+          seq: actualMaxSeq + 1,
+          timestampMs: syntheticArt.timestampMs,
+          sessionId: query.sessionId,
+          protocol: 'dsh',
+          kind: 'artifact_update',
+          artifacts: syntheticArt.artifacts,
+          ...(syntheticArt.changedIds.length > 0
+            ? { changedIds: syntheticArt.changedIds }
+            : {}),
+        })
+      }
+      for (const notice of noticesToEmit) {
+        // Keep synthetic system_notice seq <= lastSeq (same-seq multi-event convention)
+        // so pollers advancing sinceSeq from event.seq can never skip future real DSH events.
+        const boundedSeq = Math.min(Math.max(notice.anchorSeq, 0), actualMaxSeq)
+        syntheticTailEvents.push({
+          seq: boundedSeq,
+          timestampMs: notice.timestampMs,
+          sessionId: query.sessionId,
+          protocol: 'dsh',
+          kind: 'system_notice',
+          id: notice.id,
+          label: 'system',
+          detail: notice.detail,
+          subagentRole: 'system',
+          ...(notice.senderSessionId ? { senderSessionId: notice.senderSessionId } : {}),
+        })
+      }
+      const eventsOut =
+        syntheticTailEvents.length > 0 ? [...sliced, ...syntheticTailEvents] : sliced
       const mergedDshArtifacts =
         syntheticArt !== undefined ? syntheticArt.artifacts : summary?.artifacts
       const mergedSummary =
@@ -5225,7 +5447,11 @@ export function createAcpEngineRuntime(
       }
     },
 
-    async sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse> {
+    async sendPrompt(
+      req: HostSessionPromptRequest,
+      _signal?: AbortSignal,
+      internalOpts?: HostPromptInternalOptions,
+    ): Promise<HostSessionPromptResponse> {
       await ensureLoaded()
       const session = acpService.getSessionSummary(req.sessionId)
       if (!session) {
@@ -5262,20 +5488,82 @@ export function createAcpEngineRuntime(
         req.resourceLinks,
         req.contentParts,
       )
-      await acpService.startPromptAsync({
-        sessionId: req.sessionId,
-        text: req.text,
-        ...(blocks ? { blocks } : {}),
-        ...(req.contentParts && req.contentParts.length > 0
-          ? { contentParts: req.contentParts }
-          : {}),
-        ...(req.requestId ? { idempotencyKey: req.requestId } : {}),
-      })
+      await acpService.startPromptAsync(
+        {
+          sessionId: req.sessionId,
+          text: req.text,
+          ...(blocks ? { blocks } : {}),
+          ...(req.contentParts && req.contentParts.length > 0
+            ? { contentParts: req.contentParts }
+            : {}),
+          ...(req.requestId ? { idempotencyKey: req.requestId } : {}),
+        },
+        internalOpts,
+      )
       return {
         ok: true,
         accepted: true,
         sessionId: req.sessionId,
       }
+    },
+
+    async sendWakeupNotification(
+      sessionId: string,
+      input: DelegationWakeupNotificationInput,
+    ): Promise<HostSessionPromptResponse> {
+      await ensureLoaded()
+      const session = acpService.getSessionSummary(sessionId)
+      if (!session) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${sessionId}`)
+      }
+      if (session.archived) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档，请先恢复后再发送消息',
+        )
+      }
+      if (session.origin === 'subagent' && session.subagentMode !== 'continuable') {
+        throw new HostRuntimeError(
+          400,
+          'SUBAGENT_READ_ONLY',
+          '子代理会话不支持继续发送消息',
+        )
+      }
+      const mappedState = mapAcpTrackedStateToHostState(session.state)
+      if (
+        mappedState === 'running' ||
+        mappedState === 'approval' ||
+        mappedState === 'question'
+      ) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_BUSY',
+          '会话当前处于活跃状态，稍后重试后台子代理通知',
+        )
+      }
+
+      await acpService.startPromptAsync(
+        {
+          sessionId,
+          text: input.text,
+        },
+        {
+          promptOrigin: 'delegation_wakeup',
+          wakeupDisplayText: input.displayText,
+          ...(input.senderSessionId ? { wakeupSenderSessionId: input.senderSessionId } : {}),
+          ...(input.onAsyncFailure ? { onAsyncFailure: input.onAsyncFailure } : {}),
+        },
+      )
+      return {
+        ok: true,
+        accepted: true,
+        sessionId,
+      }
+    },
+
+    emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
+      acpService.appendSystemNotice?.(sessionId, input)
     },
 
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
@@ -6004,6 +6292,13 @@ export function createAcpEngineRuntime(
 export interface HostDelegationServiceLike {
   callTool?: unknown
   forgetSession?(sessionId: string): void
+  pauseParentAutoWakeup?(
+    parentSessionId: string,
+    reason?: 'user_cancelled' | 'max_consecutive_wakeups',
+  ): void
+  drainPendingUpdatesForHumanTurn?(
+    parentSessionId: string,
+  ): Promise<DelegationPiggybackUpdates | null>
 }
 
 export interface MetisHostRuntimeOptions {
@@ -6940,12 +7235,82 @@ export class MetisHostRuntime {
     signal?: AbortSignal,
   ): Promise<HostSessionPromptResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
-    return runtime.sendPrompt(req, signal)
+    let piggyback: DelegationPiggybackUpdates | null = null
+    if (
+      !req.isSubagent &&
+      typeof this.delegationService?.drainPendingUpdatesForHumanTurn === 'function'
+    ) {
+      piggyback = await this.delegationService
+        .drainPendingUpdatesForHumanTurn(req.sessionId)
+        .catch(() => null)
+    }
+    const internalOpts: HostPromptInternalOptions | undefined = piggyback
+      ? {
+          promptOrigin: 'user',
+          wirePrefixText: piggyback.wirePrefixText,
+          wakeupDisplayText: piggyback.displayText,
+          ...(piggyback.senderSessionId
+            ? { wakeupSenderSessionId: piggyback.senderSessionId }
+            : {}),
+          ...(piggyback.rollback ? { onAsyncFailure: piggyback.rollback } : {}),
+        }
+      : undefined
+    try {
+      return await runtime.sendPrompt(req, signal, internalOpts)
+    } catch (err) {
+      piggyback?.rollback?.()
+      throw err
+    }
+  }
+
+  /**
+   * Internal delegation prompt delivery (used by `MetisDelegationService` to prompt
+   * child sessions without triggering human-turn piggyback draining or wakeup resets).
+   */
+  async sendDelegatedPrompt(
+    sessionId: string,
+    text: string,
+  ): Promise<HostSessionPromptResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    return runtime.sendPrompt({ sessionId, text })
+  }
+
+  /**
+   * Internal host-driven wakeup delivery (used by `MetisDelegationService` to deliver
+   * coalesced background child completion notifications without forging user bubbles).
+   */
+  async sendWakeupNotification(
+    sessionId: string,
+    input: DelegationWakeupNotificationInput,
+  ): Promise<HostSessionPromptResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    if (typeof runtime.sendWakeupNotification === 'function') {
+      return runtime.sendWakeupNotification(sessionId, input)
+    }
+    return runtime.sendPrompt({ sessionId, text: input.text })
+  }
+
+  /**
+   * Internal passive system notice emitter (zero LLM turns).
+   */
+  emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
+    const runtime = this.runtimes.find((candidate) => candidate.ownsSession(sessionId))
+    runtime?.emitSystemNotice?.(sessionId, input)
   }
 
   async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
+    this.delegationService?.pauseParentAutoWakeup?.(req.sessionId, 'user_cancelled')
     return runtime.cancelSession(req)
+  }
+
+  /**
+   * Internal child cancellation (used by `MetisDelegationService` for `agent_cancel`
+   * and hard-wait timeout without marking the child as user-cancelled parent).
+   */
+  async cancelDelegatedSession(sessionId: string): Promise<HostSessionCancelResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    return runtime.cancelSession({ sessionId })
   }
 
   async setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse> {
@@ -6961,6 +7326,10 @@ export class MetisHostRuntime {
       for (const affectedId of res.affectedSessionIds ?? []) {
         this.sessionPolicyRegistry.clearGrants(affectedId)
       }
+    }
+    this.delegationService?.forgetSession?.(req.sessionId)
+    for (const affectedId of res.affectedSessionIds ?? []) {
+      this.delegationService?.forgetSession?.(affectedId)
     }
     return res
   }
@@ -8999,10 +9368,16 @@ export function createDelegationHostRuntimeAdapter(
   return {
     createSession: (request) => hostRuntime.createSession(request),
     sendPrompt: async (sessionId, text) => {
-      await hostRuntime.sendPrompt({ sessionId, text })
+      await hostRuntime.sendDelegatedPrompt(sessionId, text)
+    },
+    sendWakeupNotification: async (sessionId, input) => {
+      await hostRuntime.sendWakeupNotification(sessionId, input)
+    },
+    emitSystemNotice: (sessionId, input) => {
+      hostRuntime.emitSystemNotice(sessionId, input)
     },
     cancelSession: async (sessionId) => {
-      await hostRuntime.cancelSession({ sessionId })
+      await hostRuntime.cancelDelegatedSession(sessionId)
     },
     getSessionSummary: (sessionId) => hostRuntime.getSessionSummary(sessionId),
     getSessionEvents: (input) => hostRuntime.getSessionEvents(input),

@@ -3242,3 +3242,118 @@ test('normalizeAcpEventsToMetis normalizes AGY hashed built-in MCP tool names on
   assert.equal(otherEvents[1].mcpServer, 'metis-search')
   assert.equal(otherEvents[1].mcpTool, 'fe50b861_search_files')
 })
+
+test('normalizeDshEventsToMetis maps standalone and piggybacked METIS_CHILD_NOTIFICATION reminders to system_notice with subagentRole=system', () => {
+  const standaloneRaw = [
+    {
+      seq: 1,
+      timestamp: 1000,
+      type: 'user/message',
+      data: {
+        message: {
+          id: 'u-wakeup',
+          content: [
+            {
+              type: 'text',
+              text: '<system-reminder>\n<METIS_CHILD_NOTIFICATION count="1">\n1. child_session_id: child-1 | role: reviewer | status: completed\n</METIS_CHILD_NOTIFICATION>\n</system-reminder>',
+            },
+          ],
+        },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 2000,
+      type: 'user/message',
+      data: {
+        message: {
+          id: 'u-piggyback',
+          content: [
+            {
+              type: 'text',
+              text: '<system-reminder>\n<METIS_CHILD_NOTIFICATION count="1" mode="piggyback">\n1. child_session_id: child-2 | role: worker | status: completed\n</METIS_CHILD_NOTIFICATION>\n</system-reminder>',
+            },
+            {
+              type: 'text',
+              text: '继续推进下一步',
+            },
+          ],
+        },
+      },
+    },
+  ]
+
+  const events = normalizeDshEventsToMetis('dsh-sess-1', standaloneRaw)
+  assert.equal(events.length, 3)
+
+  // Standalone wakeup -> single system_notice (no user_message)
+  assert.equal(events[0]?.kind, 'system_notice')
+  if (events[0]?.kind === 'system_notice') {
+    assert.equal(events[0].label, 'system')
+    assert.equal(events[0].subagentRole, 'system')
+    assert.match(events[0].detail ?? '', /child-1/)
+    assert.equal(events[0].detail?.includes('<METIS_CHILD_NOTIFICATION'), false)
+  }
+
+  // Piggyback -> system_notice + clean user_message
+  assert.equal(events[1]?.kind, 'system_notice')
+  if (events[1]?.kind === 'system_notice') {
+    assert.equal(events[1].label, 'system')
+    assert.equal(events[1].subagentRole, 'system')
+    assert.match(events[1].detail ?? '', /child-2/)
+  }
+  assert.equal(events[2]?.kind, 'user_message')
+  if (events[2]?.kind === 'user_message') {
+    assert.equal(events[2].text, '继续推进下一步')
+    assert.equal(events[2].text.includes('METIS_CHILD_NOTIFICATION'), false)
+  }
+
+  // Multi-block + case-insensitive <SYSTEM-REMINDER> preserves all blocks; non-envelope mention is NOT promoted to subagentRole='system'
+  const edgeRaw = [
+    {
+      seq: 3,
+      timestamp: 3000,
+      type: 'user/message',
+      data: {
+        message: {
+          id: 'u-multi',
+          content: [
+            {
+              type: 'text',
+              text: '<SYSTEM-REMINDER>\n<METIS_CHILD_NOTIFICATION count="1">\nblock-one\n</METIS_CHILD_NOTIFICATION>\n<METIS_CHILD_NOTIFICATION count="1">\nblock-two\n</METIS_CHILD_NOTIFICATION>\n</SYSTEM-REMINDER>',
+            },
+          ],
+        },
+      },
+    },
+    {
+      seq: 4,
+      timestamp: 4000,
+      type: 'user/message',
+      data: {
+        message: {
+          id: 'u-casual',
+          content: [
+            {
+              type: 'text',
+              text: '<system-reminder>See docs about <METIS_CHILD_NOTIFICATION> tags</system-reminder>',
+            },
+          ],
+        },
+      },
+    },
+  ]
+  const edgeEvents = normalizeDshEventsToMetis('dsh-sess-1', edgeRaw)
+  assert.equal(edgeEvents.length, 2)
+  assert.equal(edgeEvents[0]?.kind, 'system_notice')
+  if (edgeEvents[0]?.kind === 'system_notice') {
+    assert.equal(edgeEvents[0].subagentRole, 'system')
+    assert.match(edgeEvents[0].detail ?? '', /block-one/)
+    assert.match(edgeEvents[0].detail ?? '', /block-two/)
+  }
+  assert.equal(edgeEvents[1]?.kind, 'system_notice')
+  if (edgeEvents[1]?.kind === 'system_notice') {
+    assert.equal(edgeEvents[1].subagentRole, undefined)
+    assert.equal(edgeEvents[1].label, 'system-reminder')
+  }
+})

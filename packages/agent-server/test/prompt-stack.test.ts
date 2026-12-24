@@ -46,6 +46,9 @@ describe('Metis 3-layer engine-neutral prompt stack', () => {
     assert.equal(geminiStack.sections[2]!.content.includes('| `chief` |'), false)
     assert.ok(geminiStack.sections[2]!.content.includes('| `worker` |'))
     assert.ok(geminiStack.sections[2]!.content.includes('| `explorer` |'))
+    assert.match(geminiStack.sections[2]!.content, /wait_ms/)
+    assert.match(geminiStack.sections[2]!.content, /notify_on_complete/)
+    assert.match(geminiStack.sections[2]!.content, /<METIS_CHILD_NOTIFICATION>/)
     assert.match(geminiStack.sections[3]!.content, /wrk_42/)
     assert.equal(/DeepSeek Harness/i.test(geminiStack.combinedText), false)
 

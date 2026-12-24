@@ -23,16 +23,23 @@ import {
 } from './metis-file-artifact-store.ts'
 import { resolveCanonicalPath } from './permission-policy.ts'
 import type { MetisRoleRegistry } from './roles.ts'
+import type { SessionEventBus } from './session-event-bus.ts'
 
 export const MAX_DELEGATION_JSON_BYTES = 8_704 // 8.5 KiB (under agy's 10,240 B spill cliff)
 export const DEFAULT_MAX_DELEGATION_DEPTH = 2
 export const DEFAULT_MAX_ACTIVE_CHILDREN = 8
 export const DEFAULT_WAIT_TIMEOUT_MS = 120_000
 export const MAX_WAIT_TIMEOUT_MS = 300_000
+export const MAX_SOFT_WAIT_MS = 120_000
+export const DEFAULT_WAKEUP_COALESCE_MS = 1_500
+export const DEFAULT_MAX_CONSECUTIVE_WAKEUPS = 5
+export const DEFAULT_WAKEUP_BUSY_RETRY_MS = 2_000
 export const MAX_TRACKED_CHILDREN = 512
 const DEFAULT_POLL_WAIT_MS = 5_000
 const MIN_WAIT_TIMEOUT_MS = 50
 const MAX_ANCESTOR_HOPS = 64
+const MAX_WAKEUP_TRANSIENT_RETRIES = 3
+const MAX_WAKEUP_CHILD_REPLY_BYTES = 1_600
 
 const ONE_SHOT_SYSTEM_PROMPT_APPEND =
   'This is a single-shot delegated execution. Complete the assigned task autonomously and deliver the final result directly without asking follow-up questions or negotiating.'
@@ -54,11 +61,40 @@ export interface MetisDelegationNativeToolResult {
   readonly isError?: boolean
 }
 
+export interface DelegationWakeupNotificationInput {
+  readonly text: string
+  readonly displayText: string
+  readonly childSessionIds: readonly string[]
+  readonly senderSessionId?: string
+  readonly onAsyncFailure?: () => void
+}
+
+export interface DelegationSystemNoticeInput {
+  readonly detail: string
+  readonly senderSessionId?: string
+}
+
+export interface DelegationPiggybackUpdates {
+  readonly wirePrefixText: string
+  readonly displayText: string
+  readonly childSessionIds: readonly string[]
+  readonly senderSessionId?: string
+  readonly rollback?: () => void
+}
+
 export interface DelegationHostRuntimeLike {
   createSession(
     request: HostCreateSessionRequest,
   ): Promise<{ readonly session?: HostSessionSummary; readonly sessionId?: string }>
   sendPrompt(sessionId: string, text: string): Promise<void>
+  sendWakeupNotification?(
+    sessionId: string,
+    input: DelegationWakeupNotificationInput,
+  ): Promise<void>
+  emitSystemNotice?(
+    sessionId: string,
+    input: DelegationSystemNoticeInput,
+  ): Promise<void> | void
   cancelSession(sessionId: string): Promise<void>
   deleteSession?(sessionId: string): Promise<void>
   getSessionSummary(sessionId: string): Promise<HostSessionSummary | null>
@@ -99,17 +135,26 @@ export interface MetisDelegationServiceOptions {
   readonly roleRegistry: MetisRoleRegistry
   readonly sessionMetaStore: DelegationSessionMetaStoreLike
   readonly fileArtifactStore: MetisFileArtifactStore
+  readonly eventBus?: SessionEventBus
   readonly now?: () => number
+  readonly setTimeout?: (fn: () => void, ms: number) => unknown
+  readonly clearTimeout?: (handle: unknown) => void
   readonly maxJsonBytes?: number
   readonly defaultMaxDepth?: number
   readonly defaultMaxActiveChildren?: number
   readonly defaultWaitTimeoutMs?: number
   readonly maxWaitTimeoutMs?: number
+  readonly maxSoftWaitMs?: number
   readonly pollWaitMs?: number
+  readonly wakeupCoalesceMs?: number
+  readonly maxConsecutiveWakeups?: number
+  readonly wakeupBusyRetryMs?: number
   readonly maxTrackedChildren?: number
   readonly homeDir?: string
   readonly metisHome?: string
 }
+
+type WakeupChildStatus = 'completed' | 'error' | 'waiting_permission' | 'waiting_question'
 
 interface TrackedChildRecord {
   readonly meta: DelegationSessionMeta
@@ -118,6 +163,38 @@ interface TrackedChildRecord {
   readonly allowOutsideWorkspace: boolean
   copiedToPath?: string
   completed: boolean
+  turnEpoch: number
+  turnStartedAtMs: number
+  turnStartSeq: number
+  turnStartActivityMs: number
+  sawActiveForTurnEpoch: number
+  notifyOnComplete: boolean
+  consumedTurnEpoch: number
+  notifiedWaitingTurnEpoch: number
+  cancelledByCallerTurnEpoch: number
+  activeWaiters: number
+  armedForWakeup: boolean
+}
+
+interface PendingWakeupEntry {
+  readonly childSessionId: string
+  readonly role: string
+  readonly turnEpoch: number
+  readonly status: WakeupChildStatus
+  readonly updatedAtMs: number
+  readonly error?: string
+  transientRetries: number
+}
+
+interface ParentWakeupState {
+  readonly pending: Map<string, PendingWakeupEntry>
+  coalesceTimer?: unknown
+  retryTimer?: unknown
+  flushInFlight: boolean
+  consecutiveWakeups: number
+  autoWakeupPaused: boolean
+  pauseReason?: 'user_cancelled' | 'max_consecutive_wakeups'
+  readonly passiveNoticeKeys: Set<string>
 }
 
 interface CompactArtifactRef {
@@ -132,10 +209,25 @@ interface CompactArtifactRef {
 }
 
 interface WaitTurnOutcome {
-  readonly status: 'completed' | 'error' | 'cancelled' | 'timed_out'
+  readonly status:
+    | 'completed'
+    | 'error'
+    | 'cancelled'
+    | 'timed_out'
+    | 'running'
+    | 'waiting_permission'
+    | 'waiting_question'
   readonly reply: string
   readonly stopReason?: string
   readonly error?: string
+}
+
+interface Utf8ByteSlice {
+  readonly slice: string
+  readonly offset: number
+  readonly nextOffset: number
+  readonly totalBytes: number
+  readonly hasMore: boolean
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -216,23 +308,92 @@ function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
 }
 
+function unrefTimerHandle(handle: unknown): void {
+  if (typeof handle === 'object' && handle !== null && 'unref' in handle) {
+    const fn = (handle as { readonly unref?: () => void }).unref
+    if (typeof fn === 'function') fn.call(handle)
+  }
+}
+
+function mapStateToChildStatus(state: string | undefined): string {
+  if (state === 'idle') return 'completed'
+  if (state === 'approval' || state === 'waiting_permission') return 'waiting_permission'
+  if (state === 'question' || state === 'waiting_question') return 'waiting_question'
+  if (state === 'running') return 'running'
+  return state ?? 'unknown'
+}
+
+function isBlockedWaitingState(state: string | undefined): 'waiting_permission' | 'waiting_question' | undefined {
+  if (state === 'approval' || state === 'waiting_permission') return 'waiting_permission'
+  if (state === 'question' || state === 'waiting_question') return 'waiting_question'
+  return undefined
+}
+
+function sliceUtf8ByByteRange(
+  value: string,
+  requestedOffset: number,
+  maxBytes: number,
+): Utf8ByteSlice {
+  const buf = Buffer.from(value, 'utf8')
+  const totalBytes = buf.byteLength
+  const clampedOffset = Math.max(0, Math.floor(requestedOffset))
+  if (clampedOffset >= totalBytes) {
+    return {
+      slice: '',
+      offset: totalBytes,
+      nextOffset: totalBytes,
+      totalBytes,
+      hasMore: false,
+    }
+  }
+  let start = clampedOffset
+  while (start > 0 && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+    start -= 1
+  }
+  const budget = Math.max(0, Math.floor(maxBytes))
+  if (budget === 0) {
+    return {
+      slice: '',
+      offset: start,
+      nextOffset: start,
+      totalBytes,
+      hasMore: start < totalBytes,
+    }
+  }
+  let end = Math.min(totalBytes, start + budget)
+  if (end < totalBytes) {
+    while (end > start && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+      end -= 1
+    }
+    // Guarantee forward progress of at least 1 full UTF-8 codepoint when budget > 0
+    // (e.g., caller passed limit_bytes < 4 on a multi-byte character).
+    if (end === start && start < totalBytes) {
+      end = start + 1
+      while (end < totalBytes && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+        end += 1
+      }
+    }
+  }
+  return {
+    slice: buf.subarray(start, end).toString('utf8'),
+    offset: start,
+    nextOffset: end,
+    totalBytes,
+    hasMore: end < totalBytes,
+  }
+}
+
+function sanitizeNotificationEmbeddedTags(value: string): string {
+  return value.replace(/<\/(system-reminder|METIS_CHILD_NOTIFICATION)\s*>/gi, '&lt;/$1>')
+}
+
 function truncateUtf8ToBytes(value: string, maxBytes: number, suffix = '… [truncated]'): string {
   if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
   const suffixBytes = Buffer.byteLength(suffix, 'utf8')
   const budget = Math.max(0, maxBytes - suffixBytes)
-  if (budget === 0) return suffix.slice(0, maxBytes)
-
-  let low = 0
-  let high = value.length
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2)
-    if (Buffer.byteLength(value.slice(0, mid), 'utf8') <= budget) {
-      low = mid
-    } else {
-      high = mid - 1
-    }
-  }
-  return `${value.slice(0, low)}${suffix}`
+  if (budget === 0) return sliceUtf8ByByteRange(suffix, 0, maxBytes).slice
+  const prefix = sliceUtf8ByByteRange(value, 0, budget).slice
+  return `${prefix}${suffix}`
 }
 
 function extractLastAssistantReply(events: HostSessionEventsResponse['events']): string {
@@ -355,26 +516,46 @@ export class MetisDelegationService {
   private readonly roleRegistry: MetisRoleRegistry
   private readonly sessionMetaStore: DelegationSessionMetaStoreLike
   private readonly fileArtifactStore: MetisFileArtifactStore
+  private readonly eventBus?: SessionEventBus
   private readonly now: () => number
+  private readonly scheduleTimeout: (fn: () => void, ms: number) => unknown
+  private readonly cancelTimeout: (handle: unknown) => void
   private readonly maxJsonBytes: number
   private readonly defaultMaxDepth: number
   private readonly defaultMaxActiveChildren: number
   private readonly defaultWaitTimeoutMs: number
   private readonly maxWaitTimeoutMs: number
+  private readonly maxSoftWaitMs: number
   private readonly pollWaitMs: number
+  private readonly wakeupCoalesceMs: number
+  private readonly maxConsecutiveWakeups: number
+  private readonly wakeupBusyRetryMs: number
   private readonly maxTrackedChildren: number
   private readonly homeDir?: string
   private readonly metisHome: string
 
   private readonly trackedChildren = new Map<string, TrackedChildRecord>()
   private readonly inFlightSpawnsByParent = new Map<string, number>()
+  private readonly parentWakeupStates = new Map<string, ParentWakeupState>()
+  private readonly childInspectInFlight = new Set<string>()
+  private readonly childInspectDirty = new Set<string>()
+  private readonly detachEventBus?: () => void
+  private disposed = false
 
   constructor(options: MetisDelegationServiceOptions) {
     this.hostRuntime = options.hostRuntime
     this.roleRegistry = options.roleRegistry
     this.sessionMetaStore = options.sessionMetaStore
     this.fileArtifactStore = options.fileArtifactStore
+    this.eventBus = options.eventBus
     this.now = options.now ?? (() => Date.now())
+    this.scheduleTimeout =
+      options.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms))
+    this.cancelTimeout =
+      options.clearTimeout ??
+      ((handle: unknown) => {
+        globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>)
+      })
     this.maxJsonBytes =
       typeof options.maxJsonBytes === 'number' &&
       Number.isFinite(options.maxJsonBytes) &&
@@ -402,12 +583,36 @@ export class MetisDelegationService {
       options.defaultWaitTimeoutMs >= MIN_WAIT_TIMEOUT_MS
         ? Math.min(Math.floor(options.defaultWaitTimeoutMs), this.maxWaitTimeoutMs)
         : Math.min(DEFAULT_WAIT_TIMEOUT_MS, this.maxWaitTimeoutMs)
+    this.maxSoftWaitMs =
+      typeof options.maxSoftWaitMs === 'number' &&
+      Number.isFinite(options.maxSoftWaitMs) &&
+      options.maxSoftWaitMs >= 0
+        ? Math.floor(options.maxSoftWaitMs)
+        : MAX_SOFT_WAIT_MS
     this.pollWaitMs =
       typeof options.pollWaitMs === 'number' &&
       Number.isFinite(options.pollWaitMs) &&
       options.pollWaitMs >= 10
         ? Math.floor(options.pollWaitMs)
         : DEFAULT_POLL_WAIT_MS
+    this.wakeupCoalesceMs =
+      typeof options.wakeupCoalesceMs === 'number' &&
+      Number.isFinite(options.wakeupCoalesceMs) &&
+      options.wakeupCoalesceMs >= 0
+        ? Math.floor(options.wakeupCoalesceMs)
+        : DEFAULT_WAKEUP_COALESCE_MS
+    this.maxConsecutiveWakeups =
+      typeof options.maxConsecutiveWakeups === 'number' &&
+      Number.isInteger(options.maxConsecutiveWakeups) &&
+      options.maxConsecutiveWakeups >= 0
+        ? options.maxConsecutiveWakeups
+        : DEFAULT_MAX_CONSECUTIVE_WAKEUPS
+    this.wakeupBusyRetryMs =
+      typeof options.wakeupBusyRetryMs === 'number' &&
+      Number.isFinite(options.wakeupBusyRetryMs) &&
+      options.wakeupBusyRetryMs >= 10
+        ? Math.floor(options.wakeupBusyRetryMs)
+        : DEFAULT_WAKEUP_BUSY_RETRY_MS
     this.maxTrackedChildren =
       typeof options.maxTrackedChildren === 'number' &&
       Number.isInteger(options.maxTrackedChildren) &&
@@ -419,6 +624,29 @@ export class MetisDelegationService {
       typeof options.metisHome === 'string' && options.metisHome.trim().length > 0
         ? options.metisHome.trim()
         : options.fileArtifactStore.metisHome
+
+    if (this.eventBus) {
+      this.detachEventBus = this.eventBus.subscribe((sid) => {
+        this.onSessionBusNotify(sid)
+      })
+    }
+  }
+
+  /**
+   * Release event bus subscription and cancel all pending wakeup timers.
+   */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.detachEventBus?.()
+    for (const state of this.parentWakeupStates.values()) {
+      this.clearParentWakeupTimers(state)
+      state.pending.clear()
+      state.passiveNoticeKeys.clear()
+    }
+    this.parentWakeupStates.clear()
+    this.childInspectInFlight.clear()
+    this.childInspectDirty.clear()
   }
 
   /**
@@ -427,10 +655,732 @@ export class MetisDelegationService {
   forgetSession(sessionId: string): void {
     const trimmed = optTrimmedStr(sessionId)
     if (!trimmed) return
+    const asChild = this.trackedChildren.get(trimmed)
+    if (asChild?.meta.parentSessionId) {
+      this.evictChildFromParentQueue(asChild.meta.parentSessionId, trimmed)
+    }
     this.trackedChildren.delete(trimmed)
     for (const [childId, record] of this.trackedChildren) {
       if (record.meta.parentSessionId === trimmed) {
         this.trackedChildren.delete(childId)
+      }
+    }
+    const parentState = this.parentWakeupStates.get(trimmed)
+    if (parentState) {
+      this.clearParentWakeupTimers(parentState)
+      parentState.pending.clear()
+      parentState.passiveNoticeKeys.clear()
+      this.parentWakeupStates.delete(trimmed)
+    }
+  }
+
+  /**
+   * Pause spontaneous auto-wakeups for `parentSessionId` (e.g. when the user cancels
+   * the parent session) WITHOUT discarding unconsumed child outcomes. Unconsumed
+   * updates stay queued for piggyback delivery on the next human turn and remain
+   * inspectable via `agent_status`.
+   */
+  pauseParentAutoWakeup(
+    parentSessionId: string,
+    reason: 'user_cancelled' | 'max_consecutive_wakeups' = 'user_cancelled',
+  ): void {
+    if (this.disposed) return
+    const trimmed = optTrimmedStr(parentSessionId)
+    if (!trimmed) return
+    const hasTrackedChild = [...this.trackedChildren.values()].some(
+      (record) => record.meta.parentSessionId === trimmed,
+    )
+    if (!hasTrackedChild && !this.parentWakeupStates.has(trimmed)) {
+      return
+    }
+    const state = this.getOrCreateParentWakeupState(trimmed)
+    state.autoWakeupPaused = true
+    state.pauseReason = reason
+    this.clearParentWakeupTimers(state)
+    if (state.pending.size > 0) {
+      void this.emitPassivePausedNotice(trimmed, state)
+    }
+  }
+
+  /**
+   * Called at the start of a human-authored prompt on `parentSessionId`:
+   * resumes auto-wakeup eligibility, resets consecutive auto-wakeup counter, and
+   * drains any unconsumed background child outcomes into a compact piggyback block
+   * so no paused/throttled child results are ever lost.
+   */
+  async drainPendingUpdatesForHumanTurn(
+    parentSessionId: string,
+  ): Promise<DelegationPiggybackUpdates | null> {
+    if (this.disposed) return null
+    const trimmed = optTrimmedStr(parentSessionId)
+    if (!trimmed) return null
+
+    const existingState = this.parentWakeupStates.get(trimmed)
+    const prevAutoWakeupPaused = existingState?.autoWakeupPaused ?? false
+    const prevPauseReason = existingState?.pauseReason
+    const prevConsecutiveWakeups = existingState?.consecutiveWakeups ?? 0
+    if (existingState) {
+      existingState.autoWakeupPaused = false
+      existingState.pauseReason = undefined
+      existingState.consecutiveWakeups = 0
+      existingState.passiveNoticeKeys.clear()
+      this.clearParentWakeupTimers(existingState)
+    }
+
+    // Reconcile over a snapshot of tracked children (markChildCompleted mutates Map order).
+    const childSnapshot = [...this.trackedChildren.entries()]
+    for (const [childId, record] of childSnapshot) {
+      if (record.meta.parentSessionId !== trimmed) continue
+      if (!record.armedForWakeup || !record.notifyOnComplete) continue
+      if (record.consumedTurnEpoch >= record.turnEpoch) continue
+      if (record.cancelledByCallerTurnEpoch >= record.turnEpoch) continue
+      if (this.parentWakeupStates.get(trimmed)?.pending.has(childId)) continue
+      try {
+        const summary = await this.hostRuntime.getSessionSummary(childId)
+        if (!summary) continue
+        const mapped = this.classifyChildSummaryForWakeup(record, summary)
+        if (!mapped) continue
+        if (mapped === 'completed' || mapped === 'error') {
+          this.markChildCompleted(childId, true)
+        }
+        const targetState = this.getOrCreateParentWakeupState(trimmed)
+        targetState.pending.set(childId, {
+          childSessionId: childId,
+          role: record.meta.roleId,
+          turnEpoch: record.turnEpoch,
+          status: mapped,
+          updatedAtMs: this.now(),
+          transientRetries: 0,
+        })
+      } catch {
+        // Best-effort reconciliation; never block a human prompt.
+      }
+    }
+
+    const activeState = this.parentWakeupStates.get(trimmed)
+    if (!activeState || activeState.pending.size === 0) {
+      return null
+    }
+
+    const entries = this.pruneAndSnapshotPendingEntries(trimmed, activeState)
+    if (entries.length === 0) {
+      return null
+    }
+
+    const formatted = await this.buildWakeupNotificationPayload(trimmed, entries, 'piggyback')
+    const previousState = new Map<string, { consumed: number; waiting: number }>()
+    for (const entry of entries) {
+      const rec = this.trackedChildren.get(entry.childSessionId)
+      if (rec) {
+        previousState.set(entry.childSessionId, {
+          consumed: rec.consumedTurnEpoch,
+          waiting: rec.notifiedWaitingTurnEpoch,
+        })
+      }
+    }
+    this.markWakeupEntriesDelivered(trimmed, activeState, entries)
+    let rolledBack = false
+    const rollback = (): void => {
+      if (rolledBack || this.disposed) return
+      rolledBack = true
+      const stateAfter = this.getOrCreateParentWakeupState(trimmed)
+      stateAfter.autoWakeupPaused = prevAutoWakeupPaused
+      stateAfter.pauseReason = prevPauseReason
+      stateAfter.consecutiveWakeups = prevConsecutiveWakeups
+      for (const entry of entries) {
+        const prev = previousState.get(entry.childSessionId)
+        const rec = this.trackedChildren.get(entry.childSessionId)
+        if (rec && prev) {
+          rec.consumedTurnEpoch = prev.consumed
+          rec.notifiedWaitingTurnEpoch = prev.waiting
+        }
+        stateAfter.pending.set(entry.childSessionId, entry)
+      }
+    }
+    return {
+      wirePrefixText: formatted.text,
+      displayText: formatted.displayText,
+      childSessionIds: formatted.childSessionIds,
+      ...(formatted.senderSessionId !== undefined
+        ? { senderSessionId: formatted.senderSessionId }
+        : {}),
+      rollback,
+    }
+  }
+
+  private getOrCreateParentWakeupState(parentSessionId: string): ParentWakeupState {
+    let state = this.parentWakeupStates.get(parentSessionId)
+    if (!state) {
+      state = {
+        pending: new Map(),
+        flushInFlight: false,
+        consecutiveWakeups: 0,
+        autoWakeupPaused: false,
+        passiveNoticeKeys: new Set(),
+      }
+      this.parentWakeupStates.set(parentSessionId, state)
+    }
+    return state
+  }
+
+  private clearParentWakeupTimers(state: ParentWakeupState): void {
+    if (state.coalesceTimer !== undefined) {
+      const handle = state.coalesceTimer
+      state.coalesceTimer = undefined
+      this.cancelTimeout(handle)
+    }
+    if (state.retryTimer !== undefined) {
+      const handle = state.retryTimer
+      state.retryTimer = undefined
+      this.cancelTimeout(handle)
+    }
+  }
+
+  private evictChildFromParentQueue(parentSessionId: string, childSessionId: string): void {
+    const state = this.parentWakeupStates.get(parentSessionId)
+    if (!state) return
+    state.pending.delete(childSessionId)
+    if (state.pending.size === 0) {
+      this.clearParentWakeupTimers(state)
+    }
+  }
+
+  private markChildConsumed(childSessionId: string, turnEpoch?: number): void {
+    const record = this.trackedChildren.get(childSessionId)
+    if (!record) return
+    const targetEpoch = turnEpoch ?? record.turnEpoch
+    if (targetEpoch > record.consumedTurnEpoch) {
+      record.consumedTurnEpoch = targetEpoch
+    }
+    if (record.meta.parentSessionId) {
+      this.evictChildFromParentQueue(record.meta.parentSessionId, childSessionId)
+    }
+  }
+
+  private onSessionBusNotify(sessionId: string): void {
+    if (this.disposed) return
+    if (this.trackedChildren.has(sessionId)) {
+      void this.inspectChildForWakeup(sessionId)
+    }
+    const parentState = this.parentWakeupStates.get(sessionId)
+    if (
+      parentState &&
+      !parentState.autoWakeupPaused &&
+      parentState.pending.size > 0 &&
+      !parentState.coalesceTimer &&
+      !parentState.flushInFlight
+    ) {
+      if (parentState.retryTimer !== undefined) {
+        this.cancelTimeout(parentState.retryTimer)
+        parentState.retryTimer = undefined
+      }
+      this.scheduleParentWakeupFlush(sessionId, this.wakeupCoalesceMs)
+    }
+  }
+
+  private hasRecordProgressedForTurn(
+    record: TrackedChildRecord,
+    summary: HostSessionSummary,
+  ): boolean {
+    if (summary.state === 'running') {
+      record.sawActiveForTurnEpoch = record.turnEpoch
+      return true
+    }
+    const activityFloor = Math.max(record.turnStartActivityMs, record.turnStartedAtMs)
+    return (
+      record.sawActiveForTurnEpoch === record.turnEpoch ||
+      (summary.lastSeq ?? 0) > record.turnStartSeq ||
+      (summary.lastActivityMs ?? 0) > activityFloor
+    )
+  }
+
+  private classifyChildSummaryForWakeup(
+    record: TrackedChildRecord,
+    summary: HostSessionSummary,
+  ): WakeupChildStatus | undefined {
+    const st = summary.state
+    if (st === 'running') {
+      record.sawActiveForTurnEpoch = record.turnEpoch
+      return undefined
+    }
+    if (st === 'approval') {
+      if (record.notifiedWaitingTurnEpoch >= record.turnEpoch) return undefined
+      return 'waiting_permission'
+    }
+    if (st === 'question') {
+      if (record.notifiedWaitingTurnEpoch >= record.turnEpoch) return undefined
+      return 'waiting_question'
+    }
+    if (st === 'error') {
+      return 'error'
+    }
+    if (st === 'idle') {
+      if (!this.hasRecordProgressedForTurn(record, summary)) return undefined
+      return 'completed'
+    }
+    return undefined
+  }
+
+  private async inspectChildForWakeup(childSessionId: string): Promise<void> {
+    if (this.disposed) return
+    if (this.childInspectInFlight.has(childSessionId)) {
+      this.childInspectDirty.add(childSessionId)
+      return
+    }
+    this.childInspectInFlight.add(childSessionId)
+    try {
+      while (!this.disposed) {
+        this.childInspectDirty.delete(childSessionId)
+        const record = this.trackedChildren.get(childSessionId)
+        if (!record) break
+        const parentSessionId = record.meta.parentSessionId
+        if (!parentSessionId) break
+        if (
+          !record.armedForWakeup ||
+          !record.notifyOnComplete ||
+          record.consumedTurnEpoch >= record.turnEpoch ||
+          record.cancelledByCallerTurnEpoch >= record.turnEpoch ||
+          record.activeWaiters > 0
+        ) {
+          break
+        }
+
+        const parentMeta = this.getSessionMeta(parentSessionId)
+        if (parentMeta?.origin === 'subagent' && parentMeta.subagentMode !== 'continuable') {
+          break
+        }
+
+        const observedTurnEpoch = record.turnEpoch
+        let summary: HostSessionSummary | null = null
+        try {
+          summary = await this.hostRuntime.getSessionSummary(childSessionId)
+        } catch {
+          summary = null
+        }
+        if (!summary || this.disposed) break
+
+        // Re-check after await in case child was consumed, cancelled, or advanced to a new turn.
+        const latestRecord = this.trackedChildren.get(childSessionId)
+        if (
+          !latestRecord ||
+          latestRecord !== record ||
+          latestRecord.turnEpoch !== observedTurnEpoch ||
+          !latestRecord.armedForWakeup ||
+          !latestRecord.notifyOnComplete ||
+          latestRecord.consumedTurnEpoch >= observedTurnEpoch ||
+          latestRecord.cancelledByCallerTurnEpoch >= observedTurnEpoch ||
+          latestRecord.activeWaiters > 0
+        ) {
+          break
+        }
+
+        const wakeupStatus = this.classifyChildSummaryForWakeup(latestRecord, summary)
+        if (wakeupStatus) {
+          if (wakeupStatus === 'completed' || wakeupStatus === 'error') {
+            this.markChildCompleted(childSessionId, true)
+            // Eagerly mirror artifacts into the parent store even if auto-wakeup is paused.
+            await this.mirrorChildArtifacts({
+              parentSessionId,
+              childSessionId,
+              childRoleId: latestRecord.meta.roleId,
+              outputPath: latestRecord.outputPath,
+              callerCwd: latestRecord.callerCwd,
+              allowOutsideWorkspace: latestRecord.allowOutsideWorkspace,
+            }).catch(() => {})
+          }
+
+          // Re-check all invariants after async artifact mirroring before enqueueing.
+          const afterMirrorRecord = this.trackedChildren.get(childSessionId)
+          if (
+            !this.disposed &&
+            afterMirrorRecord === record &&
+            afterMirrorRecord.turnEpoch === observedTurnEpoch &&
+            afterMirrorRecord.armedForWakeup &&
+            afterMirrorRecord.notifyOnComplete &&
+            afterMirrorRecord.activeWaiters === 0 &&
+            afterMirrorRecord.consumedTurnEpoch < observedTurnEpoch &&
+            afterMirrorRecord.cancelledByCallerTurnEpoch < observedTurnEpoch
+          ) {
+            const parentState = this.getOrCreateParentWakeupState(parentSessionId)
+            parentState.pending.set(childSessionId, {
+              childSessionId,
+              role: afterMirrorRecord.meta.roleId,
+              turnEpoch: observedTurnEpoch,
+              status: wakeupStatus,
+              updatedAtMs: this.now(),
+              transientRetries: 0,
+            })
+            if (parentState.autoWakeupPaused) {
+              await this.emitPassivePausedNotice(parentSessionId, parentState)
+            } else {
+              this.scheduleParentWakeupFlush(parentSessionId, this.wakeupCoalesceMs)
+            }
+          }
+        }
+
+        if (!this.childInspectDirty.has(childSessionId)) {
+          break
+        }
+      }
+    } finally {
+      this.childInspectInFlight.delete(childSessionId)
+      this.childInspectDirty.delete(childSessionId)
+    }
+  }
+
+  private scheduleParentWakeupFlush(parentSessionId: string, delayMs: number): void {
+    if (this.disposed) return
+    const state = this.parentWakeupStates.get(parentSessionId)
+    if (!state || state.autoWakeupPaused || state.pending.size === 0) return
+    if (state.coalesceTimer !== undefined) return
+
+    const effectiveDelay = Math.max(0, Math.floor(delayMs))
+    const handle = this.scheduleTimeout(() => {
+      state.coalesceTimer = undefined
+      void this.flushParentWakeup(parentSessionId)
+    }, effectiveDelay)
+    unrefTimerHandle(handle)
+    state.coalesceTimer = handle
+  }
+
+  private scheduleParentWakeupRetry(parentSessionId: string): void {
+    if (this.disposed) return
+    const state = this.parentWakeupStates.get(parentSessionId)
+    if (!state || state.autoWakeupPaused || state.pending.size === 0) return
+    if (state.retryTimer !== undefined) return
+
+    const handle = this.scheduleTimeout(() => {
+      state.retryTimer = undefined
+      void this.flushParentWakeup(parentSessionId)
+    }, this.wakeupBusyRetryMs)
+    unrefTimerHandle(handle)
+    state.retryTimer = handle
+  }
+
+  private pruneAndSnapshotPendingEntries(
+    parentSessionId: string,
+    state: ParentWakeupState,
+  ): PendingWakeupEntry[] {
+    const valid: PendingWakeupEntry[] = []
+    for (const [childId, entry] of [...state.pending.entries()]) {
+      const record = this.trackedChildren.get(childId)
+      if (
+        !record ||
+        record.meta.parentSessionId !== parentSessionId ||
+        !record.notifyOnComplete ||
+        record.consumedTurnEpoch >= entry.turnEpoch ||
+        record.cancelledByCallerTurnEpoch >= entry.turnEpoch
+      ) {
+        state.pending.delete(childId)
+        continue
+      }
+      if (
+        (entry.status === 'waiting_permission' || entry.status === 'waiting_question') &&
+        record.notifiedWaitingTurnEpoch >= entry.turnEpoch
+      ) {
+        state.pending.delete(childId)
+        continue
+      }
+      valid.push(entry)
+    }
+    return valid
+  }
+
+  private markWakeupEntriesDelivered(
+    parentSessionId: string,
+    state: ParentWakeupState,
+    entries: readonly PendingWakeupEntry[],
+  ): void {
+    for (const entry of entries) {
+      const record = this.trackedChildren.get(entry.childSessionId)
+      if (record && record.meta.parentSessionId === parentSessionId) {
+        if (entry.status === 'completed' || entry.status === 'error') {
+          if (entry.turnEpoch > record.consumedTurnEpoch) {
+            record.consumedTurnEpoch = entry.turnEpoch
+          }
+        } else if (entry.turnEpoch > record.notifiedWaitingTurnEpoch) {
+          record.notifiedWaitingTurnEpoch = entry.turnEpoch
+        }
+      }
+      const cur = state.pending.get(entry.childSessionId)
+      if (cur && cur.turnEpoch === entry.turnEpoch && cur.status === entry.status) {
+        state.pending.delete(entry.childSessionId)
+      }
+    }
+  }
+
+  private async emitPassivePausedNotice(
+    parentSessionId: string,
+    state: ParentWakeupState,
+  ): Promise<void> {
+    if (this.disposed || typeof this.hostRuntime.emitSystemNotice !== 'function') return
+    const entries = this.pruneAndSnapshotPendingEntries(parentSessionId, state)
+    if (entries.length === 0) return
+
+    const newKeys: string[] = []
+    for (const entry of entries) {
+      const key = `${entry.childSessionId}:${entry.turnEpoch}:${entry.status}`
+      if (!state.passiveNoticeKeys.has(key)) {
+        newKeys.push(key)
+      }
+    }
+    if (newKeys.length === 0) return
+    for (const key of newKeys) {
+      state.passiveNoticeKeys.add(key)
+    }
+
+    const reasonText =
+      state.pauseReason === 'max_consecutive_wakeups'
+        ? `已达连续自动唤醒上限（${this.maxConsecutiveWakeups} 次）`
+        : '会话已由用户停止'
+    const summaryLines = entries.map(
+      (entry, idx) => `${idx + 1}. [${entry.role}] ${entry.childSessionId} -> ${entry.status}`,
+    )
+    const detail = [
+      `后台有 ${entries.length} 个子代理状态已更新（自动唤醒已暂停：${reasonText}）：`,
+      ...summaryLines,
+      '结果与产物已保留；你发送下一条消息时会自动同步给助手，也可随时通过 agent_status 查看详情。',
+    ].join('\n')
+
+    try {
+      await this.hostRuntime.emitSystemNotice(parentSessionId, {
+        detail,
+        senderSessionId: entries[0]?.childSessionId,
+      })
+    } catch {
+      // Passive notice is best-effort only.
+    }
+  }
+
+  private async buildWakeupNotificationPayload(
+    parentSessionId: string,
+    entries: readonly PendingWakeupEntry[],
+    deliveryMode: 'wakeup' | 'piggyback',
+  ): Promise<DelegationWakeupNotificationInput> {
+    const perChildReplyBudget = Math.max(
+      256,
+      Math.min(
+        MAX_WAKEUP_CHILD_REPLY_BYTES,
+        Math.floor((this.maxJsonBytes - 1_536) / Math.max(1, entries.length)),
+      ),
+    )
+
+    const blocks: string[] = []
+    const displayLines: string[] = []
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      const record = this.trackedChildren.get(entry.childSessionId)
+      let replyText = ''
+      let artifactsCount = 0
+      let copiedToPath: string | undefined = record?.copiedToPath
+
+      if (entry.status === 'completed' || entry.status === 'error') {
+        const [eventsResp, mirrored] = await Promise.all([
+          this.hostRuntime
+            .getSessionEvents({ sessionId: entry.childSessionId, sinceSeq: 0, waitMs: 0 })
+            .catch(() => null),
+          this.mirrorChildArtifacts({
+            parentSessionId,
+            childSessionId: entry.childSessionId,
+            childRoleId: entry.role,
+            outputPath: record?.outputPath,
+            callerCwd: record?.callerCwd,
+            allowOutsideWorkspace: record?.allowOutsideWorkspace ?? false,
+          }).catch(() => ({ artifacts: [] as readonly CompactArtifactRef[], warnings: [] })),
+        ])
+        replyText = eventsResp ? extractLastAssistantReply(eventsResp.events) : ''
+        artifactsCount = mirrored.artifacts.length
+        copiedToPath = ('copiedToPath' in mirrored ? mirrored.copiedToPath : undefined) ?? copiedToPath
+      }
+
+      const header = `${i + 1}. child_session_id: ${entry.childSessionId} | role: ${entry.role} | status: ${entry.status}${
+        artifactsCount > 0 ? ` | artifacts: ${artifactsCount}` : ''
+      }${copiedToPath ? ` | copied_to: ${copiedToPath}` : ''}`
+      displayLines.push(header)
+
+      const itemLines: string[] = [header]
+      if (entry.status === 'waiting_permission' || entry.status === 'waiting_question') {
+        itemLines.push(
+          `   Action needed: child is blocked on ${entry.status}; inform the human or inspect via agent_status.`,
+        )
+      } else if (replyText.length > 0) {
+        const safeReplyText = sanitizeNotificationEmbeddedTags(replyText)
+        const sliced = sliceUtf8ByByteRange(safeReplyText, 0, perChildReplyBudget)
+        itemLines.push(
+          `   Reply (${sliced.offset}..${sliced.nextOffset}/${sliced.totalBytes} bytes): ${sliced.slice}`,
+        )
+        if (sliced.hasMore) {
+          itemLines.push(
+            `   (Truncated; call agent_status({ child_session_id: "${entry.childSessionId}", offset: ${sliced.nextOffset} }) to read the rest.)`,
+          )
+        }
+      } else if (entry.error) {
+        itemLines.push(`   Error: ${sanitizeNotificationEmbeddedTags(entry.error)}`)
+      }
+      blocks.push(itemLines.join('\n'))
+    }
+
+    const modeAttr = deliveryMode === 'piggyback' ? ' mode="piggyback"' : ''
+    const intro =
+      deliveryMode === 'piggyback'
+        ? 'Pending background delegated child update(s) delivered alongside this user turn:'
+        : 'Background delegated child update(s) received automatically by Metis Host:'
+    const guidance =
+      deliveryMode === 'piggyback'
+        ? 'Incorporate relevant updates above while answering the user message below.'
+        : 'Review the child update(s), advance Work/delegation if needed, and report to the human only what requires attention or is ready for review.'
+
+    const openTag = `<METIS_CHILD_NOTIFICATION count="${entries.length}"${modeAttr}>`
+    const closeTag = '</METIS_CHILD_NOTIFICATION>'
+    const innerRaw = [intro, '', ...blocks, '', guidance].join('\n')
+    const envelopeOverhead = Buffer.byteLength(`${openTag}\n\n${closeTag}`, 'utf8')
+    const innerBudget = Math.max(64, this.maxJsonBytes - envelopeOverhead)
+    const innerSafe = truncateUtf8ToBytes(innerRaw, innerBudget)
+    const text = `${openTag}\n${innerSafe}\n${closeTag}`
+    const displayHeader =
+      deliveryMode === 'piggyback'
+        ? `同步了 ${entries.length} 条后台子代理结果：`
+        : `收到 ${entries.length} 条后台子代理完成通知：`
+    const displayText = truncateUtf8ToBytes(
+      [displayHeader, ...displayLines].join('\n'),
+      Math.min(4_096, this.maxJsonBytes),
+    )
+
+    return {
+      text,
+      displayText,
+      childSessionIds: entries.map((e) => e.childSessionId),
+      ...(entries[0]?.childSessionId ? { senderSessionId: entries[0].childSessionId } : {}),
+    }
+  }
+
+  private async flushParentWakeup(parentSessionId: string): Promise<void> {
+    if (this.disposed) return
+    const state = this.parentWakeupStates.get(parentSessionId)
+    if (!state || state.flushInFlight || state.autoWakeupPaused) return
+    state.flushInFlight = true
+
+    let needsImmediateReflush = false
+    try {
+      const entries = this.pruneAndSnapshotPendingEntries(parentSessionId, state)
+      if (entries.length === 0) return
+
+      let parentSummary: HostSessionSummary | null = null
+      try {
+        parentSummary = await this.hostRuntime.getSessionSummary(parentSessionId)
+      } catch {
+        parentSummary = null
+      }
+
+      if (!parentSummary || parentSummary.archived || parentSummary.state === 'error') {
+        this.clearParentWakeupTimers(state)
+        state.pending.clear()
+        return
+      }
+      if (parentSummary.origin === 'subagent' && parentSummary.subagentMode !== 'continuable') {
+        this.clearParentWakeupTimers(state)
+        state.pending.clear()
+        return
+      }
+      if (isActiveSessionState(parentSummary.state)) {
+        this.scheduleParentWakeupRetry(parentSessionId)
+        return
+      }
+
+      if (state.consecutiveWakeups >= this.maxConsecutiveWakeups) {
+        state.autoWakeupPaused = true
+        state.pauseReason = 'max_consecutive_wakeups'
+        this.clearParentWakeupTimers(state)
+        await this.emitPassivePausedNotice(parentSessionId, state)
+        return
+      }
+
+      const payload = await this.buildWakeupNotificationPayload(parentSessionId, entries, 'wakeup')
+
+      // Re-verify exact pending snapshot (including status upgrades and prunes) after async reads.
+      if (this.disposed || state.autoWakeupPaused) return
+      const latestPending = this.pruneAndSnapshotPendingEntries(parentSessionId, state)
+      const stillValid = latestPending.filter((cur) =>
+        entries.some(
+          (snap) =>
+            snap.childSessionId === cur.childSessionId &&
+            snap.turnEpoch === cur.turnEpoch &&
+            snap.status === cur.status,
+        ),
+      )
+      if (stillValid.length === 0) return
+      if (stillValid.length !== entries.length) {
+        // An entry upgraded status (e.g. waiting_permission -> completed) or was consumed/cancelled
+        // mid-build; abort this stale payload so `finally` re-flushes immediately with fresh data.
+        needsImmediateReflush = true
+        return
+      }
+
+      const previousConsumed = new Map<string, { consumed: number; waiting: number }>()
+      for (const entry of stillValid) {
+        const rec = this.trackedChildren.get(entry.childSessionId)
+        if (rec) {
+          previousConsumed.set(entry.childSessionId, {
+            consumed: rec.consumedTurnEpoch,
+            waiting: rec.notifiedWaitingTurnEpoch,
+          })
+        }
+      }
+
+      this.markWakeupEntriesDelivered(parentSessionId, state, stillValid)
+      state.consecutiveWakeups += 1
+
+      let rolledBack = false
+      const rollbackDelivery = (): void => {
+        if (rolledBack || this.disposed) return
+        rolledBack = true
+        state.consecutiveWakeups = Math.max(0, state.consecutiveWakeups - 1)
+        let shouldRetry = false
+        for (const entry of stillValid) {
+          const prev = previousConsumed.get(entry.childSessionId)
+          const rec = this.trackedChildren.get(entry.childSessionId)
+          if (rec && prev) {
+            rec.consumedTurnEpoch = prev.consumed
+            rec.notifiedWaitingTurnEpoch = prev.waiting
+          }
+          if (entry.transientRetries < MAX_WAKEUP_TRANSIENT_RETRIES) {
+            entry.transientRetries += 1
+            state.pending.set(entry.childSessionId, entry)
+            shouldRetry = true
+          }
+        }
+        if (shouldRetry && !state.autoWakeupPaused && !this.disposed) {
+          this.scheduleParentWakeupRetry(parentSessionId)
+        }
+      }
+
+      try {
+        if (typeof this.hostRuntime.sendWakeupNotification === 'function') {
+          await this.hostRuntime.sendWakeupNotification(parentSessionId, {
+            ...payload,
+            onAsyncFailure: rollbackDelivery,
+          })
+        } else {
+          await this.hostRuntime.sendPrompt(parentSessionId, payload.text)
+        }
+      } catch {
+        rollbackDelivery()
+      }
+    } finally {
+      state.flushInFlight = false
+      // If more children arrived or snapshot changed while flushing, schedule the next pass.
+      if (
+        !this.disposed &&
+        !state.autoWakeupPaused &&
+        state.pending.size > 0 &&
+        !state.coalesceTimer &&
+        !state.retryTimer
+      ) {
+        this.scheduleParentWakeupFlush(
+          parentSessionId,
+          needsImmediateReflush ? 0 : this.wakeupCoalesceMs,
+        )
       }
     }
   }
@@ -704,6 +1654,139 @@ export class MetisDelegationService {
     return { ok: true, timeoutMs: clamped }
   }
 
+  private resolveSoftWaitMs(rawWaitMs: unknown):
+    | { readonly ok: true; readonly waitMs: number; readonly explicit: boolean }
+    | { readonly ok: false; readonly error: string } {
+    if (rawWaitMs === undefined) {
+      return { ok: true, waitMs: 0, explicit: false }
+    }
+    if (
+      typeof rawWaitMs !== 'number' ||
+      !Number.isFinite(rawWaitMs) ||
+      !Number.isInteger(rawWaitMs) ||
+      rawWaitMs < 0
+    ) {
+      return {
+        ok: false,
+        error: 'Invalid wait_ms: expected a non-negative integer',
+      }
+    }
+    return {
+      ok: true,
+      waitMs: Math.min(this.maxSoftWaitMs, rawWaitMs),
+      explicit: true,
+    }
+  }
+
+  private resolveOffset(rawOffset: unknown):
+    | { readonly ok: true; readonly offset?: number }
+    | { readonly ok: false; readonly error: string } {
+    if (rawOffset === undefined) {
+      return { ok: true }
+    }
+    if (
+      typeof rawOffset !== 'number' ||
+      !Number.isFinite(rawOffset) ||
+      !Number.isInteger(rawOffset) ||
+      rawOffset < 0
+    ) {
+      return {
+        ok: false,
+        error: 'Invalid offset: expected a non-negative integer',
+      }
+    }
+    return { ok: true, offset: rawOffset }
+  }
+
+  private resolveLimitBytes(rawLimitBytes: unknown):
+    | { readonly ok: true; readonly limitBytes?: number }
+    | { readonly ok: false; readonly error: string } {
+    if (rawLimitBytes === undefined) {
+      return { ok: true }
+    }
+    if (
+      typeof rawLimitBytes !== 'number' ||
+      !Number.isFinite(rawLimitBytes) ||
+      !Number.isInteger(rawLimitBytes) ||
+      rawLimitBytes < 1
+    ) {
+      return {
+        ok: false,
+        error: 'Invalid limit_bytes: expected a positive integer',
+      }
+    }
+    return { ok: true, limitBytes: Math.min(this.maxJsonBytes, rawLimitBytes) }
+  }
+
+  private waitForAnySessionChange(
+    sessionIds: readonly string[],
+    waitMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<'notified' | 'timeout' | 'aborted'> {
+    if (signal?.aborted) return Promise.resolve('aborted')
+    const clampedMs = Math.max(0, Math.floor(waitMs))
+    if (clampedMs <= 0 || sessionIds.length === 0) return Promise.resolve('timeout')
+
+    if (!this.eventBus) {
+      const pauseMs = Math.min(this.pollWaitMs, clampedMs)
+      return sleepInterruptible(pauseMs, signal).then((r) =>
+        r === 'aborted' ? 'aborted' : 'timeout',
+      )
+    }
+
+    const watched = new Set(sessionIds)
+    return new Promise<'notified' | 'timeout' | 'aborted'>((resolvePromise) => {
+      let settled = false
+      let timer: unknown = null
+      let detach: (() => void) | undefined
+
+      const cleanup = (): void => {
+        if (timer !== null) {
+          const handle = timer
+          timer = null
+          this.cancelTimeout(handle)
+        }
+        if (detach) {
+          const fn = detach
+          detach = undefined
+          fn()
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+
+      const settle = (result: 'notified' | 'timeout' | 'aborted'): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolvePromise(result)
+      }
+
+      const onAbort = (): void => settle('aborted')
+
+      detach = this.eventBus!.subscribe((sid) => {
+        if (watched.has(sid)) {
+          settle('notified')
+        }
+      })
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true })
+        if (signal.aborted) {
+          settle('aborted')
+          return
+        }
+      }
+
+      timer = this.scheduleTimeout(() => {
+        timer = null
+        settle('timeout')
+      }, clampedMs)
+      unrefTimerHandle(timer)
+    })
+  }
+
   private resolveChildCwd(
     requestedCwd: string | undefined,
     callerCwd: string | undefined,
@@ -845,7 +1928,13 @@ export class MetisDelegationService {
     sinceSeq: number,
     timeoutMs: number,
     signal: AbortSignal | undefined,
+    waitMode: 'hard_wait' | 'soft_wait' = 'hard_wait',
   ): Promise<WaitTurnOutcome> {
+    const record = this.trackedChildren.get(childSessionId)
+    if (record) {
+      record.activeWaiters += 1
+    }
+
     const deadlineMs = this.now() + timeoutMs
     let cursorSeq = sinceSeq
     let lastAssistantMessage: string | undefined
@@ -859,130 +1948,185 @@ export class MetisDelegationService {
       return lastAssistantMessage ?? ''
     }
 
-    while (true) {
-      if (signal?.aborted) {
-        await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
-        return {
-          status: 'cancelled',
-          reply: currentReply(),
-          error: `Wait cancelled while waiting for child session "${childSessionId}"`,
-        }
-      }
-
-      const pollStartedAt = this.now()
-      const remainingMs = deadlineMs - pollStartedAt
-      if (remainingMs <= 0) {
-        await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
-        return {
-          status: 'timed_out',
-          reply: currentReply(),
-          error: `Timed out after ${timeoutMs}ms waiting for child session "${childSessionId}"`,
-        }
-      }
-
-      const prevCursorSeq = cursorSeq
-      const waitMs = Math.max(1, Math.min(this.pollWaitMs, remainingMs))
-      const raced = await raceWithTimeoutAndAbort(
-        this.hostRuntime.getSessionEvents({
-          sessionId: childSessionId,
-          sinceSeq: cursorSeq,
-          waitMs,
-        }),
-        remainingMs,
-        signal,
-      )
-
-      if (raced.kind === 'aborted') {
-        await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
-        return {
-          status: 'cancelled',
-          reply: currentReply(),
-          error: `Wait cancelled while waiting for child session "${childSessionId}"`,
-        }
-      }
-
-      if (raced.kind === 'timed_out') {
-        await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
-        return {
-          status: 'timed_out',
-          reply: currentReply(),
-          error: `Timed out after ${timeoutMs}ms waiting for child session "${childSessionId}"`,
-        }
-      }
-
-      const resp = raced.value
-      let turnComplete = false
-      let stopReason: string | undefined
-      let turnError: string | undefined
-
-      for (const ev of resp.events) {
-        if (ev.seq > cursorSeq) {
-          cursorSeq = ev.seq
-        }
-        if (ev.kind === 'assistant_message') {
-          lastAssistantMessage = ev.text
-          assistantDeltaChunks = []
-          sawAssistantOutput = true
-        } else if (ev.kind === 'assistant_delta') {
-          assistantDeltaChunks.push(ev.text)
-          sawAssistantOutput = true
-        } else if (ev.kind === 'turn_complete') {
-          turnComplete = true
-          stopReason = ev.stopReason
-          turnError = ev.error
-        } else if (ev.kind === 'state_change' && ev.state !== undefined) {
-          lastObservedState = ev.state
-          if (isRunningOrWaitingState(ev.state)) {
-            sawTurnRunning = true
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          if (waitMode === 'hard_wait') {
+            await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
+            return {
+              status: 'cancelled',
+              reply: currentReply(),
+              error: `Wait cancelled while waiting for child session "${childSessionId}"`,
+            }
+          }
+          return {
+            status: 'running',
+            reply: currentReply(),
           }
         }
-      }
 
-      if (resp.lastSeq > cursorSeq) {
-        cursorSeq = resp.lastSeq
-      }
-
-      const effectiveState = resp.state ?? lastObservedState
-      if (isRunningOrWaitingState(effectiveState)) {
-        sawTurnRunning = true
-      }
-
-      if (turnComplete) {
-        const failed = Boolean(turnError) || effectiveState === 'error'
-        return {
-          status: failed ? 'error' : 'completed',
-          reply: currentReply(),
-          ...(stopReason !== undefined ? { stopReason } : {}),
-          ...(turnError !== undefined ? { error: turnError } : {}),
-        }
-      }
-
-      if (effectiveState === 'error' || effectiveState === 'archived') {
-        return {
-          status: 'error',
-          reply: currentReply(),
-          error: `Child session "${childSessionId}" entered state "${effectiveState}"`,
-        }
-      }
-
-      if (effectiveState === 'idle' && (sawTurnRunning || sawAssistantOutput) && !resp.hasMore) {
-        return {
-          status: 'completed',
-          reply: currentReply(),
-        }
-      }
-
-      // Guard against tight microtask spinning when a non-blocking mock returns immediately.
-      if (resp.events.length === 0 && cursorSeq === prevCursorSeq && this.now() === pollStartedAt) {
-        const pauseMs = Math.min(20, Math.max(1, deadlineMs - this.now()))
-        const pauseOutcome = await sleepInterruptible(pauseMs, signal)
-        if (pauseOutcome === 'aborted') {
+        const pollStartedAt = this.now()
+        const remainingMs = deadlineMs - pollStartedAt
+        if (remainingMs <= 0) {
+          if (waitMode === 'soft_wait') {
+            return {
+              status: 'running',
+              reply: '',
+            }
+          }
           await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
           return {
-            status: 'cancelled',
+            status: 'timed_out',
             reply: currentReply(),
-            error: `Wait cancelled while waiting for child session "${childSessionId}"`,
+            error: `Timed out after ${timeoutMs}ms waiting for child session "${childSessionId}"`,
           }
+        }
+
+        const prevCursorSeq = cursorSeq
+        const waitMs = Math.max(1, Math.min(this.pollWaitMs, remainingMs))
+        const raced = await raceWithTimeoutAndAbort(
+          this.hostRuntime.getSessionEvents({
+            sessionId: childSessionId,
+            sinceSeq: cursorSeq,
+            waitMs,
+          }),
+          remainingMs,
+          signal,
+        )
+
+        if (raced.kind === 'aborted') {
+          if (waitMode === 'hard_wait') {
+            await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
+            return {
+              status: 'cancelled',
+              reply: currentReply(),
+              error: `Wait cancelled while waiting for child session "${childSessionId}"`,
+            }
+          }
+          return {
+            status: 'running',
+            reply: currentReply(),
+          }
+        }
+
+        if (raced.kind === 'timed_out') {
+          if (waitMode === 'soft_wait') {
+            return {
+              status: 'running',
+              reply: '',
+            }
+          }
+          await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
+          return {
+            status: 'timed_out',
+            reply: currentReply(),
+            error: `Timed out after ${timeoutMs}ms waiting for child session "${childSessionId}"`,
+          }
+        }
+
+        const resp = raced.value
+        let turnComplete = false
+        let stopReason: string | undefined
+        let turnError: string | undefined
+
+        for (const ev of resp.events) {
+          if (ev.seq > cursorSeq) {
+            cursorSeq = ev.seq
+          }
+          if (ev.kind === 'assistant_message') {
+            lastAssistantMessage = ev.text
+            assistantDeltaChunks = []
+            sawAssistantOutput = true
+          } else if (ev.kind === 'assistant_delta') {
+            assistantDeltaChunks.push(ev.text)
+            sawAssistantOutput = true
+          } else if (ev.kind === 'turn_complete') {
+            turnComplete = true
+            stopReason = ev.stopReason
+            turnError = ev.error
+          } else if (ev.kind === 'state_change' && ev.state !== undefined) {
+            lastObservedState = ev.state
+            if (isRunningOrWaitingState(ev.state)) {
+              sawTurnRunning = true
+            }
+          }
+        }
+
+        if (resp.lastSeq > cursorSeq) {
+          cursorSeq = resp.lastSeq
+        }
+
+        const effectiveState = resp.state ?? lastObservedState
+        if (isRunningOrWaitingState(effectiveState)) {
+          sawTurnRunning = true
+        }
+
+        if (waitMode === 'soft_wait') {
+          const blocked = isBlockedWaitingState(effectiveState)
+          if (blocked) {
+            return {
+              status: blocked,
+              reply: currentReply(),
+            }
+          }
+        }
+
+        if (turnComplete) {
+          const failed = Boolean(turnError) || effectiveState === 'error'
+          return {
+            status: failed ? 'error' : 'completed',
+            reply: currentReply(),
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            ...(turnError !== undefined ? { error: turnError } : {}),
+          }
+        }
+
+        if (effectiveState === 'error' || effectiveState === 'archived') {
+          return {
+            status: 'error',
+            reply: currentReply(),
+            error: `Child session "${childSessionId}" entered state "${effectiveState}"`,
+          }
+        }
+
+        if (effectiveState === 'idle' && (sawTurnRunning || sawAssistantOutput) && !resp.hasMore) {
+          return {
+            status: 'completed',
+            reply: currentReply(),
+          }
+        }
+
+        // Guard against tight microtask spinning when a non-blocking mock returns immediately.
+        if (resp.events.length === 0 && cursorSeq === prevCursorSeq && this.now() === pollStartedAt) {
+          const pauseMs = Math.min(20, Math.max(1, deadlineMs - this.now()))
+          const pauseOutcome = await sleepInterruptible(pauseMs, signal)
+          if (pauseOutcome === 'aborted') {
+            if (waitMode === 'hard_wait') {
+              await this.hostRuntime.cancelSession(childSessionId).catch(() => {})
+              return {
+                status: 'cancelled',
+                reply: currentReply(),
+                error: `Wait cancelled while waiting for child session "${childSessionId}"`,
+              }
+            }
+            return {
+              status: 'running',
+              reply: currentReply(),
+            }
+          }
+        }
+      }
+    } finally {
+      if (record) {
+        record.activeWaiters = Math.max(0, record.activeWaiters - 1)
+        if (
+          record.activeWaiters === 0 &&
+          record.armedForWakeup &&
+          record.notifyOnComplete &&
+          record.consumedTurnEpoch < record.turnEpoch &&
+          record.cancelledByCallerTurnEpoch < record.turnEpoch
+        ) {
+          void this.inspectChildForWakeup(childSessionId)
         }
       }
     }
@@ -1001,11 +2145,24 @@ export class MetisDelegationService {
     readonly error?: string
     readonly warnings: readonly string[]
     readonly extra?: Readonly<Record<string, unknown>>
+    readonly offset?: number
+    readonly limitBytes?: number
   }): Record<string, unknown> {
-    let reply = input.reply
+    const explicitPagination = input.offset !== undefined || input.limitBytes !== undefined
+    const requestedOffset = input.offset ?? 0
+    const totalReplyBytes = Buffer.byteLength(input.reply, 'utf8')
+    const initialLimit =
+      input.limitBytes !== undefined
+        ? Math.min(input.limitBytes, this.maxJsonBytes)
+        : totalReplyBytes
+
+    let sliceRes = sliceUtf8ByByteRange(input.reply, requestedOffset, initialLimit)
+    let reply = sliceRes.slice
     let artifacts = [...input.artifacts]
     let warnings = [...input.warnings]
-    let truncated = false
+    let truncated = sliceRes.hasMore
+    const suffix = '… [truncated]'
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8')
 
     const build = (): Record<string, unknown> => ({
       child_session_id: input.childSessionId,
@@ -1016,6 +2173,10 @@ export class MetisDelegationService {
       ...(input.stopReason !== undefined ? { stop_reason: input.stopReason } : {}),
       ...(input.error !== undefined ? { error: input.error } : {}),
       reply,
+      offset: sliceRes.offset,
+      next_offset: sliceRes.nextOffset,
+      total_reply_bytes: sliceRes.totalBytes,
+      has_more: sliceRes.hasMore,
       artifacts,
       ...(input.copiedToPath !== undefined ? { copied_to_path: input.copiedToPath } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1029,16 +2190,37 @@ export class MetisDelegationService {
     }
 
     truncated = true
-    // First shrink reply while keeping artifact refs intact.
     const withoutReplyOverhead = jsonBytes({ ...build(), reply: '' })
-    const replyBudget = Math.max(0, this.maxJsonBytes - withoutReplyOverhead - 32)
-    reply = replyBudget > 0 ? truncateUtf8ToBytes(reply, replyBudget) : ''
+    const rawReplyBudget = Math.max(0, this.maxJsonBytes - withoutReplyOverhead - 32)
+    let contentBudget =
+      !explicitPagination && rawReplyBudget > suffixBytes
+        ? rawReplyBudget - suffixBytes
+        : rawReplyBudget
+    if (input.limitBytes !== undefined) {
+      contentBudget = Math.min(contentBudget, input.limitBytes)
+    }
+
+    sliceRes = sliceUtf8ByByteRange(input.reply, requestedOffset, contentBudget)
+    reply =
+      !explicitPagination && sliceRes.hasMore && rawReplyBudget > suffixBytes
+        ? `${sliceRes.slice}${suffix}`
+        : sliceRes.slice
     payload = build()
 
-    while (reply.length > 0 && jsonBytes(payload) > this.maxJsonBytes) {
-      const nextBudget = Math.floor(Buffer.byteLength(reply, 'utf8') * 0.7)
-      reply = nextBudget > 16 ? truncateUtf8ToBytes(reply, nextBudget) : ''
+    while (sliceRes.slice.length > 0 && jsonBytes(payload) > this.maxJsonBytes) {
+      contentBudget = Math.floor(contentBudget * 0.7)
+      sliceRes = sliceUtf8ByByteRange(input.reply, requestedOffset, contentBudget)
+      reply =
+        !explicitPagination && sliceRes.hasMore && contentBudget > 0
+          ? `${sliceRes.slice}${suffix}`
+          : sliceRes.slice
       payload = build()
+      if (contentBudget <= 4) {
+        sliceRes = sliceUtf8ByByteRange(input.reply, requestedOffset, 0)
+        reply = ''
+        payload = build()
+        break
+      }
     }
 
     while (warnings.length > 0 && jsonBytes(payload) > this.maxJsonBytes) {
@@ -1083,6 +2265,34 @@ export class MetisDelegationService {
       return { isError: true, result: { error: 'Field "wait" must be a boolean' } }
     }
     const wait = args.wait === true
+
+    const softWaitCheck = this.resolveSoftWaitMs(args.wait_ms)
+    if (!softWaitCheck.ok) {
+      return { isError: true, result: { error: softWaitCheck.error } }
+    }
+    if (wait && softWaitCheck.explicit) {
+      return {
+        isError: true,
+        result: {
+          error:
+            'Specify either "wait: true" (hard timeout) or "wait_ms" (soft non-cancelling wait), not both',
+        },
+      }
+    }
+    if (args.wait === false && softWaitCheck.waitMs > 0) {
+      return {
+        isError: true,
+        result: { error: 'Cannot combine "wait: false" with a positive "wait_ms"' },
+      }
+    }
+
+    if (args.notify_on_complete !== undefined && typeof args.notify_on_complete !== 'boolean') {
+      return {
+        isError: true,
+        result: { error: 'Field "notify_on_complete" must be a boolean' },
+      }
+    }
+    const notifyOnComplete = args.notify_on_complete !== false
 
     const timeoutCheck = this.resolveTimeoutMs(args.timeout_ms)
     if (!timeoutCheck.ok) {
@@ -1375,14 +2585,29 @@ export class MetisDelegationService {
         delegationDepth: nextDepth,
       }
 
+      const turnStartedAtMs = this.now()
+      const turnStartSeq = created.session?.lastSeq ?? 0
+      const turnStartActivityMs = created.session?.lastActivityMs ?? 0
       this.sessionMetaStore.recordDelegatedChildMeta?.(childMeta)
-      this.trackChildRecord(childSessionId, {
+      const childRecord: TrackedChildRecord = {
         meta: childMeta,
         ...(outputPath !== undefined ? { outputPath } : {}),
         ...(callerCwd !== undefined ? { callerCwd } : {}),
         allowOutsideWorkspace,
         completed: false,
-      })
+        turnEpoch: 1,
+        turnStartedAtMs,
+        turnStartSeq,
+        turnStartActivityMs,
+        sawActiveForTurnEpoch: 0,
+        notifyOnComplete,
+        consumedTurnEpoch: 0,
+        notifiedWaitingTurnEpoch: 0,
+        cancelledByCallerTurnEpoch: 0,
+        activeWaiters: 0,
+        armedForWakeup: false,
+      }
+      this.trackChildRecord(childSessionId, childRecord)
 
       try {
         await this.hostRuntime.sendPrompt(childSessionId, prompt)
@@ -1399,11 +2624,14 @@ export class MetisDelegationService {
           },
         }
       }
+      childRecord.armedForWakeup = true
     } finally {
       this.releaseInFlightSpawn(ctx.sessionId)
     }
 
-    if (!wait) {
+    const spawnedRecord = this.trackedChildren.get(childSessionId)
+    if (!wait && softWaitCheck.waitMs === 0) {
+      void this.inspectChildForWakeup(childSessionId)
       return {
         result: {
           child_session_id: childSessionId,
@@ -1415,13 +2643,87 @@ export class MetisDelegationService {
       }
     }
 
+    if (softWaitCheck.waitMs > 0) {
+      const outcome = await this.waitForChildTurnCompletion(
+        childSessionId,
+        0,
+        softWaitCheck.waitMs,
+        ctx.signal,
+        'soft_wait',
+      )
+      if (outcome.status === 'running') {
+        void this.inspectChildForWakeup(childSessionId)
+        return {
+          result: {
+            child_session_id: childSessionId,
+            role: resolvedTargetRoleId,
+            engine: childEngine,
+            status: 'running',
+            mode,
+            elapsed_ms: Math.max(0, this.now() - (spawnedRecord?.turnStartedAtMs ?? this.now())),
+          },
+        }
+      }
+      if (outcome.status === 'waiting_permission' || outcome.status === 'waiting_question') {
+        const payload = this.packWaitResponse({
+          childSessionId,
+          role: resolvedTargetRoleId,
+          engine: childEngine,
+          status: outcome.status,
+          mode,
+          reply: outcome.reply,
+          artifacts: [],
+          warnings: [],
+          extra: {
+            elapsed_ms: Math.max(0, this.now() - (spawnedRecord?.turnStartedAtMs ?? this.now())),
+          },
+        })
+        return { result: payload }
+      }
+
+      this.markChildCompleted(childSessionId, true)
+      this.markChildConsumed(childSessionId, spawnedRecord?.turnEpoch)
+
+      const mirrored = await this.mirrorChildArtifacts({
+        parentSessionId: ctx.sessionId,
+        childSessionId,
+        childRoleId: resolvedTargetRoleId,
+        outputPath,
+        callerCwd,
+        allowOutsideWorkspace,
+      })
+
+      const payload = this.packWaitResponse({
+        childSessionId,
+        role: resolvedTargetRoleId,
+        engine: childEngine,
+        status: outcome.status,
+        mode,
+        reply: outcome.reply,
+        artifacts: mirrored.artifacts,
+        copiedToPath: mirrored.copiedToPath,
+        stopReason: outcome.stopReason,
+        error: outcome.error,
+        warnings: mirrored.warnings,
+      })
+      return { result: payload }
+    }
+
     const outcome = await this.waitForChildTurnCompletion(
       childSessionId,
       0,
       timeoutCheck.timeoutMs,
       ctx.signal,
+      'hard_wait',
     )
     this.markChildCompleted(childSessionId, true)
+    this.markChildConsumed(childSessionId, spawnedRecord?.turnEpoch)
+    if (
+      spawnedRecord &&
+      (outcome.status === 'cancelled' || outcome.status === 'timed_out')
+    ) {
+      spawnedRecord.cancelledByCallerTurnEpoch = spawnedRecord.turnEpoch
+    }
 
     const mirrored = await this.mirrorChildArtifacts({
       parentSessionId: ctx.sessionId,
@@ -1477,6 +2779,33 @@ export class MetisDelegationService {
     }
     const wait = args.wait === true
 
+    const softWaitCheck = this.resolveSoftWaitMs(args.wait_ms)
+    if (!softWaitCheck.ok) {
+      return { isError: true, result: { error: softWaitCheck.error } }
+    }
+    if (wait && softWaitCheck.explicit) {
+      return {
+        isError: true,
+        result: {
+          error:
+            'Specify either "wait: true" (hard timeout) or "wait_ms" (soft non-cancelling wait), not both',
+        },
+      }
+    }
+    if (args.wait === false && softWaitCheck.waitMs > 0) {
+      return {
+        isError: true,
+        result: { error: 'Cannot combine "wait: false" with a positive "wait_ms"' },
+      }
+    }
+
+    if (args.notify_on_complete !== undefined && typeof args.notify_on_complete !== 'boolean') {
+      return {
+        isError: true,
+        result: { error: 'Field "notify_on_complete" must be a boolean' },
+      }
+    }
+
     const timeoutCheck = this.resolveTimeoutMs(args.timeout_ms)
     if (!timeoutCheck.ok) {
       return { isError: true, result: { error: timeoutCheck.error } }
@@ -1517,10 +2846,72 @@ export class MetisDelegationService {
       optTrimmedStr(childMeta.engine) ??
       'unknown'
 
-    this.markChildCompleted(childSessionId, false)
-    await this.hostRuntime.sendPrompt(childSessionId, prompt)
+    let record = this.trackedChildren.get(childSessionId)
+    const createdFreshRecord = record === undefined
+    if (!record) {
+      record = {
+        meta: childMeta,
+        callerCwd: ctx.cwd,
+        allowOutsideWorkspace: false,
+        completed: false,
+        turnEpoch: 0,
+        turnStartedAtMs: this.now(),
+        turnStartSeq: sinceSeq,
+        turnStartActivityMs: summary.lastActivityMs ?? 0,
+        sawActiveForTurnEpoch: 0,
+        notifyOnComplete: true,
+        consumedTurnEpoch: 0,
+        notifiedWaitingTurnEpoch: 0,
+        cancelledByCallerTurnEpoch: 0,
+        activeWaiters: 0,
+        armedForWakeup: false,
+      }
+      this.trackChildRecord(childSessionId, record)
+    }
 
-    if (!wait) {
+    const prevSnapshot = {
+      turnEpoch: record.turnEpoch,
+      turnStartedAtMs: record.turnStartedAtMs,
+      turnStartSeq: record.turnStartSeq,
+      turnStartActivityMs: record.turnStartActivityMs,
+      sawActiveForTurnEpoch: record.sawActiveForTurnEpoch,
+      armedForWakeup: record.armedForWakeup,
+      notifyOnComplete: record.notifyOnComplete,
+      completed: record.completed,
+    }
+    record.turnEpoch += 1
+    record.turnStartedAtMs = this.now()
+    record.turnStartSeq = sinceSeq
+    record.turnStartActivityMs = summary.lastActivityMs ?? 0
+    record.sawActiveForTurnEpoch = 0
+    record.armedForWakeup = false
+    if (typeof args.notify_on_complete === 'boolean') {
+      record.notifyOnComplete = args.notify_on_complete
+    }
+    this.evictChildFromParentQueue(ctx.sessionId, childSessionId)
+    this.markChildCompleted(childSessionId, false)
+
+    try {
+      await this.hostRuntime.sendPrompt(childSessionId, prompt)
+    } catch (err) {
+      if (createdFreshRecord) {
+        this.trackedChildren.delete(childSessionId)
+      } else {
+        record.turnEpoch = prevSnapshot.turnEpoch
+        record.turnStartedAtMs = prevSnapshot.turnStartedAtMs
+        record.turnStartSeq = prevSnapshot.turnStartSeq
+        record.turnStartActivityMs = prevSnapshot.turnStartActivityMs
+        record.sawActiveForTurnEpoch = prevSnapshot.sawActiveForTurnEpoch
+        record.armedForWakeup = prevSnapshot.armedForWakeup
+        record.notifyOnComplete = prevSnapshot.notifyOnComplete
+        this.markChildCompleted(childSessionId, prevSnapshot.completed)
+      }
+      throw err
+    }
+    record.armedForWakeup = true
+
+    if (!wait && softWaitCheck.waitMs === 0) {
+      void this.inspectChildForWakeup(childSessionId)
       return {
         result: {
           child_session_id: childSessionId,
@@ -1532,22 +2923,92 @@ export class MetisDelegationService {
       }
     }
 
+    if (softWaitCheck.waitMs > 0) {
+      const outcome = await this.waitForChildTurnCompletion(
+        childSessionId,
+        sinceSeq,
+        softWaitCheck.waitMs,
+        ctx.signal,
+        'soft_wait',
+      )
+      if (outcome.status === 'running') {
+        void this.inspectChildForWakeup(childSessionId)
+        return {
+          result: {
+            child_session_id: childSessionId,
+            role: childMeta.roleId,
+            engine: childEngine,
+            status: 'running',
+            mode: 'continuable',
+            elapsed_ms: Math.max(0, this.now() - record.turnStartedAtMs),
+          },
+        }
+      }
+      if (outcome.status === 'waiting_permission' || outcome.status === 'waiting_question') {
+        const payload = this.packWaitResponse({
+          childSessionId,
+          role: childMeta.roleId,
+          engine: childEngine,
+          status: outcome.status,
+          mode: 'continuable',
+          reply: outcome.reply,
+          artifacts: [],
+          warnings: [],
+          extra: {
+            elapsed_ms: Math.max(0, this.now() - record.turnStartedAtMs),
+          },
+        })
+        return { result: payload }
+      }
+
+      this.markChildCompleted(childSessionId, true)
+      this.markChildConsumed(childSessionId, record.turnEpoch)
+
+      const mirrored = await this.mirrorChildArtifacts({
+        parentSessionId: ctx.sessionId,
+        childSessionId,
+        childRoleId: childMeta.roleId,
+        outputPath: record.outputPath,
+        callerCwd: record.callerCwd ?? ctx.cwd,
+        allowOutsideWorkspace: record.allowOutsideWorkspace,
+      })
+
+      const payload = this.packWaitResponse({
+        childSessionId,
+        role: childMeta.roleId,
+        engine: childEngine,
+        status: outcome.status,
+        mode: 'continuable',
+        reply: outcome.reply,
+        artifacts: mirrored.artifacts,
+        copiedToPath: mirrored.copiedToPath ?? record.copiedToPath,
+        stopReason: outcome.stopReason,
+        error: outcome.error,
+        warnings: mirrored.warnings,
+      })
+      return { result: payload }
+    }
+
     const outcome = await this.waitForChildTurnCompletion(
       childSessionId,
       sinceSeq,
       timeoutCheck.timeoutMs,
       ctx.signal,
+      'hard_wait',
     )
     this.markChildCompleted(childSessionId, true)
+    this.markChildConsumed(childSessionId, record.turnEpoch)
+    if (outcome.status === 'cancelled' || outcome.status === 'timed_out') {
+      record.cancelledByCallerTurnEpoch = record.turnEpoch
+    }
 
-    const tracked = this.trackedChildren.get(childSessionId)
     const mirrored = await this.mirrorChildArtifacts({
       parentSessionId: ctx.sessionId,
       childSessionId,
       childRoleId: childMeta.roleId,
-      outputPath: tracked?.outputPath,
-      callerCwd: tracked?.callerCwd ?? ctx.cwd,
-      allowOutsideWorkspace: tracked?.allowOutsideWorkspace ?? false,
+      outputPath: record.outputPath,
+      callerCwd: record.callerCwd ?? ctx.cwd,
+      allowOutsideWorkspace: record.allowOutsideWorkspace,
     })
 
     const payload = this.packWaitResponse({
@@ -1558,7 +3019,7 @@ export class MetisDelegationService {
       mode: 'continuable',
       reply: outcome.reply,
       artifacts: mirrored.artifacts,
-      copiedToPath: mirrored.copiedToPath ?? tracked?.copiedToPath,
+      copiedToPath: mirrored.copiedToPath ?? record.copiedToPath,
       stopReason: outcome.stopReason,
       error: outcome.error,
       warnings: mirrored.warnings,
@@ -1572,6 +3033,75 @@ export class MetisDelegationService {
     }
   }
 
+  private async waitForSingleChildStateChange(
+    childSessionId: string,
+    waitMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const record = this.trackedChildren.get(childSessionId)
+    if (record) {
+      record.activeWaiters += 1
+    }
+    const deadlineMs = this.now() + waitMs
+    try {
+      while (true) {
+        if (signal?.aborted) break
+        const summary = await this.hostRuntime.getSessionSummary(childSessionId).catch(() => null)
+        if (!summary) break
+        const stillStartingIdle =
+          summary.state === 'idle' &&
+          record !== undefined &&
+          !this.hasRecordProgressedForTurn(record, summary)
+        if (summary.state !== 'running' && !stillStartingIdle) break
+        const remainingMs = deadlineMs - this.now()
+        if (remainingMs <= 0) break
+
+        if (this.eventBus) {
+          const outcome = await this.waitForAnySessionChange([childSessionId], remainingMs, signal)
+          if (outcome === 'aborted') break
+          if (outcome === 'timeout' && this.now() >= deadlineMs) break
+        } else {
+          const pollMs = Math.max(1, Math.min(this.pollWaitMs, remainingMs))
+          const raced = await raceWithTimeoutAndAbort(
+            this.hostRuntime.getSessionEvents({
+              sessionId: childSessionId,
+              sinceSeq: summary.lastSeq ?? 0,
+              waitMs: pollMs,
+            }),
+            remainingMs,
+            signal,
+          )
+          if (raced.kind !== 'resolved') break
+          if (
+            raced.value.state &&
+            raced.value.state !== 'running' &&
+            !(raced.value.state === 'idle' && stillStartingIdle && raced.value.lastSeq <= (summary.lastSeq ?? 0))
+          ) {
+            break
+          }
+          if (raced.value.events.length === 0) {
+            const pauseMs = Math.min(20, Math.max(1, deadlineMs - this.now()))
+            const paused = await sleepInterruptible(pauseMs, signal)
+            if (paused === 'aborted') break
+          }
+        }
+      }
+    } finally {
+      if (record) {
+        record.activeWaiters = Math.max(0, record.activeWaiters - 1)
+        if (
+          record.activeWaiters === 0 &&
+          record.armedForWakeup &&
+          record.notifyOnComplete &&
+          record.consumedTurnEpoch < record.turnEpoch &&
+          record.cancelledByCallerTurnEpoch < record.turnEpoch
+        ) {
+          void this.inspectChildForWakeup(childSessionId)
+        }
+      }
+    }
+  }
+
   private async handleStatus(
     ctx: MetisDelegationNativeToolCallContext,
     args: Record<string, unknown>,
@@ -1582,8 +3112,31 @@ export class MetisDelegationService {
         result: { error: 'Field "include_completed" must be a boolean' },
       }
     }
+    const softWaitCheck = this.resolveSoftWaitMs(args.wait_ms)
+    if (!softWaitCheck.ok) {
+      return { isError: true, result: { error: softWaitCheck.error } }
+    }
+    const offsetCheck = this.resolveOffset(args.offset)
+    if (!offsetCheck.ok) {
+      return { isError: true, result: { error: offsetCheck.error } }
+    }
+    const limitCheck = this.resolveLimitBytes(args.limit_bytes)
+    if (!limitCheck.ok) {
+      return { isError: true, result: { error: limitCheck.error } }
+    }
+
     const includeCompleted = args.include_completed !== false
     const childSessionId = optTrimmedStr(args.child_session_id)
+
+    if (
+      childSessionId === undefined &&
+      (offsetCheck.offset !== undefined || limitCheck.limitBytes !== undefined)
+    ) {
+      return {
+        isError: true,
+        result: { error: 'Fields "offset" and "limit_bytes" require "child_session_id"' },
+      }
+    }
 
     if (childSessionId !== undefined) {
       const childMeta = this.getSessionMeta(childSessionId)
@@ -1594,6 +3147,10 @@ export class MetisDelegationService {
             error: `Child session "${childSessionId}" not found or not owned by caller session`,
           },
         }
+      }
+
+      if (softWaitCheck.waitMs > 0) {
+        await this.waitForSingleChildStateChange(childSessionId, softWaitCheck.waitMs, ctx.signal)
       }
 
       const summary = await this.hostRuntime.getSessionSummary(childSessionId)
@@ -1612,16 +3169,20 @@ export class MetisDelegationService {
         allowOutsideWorkspace: tracked?.allowOutsideWorkspace ?? false,
       })
 
-      const state = summary?.state ?? eventsResp?.state ?? 'unknown'
-      if (state !== 'unknown' && !isActiveSessionState(state)) {
+      const rawState = summary?.state ?? eventsResp?.state ?? 'unknown'
+      const stillStartingIdle =
+        rawState === 'idle' &&
+        tracked !== undefined &&
+        summary !== null &&
+        !this.hasRecordProgressedForTurn(tracked, summary)
+      const state = stillStartingIdle ? 'running' : rawState
+      const effectiveReply = stillStartingIdle ? '' : reply
+      const isSettled = state !== 'unknown' && !isActiveSessionState(state)
+      if (isSettled) {
         this.markChildCompleted(childSessionId, true)
+        this.markChildConsumed(childSessionId)
       }
-      const status =
-        state === 'idle'
-          ? 'completed'
-          : isActiveSessionState(state === 'unknown' ? undefined : state)
-            ? 'running'
-            : state
+      const status = mapStateToChildStatus(state)
       const mode: 'one_shot' | 'continuable' =
         (childMeta.subagentMode ?? summary?.subagentMode) === 'continuable'
           ? 'continuable'
@@ -1632,18 +3193,26 @@ export class MetisDelegationService {
         optTrimmedStr(childMeta.engine) ??
         'unknown'
 
+      const elapsedMs =
+        state !== 'unknown' && isActiveSessionState(state) && tracked !== undefined
+          ? Math.max(0, this.now() - tracked.turnStartedAtMs)
+          : undefined
+
       const payload = this.packWaitResponse({
         childSessionId,
         role: childMeta.roleId,
         engine,
         status,
         mode,
-        reply,
+        reply: effectiveReply,
         artifacts: mirrored.artifacts,
         copiedToPath: mirrored.copiedToPath ?? tracked?.copiedToPath,
         warnings: mirrored.warnings,
+        ...(offsetCheck.offset !== undefined ? { offset: offsetCheck.offset } : {}),
+        ...(limitCheck.limitBytes !== undefined ? { limitBytes: limitCheck.limitBytes } : {}),
         extra: {
           state,
+          ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
           ...(summary?.title !== undefined ? { title: summary.title } : {}),
         },
       })
@@ -1651,27 +3220,125 @@ export class MetisDelegationService {
       return { result: payload }
     }
 
-    const ownedChildren = this.listOwnedChildMetas(ctx.sessionId)
-    const summaries = await Promise.all(
-      ownedChildren.map(async (child) => ({
-        meta: child,
-        summary: await this.hostRuntime.getSessionSummary(child.sessionId).catch(() => null),
-      })),
-    )
+    const fetchOwnedSummaries = async (): Promise<
+      Array<{ readonly meta: DelegationSessionMeta; readonly summary: HostSessionSummary | null }>
+    > => {
+      const ownedChildren = this.listOwnedChildMetas(ctx.sessionId)
+      return Promise.all(
+        ownedChildren.map(async (child) => ({
+          meta: child,
+          summary: await this.hostRuntime.getSessionSummary(child.sessionId).catch(() => null),
+        })),
+      )
+    }
+
+    let summaries = await fetchOwnedSummaries()
+
+    if (softWaitCheck.waitMs > 0) {
+      const deadlineMs = this.now() + softWaitCheck.waitMs
+      const isChildUnconsumedNonRunning = (
+        childId: string,
+        summary: HostSessionSummary | null,
+      ): boolean => {
+        if (!summary || summary.archived) return false
+        if (isBlockedWaitingState(summary.state)) return true
+        if (summary.state === 'idle' || summary.state === 'error') {
+          const rec = this.trackedChildren.get(childId)
+          if (summary.state === 'idle' && rec && !this.hasRecordProgressedForTurn(rec, summary)) {
+            return false
+          }
+          return Boolean(
+            rec &&
+              rec.armedForWakeup &&
+              rec.consumedTurnEpoch < rec.turnEpoch &&
+              rec.cancelledByCallerTurnEpoch < rec.turnEpoch,
+          )
+        }
+        return false
+      }
+
+      while (true) {
+        if (ctx.signal?.aborted) break
+        const hasAttentionReady = summaries.some(({ meta, summary }) =>
+          isChildUnconsumedNonRunning(meta.sessionId, summary),
+        )
+        if (hasAttentionReady) break
+
+        const runningIds = summaries
+          .filter(({ meta, summary }) => {
+            if (!summary || summary.archived) return false
+            if (summary.state === 'running') return true
+            if (summary.state === 'idle') {
+              const rec = this.trackedChildren.get(meta.sessionId)
+              return Boolean(rec && !this.hasRecordProgressedForTurn(rec, summary))
+            }
+            return false
+          })
+          .map(({ meta }) => meta.sessionId)
+        if (runningIds.length === 0) break
+
+        const remainingMs = deadlineMs - this.now()
+        if (remainingMs <= 0) break
+
+        const outcome = await this.waitForAnySessionChange(runningIds, remainingMs, ctx.signal)
+        summaries = await fetchOwnedSummaries()
+        if (outcome === 'aborted') break
+
+        const anySettled = runningIds.some((id) => {
+          const entry = summaries.find((s) => s.meta.sessionId === id)
+          if (!entry || !entry.summary) return true
+          if (entry.summary.state === 'running') return false
+          if (entry.summary.state === 'idle') {
+            const rec = this.trackedChildren.get(id)
+            if (rec && !this.hasRecordProgressedForTurn(rec, entry.summary)) return false
+          }
+          return true
+        })
+        if (anySettled) break
+        if (outcome === 'timeout' && this.now() >= deadlineMs) break
+      }
+    }
 
     const items = summaries
-      .filter(({ summary }) => {
-        if (includeCompleted) return true
-        return summary !== null && !summary.archived && isActiveSessionState(summary.state)
-      })
       .map(({ meta, summary }) => {
-        const state = summary?.state ?? 'unknown'
-        const status =
-          state === 'idle'
-            ? 'completed'
-            : isActiveSessionState(state === 'unknown' ? undefined : state)
-              ? 'running'
-              : state
+        const tracked = this.trackedChildren.get(meta.sessionId)
+        const rawState = summary?.state ?? 'unknown'
+        const stillStartingIdle =
+          rawState === 'idle' &&
+          tracked !== undefined &&
+          summary !== null &&
+          !this.hasRecordProgressedForTurn(tracked, summary)
+        const effectiveState: HostSessionState | 'unknown' = stillStartingIdle
+          ? 'running'
+          : rawState
+        return { meta, summary, tracked, effectiveState }
+      })
+      .filter(({ summary, effectiveState }) => {
+        if (includeCompleted) return true
+        return (
+          summary !== null &&
+          !summary.archived &&
+          effectiveState !== 'unknown' &&
+          isActiveSessionState(effectiveState)
+        )
+      })
+      .map(({ meta, summary, tracked, effectiveState }) => {
+        const status = mapStateToChildStatus(effectiveState)
+        const elapsedMs =
+          effectiveState !== 'unknown' &&
+          isActiveSessionState(effectiveState) &&
+          tracked !== undefined
+            ? Math.max(0, this.now() - tracked.turnStartedAtMs)
+            : undefined
+        const unconsumed = Boolean(
+          tracked &&
+            tracked.armedForWakeup &&
+            tracked.consumedTurnEpoch < tracked.turnEpoch &&
+            tracked.cancelledByCallerTurnEpoch < tracked.turnEpoch &&
+            (effectiveState === 'idle' ||
+              effectiveState === 'error' ||
+              isBlockedWaitingState(effectiveState) !== undefined),
+        )
         return {
           child_session_id: meta.sessionId,
           role: meta.roleId,
@@ -1680,12 +3347,14 @@ export class MetisDelegationService {
             optTrimmedStr(summary?.provider) ??
             optTrimmedStr(meta.engine) ??
             'unknown',
-          state,
+          state: effectiveState,
           status,
           mode:
             (meta.subagentMode ?? summary?.subagentMode) === 'continuable'
               ? 'continuable'
               : 'one_shot',
+          ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
+          ...(unconsumed ? { unconsumed: true } : {}),
           ...(summary?.title ?? meta.subagentLabel
             ? { title: summary?.title ?? meta.subagentLabel }
             : {}),
@@ -1745,6 +3414,11 @@ export class MetisDelegationService {
       }
     }
 
+    const record = this.trackedChildren.get(childSessionId)
+    if (record) {
+      record.cancelledByCallerTurnEpoch = record.turnEpoch
+    }
+    this.evictChildFromParentQueue(ctx.sessionId, childSessionId)
     await this.hostRuntime.cancelSession(childSessionId)
     this.markChildCompleted(childSessionId, true)
     return {

@@ -22,9 +22,12 @@ import {
   type DelegationHostRuntimeLike,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
+  type DelegationSystemNoticeInput,
+  type DelegationWakeupNotificationInput,
 } from '../src/metis-delegation-service.ts'
 import { MetisFileArtifactStore } from '../src/metis-file-artifact-store.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
+import { SessionEventBus } from '../src/session-event-bus.ts'
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -50,15 +53,58 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
     readonly sessionId: string
     readonly artifacts: readonly MetisSessionArtifact[]
   }> = []
+  readonly wakeupNotifications: Array<{
+    readonly sessionId: string
+    readonly input: DelegationWakeupNotificationInput
+  }> = []
+  readonly systemNotices: Array<{
+    readonly sessionId: string
+    readonly input: DelegationSystemNoticeInput
+  }> = []
+  eventBus?: SessionEventBus
   private nextId = 1
   onCreateSession?: (request: HostCreateSessionRequest) => void | Promise<void>
   onPrompt?: (sessionId: string, text: string, state: MockChildRuntimeState) => void | Promise<void>
+  onSendWakeup?: (
+    sessionId: string,
+    input: DelegationWakeupNotificationInput,
+  ) => void | Promise<void>
   onGetSummary?: (sessionId: string) => Promise<HostSessionSummary | null> | undefined
   onGetEvents?: (input: {
     readonly sessionId: string
     readonly sinceSeq?: number
     readonly waitMs?: number
   }) => Promise<HostSessionEventsResponse> | undefined
+
+  registerSession(summary: HostSessionSummary): void {
+    this.sessions.set(summary.sessionId, {
+      request: { provider: summary.provider, cwd: summary.cwd, roleId: summary.roleId },
+      summary,
+      events: [],
+      lastSeq: summary.lastSeq ?? 0,
+      artifacts: [],
+      artifactContents: new Map(),
+      prompts: [],
+      cancelled: false,
+      deleted: false,
+    })
+  }
+
+  setSessionState(
+    sessionId: string,
+    state: HostSessionState,
+    extra?: Partial<HostSessionSummary>,
+  ): void {
+    const entry = this.sessions.get(sessionId)
+    if (!entry) throw new Error(`Unknown mock session ${sessionId}`)
+    entry.summary = {
+      ...entry.summary,
+      ...extra,
+      state,
+      lastActivityMs: Date.now(),
+    }
+    this.eventBus?.notify(sessionId)
+  }
 
   async createSession(
     request: HostCreateSessionRequest,
@@ -143,6 +189,7 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
         lastSeq: state.lastSeq,
       }
     }
+    this.eventBus?.notify(sessionId)
   }
 
   attachArtifact(
@@ -162,7 +209,20 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
     if (!state) throw new Error(`Unknown mock session ${sessionId}`)
     state.prompts.push(text)
     state.summary = { ...state.summary, state: 'running' }
+    this.eventBus?.notify(sessionId)
     await this.onPrompt?.(sessionId, text, state)
+  }
+
+  async sendWakeupNotification(
+    sessionId: string,
+    input: DelegationWakeupNotificationInput,
+  ): Promise<void> {
+    await this.onSendWakeup?.(sessionId, input)
+    this.wakeupNotifications.push({ sessionId, input })
+  }
+
+  emitSystemNotice(sessionId: string, input: DelegationSystemNoticeInput): void {
+    this.systemNotices.push({ sessionId, input })
   }
 
   async cancelSession(sessionId: string): Promise<void> {
@@ -170,6 +230,7 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
     if (!state) return
     state.cancelled = true
     state.summary = { ...state.summary, state: 'idle' }
+    this.eventBus?.notify(sessionId)
   }
 
   async deleteSession(sessionId: string): Promise<void> {
@@ -288,6 +349,13 @@ function setupDelegationEnv(
     readonly now?: () => number
     readonly homeDir?: string
     readonly maxTrackedChildren?: number
+    readonly eventBus?: SessionEventBus
+    readonly setTimeout?: (fn: () => void, ms: number) => unknown
+    readonly clearTimeout?: (handle: unknown) => void
+    readonly wakeupCoalesceMs?: number
+    readonly maxConsecutiveWakeups?: number
+    readonly wakeupBusyRetryMs?: number
+    readonly maxSoftWaitMs?: number
   },
 ) {
   const opts = typeof options === 'function' ? { now: options } : (options ?? {})
@@ -305,15 +373,29 @@ function setupDelegationEnv(
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
   })
   const hostRuntime = new MockHostRuntime()
+  if (opts.eventBus) {
+    hostRuntime.eventBus = opts.eventBus
+  }
   const sessionMetaStore = new InMemorySessionMetaStore()
   const service = new MetisDelegationService({
     hostRuntime,
     roleRegistry,
     sessionMetaStore,
     fileArtifactStore,
+    ...(opts.eventBus ? { eventBus: opts.eventBus } : {}),
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.setTimeout ? { setTimeout: opts.setTimeout } : {}),
+    ...(opts.clearTimeout ? { clearTimeout: opts.clearTimeout } : {}),
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
     ...(opts.maxTrackedChildren ? { maxTrackedChildren: opts.maxTrackedChildren } : {}),
+    ...(opts.wakeupCoalesceMs !== undefined ? { wakeupCoalesceMs: opts.wakeupCoalesceMs } : {}),
+    ...(opts.maxConsecutiveWakeups !== undefined
+      ? { maxConsecutiveWakeups: opts.maxConsecutiveWakeups }
+      : {}),
+    ...(opts.wakeupBusyRetryMs !== undefined
+      ? { wakeupBusyRetryMs: opts.wakeupBusyRetryMs }
+      : {}),
+    ...(opts.maxSoftWaitMs !== undefined ? { maxSoftWaitMs: opts.maxSoftWaitMs } : {}),
     pollWaitMs: 20,
   })
 
@@ -1562,6 +1644,617 @@ describe('MetisDelegationService', () => {
       assert.equal(createdReq.model, 'gemini-3-flash')
       assert.equal(createdReq.reasoningEffort, 'low')
     } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('supports soft wait_ms on agent_spawn & agent_send without cancelling on timeout, returns immediately on blocked states, and rejects wait+wait_ms conflict', async () => {
+    const root = makeTempDir('metis-deleg-soft-wait-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        eventBus,
+      })
+      sessionMetaStore.set({
+        sessionId: 'parent-sw',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+
+      // 1. Conflicting wait=true + wait_ms rejected
+      const conflictRes = await service.callTool(
+        { sessionId: 'parent-sw', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'invalid', wait: true, wait_ms: 500 },
+      )
+      assert.equal(conflictRes.isError, true)
+      assert.match(JSON.stringify(conflictRes.result), /not both/i)
+
+      // 2. Soft wait timeout returns status='running' WITHOUT cancelling child
+      const slowRes = await service.callTool(
+        { sessionId: 'parent-sw', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'slow task', mode: 'continuable', wait_ms: 40 },
+      )
+      assert.equal(slowRes.isError, undefined)
+      const slowPayload = slowRes.result as {
+        child_session_id: string
+        status: string
+        elapsed_ms: number
+      }
+      assert.equal(slowPayload.status, 'running')
+      assert.equal(typeof slowPayload.elapsed_ms, 'number')
+      assert.equal(hostRuntime.sessions.get(slowPayload.child_session_id)?.cancelled, false)
+
+      // 3. Single-child agent_status({ child_session_id, wait_ms }) wakes early when child finishes
+      setTimeout(() => {
+        hostRuntime.pushAssistantReply(slowPayload.child_session_id, 'Turn 1 complete.')
+      }, 25)
+      const joinedRes = await service.callTool(
+        { sessionId: 'parent-sw', cwd: workspace },
+        'agent_status',
+        { child_session_id: slowPayload.child_session_id, wait_ms: 2_000 },
+      )
+      assert.equal(joinedRes.isError, undefined)
+      const joinedPayload = joinedRes.result as { status: string; reply: string }
+      assert.equal(joinedPayload.status, 'completed')
+      assert.equal(joinedPayload.reply, 'Turn 1 complete.')
+
+      // 4. agent_send({ wait_ms }) returns immediately when child enters waiting_permission without cancelling
+      hostRuntime.onPrompt = (childId) => {
+        setTimeout(() => {
+          hostRuntime.setSessionState(childId, 'approval')
+        }, 15)
+      }
+      const blockedSend = await service.callTool(
+        { sessionId: 'parent-sw', cwd: workspace },
+        'agent_send',
+        { child_session_id: slowPayload.child_session_id, prompt: 'run command', wait_ms: 2_000 },
+      )
+      assert.equal(blockedSend.isError, undefined)
+      const blockedPayload = blockedSend.result as { status: string }
+      assert.equal(blockedPayload.status, 'waiting_permission')
+      assert.equal(hostRuntime.sessions.get(slowPayload.child_session_id)?.cancelled, false)
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('supports list-mode agent_status({ wait_ms }) wait-any and UTF-8 boundary-safe offset/limit_bytes pagination', async () => {
+    const root = makeTempDir('metis-deleg-waitany-page-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        eventBus,
+      })
+      sessionMetaStore.set({
+        sessionId: 'parent-wa',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+
+      const c1 = await service.callTool(
+        { sessionId: 'parent-wa', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'scout 1' },
+      )
+      const c2 = await service.callTool(
+        { sessionId: 'parent-wa', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'scout 2' },
+      )
+      const id1 = (c1.result as { child_session_id: string }).child_session_id
+      const id2 = (c2.result as { child_session_id: string }).child_session_id
+
+      // Multi-byte CJK + emoji payload for lossless UTF-8 pagination
+      const fullReply = Array.from(
+        { length: 40 },
+        (_, idx) => `第${idx + 1}段：测试多字节字符🚀与分页完整性✅。\n`,
+      ).join('')
+      const fullReplyBytes = Buffer.byteLength(fullReply, 'utf8')
+
+      // Complete child 1 while child 2 keeps running; wait-any must wake immediately
+      setTimeout(() => {
+        hostRuntime.pushAssistantReply(id1, fullReply)
+      }, 25)
+
+      const waitAnyRes = await service.callTool(
+        { sessionId: 'parent-wa', cwd: workspace },
+        'agent_status',
+        { wait_ms: 2_000 },
+      )
+      assert.equal(waitAnyRes.isError, undefined)
+      const waitAnyPayload = waitAnyRes.result as {
+        children: Array<{ child_session_id: string; status: string; unconsumed: boolean; elapsed_ms: number }>
+      }
+      const item1 = waitAnyPayload.children.find((item) => item.child_session_id === id1)
+      const item2 = waitAnyPayload.children.find((item) => item.child_session_id === id2)
+      assert.equal(item1?.status, 'completed')
+      assert.equal(item1?.unconsumed, true)
+      assert.equal(item2?.status, 'running')
+      assert.equal(typeof item2?.elapsed_ms, 'number')
+
+      // Paginate child 1 reply with awkward small limit_bytes (73 bytes) -> lossless UTF-8 reconstruction
+      let cursor = 0
+      let reconstructed = ''
+      let pages = 0
+      while (true) {
+        pages += 1
+        const pageRes = await service.callTool(
+          { sessionId: 'parent-wa', cwd: workspace },
+          'agent_status',
+          { child_session_id: id1, offset: cursor, limit_bytes: 73 },
+        )
+        assert.equal(pageRes.isError, undefined)
+        const page = pageRes.result as {
+          reply: string
+          offset: number
+          next_offset: number
+          total_reply_bytes: number
+          has_more: boolean
+        }
+        assert.equal(page.offset, cursor)
+        assert.equal(page.total_reply_bytes, fullReplyBytes)
+        assert.equal(page.reply.includes('\uFFFD'), false, 'must never split UTF-8 codepoints')
+        assert.ok(Buffer.byteLength(page.reply, 'utf8') <= 73)
+        reconstructed += page.reply
+        cursor = page.next_offset
+        if (!page.has_more) break
+        assert.ok(pages < 100, 'pagination loop guard')
+      }
+      assert.equal(reconstructed, fullReply)
+      assert.equal(cursor, fullReplyBytes)
+      assert.ok(pages > 5)
+
+      // After reading child 1 directly, unconsumed flag flips to false
+      const afterConsume = await service.callTool(
+        { sessionId: 'parent-wa', cwd: workspace },
+        'agent_status',
+        {},
+      )
+      const afterItem1 = (
+        afterConsume.result as { children: Array<{ child_session_id: string; unconsumed?: boolean }> }
+      ).children.find((item) => item.child_session_id === id1)
+      assert.equal(afterItem1?.unconsumed, undefined)
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('coalesces reactive wakeups, queues while parent is busy, suppresses duplicates/opt-outs/cancels, and ignores one-shot or archived parents', async () => {
+    const root = makeTempDir('metis-deleg-wakeup-core-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        eventBus,
+        wakeupCoalesceMs: 35,
+        wakeupBusyRetryMs: 40,
+      })
+
+      const registerParent = (
+        sessionId: string,
+        extra?: Partial<HostSessionSummary>,
+        metaExtra?: Partial<DelegationSessionMeta>,
+      ) => {
+        sessionMetaStore.set({
+          sessionId,
+          roleId: 'orchestrator',
+          cwd: workspace,
+          engine: 'dsh',
+          delegationDepth: 0,
+          ...metaExtra,
+        })
+        hostRuntime.registerSession({
+          sessionId,
+          engineId: 'dsh',
+          provider: 'dsh',
+          protocol: 'dsh',
+          cwd: workspace,
+          state: 'idle',
+          archived: false,
+          roleId: 'orchestrator',
+          lastSeq: 1,
+          capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+          ...extra,
+        })
+      }
+
+      // 1. Coalescing: 2 children finish inside coalesce window -> single combined wakeup
+      registerParent('parent-coalesce')
+      const a = await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'part A' },
+      )
+      const b = await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'part B' },
+      )
+      const idA = (a.result as { child_session_id: string }).child_session_id
+      const idB = (b.result as { child_session_id: string }).child_session_id
+
+      hostRuntime.pushAssistantReply(idA, 'Result A')
+      hostRuntime.pushAssistantReply(idB, 'Result B')
+
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(hostRuntime.wakeupNotifications.length, 1)
+      const batch = hostRuntime.wakeupNotifications[0]!
+      assert.equal(batch.sessionId, 'parent-coalesce')
+      assert.deepEqual([...batch.input.childSessionIds].sort(), [idA, idB].sort())
+      assert.match(batch.input.text, /Result A/)
+      assert.match(batch.input.text, /Result B/)
+      assert.match(batch.input.text, /<METIS_CHILD_NOTIFICATION count="2">/)
+
+      // 2. Consumed via agent_status before coalesce fires -> ZERO duplicate wakeup
+      const c = await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'already read' },
+      )
+      const idC = (c.result as { child_session_id: string }).child_session_id
+      hostRuntime.pushAssistantReply(idC, 'Read inline')
+      await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_status',
+        { child_session_id: idC },
+      )
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(hostRuntime.wakeupNotifications.length, 1, 'already-consumed child must not wake parent')
+
+      // 3. notify_on_complete: false and agent_cancel -> suppressed
+      const d = await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'silent child', notify_on_complete: false },
+      )
+      const idD = (d.result as { child_session_id: string }).child_session_id
+      hostRuntime.pushAssistantReply(idD, 'Silent done')
+
+      const e = await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'cancelled child' },
+      )
+      const idE = (e.result as { child_session_id: string }).child_session_id
+      await service.callTool(
+        { sessionId: 'parent-coalesce', cwd: workspace },
+        'agent_cancel',
+        { child_session_id: idE },
+      )
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(hostRuntime.wakeupNotifications.length, 1, 'opted-out and cancelled children must not wake')
+
+      // 4. Busy parent queues wakeup until parent becomes idle
+      registerParent('parent-busy', { state: 'running' })
+      const f = await service.callTool(
+        { sessionId: 'parent-busy', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'busy parent child' },
+      )
+      const idF = (f.result as { child_session_id: string }).child_session_id
+      hostRuntime.pushAssistantReply(idF, 'Ready when parent idle')
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(
+        hostRuntime.wakeupNotifications.filter((n) => n.sessionId === 'parent-busy').length,
+        0,
+        'must not wake parent while busy',
+      )
+      hostRuntime.setSessionState('parent-busy', 'idle')
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(
+        hostRuntime.wakeupNotifications.filter((n) => n.sessionId === 'parent-busy').length,
+        1,
+        'must flush queued wakeup once parent turns idle',
+      )
+
+      // 5. One-shot subagent parent and archived parent do NOT wake
+      registerParent(
+        'parent-oneshot',
+        { origin: 'subagent', subagentMode: 'one-shot' },
+        { origin: 'subagent', subagentMode: 'one-shot', delegationDepth: 1 },
+      )
+      const g = await service.callTool(
+        { sessionId: 'parent-oneshot', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'grandchild under one-shot' },
+      )
+      hostRuntime.pushAssistantReply((g.result as { child_session_id: string }).child_session_id, 'Done')
+
+      registerParent('parent-archived', { archived: true })
+      const h = await service.callTool(
+        { sessionId: 'parent-archived', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'child under archived' },
+      )
+      hostRuntime.pushAssistantReply((h.result as { child_session_id: string }).child_session_id, 'Done')
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(
+        hostRuntime.wakeupNotifications.filter(
+          (n) => n.sessionId === 'parent-oneshot' || n.sessionId === 'parent-archived',
+        ).length,
+        0,
+      )
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('preserves unconsumed child outcomes across user-cancel and maxConsecutiveWakeups guardrails, emits passive notice, and delivers via human-turn piggyback with rollback safety', async () => {
+    const root = makeTempDir('metis-deleg-guardrails-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        eventBus,
+        wakeupCoalesceMs: 25,
+        maxConsecutiveWakeups: 2,
+      })
+
+      sessionMetaStore.set({
+        sessionId: 'parent-guard',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      hostRuntime.registerSession({
+        sessionId: 'parent-guard',
+        engineId: 'dsh',
+        provider: 'dsh',
+        protocol: 'dsh',
+        cwd: workspace,
+        state: 'idle',
+        archived: false,
+        roleId: 'orchestrator',
+        lastSeq: 1,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      })
+
+      // 1. Child is already running when user clicks Stop -> auto-wakeup pauses, emits passive notice, keeps outcome unconsumed for piggyback
+      const c1 = await service.callTool(
+        { sessionId: 'parent-guard', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'task during pause' },
+      )
+      const id1 = (c1.result as { child_session_id: string }).child_session_id
+      service.pauseParentAutoWakeup('parent-guard', 'user_cancelled')
+      hostRuntime.pushAssistantReply(id1, 'Important finding while paused.')
+
+      await new Promise((r) => setTimeout(r, 70))
+      assert.equal(hostRuntime.wakeupNotifications.length, 0, 'paused parent must not auto-wake')
+      assert.equal(hostRuntime.systemNotices.length, 1, 'paused parent must receive passive notice')
+      assert.match(hostRuntime.systemNotices[0]!.input.detail, /会话已由用户停止/)
+      assert.match(hostRuntime.systemNotices[0]!.input.detail, new RegExp(id1))
+
+      // Re-notifying does not spam duplicate passive notices for the same child outcome
+      eventBus.notify(id1)
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(hostRuntime.systemNotices.length, 1)
+
+      // Drain piggyback for human turn, test rollback, then drain cleanly
+      const firstDrain = await service.drainPendingUpdatesForHumanTurn('parent-guard')
+      assert.ok(firstDrain)
+      assert.match(firstDrain.wirePrefixText, /mode="piggyback"/)
+      assert.match(firstDrain.wirePrefixText, /Important finding while paused\./)
+      assert.deepEqual(firstDrain.childSessionIds, [id1])
+
+      // Simulate human sendPrompt failure -> rollback restores the pending child outcome
+      firstDrain.rollback?.()
+      const secondDrain = await service.drainPendingUpdatesForHumanTurn('parent-guard')
+      assert.ok(secondDrain)
+      assert.deepEqual(secondDrain.childSessionIds, [id1])
+      assert.equal(await service.drainPendingUpdatesForHumanTurn('parent-guard'), null)
+
+      // 2. Human turn resumed auto-wakeup & reset consecutive counter: 2 wakeups succeed, 3rd hits cap=2
+      for (let i = 1; i <= 3; i += 1) {
+        const res = await service.callTool(
+          { sessionId: 'parent-guard', cwd: workspace },
+          'agent_spawn',
+          { role: 'explorer', prompt: `chain ${i}` },
+        )
+        const cid = (res.result as { child_session_id: string }).child_session_id
+        hostRuntime.pushAssistantReply(cid, `Chain reply ${i}`)
+        await new Promise((r) => setTimeout(r, 65))
+      }
+
+      assert.equal(hostRuntime.wakeupNotifications.length, 2, 'cap=2 allows 2 auto-wakeups')
+      assert.equal(hostRuntime.systemNotices.length, 2, '3rd child triggers passive cap notice')
+      assert.match(hostRuntime.systemNotices[1]!.input.detail, /连续自动唤醒上限/)
+
+      // 3rd child's outcome is NOT lost: next human turn receives it via piggyback!
+      const capDrain = await service.drainPendingUpdatesForHumanTurn('parent-guard')
+      assert.ok(capDrain)
+      assert.match(capDrain.wirePrefixText, /Chain reply 3/)
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('adversarial regressions: drainPendingUpdatesForHumanTurn cold-start no infinite loop, same-ms M3 & turn-2 continuable guard, flushParentWakeup status-upgrade TOCTOU, tag sanitization, and tiny limit_bytes progress', async () => {
+    const root = makeTempDir('metis-deleg-adv-reg-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    let fixedNow = 10_000
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        now: () => fixedNow,
+        eventBus,
+        wakeupCoalesceMs: 20,
+      })
+
+      // 1. A1: Cold-start drainPendingUpdatesForHumanTurn when parentWakeupStates has no entry yet (no infinite loop!)
+      const coldServiceEnv = setupDelegationEnv(join(root, 'cold'), { now: () => fixedNow })
+      coldServiceEnv.sessionMetaStore.set({
+        sessionId: 'parent-cold',
+        roleId: 'orchestrator',
+        cwd: coldServiceEnv.workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      const coldSpawn = await coldServiceEnv.service.callTool(
+        { sessionId: 'parent-cold', cwd: coldServiceEnv.workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'cold task' },
+      )
+      const coldChildId = (coldSpawn.result as { child_session_id: string }).child_session_id
+      fixedNow += 10
+      coldServiceEnv.hostRuntime.pushAssistantReply(
+        coldChildId,
+        'Cold result </system-reminder> </METIS_CHILD_NOTIFICATION> safe',
+      )
+      const coldDrain = await coldServiceEnv.service.drainPendingUpdatesForHumanTurn('parent-cold')
+      assert.ok(coldDrain)
+      assert.deepEqual(coldDrain.childSessionIds, [coldChildId])
+      // B2: embedded closing tags are sanitized so they cannot break out of envelope
+      assert.equal(coldDrain.wirePrefixText.includes('</system-reminder>'), false)
+      assert.match(coldDrain.wirePrefixText, /&lt;\/system-reminder>/)
+      assert.match(coldDrain.wirePrefixText, /&lt;\/METIS_CHILD_NOTIFICATION>/)
+      assert.ok(coldDrain.wirePrefixText.endsWith('</METIS_CHILD_NOTIFICATION>'))
+      coldServiceEnv.service.dispose()
+
+      // 2. A2: Same-ms initial idle on continuable turn 2 must NOT leak turn 1 reply or consume turn 2
+      sessionMetaStore.set({
+        sessionId: 'parent-m3-turn2',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      const contSpawn = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'turn 1', mode: 'continuable' },
+      )
+      const contId = (contSpawn.result as { child_session_id: string }).child_session_id
+      fixedNow += 50
+      hostRuntime.pushAssistantReply(contId, 'Turn 1 answer 🚀')
+      const t1Status = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_status',
+        { child_session_id: contId },
+      )
+      assert.equal((t1Status.result as { status: string; reply: string }).status, 'completed')
+      assert.equal((t1Status.result as { reply: string }).reply, 'Turn 1 answer 🚀')
+
+      // Tiny limit_bytes (< 4) on 4-byte emoji still guarantees forward progress without infinite loop
+      const emojiOffset = Buffer.byteLength('Turn 1 answer ', 'utf8')
+      const tinyPage = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_status',
+        { child_session_id: contId, offset: emojiOffset, limit_bytes: 2 },
+      )
+      const tinyPayload = tinyPage.result as { reply: string; offset: number; next_offset: number; has_more: boolean }
+      assert.equal(tinyPayload.reply, '🚀')
+      assert.equal(tinyPayload.next_offset, emojiOffset + 4)
+      assert.equal(tinyPayload.has_more, false)
+
+      // Start turn 2 where DSH still reports state='idle' at the exact same timestamp & seq as turn 1
+      hostRuntime.onPrompt = (sid, _txt, st) => {
+        st.summary = { ...st.summary, state: 'idle', lastActivityMs: fixedNow }
+      }
+      await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_send',
+        { child_session_id: contId, prompt: 'turn 2' },
+      )
+      hostRuntime.onPrompt = undefined
+
+      // Immediate status check must treat unprogressed idle as running with empty reply (not turn 1's reply!)
+      const t2Starting = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_status',
+        { child_session_id: contId },
+      )
+      assert.equal((t2Starting.result as { status: string }).status, 'running')
+      assert.equal((t2Starting.result as { reply: string }).reply, '')
+
+      // List mode with include_completed=false must keep the starting turn-2 child visible as running
+      const t2List = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_status',
+        { include_completed: false },
+      )
+      const t2ListItems = (t2List.result as { children: Array<{ child_session_id: string; status: string }> }).children
+      assert.equal(t2ListItems.some((c) => c.child_session_id === contId && c.status === 'running'), true)
+
+      // Now turn 2 actually finishes -> returns turn 2's real reply
+      fixedNow += 50
+      hostRuntime.pushAssistantReply(contId, 'Turn 2 real answer')
+      const t2Done = await service.callTool(
+        { sessionId: 'parent-m3-turn2', cwd: workspace },
+        'agent_status',
+        { child_session_id: contId },
+      )
+      assert.equal((t2Done.result as { status: string }).status, 'completed')
+      assert.equal((t2Done.result as { reply: string }).reply, 'Turn 2 real answer')
+
+      // 3. A3: flushParentWakeup status upgrade TOCTOU (waiting_permission -> completed mid-build)
+      sessionMetaStore.set({
+        sessionId: 'parent-toctou',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      hostRuntime.registerSession({
+        sessionId: 'parent-toctou',
+        engineId: 'dsh',
+        provider: 'dsh',
+        protocol: 'dsh',
+        cwd: workspace,
+        state: 'idle',
+        archived: false,
+        roleId: 'orchestrator',
+        lastSeq: 1,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      })
+      const toctouSpawn = await service.callTool(
+        { sessionId: 'parent-toctou', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'approval then finish' },
+      )
+      const toctouId = (toctouSpawn.result as { child_session_id: string }).child_session_id
+
+      // Upgrade child from waiting_permission -> completed right as parent flush begins
+      let upgraded = false
+      hostRuntime.onGetSummary = async (sid) => {
+        const res = hostRuntime.sessions.get(sid)?.summary ?? null
+        if (sid === 'parent-toctou' && !upgraded && hostRuntime.sessions.get(toctouId)?.summary.state === 'approval') {
+          upgraded = true
+          fixedNow += 10
+          hostRuntime.pushAssistantReply(toctouId, 'Completed after approval!')
+        }
+        return res
+      }
+      hostRuntime.setSessionState(toctouId, 'approval')
+      await new Promise((r) => setTimeout(r, 120))
+      hostRuntime.onGetSummary = undefined
+
+      const toctouWakeups = hostRuntime.wakeupNotifications.filter((n) => n.sessionId === 'parent-toctou')
+      assert.ok(toctouWakeups.length >= 1)
+      assert.ok(
+        toctouWakeups.some((n) => n.input.text.includes('Completed after approval!')),
+        'completed outcome must never be dropped when upgrading from waiting_permission mid-flush',
+      )
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
       safeRemoveTree(root)
     }
   })

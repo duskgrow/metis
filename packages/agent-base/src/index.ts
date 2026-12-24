@@ -873,7 +873,7 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
     {
       name: 'agent_spawn',
       description:
-        'Spawn a child agent session under a permitted role from the delegation roster (async by default unless wait=true).',
+        'Spawn a child agent session under a permitted role from the delegation roster (async by default; use wait_ms for soft wait or wait=true for hard wait).',
       parameters: {
         type: 'object',
         properties: {
@@ -896,11 +896,19 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
           },
           wait: {
             type: 'boolean',
-            description: 'Wait synchronously for the child turn to settle (default false = async background).',
+            description: 'Hard sync wait until the child settles or timeout_ms cancels it (default false).',
+          },
+          wait_ms: {
+            type: 'integer',
+            description: 'Soft wait in milliseconds (returns running without cancelling on expiry).',
           },
           timeout_ms: {
             type: 'integer',
-            description: 'Optional wait timeout in milliseconds.',
+            description: 'Optional hard wait timeout in milliseconds (used with wait=true).',
+          },
+          notify_on_complete: {
+            type: 'boolean',
+            description: 'Automatically wake the parent session when the background child settles (default true).',
           },
           mode: {
             type: 'string',
@@ -946,11 +954,19 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
           },
           wait: {
             type: 'boolean',
-            description: 'Wait for the child turn to complete before returning.',
+            description: 'Hard sync wait for the child turn to complete before returning.',
+          },
+          wait_ms: {
+            type: 'integer',
+            description: 'Soft wait in milliseconds (returns running without cancelling on expiry).',
           },
           timeout_ms: {
             type: 'integer',
-            description: 'Optional wait timeout in milliseconds.',
+            description: 'Optional hard wait timeout in milliseconds (used with wait=true).',
+          },
+          notify_on_complete: {
+            type: 'boolean',
+            description: 'Automatically wake the parent session when this turn settles (default true).',
           },
         },
         required: ['child_session_id', 'prompt'],
@@ -968,17 +984,29 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
     {
       name: 'agent_status',
       description:
-        'Inspect the status and output summary of spawned child agent sessions.',
+        'Inspect or wait for the status and paginated output of spawned child agent sessions.',
       parameters: {
         type: 'object',
         properties: {
           child_session_id: {
             type: 'string',
-            description: 'Optional child session ID to inspect.',
+            description: 'Optional child session ID to inspect or wait on.',
           },
           include_completed: {
             type: 'boolean',
             description: 'Include completed child sessions in the listing.',
+          },
+          wait_ms: {
+            type: 'integer',
+            description: 'Block up to wait_ms milliseconds for completion (single child or wait-any in list mode).',
+          },
+          offset: {
+            type: 'integer',
+            description: 'UTF-8 byte offset into the child reply for lossless pagination.',
+          },
+          limit_bytes: {
+            type: 'integer',
+            description: 'Maximum UTF-8 reply bytes to return in this page.',
           },
         },
       },
