@@ -320,6 +320,12 @@ export class SidecarStreamHub {
     if (existing) {
       this.flushDelta(existing.threadId, existing.turnId)
       existing.controller.abort('superseded')
+      this.appendEvent({
+        kind: 'cancelled',
+        threadId: existing.threadId,
+        turnId: existing.turnId,
+        messageId: existing.messageId,
+      })
     }
     const turn: SidecarActiveTurn = {
       threadId,

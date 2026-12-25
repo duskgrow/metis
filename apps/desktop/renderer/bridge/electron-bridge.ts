@@ -13,6 +13,7 @@ import {
 } from "./dsh-normalizers";
 import { mergeFallbackTelemetry } from "./dsh-telemetry";
 import { createElectronExtraActions } from "./electron-actions";
+import { createElectronFastModelActions } from "./electron-provider-actions";
 import {
   createAcpSessionPoller,
   isAcpProvider,
@@ -1761,8 +1762,11 @@ export function createElectronBridge(
 
   void refreshLiveState();
 
+  const fastModelActions = createElectronFastModelActions({ api });
+
   const bridge: RendererBridge = {
     ...extra,
+    ...fastModelActions,
     ...sessionActions,
     ...workActions,
     async getSnapshot() {

@@ -19,6 +19,7 @@ import type {
 } from "../bridge/types";
 import { CustomProviderForm } from "./CustomProviderForm";
 import { ExternalEnginesSection } from "./ExternalEnginesSection";
+import { FastModelSettingsCard } from "./FastModelSettingsCard";
 import {
   formatHostStatusFull,
   formatHostStatusShort,
@@ -365,6 +366,17 @@ export function ModelSettingsTab({
     () => providers.filter((p) => p.hasKey || isCustom(p)),
     [providers],
   );
+  const fallbackCredentialRefs = useMemo(
+    () =>
+      [
+        ...new Set(
+          providers
+            .filter((p) => p.hasKey && Boolean(p.apiKeyRef?.trim()))
+            .map((p) => p.apiKeyRef!.trim()),
+        ),
+      ],
+    [providers],
+  );
   const { officialList, moreList } = useMemo(() => {
     const used = new Set<string>();
     const official: Array<{
@@ -465,6 +477,13 @@ export function ModelSettingsTab({
           </div>
         </section>
       )}
+      <FastModelSettingsCard
+        key={nodeId}
+        nodeId={nodeId}
+        hostStatus={selectedHost?.status}
+        hostName={selectedHost?.name}
+        fallbackCredentialRefs={fallbackCredentialRefs}
+      />
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-title">当前默认模型与可用模型</span>

@@ -8,6 +8,7 @@ import {
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   DEFAULT_METIS_ROLE_ID,
+  FastModelValidationError,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   MAX_METIS_PROMPT_CONTENT_PARTS,
@@ -18,6 +19,7 @@ import {
   isValidMetisCapabilityId,
   isValidRoleId,
   mapDshPermissionPreset,
+  parseFastSlotsRequest,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -28,6 +30,10 @@ import {
   parseSlashCommandLine,
   resolveCanonicalRoleId,
   sanitizeExternalElicitationUrl,
+  type FastModelConfigResponse,
+  type FastModelConfigUpdateRequest,
+  type FastSlotsRequest,
+  type FastSlotsResponse,
   type HostAuthTerminalCancelRequest,
   type HostAuthTerminalPollQuery,
   type HostAuthTerminalResponse,
@@ -130,6 +136,8 @@ import {
   type SlashCommandStatePatch,
 } from '@metis/protocol'
 import type { EnvSettingsStore } from './env-settings.ts'
+import { FastDecisionError, type FastDecisionPort } from './fast-decision-service.ts'
+import type { FastModelStore } from './fast-model-store.ts'
 import type { InternalCapabilityBridge } from './internal-capability-bridge.ts'
 import type {
   DelegationHostRuntimeLike,
@@ -6893,6 +6901,15 @@ export interface MetisHostRuntimeOptions {
   readonly fileArtifactStore?: MetisFileArtifactStore
   /** Optional Phase 2C delegation service notified to forget deleted sessions. */
   readonly delegationService?: HostDelegationServiceLike
+  /** Optional Phase 3 Fast Model configuration store (`$METIS_HOME/host/fast-model.json`). */
+  readonly fastModelStore?: FastModelStore
+  /** Optional Phase 3 Fast Decision service (L1-Decision & L1-Ask). */
+  readonly fastDecisionService?: FastDecisionPort
+  /** Optional lazy lister of host credential store reference identifiers (keys only, never values). */
+  readonly listAvailableCredentialRefs?: () =>
+    | Promise<readonly string[] | undefined>
+    | readonly string[]
+    | undefined
   /** Optional Metis state root (`METIS_HOME`) used for internal control-path & sidecar isolation. */
   readonly metisHome?: string
 }
@@ -7254,8 +7271,14 @@ export class MetisHostRuntime {
   private readonly projectEnvResolver?: ProjectEnvResolver
   private readonly internalCapabilityBridge?: InternalCapabilityBridge
   private readonly fileArtifactStore?: MetisFileArtifactStore
+  private readonly fastModelStore?: FastModelStore
+  private readonly listAvailableCredentialRefs?: () =>
+    | Promise<readonly string[] | undefined>
+    | readonly string[]
+    | undefined
   private readonly metisHome?: string
   private delegationService?: HostDelegationServiceLike
+  private fastDecisionService?: FastDecisionPort
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -7276,8 +7299,11 @@ export class MetisHostRuntime {
     this.projectEnvResolver = options.projectEnvResolver
     this.internalCapabilityBridge = options.internalCapabilityBridge
     this.fileArtifactStore = options.fileArtifactStore
+    this.fastModelStore = options.fastModelStore
+    this.listAvailableCredentialRefs = options.listAvailableCredentialRefs
     this.metisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
     this.delegationService = options.delegationService
+    this.fastDecisionService = options.fastDecisionService
   }
 
   private getSidecarIsolationOverlayOptions(): SidecarIsolationOverlayOptions {
@@ -7338,6 +7364,108 @@ export class MetisHostRuntime {
 
   setDelegationService(delegationService: HostDelegationServiceLike | undefined): void {
     this.delegationService = delegationService
+  }
+
+  setFastDecisionService(service: FastDecisionPort | undefined): void {
+    this.fastDecisionService = service
+  }
+
+  private async resolveAvailableCredentialRefs(): Promise<readonly string[] | undefined> {
+    if (!this.listAvailableCredentialRefs) return undefined
+    try {
+      const refs = await this.listAvailableCredentialRefs()
+      if (!Array.isArray(refs)) return undefined
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (const raw of refs) {
+        if (typeof raw !== 'string') continue
+        const trimmed = raw.trim()
+        if (!trimmed || seen.has(trimmed)) continue
+        seen.add(trimmed)
+        out.push(trimmed)
+      }
+      out.sort((a, b) => a.localeCompare(b))
+      return out
+    } catch {
+      return undefined
+    }
+  }
+
+  async getFastModelConfig(): Promise<FastModelConfigResponse> {
+    const config = this.fastDecisionService
+      ? this.fastDecisionService.getConfig()
+      : this.fastModelStore
+        ? this.fastModelStore.getConfig()
+        : createDefaultFastModelConfig()
+    const status = this.fastDecisionService
+      ? this.fastDecisionService.getStatus()
+      : {
+          decision: {
+            tier: config.decision.tier,
+            configured: config.decision.tier !== 'off',
+          },
+          ask: {
+            tier: config.ask.tier,
+            configured: config.ask.tier !== 'off',
+          },
+        }
+    const availableCredentialRefs = await this.resolveAvailableCredentialRefs()
+    return {
+      ok: true,
+      config,
+      status,
+      ...(availableCredentialRefs !== undefined ? { availableCredentialRefs } : {}),
+    }
+  }
+
+  async saveFastModelConfig(
+    patch: FastModelConfigUpdateRequest | unknown,
+  ): Promise<FastModelConfigResponse> {
+    const saved = this.fastDecisionService
+      ? this.fastDecisionService.saveConfig(patch)
+      : this.fastModelStore
+        ? this.fastModelStore.saveConfig(patch)
+        : (() => {
+            throw new FastDecisionError(
+              503,
+              'ERR_FAST_MODEL_UNAVAILABLE',
+              'Fast model configuration store is not configured on this host',
+            )
+          })()
+    const status = this.fastDecisionService
+      ? this.fastDecisionService.getStatus()
+      : {
+          decision: {
+            tier: saved.decision.tier,
+            configured: saved.decision.tier !== 'off',
+          },
+          ask: {
+            tier: saved.ask.tier,
+            configured: saved.ask.tier !== 'off',
+          },
+        }
+    const availableCredentialRefs = await this.resolveAvailableCredentialRefs()
+    return {
+      ok: true,
+      config: saved,
+      status,
+      ...(availableCredentialRefs !== undefined ? { availableCredentialRefs } : {}),
+    }
+  }
+
+  async suggestFastSlots(
+    req: FastSlotsRequest | unknown,
+    signal?: AbortSignal,
+  ): Promise<FastSlotsResponse> {
+    if (!this.fastDecisionService) {
+      throw new FastDecisionError(
+        503,
+        'ERR_FAST_MODEL_UNAVAILABLE',
+        'Fast slot suggestion service is not configured on this host',
+      )
+    }
+    const normalized = parseFastSlotsRequest(req)
+    return this.fastDecisionService.suggestFastSlots(normalized, signal)
   }
 
   private requireEnvSettingsService(): {
@@ -9150,6 +9278,12 @@ function mapErrorToResponse(err: unknown): Response {
   if (err instanceof HostRuntimeError) {
     return jsonResponse({ ok: false, code: err.code, error: err.message }, err.status)
   }
+  if (err instanceof FastModelValidationError) {
+    return jsonResponse({ ok: false, code: err.code, error: err.message }, 400)
+  }
+  if (err instanceof FastDecisionError) {
+    return jsonResponse({ ok: false, code: err.code, error: err.message }, err.status)
+  }
   if (typeof err === 'object' && err !== null) {
     const rec = err as Record<string, unknown>
     const message =
@@ -9364,36 +9498,20 @@ export function createHostRuntimeFetchHandler(
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.fastModel && method === 'GET') {
-        return jsonResponse({
-          ok: true,
-          config: createDefaultFastModelConfig(),
-          status: {
-            decision: { tier: 'off', configured: false },
-            ask: { tier: 'engine_reuse', configured: true },
-          },
-        })
+        const result = await hostRuntime.getFastModelConfig()
+        return jsonResponse(result)
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.fastModel && method === 'PUT') {
-        return jsonResponse(
-          {
-            ok: false,
-            code: 'ERR_FAST_MODEL_UNAVAILABLE',
-            error: 'Fast model configuration write is not yet enabled on this host',
-          },
-          503,
-        )
+        const body = await readJsonObject(request)
+        const result = await hostRuntime.saveFastModelConfig(body)
+        return jsonResponse(result)
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.fastSlots && method === 'POST') {
-        return jsonResponse(
-          {
-            ok: false,
-            code: 'ERR_FAST_MODEL_UNAVAILABLE',
-            error: 'Fast slot suggestion service is not yet enabled on this host',
-          },
-          503,
-        )
+        const body = await readJsonObject(request)
+        const result = await hostRuntime.suggestFastSlots(body, request.signal)
+        return jsonResponse(result)
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.sessionGrants && method === 'GET') {

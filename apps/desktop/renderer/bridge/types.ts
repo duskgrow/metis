@@ -1,4 +1,18 @@
 import type {
+  FastModelConfigDto,
+  FastModelConfigResponse,
+  FastModelConfigUpdateRequest,
+  FastModelEndpointProfile,
+  FastModelErrorCode,
+  FastModelSlotConfig,
+  FastModelSlotKind,
+  FastModelSlotStatusDto,
+  FastModelTier,
+  FastSlotIntent,
+  FastSlotsRequest,
+  FastSlotsResponse,
+  FastSlotsSuggestionDto,
+  FastSlotsWorkspaceCandidateDto,
   MetisBuiltinCapabilityId,
   MetisCapabilityId,
   MetisDelegationInteraction,
@@ -300,6 +314,20 @@ import type {
 } from "./types-workspace";
 
 export type {
+  FastModelConfigDto,
+  FastModelConfigResponse,
+  FastModelConfigUpdateRequest,
+  FastModelEndpointProfile,
+  FastModelErrorCode,
+  FastModelSlotConfig,
+  FastModelSlotKind,
+  FastModelSlotStatusDto,
+  FastModelTier,
+  FastSlotIntent,
+  FastSlotsRequest,
+  FastSlotsResponse,
+  FastSlotsSuggestionDto,
+  FastSlotsWorkspaceCandidateDto,
   MetisBuiltinCapabilityId,
   MetisCapabilityId,
   MetisDelegationInteraction,
@@ -1138,6 +1166,37 @@ export interface RendererBridge {
     ok: boolean;
     data?: MetisEnvSettingsResponse;
     error?: string;
+  }>;
+  getFastModelConfig?(nodeId: string): Promise<{
+    ok: boolean;
+    config?: FastModelConfigDto;
+    status?: FastModelConfigResponse["status"];
+    availableCredentialRefs?: readonly string[];
+    supported?: boolean;
+    error?: string;
+    code?: string;
+  }>;
+  saveFastModelConfig?(
+    nodeId: string,
+    patch: FastModelConfigUpdateRequest,
+  ): Promise<{
+    ok: boolean;
+    config?: FastModelConfigDto;
+    status?: FastModelConfigResponse["status"];
+    availableCredentialRefs?: readonly string[];
+    supported?: boolean;
+    error?: string;
+    code?: string;
+  }>;
+  suggestFastSlots?(
+    nodeId: string,
+    req: FastSlotsRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: FastSlotsResponse;
+    supported?: boolean;
+    error?: string;
+    code?: string;
   }>;
   listSessionGrants?(
     sessionId: string,

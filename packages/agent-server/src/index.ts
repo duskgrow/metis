@@ -35,6 +35,43 @@ import {
   type EnvSettingsStoreOptions,
 } from "./env-settings.ts";
 import {
+  DEFAULT_FAST_MODEL_CONFIG,
+  FastModelStore,
+  FastModelValidationError,
+  resolveEffectiveSlotConfig,
+  type FastModelChangeListener,
+  type FastModelStoreClock,
+  type FastModelStoreOptions,
+  type ResolvedFastModelSlot,
+} from "./fast-model-store.ts";
+import {
+  DEFAULT_ASK_TIMEOUT_MS,
+  DEFAULT_DECISION_TIMEOUT_MS,
+  FastDecisionError,
+  FastDecisionService,
+  MAX_DECISION_TIMEOUT_MS,
+  classifyIpAddress,
+  resolveFastModelCredential,
+  unwrapIpv4MappedIpv6,
+  validateAndResolveEndpointUrl,
+  type DnsLookupAddress,
+  type DnsLookupFn,
+  type EndpointValidationOptions,
+  type FastAskHistoryMessage,
+  type FastAskRequest,
+  type FastAskResult,
+  type FastDecisionErrorCode,
+  type FastDecisionHostRuntimeLike,
+  type FastDecisionPort,
+  type FastDecisionServiceOptions,
+  type FastIntakeClassifyInput,
+  type FastIntakeClassifyResult,
+  type FastModelCredentialResolver,
+  type FetchLike,
+  type IpAddressClass,
+  type ValidatedEndpointUrl,
+} from "./fast-decision-service.ts";
+import {
   ProjectEnvResolver,
   decodeDirenvWatches,
   type DirenvBinaryProbeResult,
@@ -757,6 +794,43 @@ export {
   type EnvSettingsStoreOptions,
 };
 export {
+  DEFAULT_FAST_MODEL_CONFIG,
+  FastModelStore,
+  FastModelValidationError,
+  resolveEffectiveSlotConfig,
+  type FastModelChangeListener,
+  type FastModelStoreClock,
+  type FastModelStoreOptions,
+  type ResolvedFastModelSlot,
+};
+export {
+  DEFAULT_ASK_TIMEOUT_MS,
+  DEFAULT_DECISION_TIMEOUT_MS,
+  FastDecisionError,
+  FastDecisionService,
+  MAX_DECISION_TIMEOUT_MS,
+  classifyIpAddress,
+  resolveFastModelCredential,
+  unwrapIpv4MappedIpv6,
+  validateAndResolveEndpointUrl,
+  type DnsLookupAddress,
+  type DnsLookupFn,
+  type EndpointValidationOptions,
+  type FastAskHistoryMessage,
+  type FastAskRequest,
+  type FastAskResult,
+  type FastDecisionErrorCode,
+  type FastDecisionHostRuntimeLike,
+  type FastDecisionPort,
+  type FastDecisionServiceOptions,
+  type FastIntakeClassifyInput,
+  type FastIntakeClassifyResult,
+  type FastModelCredentialResolver,
+  type FetchLike,
+  type IpAddressClass,
+  type ValidatedEndpointUrl,
+};
+export {
   ProjectEnvResolver,
   decodeDirenvWatches,
   type DirenvBinaryProbeResult,
@@ -1365,6 +1439,237 @@ function provideHostService(
   }
 }
 
+interface HostCredentialsServiceLike {
+  resolve?(ref: string): Promise<unknown> | unknown;
+  readRecord?(key: string): Promise<unknown> | unknown;
+  get?(ref: string): Promise<unknown> | unknown;
+  listRecords?(): Promise<unknown> | unknown;
+}
+
+function getHostCredentialsService(
+  ctx: Record<string, any>,
+): HostCredentialsServiceLike | undefined {
+  let raw: unknown;
+  if (typeof ctx.get === "function") {
+    try {
+      raw = ctx.get("credentials");
+    } catch {
+      raw = undefined;
+    }
+  }
+  if (!raw && ctx.credentials && typeof ctx.credentials === "object") {
+    raw = ctx.credentials;
+  }
+  return raw && typeof raw === "object"
+    ? (raw as HostCredentialsServiceLike)
+    : undefined;
+}
+
+function extractNonEmptySecretString(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.value === "string" && rec.value.trim().length > 0) {
+      return rec.value.trim();
+    }
+    if (
+      (rec.kind === undefined || rec.kind === "api-key") &&
+      typeof rec.key === "string" &&
+      rec.key.trim().length > 0
+    ) {
+      return rec.key.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Narrow ADR-0002 duck-typed credential resolver reading host Cordis
+ * `ctx.get('credentials')` lazily per operation. Strictly fail-closed (`null`)
+ * when the service or reference is unavailable; zero `@deepseek-ai/dsh*` or
+ * `cordis` imports.
+ */
+function createCordisCredentialResolver(
+  ctx: Record<string, any>,
+): FastModelCredentialResolver {
+  return async (credentialRef: string): Promise<string | null> => {
+    const ref = credentialRef.trim();
+    if (ref.length === 0) return null;
+    const creds = getHostCredentialsService(ctx);
+    if (!creds) return null;
+
+    try {
+      if (ref.includes("/") && typeof creds.readRecord === "function") {
+        const record = await creds.readRecord(ref);
+        const extracted = extractNonEmptySecretString(record);
+        if (extracted) return extracted;
+      }
+      if (typeof creds.resolve === "function") {
+        const resolved = await creds.resolve(ref);
+        const extracted = extractNonEmptySecretString(resolved);
+        if (extracted) return extracted;
+      }
+      if (typeof creds.get === "function") {
+        const fetched = await creds.get(ref);
+        const extracted = extractNonEmptySecretString(fetched);
+        if (extracted) return extracted;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+}
+
+/**
+ * Lazily enumerate available credential reference identifiers (keys only,
+ * NEVER values) from host Cordis `ctx.get('credentials')`.
+ */
+function createCordisCredentialRefLister(
+  ctx: Record<string, any>,
+): () => Promise<readonly string[] | undefined> {
+  return async (): Promise<readonly string[] | undefined> => {
+    const creds = getHostCredentialsService(ctx);
+    if (!creds || typeof creds.listRecords !== "function") {
+      return undefined;
+    }
+    try {
+      const records = await creds.listRecords();
+      if (!Array.isArray(records)) return undefined;
+      const refs: string[] = [];
+      for (const entry of records) {
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec.kind !== undefined && rec.kind !== "api-key") continue;
+        if (typeof rec.key === "string" && rec.key.trim().length > 0) {
+          refs.push(rec.key.trim());
+        }
+      }
+      return refs;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+function extractPortNumber(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 65535) {
+    return raw;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    if (/^\d{1,5}$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return parsed >= 1 && parsed <= 65535 ? parsed : undefined;
+    }
+    try {
+      const url = new URL(trimmed);
+      if (url.port) {
+        const parsed = Number.parseInt(url.port, 10);
+        return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
+          ? parsed
+          : undefined;
+      }
+      if (url.protocol === "https:") return 443;
+      if (url.protocol === "http:") return 80;
+    } catch {
+      return undefined;
+    }
+  }
+  if (raw && typeof raw === "object") {
+    const port = (raw as { readonly port?: unknown }).port;
+    if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return port;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Lazily collect live listening ports of `InternalCapabilityBridge` and
+ * `ctx.webServer` so FastDecisionService SSRF checks unconditionally block
+ * loopback requests targeting host-owned listeners. Zero side effects in `apply()`.
+ */
+function createHostOwnPortsCollector(
+  ctx: Record<string, any>,
+  internalCapabilityBridge: InternalCapabilityBridge,
+): () => Iterable<number> {
+  let observedBridgePort: number | undefined;
+  const origEnsureLoopback = internalCapabilityBridge.ensureLoopbackBaseUrl.bind(
+    internalCapabilityBridge,
+  );
+  internalCapabilityBridge.ensureLoopbackBaseUrl = async (
+    preferredOrigin?: string,
+  ): Promise<string> => {
+    const baseUrl = await origEnsureLoopback(preferredOrigin);
+    const port = extractPortNumber(baseUrl);
+    if (port !== undefined) {
+      observedBridgePort = port;
+    }
+    return baseUrl;
+  };
+
+  return (): Iterable<number> => {
+    const ports = new Set<number>();
+    if (observedBridgePort !== undefined) {
+      ports.add(observedBridgePort);
+    }
+
+    // Defensive read in case fallback listener was already started.
+    const bridgeBaseUrl = Reflect.get(internalCapabilityBridge, "fallbackBaseUrl");
+    const bridgeBasePort = extractPortNumber(bridgeBaseUrl);
+    if (bridgeBasePort !== undefined) {
+      ports.add(bridgeBasePort);
+    }
+    const bridgeServer = Reflect.get(internalCapabilityBridge, "fallbackServer") as
+      | { address?: () => unknown }
+      | undefined;
+    if (typeof bridgeServer?.address === "function") {
+      try {
+        const addrPort = extractPortNumber(bridgeServer.address());
+        if (addrPort !== undefined) ports.add(addrPort);
+      } catch {
+        // Ignore address lookup errors on closing sockets.
+      }
+    }
+
+    const webServer = ctx.webServer as
+      | {
+          getOrigin?: () => unknown;
+          port?: unknown;
+          server?: { address?: () => unknown };
+        }
+      | undefined;
+    if (webServer) {
+      if (typeof webServer.getOrigin === "function") {
+        try {
+          const originPort = extractPortNumber(webServer.getOrigin());
+          if (originPort !== undefined) ports.add(originPort);
+        } catch {
+          // Listener not bound yet.
+        }
+      }
+      const directPort = extractPortNumber(webServer.port);
+      if (directPort !== undefined) {
+        ports.add(directPort);
+      }
+      if (typeof webServer.server?.address === "function") {
+        try {
+          const addrPort = extractPortNumber(webServer.server.address());
+          if (addrPort !== undefined) ports.add(addrPort);
+        } catch {
+          // Listener not bound yet.
+        }
+      }
+    }
+
+    return ports;
+  };
+}
+
 export function apply(
   ctx: Record<string, any>,
   config: MetisServerConfig = {},
@@ -1602,6 +1907,16 @@ export function apply(
 
   let workServiceRef: MetisWorkService | undefined;
 
+  // Lazy Fast Model store & Fast Decision service: ZERO disk writes or network/listener
+  // side effects during `apply()` (preserves `route-registration.test.ts` invariant).
+  const fastModelStore = new FastModelStore({ metisHome });
+  const credentialResolver = createCordisCredentialResolver(ctx);
+  const listAvailableCredentialRefs = createCordisCredentialRefLister(ctx);
+  const getHostOwnPorts = createHostOwnPortsCollector(
+    ctx,
+    internalCapabilityBridge,
+  );
+
   const hostRuntime = new MetisHostRuntime(
     [
       createAcpEngineRuntime(acpService, {
@@ -1626,9 +1941,23 @@ export function apply(
       projectEnvResolver,
       internalCapabilityBridge,
       fileArtifactStore,
+      fastModelStore,
+      listAvailableCredentialRefs,
       metisHome,
     },
   );
+  const fastDecisionService = new FastDecisionService({
+    store: fastModelStore,
+    metisHome,
+    credentialResolver,
+    hasCredentialProvider: () => getHostCredentialsService(ctx) !== undefined,
+    getHostOwnPorts,
+    hostRuntime,
+    unbindSession: (sessionId) => {
+      sessionPolicyRegistry.unbindSession(sessionId);
+    },
+  });
+  hostRuntime.setFastDecisionService(fastDecisionService);
   const listRegisteredWorkspacePaths = (): readonly string[] => {
     const seen = new Set<string>();
     const paths: string[] = [];
@@ -1854,6 +2183,7 @@ export function apply(
     workspaceGitService,
     roleRegistry,
     sessionPolicyRegistry,
+    fastDecisionService,
     listRegisteredWorkspaces: listRegisteredWorkspacePaths,
     onDshSessionPolicy: (sessionId, policy) => {
       sessionPolicyRegistry.setDshWorkPolicy(sessionId, policy);

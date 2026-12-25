@@ -20,6 +20,7 @@ import type {
   DesktopSnapshot,
   ExternalEngineInfo,
   ExternalQuotaSnapshot,
+  FastModelConfigDto,
   HostEngineMcpBudgetState,
   HostMcpCatalogResponse,
   HostQuotasResponse,
@@ -43,6 +44,13 @@ export interface ElectronProviderActionDeps {
     fallback: string,
   ) => void;
 }
+
+export type ElectronFastModelActions = Required<
+  Pick<
+    RendererBridge,
+    "getFastModelConfig" | "saveFastModelConfig" | "suggestFastSlots"
+  >
+>;
 
 export type ElectronProviderActions = Pick<
   RendererBridge,
@@ -68,6 +76,9 @@ export type ElectronProviderActions = Pick<
   | "cancelAuthTerminal"
   | "refreshExternalQuota"
   | "refreshQuota"
+  | "getFastModelConfig"
+  | "saveFastModelConfig"
+  | "suggestFastSlots"
 >;
 
 function normalizeDiscoveredModels(
@@ -118,10 +129,205 @@ function normalizeRemoteListing(
   return { path, home, crumbs, entries, truncated: raw.truncated === true };
 }
 
+function isFastModelUnsupportedError(
+  code?: string,
+  rawError?: string,
+): boolean {
+  const combined = `${code ?? ""} ${rawError ?? ""}`;
+  return (
+    code === "UNSUPPORTED_OPERATION" ||
+    code === "ROUTE_NOT_FOUND" ||
+    code === "HTTP_503" ||
+    code === "ERR_FAST_MODEL_UNAVAILABLE" ||
+    /\b(?:503|NOT_IMPLEMENTED|UNSUPPORTED_OPERATION|FAST_MODEL_UNSUPPORTED)\b|暂不支持/i.test(
+      combined,
+    )
+  );
+}
+
+function formatFastModelError(
+  code?: string,
+  rawError?: string,
+  fallback = "操作失败，请稍后重试。",
+): string {
+  const text = rawError?.trim() ?? "";
+  if (
+    code === "ERR_PLAINTEXT_SECRET_FORBIDDEN" ||
+    /ERR_PLAINTEXT_SECRET_FORBIDDEN|plaintext\s+secret|store\s+only\s+apiKeyEnvVar|must\s+not\s+embed\s+credentials/i.test(
+      text,
+    )
+  ) {
+    return "不允许提交明文 API Key 或令牌，请改用环境变量名（如 OPENAI_API_KEY）或已配置凭证引用。";
+  }
+  if (
+    code === "ERR_FAST_MODEL_SSRF_BLOCKED" ||
+    /ERR_FAST_MODEL_SSRF_BLOCKED/i.test(text)
+  ) {
+    return "端点地址被安全策略拦截，如需访问本机或局域网 HTTP 推理端点，请勾选显式允许开关。";
+  }
+  if (
+    code === "ERR_FAST_MODEL_CREDENTIAL_MISSING" ||
+    /ERR_FAST_MODEL_CREDENTIAL_MISSING/i.test(text)
+  ) {
+    return "未能解析所选环境变量或凭证引用，请确认目标节点已配置对应凭据。";
+  }
+  if (
+    code === "ERR_FAST_MODEL_INVALID_CONFIG" ||
+    /ERR_FAST_MODEL_INVALID_CONFIG/i.test(text)
+  ) {
+    if (/apiKeyEnvVar/i.test(text)) {
+      return "环境变量名格式无效，请输入合法的环境变量名（如 OPENAI_API_KEY）。";
+    }
+    if (/credentialRef/i.test(text)) {
+      return "凭证引用标识无效，请从已配置凭证中选择或输入合法标识。";
+    }
+    if (/baseUrl/i.test(text)) {
+      return "端点地址无效，请输入合法的 http:// 或 https:// 地址（不含查询参数或片段）。";
+    }
+    if (/timeoutMs/i.test(text)) {
+      return "超时时间需为 100 至 120000 之间的整数毫秒。";
+    }
+    return text || "快捷模型配置参数无效，请检查后重试。";
+  }
+  if (isFastModelUnsupportedError(code, text)) {
+    return "当前节点暂不支持快捷模型配置，升级或启用宿主服务后即可使用。";
+  }
+  return text ? formatUserError(text) : fallback;
+}
+
+function defaultFastModelConfig(): FastModelConfigDto {
+  return {
+    schemaVersion: 1,
+    decision: { tier: "off" },
+    ask: { tier: "engine_reuse" },
+  };
+}
+
+export function createElectronFastModelActions(
+  deps: Pick<ElectronProviderActionDeps, "api">,
+): ElectronFastModelActions {
+  const { api } = deps;
+  return {
+    async getFastModelConfig(nodeId) {
+      if (!api.runtime?.getFastModel) {
+        return {
+          ok: true,
+          config: defaultFastModelConfig(),
+          supported: false,
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.getFastModel?.({ nodeId }),
+      );
+      if (!res?.ok || !res.data) {
+        const unsupported = isFastModelUnsupportedError(res?.code, res?.error);
+        return {
+          ok: false,
+          ...(unsupported ? { supported: false } : {}),
+          ...(res?.code ? { code: res.code } : {}),
+          error: formatFastModelError(
+            res?.code,
+            res?.error,
+            "读取快捷模型配置失败",
+          ),
+        };
+      }
+      return {
+        ok: true,
+        config: res.data.config,
+        ...(res.data.status ? { status: res.data.status } : {}),
+        ...(res.data.availableCredentialRefs
+          ? { availableCredentialRefs: res.data.availableCredentialRefs }
+          : {}),
+        supported: res.data.supported !== false,
+      };
+    },
+    async saveFastModelConfig(nodeId, patch) {
+      if (!api.runtime?.saveFastModel) {
+        return {
+          ok: false,
+          supported: false,
+          code: "UNSUPPORTED_OPERATION",
+          error: "当前宿主暂不支持保存快捷模型配置",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.saveFastModel?.({
+          nodeId,
+          ...patch,
+          config: patch,
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        const unsupported = isFastModelUnsupportedError(res?.code, res?.error);
+        return {
+          ok: false,
+          ...(unsupported ? { supported: false } : {}),
+          ...(res?.code ? { code: res.code } : {}),
+          error: formatFastModelError(
+            res?.code,
+            res?.error,
+            "保存快捷模型配置失败",
+          ),
+        };
+      }
+      return {
+        ok: true,
+        config: res.data.config,
+        ...(res.data.status ? { status: res.data.status } : {}),
+        ...(res.data.availableCredentialRefs
+          ? { availableCredentialRefs: res.data.availableCredentialRefs }
+          : {}),
+        supported: true,
+      };
+    },
+    async suggestFastSlots(nodeId, req) {
+      if (!api.runtime?.suggestFastSlots) {
+        return {
+          ok: true,
+          supported: false,
+          data: {
+            ok: true,
+            enabled: false,
+            degraded: true,
+            reason: "UNSUPPORTED_OPERATION",
+            suggestion: null,
+          },
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.suggestFastSlots?.({
+          nodeId,
+          ...req,
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        const unsupported = isFastModelUnsupportedError(res?.code, res?.error);
+        return {
+          ok: false,
+          ...(unsupported ? { supported: false } : {}),
+          ...(res?.code ? { code: res.code } : {}),
+          error: formatFastModelError(
+            res?.code,
+            res?.error,
+            "获取快捷模型建议失败",
+          ),
+        };
+      }
+      return {
+        ok: true,
+        supported: true,
+        data: res.data,
+      };
+    },
+  };
+}
+
 export function createElectronProviderActions(
   deps: ElectronProviderActionDeps,
 ): ElectronProviderActions {
   const { api, state, emit, recordError } = deps;
+  const fastModelActions = createElectronFastModelActions({ api });
 
   const normalizeDriverId = (engineId: string): string =>
     engineId.replace(/^acp:/u, "").trim();
@@ -138,6 +344,7 @@ export function createElectronProviderActions(
   };
 
   const actions: ElectronProviderActions = {
+    ...fastModelActions,
     async saveProviderConfig(nodeId, input) {
       const ops: Array<{
         op: "set" | "unset";

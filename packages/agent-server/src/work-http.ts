@@ -162,6 +162,7 @@ import {
   type ExecutorStartRequest,
   type IdGen,
   type IntakeClassifier,
+  type IntakeMatchSummary,
   type McpVerb,
   type RouterBatchItem,
   type RunId,
@@ -177,6 +178,13 @@ import {
   type WorkMcpRole,
   type WorkspaceMount,
 } from '@metis/work-core'
+import {
+  FastDecisionError,
+  MAX_DECISION_TIMEOUT_MS,
+  type FastAskHistoryMessage,
+  type FastDecisionPort,
+  type FastIntakeClassifyResult,
+} from './fast-decision-service.ts'
 import { HostRuntimeError } from './host-runtime.ts'
 import { expandHostCwd } from './host-runtime-env.ts'
 import type {
@@ -291,6 +299,8 @@ export interface MetisWorkServiceOptions {
   readonly sidecarHub?: SidecarStreamHub
   readonly isFastAskDisabled?: () => boolean
   readonly sidecarAskRunner?: SidecarAskRunner
+  readonly fastDecisionService?: FastDecisionPort
+  readonly asyncTriageTimeoutMs?: number
   readonly executor?: ExecutorPort
   readonly resolveAskProvider?: () => Promise<string | null> | string | null
   readonly defaultAskProvider?: string
@@ -311,6 +321,47 @@ export interface MetisWorkServiceOptions {
 
 export const MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES = 4_096
 export const OWNER_UNDO_GRACE_WINDOW_MS = 15_000
+const ASYNC_INTAKE_TRIAGE_TIMEOUT_MS = MAX_DECISION_TIMEOUT_MS
+const ASYNC_INTAKE_CONTRADICTS_CONFIDENCE = 0.8
+const ASYNC_INTAKE_DUPLICATE_CONFIDENCE = 0.6
+
+const STAGE1_INTAKE_STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'that',
+  'this',
+  'over',
+  'under',
+  'about',
+  'new',
+  'add',
+  'fix',
+  'use',
+  'update',
+  'replace',
+  'build',
+  'create',
+  'make',
+])
+
+function extractStage1IntakeKeywords(title: string, summary: string): string {
+  const combined = `${title} ${summary}`.trim()
+  const rawSegments = combined.match(/[A-Za-z0-9_-]{2,}|[\u3400-\u9fff\uf900-\ufaff]{2,}/gu) ?? []
+  const seen = new Set<string>()
+  const keywords: string[] = []
+  for (const seg of rawSegments) {
+    const lower = seg.toLowerCase()
+    if (STAGE1_INTAKE_STOP_WORDS.has(lower) || seen.has(lower)) continue
+    seen.add(lower)
+    keywords.push(seg)
+    if (keywords.length >= 8) break
+  }
+  return keywords.length > 0 ? keywords.join(' ') : title.trim()
+}
 
 const FORGED_PROMPT_DELIMITER_TAG_RE =
   /<(\/?(?:PASSIVE_VIEWPORT_CONTEXT|METIS_[A-Z0-9_]+|system-reminder)\b[^>]*)>/gi
@@ -1036,6 +1087,8 @@ export class MetisWorkService {
   private orphanDelegationRunsReconcileInFlight: Promise<void> | null = null
   private staleRunsReconciledOnOpen = false
   private staleRunsReconcileInFlight: Promise<number> | null = null
+  private readonly pendingTriageTimers = new Set<ReturnType<typeof setImmediate>>()
+  private readonly pendingTriageControllers = new Set<AbortController>()
   private disposed = false
 
   constructor(options: MetisWorkServiceOptions) {
@@ -1510,6 +1563,15 @@ export class MetisWorkService {
     if (this.disposed) return
     this.disposed = true
 
+    for (const timer of this.pendingTriageTimers) {
+      clearImmediate(timer)
+    }
+    this.pendingTriageTimers.clear()
+    for (const controller of this.pendingTriageControllers) {
+      controller.abort('service_disposed')
+    }
+    this.pendingTriageControllers.clear()
+
     const dispatcher = this.dispatcher
     const runIds = [...this.trackedActiveRunIds]
     this.trackedActiveRunIds.clear()
@@ -1837,6 +1899,20 @@ export class MetisWorkService {
     const effectiveStatus =
       req.status ?? (intakeMode === 'fast_capture' ? 'shaping' : undefined)
     const clientRequestId = optStr(req.clientRequestId)
+    const shouldScheduleAsyncTriage =
+      intakeMode === 'fast_capture' &&
+      effectiveStatus === 'shaping' &&
+      this.options.fastDecisionService?.isDecisionEnabled() === true
+    const effectiveTraits: Readonly<Record<string, unknown>> | undefined =
+      shouldScheduleAsyncTriage && (!req.traits || req.traits.intakeTriage === undefined)
+        ? {
+            ...(req.traits ?? {}),
+            intakeTriage: {
+              state: 'pending',
+              updatedAt: kernel.clock.nowIso(),
+            } satisfies WorkIntakeTriageMetadataDto,
+          }
+        : req.traits
 
     const outcome = await kernel.createWork({
       title,
@@ -1851,7 +1927,7 @@ export class MetisWorkService {
       projectKey: req.projectKey,
       acceptance: req.acceptance,
       anchors: req.anchors,
-      traits: req.traits,
+      traits: effectiveTraits,
       priorityScore: req.priorityScore,
       ttlAt: req.ttlAt,
       parentId: req.parentId,
@@ -1870,6 +1946,9 @@ export class MetisWorkService {
       work: outcome.work,
       payload: { outcome: outcome.outcome, intakeMode },
     })
+    if (shouldScheduleAsyncTriage && outcome.outcome === 'created') {
+      this.scheduleAsyncIntakeClassification(outcome.work.id, outcome.work.revision)
+    }
     if (outcome.outcome === 'contradiction_frozen') {
       this.eventBus.publish({
         kind: 'decision_queue_updated',
@@ -5068,6 +5147,12 @@ export class MetisWorkService {
       }
 
       case 'promote_ready': {
+        if (current.status !== 'shaping') {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Triage action 'promote_ready' requires Work '${workId}' to be in 'shaping' status (current: '${current.status}')`,
+          )
+        }
         nextTriage = {
           ...(existingTriage ?? {}),
           state: 'applied',
@@ -5087,6 +5172,12 @@ export class MetisWorkService {
       }
 
       case 'accept_merge': {
+        if (current.status !== 'shaping') {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Triage action 'accept_merge' requires Work '${workId}' to be in 'shaping' status (current: '${current.status}')`,
+          )
+        }
         const targetId = (optStr(req.targetWorkId) ?? existingTriage?.candidateWorkId) as
           | WorkId
           | undefined
@@ -5096,6 +5187,12 @@ export class MetisWorkService {
             "Triage action 'accept_merge' requires targetWorkId",
           )
         }
+        if (targetId === workId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            "Triage action 'accept_merge' cannot merge a Work into itself",
+          )
+        }
         nextTriage = {
           ...(existingTriage ?? {}),
           state: 'applied',
@@ -5103,6 +5200,12 @@ export class MetisWorkService {
           updatedAt: nowIso,
         }
         kernel.store.transaction(() => {
+          if (kernel.listRuns({ workId, statuses: CANCELLABLE_RUN_STATUSES }).length > 0) {
+            throw new WorkKernelError(
+              'ERR_CONFLICT',
+              `Triage action 'accept_merge' cannot compost Work '${workId}' while active runs exist`,
+            )
+          }
           targetWork = kernel.requireWork(targetId)
           createdEdge = kernel.addEdge({
             fromId: workId,
@@ -5129,6 +5232,12 @@ export class MetisWorkService {
       }
 
       case 'accept_conflict': {
+        if (current.status !== 'shaping') {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Triage action 'accept_conflict' requires Work '${workId}' to be in 'shaping' status (current: '${current.status}')`,
+          )
+        }
         const targetId = (optStr(req.targetWorkId) ?? existingTriage?.candidateWorkId) as
           | WorkId
           | undefined
@@ -5168,6 +5277,12 @@ export class MetisWorkService {
       }
 
       case 'reclassify': {
+        if (current.status !== 'shaping') {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Triage action 'reclassify' requires Work '${workId}' to be in 'shaping' status (current: '${current.status}')`,
+          )
+        }
         nextTriage = {
           state: 'pending',
           updatedAt: nowIso,
@@ -5203,6 +5318,25 @@ export class MetisWorkService {
         },
       })
     }
+    if (
+      action === 'accept_conflict' ||
+      (action === 'dismiss' && existingTriage?.state === 'suggested_conflict')
+    ) {
+      this.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: updatedWork.id,
+        projectKey: updatedWork.projectKey,
+        work: updatedWork,
+        payload: { triageAction: action },
+      })
+    }
+    if (
+      action === 'reclassify' &&
+      updatedWork.status === 'shaping' &&
+      this.options.fastDecisionService?.isDecisionEnabled() === true
+    ) {
+      this.scheduleAsyncIntakeClassification(updatedWork.id, updatedWork.revision)
+    }
 
     return {
       ok: true,
@@ -5212,6 +5346,266 @@ export class MetisWorkService {
       ...(createdEdge ? { edge: createdEdge } : {}),
       card: localizeCardChecklists(kernel.buildWorkCard(updatedWork.id)),
       triage: nextTriage,
+    }
+  }
+
+  private scheduleAsyncIntakeClassification(workId: WorkId, expectedRevision: number): void {
+    if (this.disposed || this.options.fastDecisionService?.isDecisionEnabled() !== true) {
+      return
+    }
+    const handle = setImmediate(() => {
+      this.pendingTriageTimers.delete(handle)
+      void this.classifyIntakeAsync(workId, expectedRevision)
+    })
+    this.pendingTriageTimers.add(handle)
+  }
+
+  /**
+   * Non-destructive, CAS-guarded asynchronous L1-Decision intake classifier for
+   * `fast_capture` Work items (`<= 1,200 ms` hard timeout).
+   *
+   * Hard invariants:
+   * - ONLY mutates `workId` when live `work.status === 'shaping'` AND
+   *   `work.revision === expectedRevision`; if undone/composted/edited in-flight,
+   *   silently discards without modifying any Work or emitting stale events.
+   * - NEVER freezes/blocks an existing `active` Work or parks its running `Runs`.
+   */
+  private async classifyIntakeAsync(workId: WorkId, expectedRevision: number): Promise<void> {
+    const fastDecision = this.options.fastDecisionService
+    if (this.disposed || !fastDecision || !fastDecision.isDecisionEnabled()) {
+      return
+    }
+    const initialKernel = this.kernel
+    if (!initialKernel) return
+
+    let liveWork: Work | null
+    try {
+      liveWork = initialKernel.getWork(workId)
+    } catch {
+      return
+    }
+    if (!liveWork || liveWork.status !== 'shaping' || liveWork.revision !== expectedRevision) {
+      return
+    }
+
+    // Stage 1: zero-token FTS5 Top-5 recall across existing non-terminal Works (self excluded).
+    let stage1Matches: IntakeMatchSummary[] = []
+    try {
+      const stage1Query = extractStage1IntakeKeywords(liveWork.title, liveWork.summary)
+      if (stage1Query.length > 0) {
+        const hits = initialKernel.repo.searchWorks(stage1Query, {
+          excludeStatuses: ['done', 'superseded', 'composted'],
+          projectKey: liveWork.projectKey ?? null,
+          projectBoost: 1.25,
+          matchMode: 'or',
+          limit: 6,
+        })
+        stage1Matches = hits
+          .filter((h) => h.work.id !== workId)
+          .slice(0, 5)
+          .map((h) => ({
+            id: h.work.id,
+            title: h.work.title,
+            summary: h.work.summary.slice(0, 200),
+            status: h.work.status,
+            projectKey: h.work.projectKey,
+            score: h.score,
+          }))
+      }
+    } catch {
+      stage1Matches = []
+    }
+
+    let classifyResult: FastIntakeClassifyResult | null = null
+    if (stage1Matches.length > 0) {
+      const timeoutMs = Math.max(
+        100,
+        Math.min(
+          ASYNC_INTAKE_TRIAGE_TIMEOUT_MS,
+          Math.trunc(this.options.asyncTriageTimeoutMs ?? ASYNC_INTAKE_TRIAGE_TIMEOUT_MS),
+        ),
+      )
+      const controller = new AbortController()
+      this.pendingTriageControllers.add(controller)
+      const timer = setTimeout(() => {
+        controller.abort('triage_timeout')
+      }, timeoutMs)
+      timer.unref?.()
+      try {
+        classifyResult = await fastDecision.classifyIntake(
+          {
+            candidate: {
+              title: liveWork.title,
+              summary: liveWork.summary,
+              livingSpec: liveWork.livingSpec,
+              projectKey: liveWork.projectKey,
+            },
+            matches: stage1Matches,
+          },
+          controller.signal,
+        )
+      } catch {
+        classifyResult = null
+      } finally {
+        clearTimeout(timer)
+        this.pendingTriageControllers.delete(controller)
+      }
+    }
+
+    if (this.disposed) return
+    const kernel = this.kernel
+    if (!kernel) return
+
+    const matchIds = new Set<string>(stage1Matches.map((m) => m.id))
+    let updatedWork: Work | null = null
+    let eventKind: 'decision_queue_updated' | 'work_triage_suggested' | 'work_upserted' | null =
+      null
+    let eventPayload: Record<string, unknown> | undefined
+    let createdEdge: WorkEdge | undefined
+
+    try {
+      kernel.store.transaction(() => {
+        const latest = kernel.getWork(workId)
+        if (!latest || latest.status !== 'shaping' || latest.revision !== expectedRevision) {
+          // CAS mismatch (undone, composted, or edited mid-flight) -> silently discard.
+          return
+        }
+
+        const nowIso = kernel.clock.nowIso()
+        const candidateId = classifyResult?.candidateWorkId ?? null
+        const candidateWork =
+          candidateId && candidateId !== workId && matchIds.has(candidateId)
+            ? kernel.getWork(candidateId)
+            : null
+        const candidateAlive = candidateWork !== null && !isTerminalWorkStatus(candidateWork.status)
+
+        if (
+          classifyResult?.decision === 'contradicts' &&
+          classifyResult.confidence >= ASYNC_INTAKE_CONTRADICTS_CONFIDENCE &&
+          candidateAlive &&
+          candidateWork
+        ) {
+          // Non-destructive proposal ONLY: NEVER freeze/block candidateWork or park its Runs!
+          const conflictSummary = classifyResult.summary
+          const nextTriage: WorkIntakeTriageMetadataDto & { readonly conflictSummary: string } = {
+            state: 'suggested_conflict',
+            decision: 'contradicts',
+            candidateWorkId: candidateWork.id,
+            candidateTitle: candidateWork.title,
+            confidence: classifyResult.confidence,
+            summary: conflictSummary,
+            conflictSummary,
+            ...(classifyResult.proposedOptions
+              ? { proposedOptions: classifyResult.proposedOptions }
+              : {}),
+            updatedAt: nowIso,
+          }
+          updatedWork = kernel.updateWork(
+            workId,
+            {
+              mergeTraits: { intakeTriage: nextTriage },
+              expectedRevision,
+              actor: 'system:fast_triage',
+            },
+            'system:fast_triage',
+          )
+          eventKind = 'decision_queue_updated'
+          eventPayload = {
+            reason: 'suggested_conflict',
+            candidateWorkId: candidateWork.id,
+            confidence: classifyResult.confidence,
+            conflictSummary,
+          }
+          return
+        }
+
+        if (
+          classifyResult?.decision === 'duplicate' &&
+          classifyResult.confidence >= ASYNC_INTAKE_DUPLICATE_CONFIDENCE &&
+          candidateAlive &&
+          candidateWork
+        ) {
+          const mergeNote = classifyResult.summary
+          const nextTriage: WorkIntakeTriageMetadataDto & { readonly mergeNote: string } = {
+            state: 'suggested_merge',
+            decision: 'duplicate',
+            candidateWorkId: candidateWork.id,
+            candidateTitle: candidateWork.title,
+            confidence: classifyResult.confidence,
+            summary: mergeNote,
+            mergeNote,
+            updatedAt: nowIso,
+          }
+          updatedWork = kernel.updateWork(
+            workId,
+            {
+              mergeTraits: { intakeTriage: nextTriage },
+              expectedRevision,
+              actor: 'system:fast_triage',
+            },
+            'system:fast_triage',
+          )
+          createdEdge = kernel.addEdge({
+            fromId: workId,
+            toId: candidateWork.id,
+            kind: 'relates_to',
+            reason: mergeNote,
+            actor: 'system:fast_triage',
+          })
+          eventKind = 'work_triage_suggested'
+          eventPayload = {
+            reason: 'suggested_merge',
+            candidateWorkId: candidateWork.id,
+            confidence: classifyResult.confidence,
+            mergeNote,
+          }
+          return
+        }
+
+        const nextTriage: WorkIntakeTriageMetadataDto = {
+          state: 'triaged',
+          decision: 'distinct',
+          ...(classifyResult?.summary ? { summary: classifyResult.summary } : {}),
+          updatedAt: nowIso,
+        }
+        updatedWork = kernel.updateWork(
+          workId,
+          {
+            mergeTraits: { intakeTriage: nextTriage },
+            expectedRevision,
+            actor: 'system:fast_triage',
+          },
+          'system:fast_triage',
+        )
+        eventKind = 'work_upserted'
+        eventPayload = {
+          reason: classifyResult?.degraded ? 'triage_degraded' : 'triaged',
+        }
+      })
+    } catch {
+      // Silently discard on concurrent revision conflict or shutdown.
+      return
+    }
+
+    if (!updatedWork || !eventKind || this.disposed) return
+    const committedWork: Work = updatedWork
+    this.eventBus.publish({
+      kind: eventKind,
+      workId: committedWork.id,
+      projectKey: committedWork.projectKey,
+      work: committedWork,
+      ...(eventPayload ? { payload: eventPayload } : {}),
+    })
+    if (createdEdge) {
+      this.eventBus.publish({
+        kind: 'edge_updated',
+        workId: committedWork.id,
+        payload: {
+          fromId: createdEdge.fromId,
+          toId: createdEdge.toId,
+          kind: createdEdge.kind,
+        },
+      })
     }
   }
 
@@ -5268,7 +5662,10 @@ export class MetisWorkService {
   }
 
   askSidecar(req: SidecarAskRequest): SidecarAskResponse {
-    if (this.options.isFastAskDisabled?.() === true) {
+    const askDisabled =
+      this.options.isFastAskDisabled?.() === true ||
+      this.options.fastDecisionService?.isAskDisabled() === true
+    if (askDisabled) {
       throw new WorkHttpError(
         409,
         'FAST_ASK_DISABLED',
@@ -5285,6 +5682,7 @@ export class MetisWorkService {
       req.includeViewport === false ? null : sanitizeViewportHint(req.viewportHint)
 
     let threadRecord: SidecarThread
+    let priorHistory: FastAskHistoryMessage[] = []
     const existingThreadId = optStr(req.threadId) as SidecarThreadId | undefined
     if (existingThreadId) {
       const found = kernel.getSidecarThread(existingThreadId)
@@ -5295,6 +5693,13 @@ export class MetisWorkService {
         )
       }
       threadRecord = found.thread
+      priorHistory = found.messages
+        .filter((msg) => msg.contentMd.trim().length > 0)
+        .slice(-12)
+        .map((msg) => ({
+          role: msg.role,
+          contentMd: msg.contentMd,
+        }))
     } else {
       const derivedTitle = optStr(req.title) ?? question.replace(/\s+/g, ' ').slice(0, 64)
       threadRecord = kernel.createSidecarThread({
@@ -5323,9 +5728,35 @@ export class MetisWorkService {
     const turn = this.sidecarHub.startTurn(threadDto.id, turnId, assistantMessageRecord.id)
 
     const runner = this.options.sidecarAskRunner
+    const fastDecision = this.options.fastDecisionService
+    let accumulatedDelta = ''
+    let persisted = false
+
+    const persistCancelledMessage = (): void => {
+      if (persisted || this.disposed || !this.kernel) return
+      persisted = true
+      const reason =
+        typeof turn.controller.signal.reason === 'string'
+          ? turn.controller.signal.reason
+          : 'cancelled'
+      try {
+        kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
+          contentMd: accumulatedDelta,
+          meta: { turnId, status: 'cancelled', reason },
+        })
+      } catch {
+        // Ignore persistence errors if thread was deleted or ledger closed.
+      }
+    }
+
+    turn.controller.signal.addEventListener('abort', persistCancelledMessage, { once: true })
+
     void (async () => {
       try {
-        if (turn.controller.signal.aborted) return
+        if (turn.controller.signal.aborted) {
+          persistCancelledMessage()
+          return
+        }
         if (runner) {
           const out = await runner({
             thread: threadDto,
@@ -5335,7 +5766,8 @@ export class MetisWorkService {
             assistantMessageId: assistantMessageRecord.id,
             signal: turn.controller.signal,
             pushDelta: (delta: string) => {
-              if (!turn.controller.signal.aborted) {
+              if (!turn.controller.signal.aborted && !this.disposed) {
+                accumulatedDelta += delta
                 this.sidecarHub.pushDelta({
                   threadId: threadDto.id,
                   turnId,
@@ -5345,7 +5777,12 @@ export class MetisWorkService {
               }
             },
           })
-          if (turn.controller.signal.aborted || this.disposed) return
+          if (turn.controller.signal.aborted) {
+            persistCancelledMessage()
+            return
+          }
+          if (this.disposed) return
+          turn.controller.signal.removeEventListener('abort', persistCancelledMessage)
           const savedMsg = kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
             contentMd: out.contentMd,
             meta: {
@@ -5365,10 +5802,66 @@ export class MetisWorkService {
           return
         }
 
-        // Default Phase 1 placeholder response until Phase 3 wires FastDecisionService.streamAsk
+        if (fastDecision) {
+          const out = await fastDecision.streamAsk(
+            {
+              question,
+              viewportHint: sanitizedViewport,
+              includeViewport: req.includeViewport,
+              history: priorHistory,
+              threadTitle: threadDto.title,
+            },
+            (delta: string) => {
+              if (!turn.controller.signal.aborted && !this.disposed) {
+                accumulatedDelta += delta
+                this.sidecarHub.pushDelta({
+                  threadId: threadDto.id,
+                  turnId,
+                  messageId: assistantMessageRecord.id,
+                  delta,
+                })
+              }
+            },
+            turn.controller.signal,
+          )
+          if (turn.controller.signal.aborted) {
+            persistCancelledMessage()
+            return
+          }
+          if (this.disposed) return
+          turn.controller.signal.removeEventListener('abort', persistCancelledMessage)
+          const finalContentMd = out.contentMd.length > 0 ? out.contentMd : accumulatedDelta
+          const savedMsg = kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
+            contentMd: finalContentMd,
+            meta: {
+              turnId,
+              status: 'completed',
+              modelLabel: out.modelLabel,
+              tier: out.tier,
+              latencyMs: out.latencyMs,
+            },
+          })
+          this.sidecarHub.emitCompleted({
+            threadId: threadDto.id,
+            turnId,
+            messageId: savedMsg.id,
+            contentMd: savedMsg.contentMd,
+            message: toSidecarMessageDto(savedMsg),
+            modelLabel: out.modelLabel,
+          })
+          return
+        }
+
+        // Default fallback when neither custom sidecarAskRunner nor FastDecisionService is wired
         const placeholderText =
           'Sidecar Ask fast-model backend is not yet connected on this host.'
-        if (turn.controller.signal.aborted || this.disposed) return
+        if (turn.controller.signal.aborted) {
+          persistCancelledMessage()
+          return
+        }
+        if (this.disposed) return
+        turn.controller.signal.removeEventListener('abort', persistCancelledMessage)
+        accumulatedDelta += placeholderText
         this.sidecarHub.pushDelta({
           threadId: threadDto.id,
           turnId,
@@ -5387,12 +5880,23 @@ export class MetisWorkService {
           message: toSidecarMessageDto(savedMsg),
         })
       } catch (err) {
-        if (turn.controller.signal.aborted || this.disposed) return
+        if (turn.controller.signal.aborted) {
+          persistCancelledMessage()
+          return
+        }
+        if (this.disposed) return
+        turn.controller.signal.removeEventListener('abort', persistCancelledMessage)
         const message = err instanceof Error ? err.message : String(err)
+        const errorCode = err instanceof FastDecisionError ? err.code : undefined
         try {
           kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
-            contentMd: '',
-            meta: { turnId, status: 'error', error: message },
+            contentMd: accumulatedDelta,
+            meta: {
+              turnId,
+              status: 'error',
+              error: message,
+              ...(errorCode ? { errorCode } : {}),
+            },
           })
         } catch {
           // Ignore persistence errors during error reporting.
@@ -5402,7 +5906,10 @@ export class MetisWorkService {
           turnId,
           messageId: assistantMessageRecord.id,
           error: message,
+          ...(errorCode ? { errorCode } : {}),
         })
+      } finally {
+        turn.controller.signal.removeEventListener('abort', persistCancelledMessage)
       }
     })()
 
