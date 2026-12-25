@@ -212,6 +212,62 @@ export interface FocusedMessageTarget {
   nonce: number;
 }
 
+export interface GoalHandoffRequest {
+  readonly sourceSession: SessionItem;
+  readonly linkedWork: WorkRecordDto | null;
+  readonly handoffPrompt: string;
+}
+
+export function buildGoalScopedHandoffPrompt(
+  session: SessionItem,
+  messages: readonly MessageItem[],
+  linkedWork: WorkRecordDto | null,
+  extraGoalNote?: string,
+): string {
+  const goalTitle = linkedWork?.title?.trim() || session.title.trim() || "当前任务";
+  const lines: string[] = [
+    `[目标级交接] 接续推进「${goalTitle}」`,
+  ];
+  if (session.project?.trim() || session.cwd?.trim()) {
+    lines.push(
+      `工作区：${[session.project?.trim(), session.cwd?.trim()].filter(Boolean).join(" · ")}`,
+    );
+  }
+  if (linkedWork?.summary?.trim()) {
+    lines.push(`事项摘要：${linkedWork.summary.trim().slice(0, 280)}`);
+  }
+  if (linkedWork?.livingSpec?.trim()) {
+    lines.push(`当前规格要点：\n${linkedWork.livingSpec.trim().slice(0, 600)}`);
+  }
+  let latestAssistantSummary = "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (
+      !msg ||
+      msg.role !== "assistant" ||
+      msg.streaming ||
+      msg.receipt ||
+      msg.systemContext ||
+      msg.compaction
+    ) {
+      continue;
+    }
+    const prose = extractAssistantProseText(msg).trim();
+    if (prose) {
+      latestAssistantSummary = prose.slice(0, 600);
+      break;
+    }
+  }
+  if (latestAssistantSummary) {
+    lines.push(`上一会话最新结论：\n${latestAssistantSummary}`);
+  }
+  if (extraGoalNote?.trim()) {
+    lines.push(`交接补充要求：${extraGoalNote.trim()}`);
+  }
+  lines.push("请基于以上目标与进展直接接续执行，无需重复已完成的探索。");
+  return lines.join("\n\n");
+}
+
 export interface ConversationPaneProps {
   snapshot: DesktopSnapshot;
   session: SessionItem | null;
@@ -292,6 +348,7 @@ export interface ConversationPaneProps {
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
+  onGoalHandoff?: (req: GoalHandoffRequest) => void | Promise<void>;
 }
 
 interface ActiveQuoteSelection {
@@ -1392,6 +1449,7 @@ export function ConversationPane({
   availableWorks,
   onBindToWork,
   onUnbindFromWork,
+  onGoalHandoff,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge();
   const kb = useKeyboard();
@@ -1436,6 +1494,9 @@ export function ConversationPane({
     version: 0,
     collapsed: false,
   });
+  const [dismissedHandoffSessionId, setDismissedHandoffSessionId] = useState<
+    string | null
+  >(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const scrollFollowRef = useRef(createScrollFollowState());
@@ -2413,6 +2474,56 @@ export function ConversationPane({
     [bridge, hostOffline, session],
   );
 
+  const handleGoalHandoff = useCallback(
+    (extraGoalNote?: string) => {
+      if (
+        !session ||
+        session.isDraft ||
+        session.archived ||
+        session.origin === "subagent" ||
+        hostOffline
+      ) {
+        return;
+      }
+      const sessionMessages = snapshot.messagesBySession[session.id] ?? [];
+      const handoffPrompt = buildGoalScopedHandoffPrompt(
+        session,
+        sessionMessages,
+        effectiveLinkedWork,
+        extraGoalNote,
+      );
+      if (onGoalHandoff) {
+        void onGoalHandoff({
+          sourceSession: session,
+          linkedWork: effectiveLinkedWork,
+          handoffPrompt,
+        });
+        return;
+      }
+      onCreateSession(session.hostId, session.project);
+      setLocalDraft({ text: handoffPrompt, nonce: Date.now() });
+      emitInfoToast("已准备目标级交接草稿");
+    },
+    [
+      effectiveLinkedWork,
+      hostOffline,
+      onCreateSession,
+      onGoalHandoff,
+      session,
+      snapshot.messagesBySession,
+    ],
+  );
+
+  useEffect(() => {
+    const onEvent = () => {
+      handleGoalHandoff();
+    };
+    window.addEventListener("metis:goal-handoff", onEvent);
+    return () => {
+      window.removeEventListener("metis:goal-handoff", onEvent);
+    };
+  }, [handleGoalHandoff]);
+
   if (!session) {
     const pendingSessionId =
       !snapshot.draftSession &&
@@ -3156,6 +3267,19 @@ export function ConversationPane({
   ): Promise<SendMessageResult | void> => {
     if (isArchived) {
       return { ok: false, error: "该会话已归档，请先恢复后再发送消息" };
+    }
+    const trimmedCmd = text.trim();
+    if (
+      !session.isDraft &&
+      session.origin !== "subagent" &&
+      (trimmedCmd === "/handoff" || trimmedCmd.startsWith("/handoff "))
+    ) {
+      if (hostOffline) {
+        return { ok: false, error: "当前节点离线，无法发起目标级交接" };
+      }
+      const note = trimmedCmd.slice("/handoff".length).trim();
+      handleGoalHandoff(note || undefined);
+      return { ok: true };
     }
     onForceStickToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
@@ -4336,7 +4460,62 @@ export function ConversationPane({
             />
           </div>
         ) : (
-          <FloatingComposer
+          <>
+            {!session.isDraft &&
+              !isArchived &&
+              !isSubagent &&
+              !hostOffline &&
+              session.telemetry.contextPct >= 80 &&
+              dismissedHandoffSessionId !== session.id && (
+                <div className="composer-inner">
+                  <div
+                    className="goal-handoff-banner"
+                    role="status"
+                    data-testid="goal-handoff-banner"
+                  >
+                    <span className="goal-handoff-copy">
+                      <CornerUpRight size={13} aria-hidden="true" />
+                      <span>
+                        当前上下文占用已达{" "}
+                        <strong className="mono tnum">
+                          {Math.round(session.telemetry.contextPct)}%
+                        </strong>
+                        ，可压缩上下文或发起目标级交接至新会话。
+                      </span>
+                    </span>
+                    <span className="goal-handoff-actions">
+                      {onCompactContext && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ height: 24, fontSize: 11.5 }}
+                          onClick={onCompactContext}
+                        >
+                          压缩上下文
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ height: 24, fontSize: 11.5 }}
+                        data-testid="goal-handoff-btn"
+                        onClick={() => handleGoalHandoff()}
+                      >
+                        目标级交接
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-sm"
+                        aria-label="收起交接提示"
+                        onClick={() => setDismissedHandoffSessionId(session.id)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              )}
+            <FloatingComposer
             session={session}
             disabled={Boolean(hostOffline)}
             isLiveMode={snapshot.isLiveMode}
@@ -4478,6 +4657,7 @@ export function ConversationPane({
                 : undefined
             }
           />
+          </>
         )}
       </div>
       {rewindModal && (

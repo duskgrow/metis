@@ -5628,16 +5628,25 @@ test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unifie
       workLedgerNavBtn!.className.includes("active"),
       "Pinned 全局总览 nav button must be active on startup",
     );
-    assert.equal(
-      container.querySelector('[data-testid="topbar-metis-orb"]'),
-      null,
-      "Phase 1 interim must hide dead topbar-metis-orb button",
+    const metisOrb = container.querySelector('[data-testid="topbar-metis-orb"]');
+    assert.ok(
+      metisOrb,
+      "Phase 4 must re-light topbar-metis-orb button",
     );
-    assert.equal(
+    assert.ok(
       container.querySelector('[data-testid="ledger-ask-metis-btn"]'),
-      null,
-      "Phase 1 interim must hide dead ask-metis button when onAskMetis is omitted",
+      "Phase 4 must re-light ledger-ask-metis-btn when App wires onAskMetis",
     );
+    await act(async () => {
+      metisOrb!.click();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="quick-summon-bar"]'),
+      "Clicking topbar-metis-orb must open QuickSummonBar",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="quick-summon-close-btn"]')!.click();
+    });
     assert.equal(
       container.querySelector(".sidebar-tabs"),
       null,

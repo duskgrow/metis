@@ -799,6 +799,22 @@ export function TerminalDock({
             .catch(() => {});
           return false;
         }
+        if (
+          (primaryMod && !ev.altKey && key === "j") ||
+          (primaryMod && !ev.altKey && !ev.shiftKey && key === "4") ||
+          (ev.ctrlKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            (ev.code === "Backquote" || key === "`")) ||
+          (!ev.ctrlKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            key === "f6")
+        ) {
+          return false;
+        }
         return true;
       });
 

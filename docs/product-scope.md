@@ -14,7 +14,7 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
 - **Metis TUI (`apps/tui`)**：面向终端与 SSH 工作流的键盘优先客户端，复用 `@metis/client-core`，支持本地私有启动与远程主机直连。
 - **Metis Mobile (`apps/mobile`)**：面向手机高频碎片化场景的轻量客户端，首阶段由 Hub 直接托管标准 PWA（零商店审核、随 Hub 同步更新、无需 VPN），聚焦多机状态总览、权限审批、提问作答与简短任务下发；后续按需提供原生壳。
 
-除上述产品形态外，Metis 在 Server 与 Desktop 端已内建跨项目、跨会话的 **Work OS 与统一 Metis 中枢能力**（作为主机与各客户端共享的系统级能力，而非独立产品），详见 [Work 系统设计](work-system.md) 与 [ADR 0014](decisions/0014-metis-unified-chief-architecture.md)。
+除上述产品形态外，Metis 在 Server 与 Desktop 端已内建跨项目、跨会话的 **Work OS 与 Chief v2 控制面能力**（作为主机与各客户端共享的系统级能力，而非独立产品），详见 [Work 系统设计](work-system.md) 与 [ADR 0015](decisions/0015-metis-chief-v2-work-os-control-plane.md)。
 
 ## 里程碑与当前状态
 
@@ -64,7 +64,7 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
 
 - [ ] **多机常驻运维**：Linux 已提供 `systemd` 用户单元模板与 NixOS 模块；macOS `launchd` 与 Windows 后台服务模板仍待补齐，Hub 内置登录与节点发现引导页仍待补齐。
 
-> **与后续里程碑（M3 / M4 / M5）的衔接**：Wave 3 完成 Metis Desktop 的理想单层原生架构；后续里程碑在其底座上增量叠加、无需返工——**M3（TUI）**复用 `@metis/client-core` 与多节点连接协议，**M4（Mobile PWA）**复用 `@metis/client-core` 及 `--metis-*` 语义令牌与交互原语，**M5（Work、统一中枢与分发）**已在 Server/Desktop 落地 `packages/work-core`、`MetisChiefService` 与统一 `Metis` 主舞台/抽屉（`g m` / `Mod+J`）+ `事项账本`（`g w`），并继续补齐 TUI/Mobile 收件箱、多主机账本聚合与跨平台独立分发；出站 WSS 反向隧道已提前落地。
+> **与后续里程碑（M3 / M4 / M5）的衔接**：Wave 3 完成 Metis Desktop 的理想单层原生架构；后续里程碑在其底座上增量叠加、无需返工——**M3（TUI）**复用 `@metis/client-core` 与多节点连接协议，**M4（Mobile PWA）**复用 `@metis/client-core` 及 `--metis-*` 语义令牌与交互原语，**M5（Work OS、Chief v2 控制面与分发）**已在 Server/Desktop 落地 Schema v3 `packages/work-core`、统一宿主写/事件总线、图谱优先四层渐进披露工作台（L0–L3 + 视口记忆返回栈）、`(hostId, cwd)` 会话解耦的 Files/Diff 审阅、非模态随手唤起（`Mod+J`）+ 可停靠便签问答（`Mod+Shift+J`）以及宿主可插拔双槽 L1 `FastDecisionPort`，并继续补齐 TUI/Mobile 收件箱、多主机账本聚合与跨平台独立分发；出站 WSS 反向隧道已提前落地。
 
 ### 里程碑 3：终端客户端（Metis TUI）
 
@@ -78,11 +78,11 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
 - [ ] 支持移动端设备扫码或密钥导入配对与无感会话恢复。
 - [ ] 提供可选原生壳封装与消息提醒能力。
 
-### 里程碑 5：内置 Work OS、Metis 统一中枢与独立分发
+### 里程碑 5：内置 Work OS、Chief v2 控制面与独立分发
 
-- [x] 落地零依赖微内核 `packages/work-core`（SQLite Schema v2、CAS、图谱护栏、三大零表用户态 Lens 与 4 动词 `metis-work` 本地 MCP）、`metis work` 统一 CLI 及 Server `/api/metis/work/*`（22 条路由）与 `/api/metis/chief/*`（8 条路由），详见 [Work 系统设计](work-system.md) 与 [ADR 0012](decisions/0012-metis-work-os-kernel.md)。
-- [x] 落地每主机统一常驻 **Metis** 中枢（`MetisChiefService` / `MetisChiefLoop`、`$METIS_HOME/work/chief` 中性根、6 步跨工作区委派围栏、静默轮换与 `reparentActiveChildren` 接力）及 Desktop 单实例 `MetisChiefSurface`（`g m` 主舞台 / `Mod+J` 抽屉）与按需 `WorkLedgerView`（`g w`）/`WorkItemHomeView`，详见 [ADR 0014](decisions/0014-metis-unified-chief-architecture.md)。
-- [ ] 在 Metis TUI（`apps/tui`）与 Metis Mobile PWA（`apps/mobile`）接入跨会话 Work 收件箱与统一 Metis 中枢轻交互。
+- [x] 落地零依赖微内核 `packages/work-core`（SQLite Schema v3 含正交隔离 `sidecar_threads` / `sidecar_messages`、CAS、图谱护栏、三大零表用户态 Lens）、3 粒度 `InternalCapabilityBridge` + 统一宿主写/事件总线（闭合全部 4 处 `mcp-stdio` 直写旁路、`WorkHostEventBus` 与隔离 `SidecarStreamHub`）、无头签名 HTTP `metis work` 统一 CLI，以及 Server `/api/metis/work/*`（31 条路由）与 `/api/metis/runtime/fast-{model,slots}`，详见 [Work 系统设计](work-system.md)、[ADR 0012](decisions/0012-metis-work-os-kernel.md) 与 [ADR 0015](decisions/0015-metis-chief-v2-work-os-control-plane.md)。
+- [x] 落地 Desktop Chief v2 × Work OS 控制面与 5 角色体系：渐进披露侧栏（单一 `全局总览`、条件 `正在发生` 快捷条、默认 1 层折叠工作区与逐事项会话折叠开关）、图谱优先四层渐进披露工作台（L0 交互式原生 SVG DAG + 自动让宽待拍板/分拣栏 → L1 原地节点速览 → L2 事项主页 1 跳邻域子图 → L3 四层面包屑与 `workbenchNavStack` 视口记忆）、`(hostId, cwd)` 会话解耦的 Files/Diff 审阅、非模态 `Mod+J` 随手唤起（`记一笔` / `派后台` / `随便问` + 硬化 `UndoToast`）+ 视口安全 `SidecarAskPane`（`Mod+Shift+J`），以及宿主可插拔双槽 L1 `FastDecisionPort` 与 Provider 中立快捷模型设置卡。
+- [ ] 在 Metis TUI（`apps/tui`）与 Metis Mobile PWA（`apps/mobile`）接入跨会话 Work 收件箱与轻交互控制面。
 - [ ] 实现多主机 Work 账本聚合与跨节点增量同步（以及按需插拔的重型 VCS 驱动，如 SVN + `rbt`）。
 - [x] 受管主机主动向 Hub 建立出站 WSS 加密反向隧道，以 yamux 承载 HTTP 与 WebSocket 流量，消除跨主机内网明文依赖与节点入站端口暴露；该传输已提前落地并成为 Hub ↔ 节点唯一数据面，参见 [ADR 0009](decisions/0009-outbound-tunnel-as-sole-hub-node-transport.md)。
 - [ ] 为四项用户交付物（Desktop、TUI、Server 含 Hub 模式、Mobile PWA）补齐跨平台独立分发包与升级校验流水线，参见 [ADR 0007](decisions/0007-distribution-and-isolated-bootstrapping.md)。

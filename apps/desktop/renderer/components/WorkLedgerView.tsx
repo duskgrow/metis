@@ -28,7 +28,10 @@ import {
 } from "@metis/client-core";
 import { formatDurationMs } from "@metis/client-core/presentation";
 import { useMetisBridge } from "../bridge/context";
-import { useKeyboard } from "../keyboard/context";
+import {
+  useOptionalKeyboard,
+  useRegisterNodePeek,
+} from "../keyboard/context";
 import type {
   OpenFileReferenceOptions,
   ParsedFileReference,
@@ -307,17 +310,7 @@ export function WorkLedgerView({
   onReconnectHost,
 }: WorkLedgerViewProps) {
   const { bridge } = useMetisBridge();
-  const kb = useKeyboard();
-  const kbStateRef = useRef({
-    hasOverlay: kb.hasOverlay,
-    shortcutSheetOpen: kb.shortcutSheetOpen,
-    pendingChord: kb.pendingChord,
-  });
-  kbStateRef.current = {
-    hasOverlay: kb.hasOverlay,
-    shortcutSheetOpen: kb.shortcutSheetOpen,
-    pendingChord: kb.pendingChord,
-  };
+  const kb = useOptionalKeyboard();
 
   const defaultHostId = useMemo(() => {
     const activeSessionHost = snapshot.activeSessionId
@@ -529,19 +522,26 @@ export function WorkLedgerView({
     });
   }, [quickCaptureFocusNonce, setLedgerTab]);
 
-  // Esc closes in-place node peek without viewport displacement (IME-safe)
+  const closePeek = useCallback(() => {
+    updateViewportMemory((prev) =>
+      prev.selectedNodeId === null ? prev : { ...prev, selectedNodeId: null },
+    );
+  }, [updateViewportMemory]);
+
+  const nodePeekActive = Boolean(
+    peekedWorkId && !selectedWorkId && ledgerTab === "graph",
+  );
+
+  // Layer 5 in KeyboardProvider's 9-layer Esc priority stack
+  useRegisterNodePeek(nodePeekActive, closePeek);
+
+  // Standalone fallback ONLY when KeyboardContext is absent in isolated unit tests
   useEffect(() => {
-    if (!peekedWorkId || selectedWorkId || ledgerTab !== "graph") return;
+    if (kb || !nodePeekActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
-      if (
-        kbStateRef.current.hasOverlay ||
-        kbStateRef.current.shortcutSheetOpen ||
-        Boolean(kbStateRef.current.pendingChord)
-      ) {
-        return;
-      }
       if (
         document.querySelector(
           ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop, .work-drawer-backdrop",
@@ -561,11 +561,11 @@ export function WorkLedgerView({
       }
       e.preventDefault();
       e.stopPropagation();
-      updateViewportMemory((prev) => ({ ...prev, selectedNodeId: null }));
+      closePeek();
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [ledgerTab, peekedWorkId, selectedWorkId, updateViewportMemory]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closePeek, kb, nodePeekActive]);
 
   const activeHost = useMemo(
     () => snapshot.hosts.find((h) => h.id === effectiveHostId) ?? null,

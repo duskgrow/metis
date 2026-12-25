@@ -1,6 +1,6 @@
 # 0015. Metis Chief v2 与 Work OS 控制面重构（渐进披露侧栏、图谱优先四层工作台、会话解耦审阅与三级算力门控）
 
-- 状态：提议（Proposed；实施完成后取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)）
+- 状态：已接受（Accepted；取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)）
 - 日期：2026-12-26
 
 ## 背景
@@ -13,7 +13,7 @@
 4. **`metis-work` stdio 子进程多处直写 SQLite 旁路**：智能体会话与后台调度驱动（全局 DSH 注册、`work-executor-driver`、`mcp-catalog` 与 `acp-service`）挂载的 `@metis/work-core/mcp-stdio` 作为独立子进程直接打开 `$METIS_HOME/work/ledger.sqlite` 执行写入，绕过了宿主 `agent-server` 进程内 `MetisWorkService` 持有的单一权威内核实例、实时事件广播总线、异步入库分拣与工作区路径白名单，并在多代理并发时制造 SQLite WAL 写锁竞争。
 5. **未绑事项临时委派的幽灵会话隐患**：[ADR 0014](./0014-metis-unified-chief-architecture.md) 允许 `chief` 派出不绑定 `workId` 的 `delegatedByChief: true` 临时子会话并将其从侧栏、归档视图与命令面板隐藏，仅寄生于聊天时间线卡片；一旦离开单例聊天视图，这类会话便沦为不可检索、不可独立恢复的幽灵会话。
 
-由于 Work OS 尚处于早期演进阶段，本决策采取**复用优先、零历史兼容垫片**的演进路线：完整保留 [ADR 0012](./0012-metis-work-os-kernel.md) 零依赖微内核、[ADR 0013](./0013-three-tier-role-orchestration-and-incremental-overrides.md) 5 个核心编码编排角色（`orchestrator` / `planner` / `explorer` / `worker` / `reviewer`）以及桌面端已验证的账本、图谱、玻璃箱卡片、待处理信封卡片与审阅组件，彻底退役旧版 Chief v1 数据库表、路由、服务与前端抽屉，并于实施完成后正式取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)。
+由于 Work OS 尚处于早期演进阶段，本决策采取**复用优先、零历史兼容垫片**的演进路线：完整保留 [ADR 0012](./0012-metis-work-os-kernel.md) 零依赖微内核、[ADR 0013](./0013-three-tier-role-orchestration-and-incremental-overrides.md) 5 个核心编码编排角色（`orchestrator` / `planner` / `explorer` / `worker` / `reviewer`）以及桌面端已验证的账本、图谱、玻璃箱卡片、待处理信封卡片与审阅组件，彻底退役旧版 Chief v1 数据库表、路由、服务与前端抽屉，并正式取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)。
 
 ### 范围边界与非目标（Non-Goals）
 

@@ -1,7 +1,9 @@
 # 0014. Metis 统一常驻智慧中枢（Chief）架构与交互收敛
 
-- 状态：已接受
+- 状态：已被取代（Superseded by [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)）
 - 日期：2026-12-25
+
+> **取代说明**：本决策中以单例常驻长聊天线程（`chief_threads('main')`）、内置 `chief` 角色、`/api/metis/chief/*` 路由、`MetisChiefSurface` 抽屉及 `delegatedByChief` 临时委派为核心的 Chief v1 架构，已被 [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md) 正式取代并在 Schema v3 切换中全栈退役。当前正式架构收敛为「Work OS 图谱优先四层工作台 + `(hostId, cwd)` 会话解耦审阅 + 非模态 `Mod+J` 随手唤起与 `SidecarAskPane` + 统一宿主写/事件总线 + 可插拔双槽 L1 `FastDecisionPort`」及 5 个内置角色；本文档仅作为历史决策档案保留。
 
 ## 背景
 

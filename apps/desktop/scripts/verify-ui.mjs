@@ -22,6 +22,23 @@ const FIXTURES = [
 const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
 const LANDMARKS = ['[data-testid="topbar"]', '[data-testid="sidebar"]', '[data-testid="main-pane"]', '[data-testid="global-statusbar"]']
+const BANNED_JARGON = [
+  '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
+  'MetaWork', '聚簇', '双环', '自演化', '玻璃箱', '只读问答', 'work_mutate',
+  '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '制品', '锚点', '遗产',
+  'Jarvis', '贾维斯', '管家', '工作幕僚',
+]
+
+function findBannedJargonInText(text) {
+  return BANNED_JARGON.filter((term) => {
+    if (/^[A-Za-z0-9_]+$/.test(term)) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text)
+    }
+    return text.includes(term)
+  })
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -226,10 +243,14 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     if (headTitle !== '模型') assertions.push(`settings expected 模型 tab, got ${headTitle}`)
     const readyCount = await settings.locator('.st-model-row').count()
     if (readyCount < 1) assertions.push(`settings expected ready models at top, got ${readyCount}`)
+    const settingsModelsJargon = findBannedJargonInText((await settings.textContent()) ?? '')
+    if (settingsModelsJargon.length > 0) assertions.push(`settings 模型 tab leaked banned copy: ${settingsModelsJargon.join(', ')}`)
     const customBtn = settings.locator('button', { hasText: '自定义 Provider' }), customForm = settings.locator('[data-testid="custom-provider-form"]')
     await customBtn.click(); await customForm.waitFor({ state: 'visible', timeout: 5000 }); await customBtn.click(); await customForm.waitFor({ state: 'hidden', timeout: 5000 })
     await settings.locator('.settings-nav-item', { hasText: '角色与权限' }).click()
     await settings.locator('[data-testid="settings-roles-tab"]').waitFor({ state: 'visible', timeout: 5000 })
+    const settingsRolesJargon = findBannedJargonInText((await settings.textContent()) ?? '')
+    if (settingsRolesJargon.length > 0) assertions.push(`settings 角色与权限 tab leaked banned copy: ${settingsRolesJargon.join(', ')}`)
     const roleCardCount = await settings.locator('[data-testid^="settings-role-card-"]').count()
     if (roleCardCount !== 5) assertions.push(`expected 5 built-in roles on 角色与权限 tab, got ${roleCardCount}`)
     for (const rid of ['orchestrator', 'planner', 'worker', 'explorer', 'reviewer']) {
@@ -331,12 +352,6 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
 async function verifyWorkViewSmoke(page, baseUrl) {
   const pageErrors = [], consoleErrors = [], assertions = [], captured = []
   const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
-  const BANNED_JARGON = [
-    '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
-    'MetaWork', '聚簇', '双环', '自演化', '玻璃箱', '只读问答', 'work_mutate',
-    '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '制品', '锚点', '遗产',
-    'Jarvis', '贾维斯', '管家', '工作幕僚',
-  ]
   page.on('pageerror', onErr); page.on('console', onCon)
   try {
     // 1. WorkLedgerView Graph-First L0 landing renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
@@ -359,12 +374,12 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       if (graphTabSelected !== 'true') {
         assertions.push(`work-ledger-view expected default graph tab aria-selected="true" at ${theme}/${vp.name}, got ${graphTabSelected}`)
       }
-      const deadButtons = await page.evaluate(() => ({
+      const litTriggers = await page.evaluate(() => ({
         orbCount: document.querySelectorAll('[data-testid="topbar-metis-orb"]').length,
-        askBtnCount: document.querySelectorAll('[data-testid="ledger-ask-metis-btn"], [data-testid="work-quick-capture-metis"]').length,
+        askBtnCount: document.querySelectorAll('[data-testid="ledger-ask-metis-btn"]').length,
       }))
-      if (deadButtons.orbCount > 0 || deadButtons.askBtnCount > 0) {
-        assertions.push(`interim phases 1-3 must hide dead Metis Chief triggers at ${theme}/${vp.name}: ${JSON.stringify(deadButtons)}`)
+      if (litTriggers.orbCount < 1 || litTriggers.askBtnCount < 1) {
+        assertions.push(`Phase 4 must re-light topbar-metis-orb and ledger-ask-metis-btn at ${theme}/${vp.name}: ${JSON.stringify(litTriggers)}`)
       }
       const check = await page.evaluate((banned) => {
         const ledgerText = document.querySelector('[data-testid="work-ledger-view"]')?.textContent ?? ''
@@ -443,7 +458,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await home.waitFor({ state: 'visible', timeout: 5000 })
     await home.locator('[data-testid="work-home-neighborhood-dag"]').waitFor({ state: 'visible', timeout: 5000 })
     const homeAskCount = await home.locator('[data-testid="work-home-ask-metis"]').count()
-    if (homeAskCount > 0) assertions.push(`WorkItemHomeView rendered dead ask-metis button in Phase 2: count=${homeAskCount}`)
+    if (homeAskCount < 1) assertions.push(`Phase 4 WorkItemHomeView must re-light work-home-ask-metis trigger, got count=${homeAskCount}`)
 
     const homeCheck = await page.evaluate((banned) => {
       const text = document.querySelector('[data-testid="work-item-home-view"]')?.textContent ?? ''
@@ -500,13 +515,14 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       assertions.push(`Mod+[ return to L0 failed to restore memorized zoom: expected=${zoomBefore}, got=${restoredZoom}`)
     }
 
-    // Quick Capture on list tab + Mod+J return from session
+    // Quick Capture on list tab
     await page.locator('[data-testid="ledger-tab-list"]').click()
     const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
     await quickInput.fill('记一个无需代码目录的新想法')
     await quickInput.press('Enter')
     await page.locator('[data-testid="bridge-standalone-section"]', { hasText: '记一个无需代码目录的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
 
+    // Phase 4 E2E #1: Mod+J opens QuickSummonBar non-modally, native Tab traverses without trap, Esc restores exact prior focus
     const s1InSidebar = page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first()
     if (!(await s1InSidebar.isVisible().catch(() => false))) {
       const expandBtn = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
@@ -515,9 +531,152 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       }
     }
     await s1InSidebar.click()
-    await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const composerTa = page.locator('[data-testid="main-pane"] .composer-textarea')
+    await composerTa.waitFor({ state: 'visible', timeout: 5000 })
+    await composerTa.focus()
+    const focusedBeforeSummon = await page.evaluate(() => document.activeElement === document.querySelector('[data-testid="main-pane"] .composer-textarea'))
+    if (!focusedBeforeSummon) assertions.push('composer textarea failed to focus before Mod+J summon check')
+
     await page.keyboard.press(`${modKey}+j`)
-    await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 5000 })
+    const quickSummon = page.locator('[data-testid="quick-summon-bar"]')
+    await quickSummon.waitFor({ state: 'visible', timeout: 5000 })
+    // Session canvas remains mounted & visible (non-modal, zero ejection)
+    if (!(await composerTa.isVisible())) assertions.push('Mod+J QuickSummonBar ejected user from session canvas')
+
+    // Verify zero banned jargon across all 3 QuickSummonBar modes
+    for (const modeId of ['capture', 'dispatch', 'ask']) {
+      await quickSummon.locator(`[data-testid="quick-summon-tab-${modeId}"]`).click()
+      const qsJargon = findBannedJargonInText((await quickSummon.textContent()) ?? '')
+      if (qsJargon.length > 0) assertions.push(`quick-summon-bar (${modeId}) leaked banned copy: ${qsJargon.join(', ')}`)
+    }
+    await quickSummon.locator('[data-testid="quick-summon-tab-dispatch"]').click()
+    await quickSummon.locator('[data-testid="quick-summon-input"]').focus()
+
+    // Native Tab traverses across QuickSummonBar controls without trapping focus on a single element
+    const tabTrail = []
+    for (let i = 0; i < 4; i += 1) {
+      await page.keyboard.press('Tab')
+      const activeDesc = await page.evaluate(() => {
+        const el = document.activeElement
+        return el ? `${el.tagName}:${el.getAttribute('data-testid') || el.className || ''}` : 'null'
+      })
+      tabTrail.push(activeDesc)
+    }
+    const distinctTabTargets = new Set(tabTrail).size
+    if (distinctTabTargets < 3) {
+      assertions.push(`QuickSummonBar Tab traversal appears trapped (distinct=${distinctTabTargets}): ${JSON.stringify(tabTrail)}`)
+    }
+
+    // Esc closes QuickSummonBar and restores exact prior focus (composer textarea)
+    await page.keyboard.press('Escape')
+    await quickSummon.waitFor({ state: 'hidden', timeout: 5000 })
+    await page.waitForTimeout(60)
+    const focusedAfterEsc = await page.evaluate(() => document.activeElement === document.querySelector('[data-testid="main-pane"] .composer-textarea'))
+    if (!focusedAfterEsc) {
+      const actualActive = await page.evaluate(() => document.activeElement ? `${document.activeElement.tagName}.${document.activeElement.className}` : 'null')
+      assertions.push(`Esc closing QuickSummonBar failed to restore exact prior focus to composer textarea (actual=${actualActive})`)
+    }
+
+    // Phase 4 E2E #2: 960x720 simultaneous InspectorPane + TerminalDock + SidecarAskPane mutual bottom-dock tabs, zero collision, zero overflow
+    await page.setViewportSize({ width: 960, height: 720 })
+    await page.waitForTimeout(60)
+    await page.click('button[aria-label="切换 Diff / 文件面板"]')
+    const narrowInspector = page.locator('[data-testid="inspector-pane"]')
+    await narrowInspector.waitFor({ state: 'visible', timeout: 5000 })
+    await page.click('button[aria-label="切换底部终端"]')
+    const narrowTerm = page.locator('.terminal-dock')
+    await narrowTerm.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press(`${modKey}+Shift+J`)
+    const sidecarPane = page.locator('[data-testid="sidecar-ask-pane"]')
+    await sidecarPane.waitFor({ state: 'visible', timeout: 5000 })
+
+    // Assert shared bottom-dock mutual tab switcher ([终端] | [便签问答])
+    const switcher = page.locator('[data-testid="bottom-dock-switcher"]')
+    await switcher.waitFor({ state: 'visible', timeout: 5000 })
+    const tabTerminal = switcher.locator('[data-testid="bottom-dock-tab-terminal"]')
+    const tabSidecar = switcher.locator('[data-testid="bottom-dock-tab-sidecar"]')
+    await tabTerminal.waitFor({ state: 'visible', timeout: 5000 })
+    await tabSidecar.waitFor({ state: 'visible', timeout: 5000 })
+    const tabSidecarSelected = await tabSidecar.getAttribute('aria-selected')
+    const tabTerminalSelected = await tabTerminal.getAttribute('aria-selected')
+    if (tabSidecarSelected !== 'true' || tabTerminalSelected !== 'false') {
+      assertions.push(`960x720 bottom-dock expected sidecar tab selected after Mod+Shift+J: sidecar=${tabSidecarSelected}, terminal=${tabTerminalSelected}`)
+    }
+    const sidecarJargon = findBannedJargonInText((await sidecarPane.textContent()) ?? '')
+    if (sidecarJargon.length > 0) assertions.push(`sidecar-ask-pane leaked banned copy: ${sidecarJargon.join(', ')}`)
+
+    // Verify geometry & zero collision + TerminalDock still mounted in DOM (PTY preserved) + InspectorPane still open
+    const sidecarGeo = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth
+      const sidebar = document.querySelector('[data-testid="sidebar"]')?.getBoundingClientRect()
+      const inspector = document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect()
+      const bottomDock = document.querySelector('[data-testid="workbench-bottom-dock"]')?.getBoundingClientRect()
+      const statusbar = document.querySelector('[data-testid="global-statusbar"]')?.getBoundingClientRect()
+      const termEl = document.querySelector('.terminal-dock')
+      return {
+        overflow,
+        termMounted: Boolean(termEl),
+        termHidden: Boolean(termEl?.classList.contains('hidden')),
+        inspectorVisible: Boolean(inspector && inspector.width >= 200 && inspector.height >= 120),
+        sidebarInspectorOverlap: Boolean(sidebar && inspector && sidebar.right > inspector.left + 2),
+        inspectorDockOverlap: Boolean(inspector && bottomDock && inspector.bottom > bottomDock.top + 2),
+        dockStatusbarOverlap: Boolean(bottomDock && statusbar && bottomDock.bottom > statusbar.top + 2),
+      }
+    })
+    if (
+      sidecarGeo.overflow ||
+      !sidecarGeo.termMounted ||
+      !sidecarGeo.termHidden ||
+      !sidecarGeo.inspectorVisible ||
+      sidecarGeo.sidebarInspectorOverlap ||
+      sidecarGeo.inspectorDockOverlap ||
+      sidecarGeo.dockStatusbarOverlap
+    ) {
+      assertions.push(`960x720 sidecar+terminal+inspector geometry/preservation check failed: ${JSON.stringify(sidecarGeo)}`)
+    }
+    const narrowSidecarSnap = join(SNAPSHOT_DIR, 'phase4-960x720-sidecar-inspector-tabbed.png')
+    await page.screenshot({ path: narrowSidecarSnap }); captured.push(narrowSidecarSnap)
+
+    // Switch bottom-dock tab to [终端] -> TerminalDock visible, SidecarAskPane hidden via CSS, InspectorPane still open, zero collision
+    await tabTerminal.click()
+    await narrowTerm.waitFor({ state: 'visible', timeout: 5000 })
+    const termGeo = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth
+      const inspector = document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect()
+      const bottomDock = document.querySelector('[data-testid="workbench-bottom-dock"]')?.getBoundingClientRect()
+      const statusbar = document.querySelector('[data-testid="global-statusbar"]')?.getBoundingClientRect()
+      const sidecarWrap = document.querySelector('[data-testid="stage-sidecar-slot"]')
+      return {
+        overflow,
+        sidecarStillMounted: Boolean(sidecarWrap?.querySelector('[data-testid="sidecar-ask-pane"]')),
+        sidecarHidden: Boolean(sidecarWrap?.classList.contains('is-hidden')),
+        inspectorVisible: Boolean(inspector && inspector.width >= 200 && inspector.height >= 120),
+        inspectorDockOverlap: Boolean(inspector && bottomDock && inspector.bottom > bottomDock.top + 2),
+        dockStatusbarOverlap: Boolean(bottomDock && statusbar && bottomDock.bottom > statusbar.top + 2),
+      }
+    })
+    if (
+      termGeo.overflow ||
+      !termGeo.sidecarStillMounted ||
+      !termGeo.sidecarHidden ||
+      !termGeo.inspectorVisible ||
+      termGeo.inspectorDockOverlap ||
+      termGeo.dockStatusbarOverlap
+    ) {
+      assertions.push(`960x720 terminal-tabbed geometry check failed: ${JSON.stringify(termGeo)}`)
+    }
+    const narrowTermSnap = join(SNAPSHOT_DIR, 'phase4-960x720-terminal-inspector-tabbed.png')
+    await page.screenshot({ path: narrowTermSnap }); captured.push(narrowTermSnap)
+
+    // Opening QuickSummonBar at 960x720 must NEVER close InspectorPane
+    await page.keyboard.press(`${modKey}+j`)
+    await quickSummon.waitFor({ state: 'visible', timeout: 5000 })
+    if (!(await narrowInspector.isVisible())) {
+      assertions.push('Opening QuickSummonBar at 960x720 forcibly closed InspectorPane')
+    }
+    await page.keyboard.press('Escape')
+    await quickSummon.waitFor({ state: 'hidden', timeout: 5000 })
+    await page.setViewportSize({ width: 1440, height: 900 })
 
     // 3. Empty / Offline / Hydrating / Approval / Question fixtures land cleanly on WorkLedgerView
     for (const fx of ['empty', 'offline', 'hydrating', 'approval', 'question']) {

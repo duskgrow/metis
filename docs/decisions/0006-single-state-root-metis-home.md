@@ -14,10 +14,10 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `authorized_devices.json`：受管主机与 Hub 共享的已配对设备公钥白名单；
 - `desktop-config.json`：Metis Desktop 设备身份与连接配置（权限限制为仅当前用户可读写）；
 - `electron-data/`：桌面端隔离的浏览器分区与视图存储；
-- `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`、`host/permissions.json`（宿主级全局权限基线红线配置）与 `host/env-settings.json`（按需懒创建、`0600` 权限的宿主 Shell 与 `direnv` 环境配置）；
+- `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`、`host/server.json`（监听 `host`/`port`/pid 等节点运行发现信息，优雅退出时删除）、`host/permissions.json`（宿主级全局权限基线红线配置）、`host/env-settings.json`（按需懒创建、`0o600` 权限的宿主 Shell 与 `direnv` 环境配置）、`host/fast-model.json`（按需懒创建、`0o600` 权限的双槽 L1 `FastDecisionPort` 快模型配置，严禁落盘明文 API Key，仅记录环境变量名 `apiKeyEnvVar` 或宿主凭证仓引用 `credentialRef`，见 [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)）与 `host/cli-device.json`（`0o600` 权限的无头主机本机专属 CLI Ed25519 鉴权凭证，供 `metis work` 在线签名调用宿主 HTTP API）；
 - `tmp/`：隔离的私有运行时临时目录（启动前强制覆盖 `TMPDIR` / `TEMP` / `TMP`），其中 `tmp/terminal/` 按需懒创建并存放受管终端任务的完整输出日志（易失文件，随会话关闭或服务释放自动清理）；
 - `roles/`：用户自定义与覆写内置的声明式角色定义目录（Markdown + YAML frontmatter `MetisRoleSpec`）；
-- `sessions-meta.json`：跨引擎会话的被动角色、策略与父子委派谱系元数据（`roleId`、`onAsk`、`cwd`、`origin`、`parentSessionId`、`delegatedByChief`、`subagentMode`、`delegationDepth` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
+- `sessions-meta.json`：跨引擎会话的被动角色、策略与父子委派谱系元数据（`roleId`、`onAsk`、`cwd`、`origin`（`'user' | 'subagent' | 'sidecar'`）、`parentSessionId`、`subagentMode`、`delegationDepth`、`workId` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
 - `artifacts/`：按需懒创建的会话级 `metis-file` 产物存储目录（按会话隔离为 `artifacts/<session-slug>/` 并维护 `manifest.json`，用于持久化跨引擎委派镜像产物与 Metis 托管产物文件；原子 `0600` 写入并强制 canonical 路径围栏，会话永久删除时自动清理）；
 - `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）；
 - `workspace/`：全新环境的默认工作区目录（仅在工作区注册表与历史会话均为空时自动初始化，不迁改已有用户的历史工作区）；
@@ -30,8 +30,8 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `hub/`：Metis Hub 持久状态目录（含 `0600` 权限的 `session-secret` 会话签名密钥与节点公钥固定记录，避免 Hub 重启导致已有客户端会话失效）；
 - `cache/sessions/`：Desktop 会话历史只读本地缓存（按哈希键隔离存储已提交消息前缀，受单主机条数与总容量上限约束，损坏时 fail-closed 自动清理）；
 - `drafts/`：Desktop 按 `(hostId, draftKey)` 持久化的未发送输入草稿（含正文、行内原子节点、附件元数据与 Diff 批注，受总条数与总容量上限约束并 fail-closed 校验），其中图片与二进制附件按 SHA-256 内容寻址去重外置存放在 `drafts/blobs/` 下；
-- `work/`：Metis Work OS 唯一持久化状态根（[ADR 0012](./0012-metis-work-os-kernel.md)），包含 `ledger.sqlite`（SQLite Schema v2 + WAL + FTS5 trigram）、`packs.json`（按需启停的内置能力包状态）、`artifacts/`（内容寻址不可变制品仓 CAS）与 `scratch/`（零工作区执行隔离目录）；
-- `work/chief/`：Metis 统一常驻中枢的工作区中性全局根目录（`0o700` 权限，[ADR 0014](./0014-metis-unified-chief-architecture.md)），绝不承载业务仓库配置、`AGENTS.md`、`.git` 或 `.envrc`，确保全局对话不被单一仓库污染。
+- `work/`：Metis Work OS 唯一持久化状态根（[ADR 0012](./0012-metis-work-os-kernel.md)、[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)），包含 `ledger.sqlite`（SQLite Schema v3 + WAL + FTS5 trigram，含正交隔离的 `sidecar_threads` 与 `sidecar_messages` 便签表）、`packs.json`（按需启停的内置能力包状态）、`artifacts/`（内容寻址不可变制品仓 CAS）、`scratch/`（无工作区正式 Work Run 执行隔离目录）与 `sidecar/`；
+- `work/sidecar/`：`engine_reuse` 瞬态只读便签推理会话专属内部隔离目录（`0o700` 权限，[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)），强制施加零工具只读硬沙箱、跳过项目 `.envrc`/`direnv` 且每轮推理结束物理销毁会话，严禁与无工作区正式 Work Run 使用的 `work/scratch/` 混用。
 
 开发与测试场景只需设置独立的 `METIS_HOME` 即可实现完全隔离，不读取也不污染用户的默认 `~/.metis`。
 

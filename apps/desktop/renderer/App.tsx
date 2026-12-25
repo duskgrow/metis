@@ -45,7 +45,9 @@ import type {
   InlineDiffComment,
   PrimaryTab,
   SessionItem,
+  SidecarViewportHintDto,
   ThemeMode,
+  RendererBridge,
   ThemePreference,
   WorkId,
   WorkRecordDto,
@@ -67,8 +69,10 @@ import { CommandPalette } from "./components/CommandPalette";
 import {
   ConversationPane,
   type FocusedMessageTarget,
+  type GoalHandoffRequest,
 } from "./components/ConversationPane";
 import { computeGitStatusFingerprint } from "./components/DiffView";
+import type { ComposerDraftOverride } from "./components/FloatingComposer";
 import { GlobalStatusBar } from "./components/GlobalStatusBar";
 import {
   buildFocusedFileTarget,
@@ -108,7 +112,16 @@ export {
   type DesktopFontPreset,
   type HydratedAppearance,
 };
+import {
+  QuickSummonBar,
+  type QuickSummonAskPayload,
+  type QuickSummonMode,
+} from "./components/QuickSummonBar";
 import { ShortcutSheet } from "./components/ShortcutSheet";
+import {
+  SidecarAskPane,
+  type SidecarPendingAsk,
+} from "./components/SidecarAskPane";
 import {
   Sidebar,
   type OpenCreateWorktreeTarget,
@@ -116,10 +129,16 @@ import {
 } from "./components/Sidebar";
 import { TerminalDock } from "./components/TerminalDock";
 import { TopBar } from "./components/TopBar";
-import { UndoToast } from "./components/UndoToast";
+import {
+  createQueuedCaptureUndoController,
+  UndoToast,
+  type GenericUndoToastItem,
+  type QueuedCaptureUndoController,
+} from "./components/UndoToast";
 import {
   WorkLedgerView,
   type WorkInspectorTarget,
+  type WorkLedgerAskRequest,
 } from "./components/WorkLedgerView";
 import { WorktreeCreateModal } from "./components/WorktreeCreateModal";
 import { WorktreeRemoveConfirmModal } from "./components/WorktreeRemoveConfirmModal";
@@ -131,7 +150,12 @@ import {
   isCapabilityPackInstalled,
 } from "./components/bridge-view-utils";
 import { KeyboardProvider, useKeyboard } from "./keyboard/context";
-import { formatBinding, getCommandPrimaryBinding } from "./keyboard/registry";
+import {
+  formatBinding,
+  getCommandPrimaryBinding,
+  SIDECAR_TOGGLE_COMMAND_ID,
+  TERMINAL_TOGGLE_COMMAND_ID,
+} from "./keyboard/registry";
 import type { ApprovalRiskLevel, FocusRegionId } from "./keyboard/types";
 import {
   pickNextAttentionSessionId,
@@ -168,6 +192,25 @@ interface ShellProps {
   setCanvasMode: (
     next: CanvasMode | ((prev: CanvasMode) => CanvasMode),
   ) => void;
+  ledgerTab: WorkbenchLedgerTab;
+  setLedgerTab: (
+    next:
+      | WorkbenchLedgerTab
+      | ((prev: WorkbenchLedgerTab) => WorkbenchLedgerTab),
+  ) => void;
+  graphViewport: GraphViewportMemory;
+  setGraphViewport: (
+    next:
+      | GraphViewportMemory
+      | ((prev: GraphViewportMemory) => GraphViewportMemory),
+  ) => void;
+  quickSummonOpen: boolean;
+  setQuickSummonOpen: (next: boolean | ((v: boolean) => boolean)) => void;
+  onCloseQuickSummon: (opts?: { readonly skipRestoreFocus?: boolean }) => void;
+  sidecarOpen: boolean;
+  setSidecarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
+  onCloseSidecar: () => void;
+  summonReturnFocusRef: MutableRefObject<HTMLElement | null>;
 }
 
 const GIT_FOCUS_REFRESH_THROTTLE_MS = 1500;
@@ -217,6 +260,92 @@ function syncCommentSeq(
   }
 }
 
+export async function executeGoalScopedHandoff(params: {
+  readonly req: GoalHandoffRequest;
+  readonly bridge: Pick<
+    RendererBridge,
+    "createSession" | "bindSessionToWork" | "loadWorkBridge"
+  >;
+  readonly onPreparedDraft: (handoffPrompt: string) => void;
+  readonly onSuccess: (message: string) => void;
+  readonly onFailure: (message: string) => void;
+  readonly onFocusComposer?: () => void;
+}): Promise<boolean> {
+  const {
+    req,
+    bridge,
+    onPreparedDraft,
+    onSuccess,
+    onFailure,
+    onFocusComposer,
+  } = params;
+  const { sourceSession, linkedWork, handoffPrompt } = req;
+  const draftGit: DraftGitConfig | undefined =
+    sourceSession.isWorktree && sourceSession.cwd
+      ? {
+          mode: "existing-worktree",
+          worktreePath: sourceSession.cwd,
+          ...(sourceSession.branch
+            ? { worktreeBranch: sourceSession.branch }
+            : {}),
+          ...(sourceSession.isManagedWorktree !== undefined
+            ? { isManagedWorktree: sourceSession.isManagedWorktree }
+            : {}),
+        }
+      : undefined;
+
+  let created: SessionItem | null = null;
+  try {
+    created = await bridge.createSession(
+      sourceSession.hostId,
+      sourceSession.project,
+      draftGit,
+      linkedWork
+        ? {
+            pendingWorkId: linkedWork.id,
+            roleId:
+              linkedWork.status === "shaping"
+                ? "planner"
+                : linkedWork.status === "review"
+                  ? "reviewer"
+                  : "orchestrator",
+          }
+        : undefined,
+    );
+  } catch (err: unknown) {
+    onFailure(
+      err instanceof Error && err.message
+        ? `创建交接新会话失败：${err.message}`
+        : "创建交接新会话失败，请检查节点连接后重试",
+    );
+    return false;
+  }
+
+  if (!created) {
+    onFailure("创建交接新会话失败，请检查节点连接后重试");
+    return false;
+  }
+
+  if (
+    linkedWork &&
+    !created.isDraft &&
+    !created.id.startsWith("draft:") &&
+    bridge.bindSessionToWork
+  ) {
+    await bridge.bindSessionToWork(sourceSession.hostId, {
+      action: "bind",
+      sessionId: created.id,
+      workId: linkedWork.id,
+    });
+    void bridge.loadWorkBridge?.(sourceSession.hostId);
+  }
+
+  onPreparedDraft(handoffPrompt);
+  onFocusComposer?.();
+  onSuccess("已准备目标级交接草稿");
+  return true;
+}
+
 function DesktopWorkspace({
   snapshot,
   atmosphere,
@@ -232,6 +361,17 @@ function DesktopWorkspace({
   composerRef,
   canvasMode,
   setCanvasMode,
+  ledgerTab,
+  setLedgerTab,
+  graphViewport,
+  setGraphViewport,
+  quickSummonOpen,
+  setQuickSummonOpen,
+  onCloseQuickSummon,
+  sidecarOpen,
+  setSidecarOpen,
+  onCloseSidecar,
+  summonReturnFocusRef,
 }: ShellProps) {
   const { bridge, theme, setTheme } = useMetisBridge();
   const kb = useKeyboard();
@@ -260,6 +400,7 @@ function DesktopWorkspace({
   } | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
+  const [sidecarMounted, setSidecarMounted] = useState(false);
   const [remoteDirHost, setRemoteDirHost] = useState<HostNode | null>(null);
   const [createWorktreeTarget, setCreateWorktreeTarget] =
     useState<OpenCreateWorktreeTarget | null>(null);
@@ -285,10 +426,6 @@ function DesktopWorkspace({
     null,
   );
   const [hostScope, setHostScope] = useState<"all" | string>("all");
-  const [ledgerTab, setLedgerTab] = useState<WorkbenchLedgerTab>("graph");
-  const [graphViewport, setGraphViewport] = useState<GraphViewportMemory>(() =>
-    createDefaultGraphViewportMemory(),
-  );
   const [graphHighlightLabel, setGraphHighlightLabel] = useState<string | null>(
     null,
   );
@@ -299,6 +436,43 @@ function DesktopWorkspace({
     readonly project?: string;
   } | null>(null);
   const [quickCaptureFocusNonce, setQuickCaptureFocusNonce] = useState(0);
+  const [quickSummonMode, setQuickSummonMode] = useState<
+    QuickSummonMode | undefined
+  >(undefined);
+  const [quickSummonDraft, setQuickSummonDraft] = useState("");
+  const [includeViewport, setIncludeViewport] = useState(true);
+  const [pendingSidecarAsk, setPendingSidecarAsk] =
+    useState<SidecarPendingAsk | null>(null);
+  const [sidecarHeightPx, setSidecarHeightPx] = useState(240);
+  const [sidecarNodeIdOverride, setSidecarNodeIdOverride] = useState<
+    string | null
+  >(null);
+  const [sidecarViewportOverride, setSidecarViewportOverride] =
+    useState<SidecarViewportHintDto | null>(null);
+  const [bottomDockActiveTab, setBottomDockActiveTab] = useState<
+    "terminal" | "sidecar"
+  >("terminal");
+  const [customUndoToast, setCustomUndoToast] =
+    useState<GenericUndoToastItem | null>(null);
+  const [fastDecisionEnabled, setFastDecisionEnabled] = useState(false);
+  const [handoffDraftOverride, setHandoffDraftOverride] =
+    useState<ComposerDraftOverride | null>(null);
+  const [viewportSize, setViewportSize] = useState<{
+    readonly width: number;
+    readonly height: number;
+  }>(() =>
+    typeof window !== "undefined"
+      ? { width: window.innerWidth, height: window.innerHeight }
+      : { width: 1440, height: 900 },
+  );
+  const captureUndoControllerRef = useRef<QueuedCaptureUndoController | null>(
+    null,
+  );
+  if (!captureUndoControllerRef.current) {
+    captureUndoControllerRef.current = createQueuedCaptureUndoController();
+  }
+  const sidecarAskSeqRef = useRef(0);
+  const handoffSeqRef = useRef(0);
   const navStackRef = useRef<readonly WorkbenchNavStop[]>(navStack);
   navStackRef.current = navStack;
   const graphViewportRef = useRef<GraphViewportMemory>(graphViewport);
@@ -340,8 +514,29 @@ function DesktopWorkspace({
     if (diffOpen) setInspectorMounted(true);
   }, [diffOpen]);
   useEffect(() => {
-    if (terminalOpen) setTerminalMounted(true);
+    if (terminalOpen) {
+      setTerminalMounted(true);
+      setBottomDockActiveTab("terminal");
+    }
   }, [terminalOpen]);
+  useEffect(() => {
+    if (sidecarOpen) {
+      setSidecarMounted(true);
+      setBottomDockActiveTab("sidecar");
+    }
+  }, [sidecarOpen]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      setViewportSize((prev) =>
+        prev.width === window.innerWidth && prev.height === window.innerHeight
+          ? prev
+          : { width: window.innerWidth, height: window.innerHeight },
+      );
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const hiddenSet = useMemo(
     () => new Set(snapshot.hiddenHostIds),
@@ -1607,9 +1802,261 @@ function DesktopWorkspace({
     requestAnimationFrame(() => kb.focusRegion("inspector"));
   }, [kb, setDiffOpenScoped]);
 
+  useEffect(() => {
+    if (!activeNodeId || !bridge.getFastModelConfig) {
+      setFastDecisionEnabled(false);
+      return;
+    }
+    let alive = true;
+    void bridge
+      .getFastModelConfig(activeNodeId)
+      .then((res) => {
+        if (!alive) return;
+        const tier = res?.ok ? res.config?.decision?.tier : undefined;
+        setFastDecisionEnabled(Boolean(tier && tier !== "off"));
+      })
+      .catch(() => {
+        if (alive) setFastDecisionEnabled(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeNodeId, bridge, settingsOpen]);
+
+  useEffect(() => {
+    if (!quickSummonOpen && !sidecarOpen && sidecarViewportOverride !== null) {
+      setSidecarViewportOverride(null);
+    }
+  }, [quickSummonOpen, sidecarOpen, sidecarViewportOverride]);
+
+  useEffect(() => {
+    if (snapshot.lastUndoArchive?.undoId) {
+      setCustomUndoToast((prev) => {
+        if (prev) captureUndoControllerRef.current?.dismiss(prev.id);
+        return null;
+      });
+    }
+  }, [snapshot.lastUndoArchive?.undoId]);
+
+  const passiveViewportHint = useMemo<SidecarViewportHintDto | null>(() => {
+    const workspace =
+      activeInspectorWorkspaceId ||
+      activeWorkspaceId ||
+      selectedWorkRecord?.projectKey ||
+      undefined;
+    const work = selectedWorkRecord ?? activeSessionLinkedWork;
+    const activeFile = focusedFileTarget?.path || focusedDiffTarget?.path || undefined;
+    const sessionItem =
+      isSessionCanvas && activeSession && !activeSession.isDraft
+        ? activeSession
+        : null;
+    const selectionLabel =
+      (activeFile ? pathBaseName(activeFile) : undefined) ||
+      work?.title ||
+      sessionItem?.title ||
+      workspace;
+    if (!workspace && !work && !activeFile && !sessionItem) return null;
+    return {
+      ...(workspace ? { workspace } : {}),
+      ...(work ? { workId: work.id, workTitle: work.title } : {}),
+      ...(sessionItem
+        ? { sessionId: sessionItem.id, sessionTitle: sessionItem.title }
+        : {}),
+      ...(activeFile ? { activeFile } : {}),
+      ...(selectionLabel ? { selectionLabel } : {}),
+    };
+  }, [
+    activeInspectorWorkspaceId,
+    activeSession,
+    activeSessionLinkedWork,
+    activeWorkspaceId,
+    focusedDiffTarget?.path,
+    focusedFileTarget?.path,
+    isSessionCanvas,
+    selectedWorkRecord,
+  ]);
+
+  const effectiveViewportHint = sidecarViewportOverride ?? passiveViewportHint;
+
+  const openQuickSummon = useCallback(
+    (opts?: {
+      readonly mode?: QuickSummonMode;
+      readonly draft?: string;
+      readonly toggle?: boolean;
+      readonly viewportOverride?: SidecarViewportHintDto | null;
+      readonly hostId?: string;
+    }) => {
+      if (opts?.toggle && quickSummonOpen) {
+        onCloseQuickSummon();
+        return;
+      }
+      if (!quickSummonOpen && typeof document !== "undefined") {
+        const activeEl = document.activeElement;
+        summonReturnFocusRef.current =
+          activeEl && typeof (activeEl as HTMLElement).focus === "function"
+            ? (activeEl as HTMLElement)
+            : null;
+      }
+      if (opts?.mode) {
+        setQuickSummonMode(opts.mode);
+      } else if (!quickSummonOpen) {
+        setQuickSummonMode(undefined);
+      }
+      if (opts?.draft !== undefined) {
+        setQuickSummonDraft(opts.draft);
+      } else if (!quickSummonOpen) {
+        setQuickSummonDraft("");
+      }
+      if (opts?.viewportOverride !== undefined) {
+        setSidecarViewportOverride(opts.viewportOverride);
+      }
+      if (opts?.hostId) {
+        setSidecarNodeIdOverride(opts.hostId);
+      }
+      setCmdOpen(false);
+      setSettingsOpen(false);
+      kb.setShortcutSheetOpen(false);
+      setQuickSummonOpen(true);
+    },
+    [
+      kb,
+      onCloseQuickSummon,
+      quickSummonOpen,
+      setCmdOpen,
+      setQuickSummonOpen,
+      setSettingsOpen,
+      summonReturnFocusRef,
+    ],
+  );
+
+  const isCompactHeight = viewportSize.height < 840;
+  const bothBottomPanesOpen =
+    codeWorkspaceEnabled && terminalOpen && sidecarOpen;
+  const sharedBottomDock = isCompactHeight && bothBottomPanesOpen;
+
+  const toggleSidecar = useCallback(() => {
+    if (sharedBottomDock && sidecarOpen && bottomDockActiveTab !== "sidecar") {
+      setBottomDockActiveTab("sidecar");
+      requestAnimationFrame(() => kb.focusRegion("sidecar-ask"));
+      return;
+    }
+    setSidecarOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setBottomDockActiveTab("sidecar");
+        requestAnimationFrame(() => kb.focusRegion("sidecar-ask"));
+      }
+      return next;
+    });
+  }, [bottomDockActiveTab, kb, setSidecarOpen, sharedBottomDock, sidecarOpen]);
+
+  const toggleIncludeViewport = useCallback(() => {
+    setIncludeViewport((prev) => !prev);
+  }, []);
+
+  const handleQuickSummonAsk = useCallback(
+    (payload: QuickSummonAskPayload) => {
+      if (payload.nodeId) {
+        setSidecarNodeIdOverride(payload.nodeId);
+      }
+      setPendingSidecarAsk({
+        id: `ask_${++sidecarAskSeqRef.current}`,
+        question: payload.question,
+        viewportHint: payload.viewportHint,
+        includeViewport: payload.includeViewport,
+      });
+      setSidecarOpen(true);
+      setBottomDockActiveTab("sidecar");
+      requestAnimationFrame(() => kb.focusRegion("sidecar-ask"));
+    },
+    [kb, setSidecarOpen],
+  );
+
+  const handleAskMetisFromWork = useCallback(
+    (req: WorkLedgerAskRequest) => {
+      const targetHostId = req.hostId || effectiveOverviewHostId || activeNodeId;
+      const snippet =
+        req.quote?.excerpt?.trim() || req.work?.summary?.trim() || undefined;
+      const hint: SidecarViewportHintDto | null =
+        req.work || req.quote
+          ? {
+              ...(req.work?.projectKey ? { workspace: req.work.projectKey } : {}),
+              ...(req.work
+                ? { workId: req.work.id, workTitle: req.work.title }
+                : {}),
+              ...(req.quote?.filePath
+                ? { activeFile: req.quote.filePath }
+                : {}),
+              selectionLabel:
+                req.quote?.label ||
+                (req.quote?.filePath ? pathBaseName(req.quote.filePath) : undefined) ||
+                req.work?.title ||
+                req.work?.projectKey ||
+                undefined,
+              ...(snippet ? { snippet: snippet.slice(0, 2000) } : {}),
+            }
+          : null;
+      const directPrompt = req.prompt?.trim();
+      if (directPrompt) {
+        if (targetHostId) setSidecarNodeIdOverride(targetHostId);
+        if (hint) setSidecarViewportOverride(hint);
+        setPendingSidecarAsk({
+          id: `ask_${++sidecarAskSeqRef.current}`,
+          question: directPrompt,
+          viewportHint: hint ?? effectiveViewportHint,
+          includeViewport: true,
+        });
+        setSidecarOpen(true);
+        setBottomDockActiveTab("sidecar");
+        requestAnimationFrame(() => kb.focusRegion("sidecar-ask"));
+        return;
+      }
+      openQuickSummon({
+        mode: "ask",
+        draft: "",
+        viewportOverride: hint,
+        hostId: targetHostId || undefined,
+      });
+    },
+    [
+      activeNodeId,
+      effectiveOverviewHostId,
+      effectiveViewportHint,
+      kb,
+      openQuickSummon,
+      setSidecarOpen,
+    ],
+  );
+
+  const handleEmitQuickUndoToast = useCallback(
+    (item: GenericUndoToastItem) => {
+      setCustomUndoToast((prev) => {
+        if (prev && prev.id !== item.id) {
+          captureUndoControllerRef.current?.dismiss(prev.id);
+        }
+        return {
+          ...item,
+          onUndo: () => {
+            item.onUndo();
+            setCustomUndoToast(null);
+          },
+        };
+      });
+    },
+    [],
+  );
+
   useSyncFocusRegions(
     kb.activeRegion,
-    [sidebarOpen, diffOpen, terminalOpen, canvasMode, activeSessionKey],
+    [
+      sidebarOpen,
+      diffOpen,
+      terminalOpen,
+      quickSummonOpen,
+      sidecarOpen,
+      canvasMode,
+      activeSessionKey,
+    ],
     composerRef,
   );
   useDesktopCommands({
@@ -1632,10 +2079,17 @@ function DesktopWorkspace({
     codeWorkspaceEnabled,
     terminalOpen,
     hasTerminalSession: Boolean(terminalSessionId),
+    sidecarOpen,
+    sharedBottomDock,
+    bottomDockActiveTab,
+    onActivateBottomDockTab: setBottomDockActiveTab,
     composerTextareaRef: composerRef,
     setPrimaryTab: handleSelectSidebarTab,
     onOpenWorkLedger: openWorkLedger,
     onQuickCapture: handleQuickNewWork,
+    onToggleQuickSummon: () => openQuickSummon({ toggle: true }),
+    onToggleSidecar: toggleSidecar,
+    onToggleViewportContext: toggleIncludeViewport,
     onNavBack: handlePopNavStack,
     canNavBack: navStack.length > 0 || canvasMode !== "work_ledger",
     toggleArchiveView,
@@ -2212,6 +2666,119 @@ function DesktopWorkspace({
       void bridge.sendMessage(activeSession.id, "/compact", { mode: "send" });
   };
 
+  const handleGoalHandoff = useCallback(
+    async (req: GoalHandoffRequest) => {
+      if (canvasModeRef.current !== "session") {
+        pushCurrentNavStop();
+      }
+      selectPrimaryTab("sessions");
+      await executeGoalScopedHandoff({
+        req,
+        bridge,
+        onPreparedDraft: (handoffPrompt) => {
+          setHandoffDraftOverride({
+            text: handoffPrompt,
+            nonce: ++handoffSeqRef.current,
+          });
+        },
+        onFocusComposer: focusComposer,
+        onSuccess: (message) => {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "info",
+            message,
+          });
+        },
+        onFailure: (message) => {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "warn",
+            message,
+          });
+        },
+      });
+    },
+    [bridge, focusComposer, pushCurrentNavStop, selectPrimaryTab],
+  );
+
+  const inspectorVisible =
+    diffOpen &&
+    (canvasMode === "session"
+      ? Boolean(activeInspectorCwd) || inspectorTab === "artifacts"
+      : codeWorkspaceEnabled && Boolean(activeInspectorCwd));
+  const effectiveSidecarNodeId =
+    sidecarNodeIdOverride ||
+    activeInspectorNodeId ||
+    activeNodeId ||
+    fallbackHost?.id ||
+    "";
+  const terminalTabShortcut =
+    getCommandPrimaryBinding(
+      kb.commands,
+      TERMINAL_TOGGLE_COMMAND_ID,
+      kb.isMac,
+      "ctrl+`",
+    ) ?? "";
+  const sidecarTabShortcut =
+    getCommandPrimaryBinding(
+      kb.commands,
+      SIDECAR_TOGGLE_COMMAND_ID,
+      kb.isMac,
+      "mod+shift+j",
+    ) ?? "";
+  const archiveUndoToast: GenericUndoToastItem | null =
+    snapshot.lastUndoArchive &&
+    dismissedUndoId !== snapshot.lastUndoArchive.undoId
+      ? {
+          id: snapshot.lastUndoArchive.undoId,
+          label: `已归档「${snapshot.lastUndoArchive.title}」`,
+          actionLabel: "撤销",
+          testId: "archive-undo-toast",
+          onUndo: () => handleUndoArchive(snapshot.lastUndoArchive?.sessionId),
+        }
+      : null;
+  const activeUndoToast = customUndoToast ?? archiveUndoToast;
+  const handleDismissActiveUndoToast = useCallback(() => {
+    if (customUndoToast) {
+      captureUndoControllerRef.current?.dismiss(customUndoToast.id);
+      setCustomUndoToast(null);
+      return;
+    }
+    handleDismissUndoArchive();
+  }, [customUndoToast, handleDismissUndoArchive]);
+
+  const sidecarVisible =
+    sidecarOpen && (!sharedBottomDock || bottomDockActiveTab === "sidecar");
+  const sidecarPaneElement = (
+    <SidecarAskPane
+      open={sidecarOpen}
+      visible={sidecarVisible}
+      nodeId={effectiveSidecarNodeId}
+      bridge={bridge}
+      dockPosition="bottom"
+      userHeightPx={sidecarHeightPx}
+      onChangeUserHeightPx={setSidecarHeightPx}
+      viewportHint={effectiveViewportHint}
+      includeViewport={includeViewport}
+      onToggleIncludeViewport={toggleIncludeViewport}
+      pendingAsk={pendingSidecarAsk}
+      onPendingAskConsumed={(id) =>
+        setPendingSidecarAsk((cur) => (cur?.id === id ? null : cur))
+      }
+      onClose={onCloseSidecar}
+      onOpenModelSettings={() => openSettings("models")}
+      onPromoted={(_result, nodeId) => {
+        if (nodeId) {
+          void bridge.loadWorkDigest?.(nodeId);
+          void bridge.loadWorkBridge?.(nodeId);
+        }
+      }}
+      onOpenWorkItem={(workId, nodeId) =>
+        handleSelectWorkId(workId as WorkId, nodeId)
+      }
+    />
+  );
+
   return (
     <div className="metis-shell">
       <TopBar
@@ -2224,12 +2791,14 @@ function DesktopWorkspace({
         inspectorFull={inspectorFull}
         diffPanelOpen={diffOpen}
         terminalOpen={codeWorkspaceEnabled && terminalOpen}
+        quickSummonOpen={quickSummonOpen}
         codeWorkspaceEnabled={codeWorkspaceEnabled}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleDiffPanel={toggleDiff}
         onToggleTerminal={() => {
           if (codeWorkspaceEnabled) setTerminalOpen((v) => !v);
         }}
+        onOpenQuickSummon={() => openQuickSummon({ toggle: true })}
         onOpenCommandPalette={() => {
           setSettingsOpen(false);
           kb.setShortcutSheetOpen(false);
@@ -2256,8 +2825,8 @@ function DesktopWorkspace({
             decisionQueueCount={decisionQueue.totalCount}
             onSelectTab={handleSelectSidebarTab}
             onSelectWorkLedger={openWorkLedger}
-            onQuickNewWork={handleQuickNewWork}
-            onQuickDispatch={handleQuickNewWork}
+            onQuickNewWork={() => openQuickSummon({ mode: "capture" })}
+            onQuickDispatch={() => openQuickSummon({ mode: "dispatch" })}
             onSelectWorkId={handleSelectWorkId}
             onFocusWorkspaceInGraph={(projectKey) =>
               handleFocusProjectInGraph(projectKey, { toggle: true })
@@ -2296,131 +2865,141 @@ function DesktopWorkspace({
         )}
         <div className="workbench-stage">
           <div className="workbench-upper">
-            {(canvasMode === "work_ledger" || canvasMode === "work_item") && (
-              <WorkLedgerView
-                snapshot={snapshot}
-                selectedWorkId={canvasMode === "work_item" ? selectedWorkId : null}
-                selectedWorkHostId={
-                  canvasMode === "work_item" ? selectedWorkHostId : null
-                }
-                hostScope={hostScope}
-                onChangeHostScope={(scope) => setHostScope(scope)}
-                ledgerTab={ledgerTab}
-                onChangeLedgerTab={setLedgerTab}
-                graphViewport={graphViewport}
-                onChangeGraphViewport={setGraphViewport}
-                graphHighlightLabel={graphHighlightLabel}
-                onClearGraphHighlight={() => setGraphHighlightLabel(null)}
-                quickCaptureFocusNonce={quickCaptureFocusNonce}
-                onSelectWorkId={handleSelectWorkId}
-                onBackFromWork={handleBackToOverview}
-                onFocusProjectInGraph={(projectKey) =>
-                  handleFocusProjectInGraph(projectKey)
-                }
-                onSelectSession={selectSession}
-                onCreateWorkSession={handleCreateWorkSession}
-                onOpenSubagent={selectSession}
-                onOpenWorkInspector={handleOpenWorkInspector}
-                onOpenPacks={handleOpenPacks}
-                onOpenFile={handleOpenReferencedFile}
-                onAnswerPendingQuestion={(id, answer, target) =>
-                  bridge.respondQuestion(id, answer, target)
-                }
-                onResolvePermission={(id, decision, note, target) =>
-                  bridge.respondApproval(id, decision, note, target)
-                }
-                onRespondElicitation={(id, reply, target) =>
-                  bridge.respondElicitation?.(id, reply, target)
-                }
-                onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-              />
-            )}
-            {canvasMode === "archive" && (
-              <ArchiveView
-                snapshot={snapshot}
-                onOpenSession={openArchivedSessionFromView}
-                onRestoreSession={handleRestoreSession}
-                onContinueInMainRepo={handleContinueInMainRepo}
-                onDeleteSession={
-                  bridge.deleteSession ? handleDeleteSession : undefined
-                }
-              />
-            )}
-            {canvasMode === "session" && (
-              <ConversationPane
-                snapshot={snapshot}
-                session={activeSession}
-                activeWorkspace={activeWorkspace}
-                sidebarOpen={sidebarOpen}
-                onRenameSession={(id, title) =>
-                  void bridge.renameSession(id, title)
-                }
-                onSelectSession={selectSession}
-                onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
-                onRestoreSession={handleRestoreSession}
-                openedFromArchive={openedArchivedFromView}
-                onReturnToArchive={returnToArchiveView}
-                onContinueInMainRepo={handleContinueInMainRepo}
-                onDeleteSession={
-                  bridge.deleteSession ? handleDeleteSession : undefined
-                }
-                onCreateSession={createSession}
-                onPickProjectFolder={pickProjectFolder}
-                onCompactContext={compactContext}
-                onSendPrompt={(id, text, mode) =>
-                  void bridge.sendPrompt(id, text, mode)
-                }
-                onStopRun={(id) => void bridge.stopSession(id)}
-                onRemoveQueued={(sid, itemId) =>
-                  void bridge.removeQueuedMessage(sid, itemId)
-                }
-                onResolveApproval={(id, d, n) =>
-                  bridge.resolveApproval(id, d, n)
-                }
-                onAnswerQuestion={(id, a) => bridge.answerQuestion(id, a)}
-                onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-                onOpenDiffFile={codeWorkspaceEnabled ? openDiffFile : undefined}
-                onOpenDiff={codeWorkspaceEnabled ? openSessionDiff : undefined}
-                onOpenArtifacts={openSessionArtifacts}
-                onOpenFile={handleOpenReferencedFile}
-                onOpenFiles={
-                  codeWorkspaceEnabled ? openSessionFiles : undefined
-                }
-                onBrowseDirectory={handleBrowseDirectory}
-                onOpenTerminal={codeWorkspaceEnabled ? openTerminal : undefined}
-                onOpenSettings={openSettings}
-                diffPanelOpen={diffOpen && inspectorTab === "diff"}
-                artifactsPanelOpen={diffOpen && inspectorTab === "artifacts"}
-                workspaceHighlightNonce={workspaceHighlightNonce}
-                diffComments={comments}
-                diffCommentsCount={comments.length}
-                onClearDiffComments={clearComments}
-                onRemoveDiffComment={removeComment}
-                focusedMessageTarget={focusedMessageTarget}
-                onJumpToAttachment={handleJumpToAttachment}
-                incomingAttachment={incomingAttachment}
-                onIncomingAttachmentConsumed={handleIncomingAttachmentConsumed}
-                composerTextareaRef={composerRef}
-                onFocusComposer={() => kb.focusRegion("composer")}
-                onOpenModelSettings={(provider) =>
-                  openSettings("models", provider)
-                }
-                isRegionActive={kb.activeRegion === "stream"}
-                onOpenBridge={handleBackToOverview}
-                onOpenWorkHome={handleBackToWorkHome}
-                onFocusProjectInGraph={(projectKey) =>
-                  handleFocusProjectInGraph(projectKey)
-                }
-              />
-            )}
+            <div
+              className="workbench-canvas-column"
+              data-testid="workbench-canvas-column"
+            >
+              {(canvasMode === "work_ledger" || canvasMode === "work_item") && (
+                <WorkLedgerView
+                  snapshot={snapshot}
+                  selectedWorkId={
+                    canvasMode === "work_item" ? selectedWorkId : null
+                  }
+                  selectedWorkHostId={
+                    canvasMode === "work_item" ? selectedWorkHostId : null
+                  }
+                  hostScope={hostScope}
+                  onChangeHostScope={(scope) => setHostScope(scope)}
+                  ledgerTab={ledgerTab}
+                  onChangeLedgerTab={setLedgerTab}
+                  graphViewport={graphViewport}
+                  onChangeGraphViewport={setGraphViewport}
+                  graphHighlightLabel={graphHighlightLabel}
+                  onClearGraphHighlight={() => setGraphHighlightLabel(null)}
+                  quickCaptureFocusNonce={quickCaptureFocusNonce}
+                  onSelectWorkId={handleSelectWorkId}
+                  onBackFromWork={handleBackToOverview}
+                  onFocusProjectInGraph={(projectKey) =>
+                    handleFocusProjectInGraph(projectKey)
+                  }
+                  onSelectSession={selectSession}
+                  onCreateWorkSession={handleCreateWorkSession}
+                  onOpenSubagent={selectSession}
+                  onOpenWorkInspector={handleOpenWorkInspector}
+                  onOpenPacks={handleOpenPacks}
+                  onAskMetis={handleAskMetisFromWork}
+                  onOpenFile={handleOpenReferencedFile}
+                  onAnswerPendingQuestion={(id, answer, target) =>
+                    bridge.respondQuestion(id, answer, target)
+                  }
+                  onResolvePermission={(id, decision, note, target) =>
+                    bridge.respondApproval(id, decision, note, target)
+                  }
+                  onRespondElicitation={(id, reply, target) =>
+                    bridge.respondElicitation?.(id, reply, target)
+                  }
+                  onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
+                />
+              )}
+              {canvasMode === "archive" && (
+                <ArchiveView
+                  snapshot={snapshot}
+                  onOpenSession={openArchivedSessionFromView}
+                  onRestoreSession={handleRestoreSession}
+                  onContinueInMainRepo={handleContinueInMainRepo}
+                  onDeleteSession={
+                    bridge.deleteSession ? handleDeleteSession : undefined
+                  }
+                />
+              )}
+              {canvasMode === "session" && (
+                <ConversationPane
+                  snapshot={snapshot}
+                  session={activeSession}
+                  activeWorkspace={activeWorkspace}
+                  sidebarOpen={sidebarOpen}
+                  onRenameSession={(id, title) =>
+                    void bridge.renameSession(id, title)
+                  }
+                  onSelectSession={selectSession}
+                  onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
+                  onRestoreSession={handleRestoreSession}
+                  openedFromArchive={openedArchivedFromView}
+                  onReturnToArchive={returnToArchiveView}
+                  onContinueInMainRepo={handleContinueInMainRepo}
+                  onDeleteSession={
+                    bridge.deleteSession ? handleDeleteSession : undefined
+                  }
+                  onCreateSession={createSession}
+                  onPickProjectFolder={pickProjectFolder}
+                  onCompactContext={compactContext}
+                  onSendPrompt={(id, text, mode) =>
+                    void bridge.sendPrompt(id, text, mode)
+                  }
+                  onStopRun={(id) => void bridge.stopSession(id)}
+                  onRemoveQueued={(sid, itemId) =>
+                    void bridge.removeQueuedMessage(sid, itemId)
+                  }
+                  onResolveApproval={(id, d, n) =>
+                    bridge.resolveApproval(id, d, n)
+                  }
+                  onAnswerQuestion={(id, a) => bridge.answerQuestion(id, a)}
+                  onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
+                  onOpenDiffFile={
+                    codeWorkspaceEnabled ? openDiffFile : undefined
+                  }
+                  onOpenDiff={codeWorkspaceEnabled ? openSessionDiff : undefined}
+                  onOpenArtifacts={openSessionArtifacts}
+                  onOpenFile={handleOpenReferencedFile}
+                  onOpenFiles={
+                    codeWorkspaceEnabled ? openSessionFiles : undefined
+                  }
+                  onBrowseDirectory={handleBrowseDirectory}
+                  onOpenTerminal={
+                    codeWorkspaceEnabled ? openTerminal : undefined
+                  }
+                  onOpenSettings={openSettings}
+                  diffPanelOpen={diffOpen && inspectorTab === "diff"}
+                  artifactsPanelOpen={diffOpen && inspectorTab === "artifacts"}
+                  workspaceHighlightNonce={workspaceHighlightNonce}
+                  diffComments={comments}
+                  diffCommentsCount={comments.length}
+                  onClearDiffComments={clearComments}
+                  onRemoveDiffComment={removeComment}
+                  focusedMessageTarget={focusedMessageTarget}
+                  onJumpToAttachment={handleJumpToAttachment}
+                  draftOverride={handoffDraftOverride}
+                  onDraftConsumed={() => setHandoffDraftOverride(null)}
+                  incomingAttachment={incomingAttachment}
+                  onIncomingAttachmentConsumed={handleIncomingAttachmentConsumed}
+                  composerTextareaRef={composerRef}
+                  onFocusComposer={() => kb.focusRegion("composer")}
+                  onOpenModelSettings={(provider) =>
+                    openSettings("models", provider)
+                  }
+                  isRegionActive={kb.activeRegion === "stream"}
+                  onOpenBridge={handleBackToOverview}
+                  onOpenWorkHome={handleBackToWorkHome}
+                  onFocusProjectInGraph={(projectKey) =>
+                    handleFocusProjectInGraph(projectKey)
+                  }
+                  onGoalHandoff={handleGoalHandoff}
+                />
+              )}
+            </div>
             {(inspectorMounted || diffOpen) && (
               <InspectorPane
-                visible={
-                  diffOpen &&
-                  (canvasMode === "session"
-                    ? Boolean(activeInspectorCwd) || inspectorTab === "artifacts"
-                    : codeWorkspaceEnabled && Boolean(activeInspectorCwd))
-                }
+                visible={inspectorVisible}
                 nodeId={activeInspectorNodeId}
                 workspaceId={activeInspectorWorkspaceId}
                 sessionId={activeInspectorSessionId}
@@ -2579,20 +3158,78 @@ function DesktopWorkspace({
                 </div>
               )}
           </div>
-          {codeWorkspaceEnabled && (terminalMounted || terminalOpen) && (
-            <TerminalDock
-              key={activeNodeId || "local"}
-              nodeId={activeNodeId}
-              hostName={activeHostName}
-              sessionId={terminalSessionId}
-              draftRequiresMessage={Boolean(!terminalSessionId)}
-              isLiveMode={snapshot.isLiveMode}
-              cwd={activeCwd}
-              theme={theme}
-              visible={terminalOpen}
-              onClose={() => setTerminalOpen(false)}
-            />
-          )}
+          <div
+            className={`workbench-bottom-dock-slot${sharedBottomDock ? " is-tabbed" : ""}`}
+            data-testid="workbench-bottom-dock"
+            data-shared-tabs={sharedBottomDock ? "true" : "false"}
+          >
+            {sharedBottomDock && (
+              <div
+                className="bottom-dock-switcher"
+                role="tablist"
+                aria-label="底部面板切换"
+                data-testid="bottom-dock-switcher"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bottomDockActiveTab === "terminal"}
+                  className={`bottom-dock-tab${bottomDockActiveTab === "terminal" ? " is-active" : ""}`}
+                  data-testid="bottom-dock-tab-terminal"
+                  onClick={() => {
+                    setBottomDockActiveTab("terminal");
+                    requestAnimationFrame(() => kb.focusRegion("terminal"));
+                  }}
+                >
+                  <span>终端</span>
+                  {terminalTabShortcut && (
+                    <kbd className="qs-kbd mono">{terminalTabShortcut}</kbd>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bottomDockActiveTab === "sidecar"}
+                  className={`bottom-dock-tab${bottomDockActiveTab === "sidecar" ? " is-active" : ""}`}
+                  data-testid="bottom-dock-tab-sidecar"
+                  onClick={() => {
+                    setBottomDockActiveTab("sidecar");
+                    requestAnimationFrame(() => kb.focusRegion("sidecar-ask"));
+                  }}
+                >
+                  <span>便签问答</span>
+                  {sidecarTabShortcut && (
+                    <kbd className="qs-kbd mono">{sidecarTabShortcut}</kbd>
+                  )}
+                </button>
+              </div>
+            )}
+            {codeWorkspaceEnabled && (terminalMounted || terminalOpen) && (
+              <TerminalDock
+                key={activeNodeId || "local"}
+                nodeId={activeNodeId}
+                hostName={activeHostName}
+                sessionId={terminalSessionId}
+                draftRequiresMessage={Boolean(!terminalSessionId)}
+                isLiveMode={snapshot.isLiveMode}
+                cwd={activeCwd}
+                theme={theme}
+                visible={
+                  terminalOpen &&
+                  (!sharedBottomDock || bottomDockActiveTab === "terminal")
+                }
+                onClose={() => setTerminalOpen(false)}
+              />
+            )}
+            {(sidecarMounted || sidecarOpen) && (
+              <div
+                className={`bottom-dock-sidecar-wrap${!sidecarVisible ? " is-hidden" : ""}`}
+                data-testid="stage-sidecar-slot"
+              >
+                {sidecarPaneElement}
+              </div>
+            )}
+          </div>
         </div>
       </div>
       <div data-testid="global-statusbar" style={{ flexShrink: 0 }}>
@@ -2786,18 +3423,70 @@ function DesktopWorkspace({
           </div>,
           document.body,
         )}
-      {snapshot.lastUndoArchive &&
-        dismissedUndoId !== snapshot.lastUndoArchive.undoId && (
-          <UndoToast
-            toast={{
-              id: snapshot.lastUndoArchive.undoId,
-              sessionId: snapshot.lastUndoArchive.sessionId,
-              title: snapshot.lastUndoArchive.title,
-            }}
-            onUndo={handleUndoArchive}
-            onDismiss={handleDismissUndoArchive}
-          />
-        )}
+      {activeUndoToast && (
+        <UndoToast
+          toast={activeUndoToast}
+          onDismiss={handleDismissActiveUndoToast}
+          isMac={kb.isMac}
+        />
+      )}
+      <QuickSummonBar
+        open={quickSummonOpen}
+        bridge={bridge}
+        hosts={visibleHosts.length > 0 ? visibleHosts : snapshot.hosts}
+        activeNodeId={effectiveSidecarNodeId}
+        activeWorkspace={activeWorkspace}
+        worktreesByRepo={snapshot.worktreesByRepo}
+        viewportHint={effectiveViewportHint}
+        includeViewport={includeViewport}
+        onToggleIncludeViewport={toggleIncludeViewport}
+        initialMode={quickSummonMode}
+        initialDraft={quickSummonDraft}
+        fastDecisionEnabled={fastDecisionEnabled}
+        returnFocusElRef={summonReturnFocusRef}
+        captureUndoController={captureUndoControllerRef.current}
+        onClose={onCloseQuickSummon}
+        onEmitUndoToast={handleEmitQuickUndoToast}
+        onCaptured={({ nodeId }) => {
+          if (nodeId) {
+            void bridge.loadWorkDigest?.(nodeId);
+            void bridge.loadWorkBridge?.(nodeId);
+          }
+        }}
+        onCaptureUndone={({ nodeId }) => {
+          if (nodeId) {
+            void bridge.loadWorkDigest?.(nodeId);
+            void bridge.loadWorkBridge?.(nodeId);
+          }
+        }}
+        onCaptureUndoError={({ error }) => {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "warn",
+            message: error,
+          });
+        }}
+        onCaptureError={({ error }) => {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "warn",
+            message: error,
+          });
+        }}
+        onDispatched={({ nodeId, response }) => {
+          if (nodeId) {
+            void bridge.loadWorkDigest?.(nodeId);
+            void bridge.loadWorkBridge?.(nodeId);
+          }
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "info",
+            message: `已派发后台任务「${response.work.title}」`,
+          });
+        }}
+        onSubmitAsk={handleQuickSummonAsk}
+        isMac={kb.isMac}
+      />
       <CapabilityPacksModal
         open={packsModalOpen}
         nodeId={effectivePacksNodeId}
@@ -2832,7 +3521,14 @@ export function App() {
     tab: "models",
   });
   const composerRef = useRef<HTMLElement | null>(null);
+  const summonReturnFocusRef = useRef<HTMLElement | null>(null);
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("work_ledger");
+  const [ledgerTab, setLedgerTab] = useState<WorkbenchLedgerTab>("graph");
+  const [graphViewport, setGraphViewport] = useState<GraphViewportMemory>(() =>
+    createDefaultGraphViewportMemory(),
+  );
+  const [quickSummonOpen, setQuickSummonOpen] = useState(false);
+  const [sidecarOpen, setSidecarOpen] = useState(false);
 
   useEffect(() => {
     applyAtmosphereToDocument(atmosphere, false);
@@ -2947,6 +3643,41 @@ export function App() {
     if (cmdOpen) setCmdOpen(false);
     else if (settingsOpen) setSettingsOpen(false);
   }, [cmdOpen, settingsOpen]);
+  const restoreSummonReturnFocus = useCallback(() => {
+    const target = summonReturnFocusRef.current;
+    if (!target || typeof target.focus !== "function") return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      window.requestAnimationFrame(() => {
+        target.focus({ preventScroll: true });
+      });
+    } else {
+      target.focus({ preventScroll: true });
+    }
+  }, []);
+  const handleCloseQuickSummon = useCallback(
+    (opts?: { readonly skipRestoreFocus?: boolean }) => {
+      setQuickSummonOpen(false);
+      if (!opts?.skipRestoreFocus) {
+        restoreSummonReturnFocus();
+      }
+    },
+    [restoreSummonReturnFocus],
+  );
+  const handleCloseNodePeek = useCallback(() => {
+    setGraphViewport((prev) =>
+      prev.selectedNodeId === null ? prev : { ...prev, selectedNodeId: null },
+    );
+  }, []);
+  const handleCloseSidecar = useCallback(() => {
+    setSidecarOpen(false);
+  }, []);
+  const nodePeekOpen =
+    canvasMode === "work_ledger" &&
+    ledgerTab === "graph" &&
+    graphViewport.selectedNodeId !== null;
   const onFocusRegion = useCallback((region: FocusRegionId) => {
     if (region === "composer") {
       composerRef.current?.focus({ preventScroll: true });
@@ -2969,11 +3700,16 @@ export function App() {
   return (
     <KeyboardProvider
       hasOverlay={cmdOpen || settingsOpen}
+      quickSummonOpen={quickSummonOpen}
+      nodePeekOpen={nodePeekOpen}
       hasPendingApproval={canvasMode === "session" && Boolean(activeApproval)}
       approvalRisk={canvasMode === "session" ? approvalRisk : "none"}
       hasPendingQuestion={canvasMode === "session" && Boolean(activeQuestion)}
       isStreaming={isCurrentCanvasStreaming}
       onCloseOverlay={closeOverlay}
+      onCloseQuickSummon={handleCloseQuickSummon}
+      onCloseNodePeek={handleCloseNodePeek}
+      onCloseSidecar={handleCloseSidecar}
       onStopRun={() => {
         if (canvasMode === "session" && activeSession) {
           void bridge.stopSession(activeSession.id);
@@ -2996,6 +3732,17 @@ export function App() {
         composerRef={composerRef}
         canvasMode={canvasMode}
         setCanvasMode={setCanvasMode}
+        ledgerTab={ledgerTab}
+        setLedgerTab={setLedgerTab}
+        graphViewport={graphViewport}
+        setGraphViewport={setGraphViewport}
+        quickSummonOpen={quickSummonOpen}
+        setQuickSummonOpen={setQuickSummonOpen}
+        onCloseQuickSummon={handleCloseQuickSummon}
+        sidecarOpen={sidecarOpen}
+        setSidecarOpen={setSidecarOpen}
+        onCloseSidecar={handleCloseSidecar}
+        summonReturnFocusRef={summonReturnFocusRef}
       />
     </KeyboardProvider>
   );

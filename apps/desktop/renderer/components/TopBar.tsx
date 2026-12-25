@@ -18,6 +18,7 @@ import type {
 import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
 import {
   getCommandPrimaryBinding,
+  QUICK_SUMMON_COMMAND_ID,
   TERMINAL_TOGGLE_COMMAND_ID,
 } from "../keyboard/registry";
 import {
@@ -36,12 +37,12 @@ interface TopBarProps {
   inspectorFull?: boolean;
   diffPanelOpen: boolean;
   terminalOpen: boolean;
-  chiefDrawerOpen?: boolean;
+  quickSummonOpen?: boolean;
   codeWorkspaceEnabled?: boolean;
   onToggleSidebar: () => void;
   onToggleDiffPanel: () => void;
   onToggleTerminal: () => void;
-  onToggleChiefDrawer?: () => void;
+  onOpenQuickSummon?: () => void;
   onOpenCommandPalette: () => void;
   onSelectAttentionSession: (sessionId: string) => void;
   onSelectAttentionWork?: (workId: WorkId, hostId?: string) => void;
@@ -58,12 +59,12 @@ export function TopBar({
   inspectorFull = false,
   diffPanelOpen,
   terminalOpen,
-  chiefDrawerOpen = false,
+  quickSummonOpen = false,
   codeWorkspaceEnabled = true,
   onToggleSidebar,
   onToggleDiffPanel,
   onToggleTerminal,
-  onToggleChiefDrawer,
+  onOpenQuickSummon,
   onOpenCommandPalette,
   onSelectAttentionSession,
   onSelectAttentionWork,
@@ -152,9 +153,13 @@ export function TopBar({
     "";
   const attentionChordKey =
     getCommandPrimaryBinding(commands, "chord.approval", isMac, "g a") ?? "";
-  const chiefDrawerKey =
-    getCommandPrimaryBinding(commands, "chief.toggle-drawer", isMac, "mod+j") ??
-    "";
+  const quickSummonKey =
+    getCommandPrimaryBinding(
+      commands,
+      QUICK_SUMMON_COMMAND_ID,
+      isMac,
+      "mod+j",
+    ) ?? "";
 
   const handleSelectAttention = (item: UnifiedAttentionItem) => {
     setAttentionOpen(false);
@@ -489,16 +494,18 @@ export function TopBar({
           </div>
         )}
 
-        {onToggleChiefDrawer && (
+        {onOpenQuickSummon && (
           <button
             type="button"
             className={`metis-summon-orb tone-${orbTone} ${
-              chiefDrawerOpen ? "active" : ""
+              quickSummonOpen ? "active" : ""
             }`}
-            aria-pressed={chiefDrawerOpen}
-            aria-label={chiefDrawerOpen ? "收起快捷唤起" : "随手唤起 Metis"}
-            title={chiefDrawerKey ? `Metis (${chiefDrawerKey})` : "Metis"}
-            onClick={onToggleChiefDrawer}
+            aria-pressed={quickSummonOpen}
+            aria-label={quickSummonOpen ? "收起随手唤起" : "随手唤起 Metis"}
+            title={
+              quickSummonKey ? `随手唤起 (${quickSummonKey})` : "随手唤起"
+            }
+            onClick={onOpenQuickSummon}
             data-testid="topbar-metis-orb"
             data-orb-tone={orbTone}
           >

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   createApprovalCommands,
   createQuestionCommands,
+  createQuickSummonModeCommands,
   ESC_STOP_WINDOW_MS,
+  FOCUS_REGION_IDS,
   formatBinding,
   formatBindingKeycaps,
   getChordHints,
@@ -11,16 +14,31 @@ import {
   isBottomDockShortcutContext,
   isChordPrefix,
   isCommandRepeatAllowed,
+  isDecisionQueueShortcutContext,
+  isImeComposingEvent,
   isMacPlatform,
   matchCommand,
+  NAV_BACK_STACK_BINDINGS,
   normalizeKeyEvent,
+  OVERVIEW_COMMAND_BINDINGS,
+  PARENT_SESSION_COMMAND_BINDINGS,
+  QUICK_SUMMON_BINDINGS,
+  QUICK_SUMMON_COMMAND_ID,
   resolveEscapeLayer,
   resolveSpacePeekDown,
   resolveSpacePeekHold,
   resolveSpacePeekUp,
+  SIDECAR_TOGGLE_BINDINGS,
+  SIDECAR_TOGGLE_COMMAND_ID,
   SPACE_PEEK_HOLD_MS,
+  SUBAGENT_NEXT_SIBLING_BINDINGS,
+  SUBAGENT_NEXT_SIBLING_COMMAND_ID,
+  SUBAGENT_PREV_SIBLING_BINDINGS,
+  SUBAGENT_PREV_SIBLING_COMMAND_ID,
   TERMINAL_TOGGLE_BINDINGS,
   TERMINAL_TOGGLE_COMMAND_ID,
+  VIEWPORT_CONTEXT_TOGGLE_BINDINGS,
+  VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID,
 } from "../renderer/keyboard/registry.ts";
 import type {
   CommandDefinition,
@@ -677,4 +695,669 @@ test("Space 240ms peek state machine distinguishes short-press toggle and long-p
     action: "noop",
     press: null,
   });
+});
+
+test("FocusRegionId defines all 8 regions and ShortcutSheet REGION_LABELS maps them cleanly without banned jargon", () => {
+  assert.deepEqual(FOCUS_REGION_IDS, [
+    "sidebar",
+    "stream",
+    "composer",
+    "bottom-dock",
+    "inspector",
+    "terminal",
+    "quick-summon",
+    "sidecar-ask",
+  ]);
+
+  const sheetSource = readFileSync(
+    new URL("../renderer/components/ShortcutSheet.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(sheetSource, /'quick-summon':\s*'随手唤起'/);
+  assert.match(sheetSource, /'sidecar-ask':\s*'便签问答'/);
+
+  const bannedJargon = [
+    "塑形",
+    "就绪前沿",
+    "堆肥",
+    "背压",
+    "穿透",
+    "L1",
+    "L2",
+    "L3",
+    "CAS",
+    "FSRS",
+    "MetaWork",
+    "聚簇",
+    "双环",
+    "自演化",
+    "玻璃箱",
+    "只读问答",
+    "work_mutate",
+    "意图性摩擦",
+    "宽容",
+    "衰减潮汐",
+    "今日焦点",
+    "随手聊",
+    "制品",
+    "锚点",
+    "遗产",
+    "Jarvis",
+    "贾维斯",
+    "管家",
+    "工作幕僚",
+  ];
+  for (const term of bannedJargon) {
+    assert.equal(
+      sheetSource.includes(term),
+      false,
+      `ShortcutSheet.tsx must not contain banned term: ${term}`,
+    );
+  }
+});
+
+test("resolveEscapeLayer enforces all 9 IME-safe priority layers in exact order", () => {
+  // Layer 1: IME composition (isComposing || keyCode === 229) preempts everything
+  assert.equal(isImeComposingEvent({ key: "Escape", isComposing: true }), true);
+  assert.equal(isImeComposingEvent({ key: "Escape", keyCode: 229 }), true);
+  assert.equal(isImeComposingEvent({ key: "Escape", keyCode: 27 }), false);
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        isComposing: true,
+        hasOverlay: true,
+        quickSummonOpen: true,
+        chordPrefix: "g",
+        nodePeekOpen: true,
+        region: "sidecar-ask",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "noop",
+  );
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        isComposing: false,
+        keyCode: 229,
+        hasOverlay: true,
+        quickSummonOpen: true,
+        chordPrefix: "g",
+        nodePeekOpen: true,
+      }),
+      900,
+      1000,
+    ),
+    "noop",
+  );
+
+  // Layer 2: overlayCount > 0 || shortcutSheetOpen preempts quickSummon & below
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        hasOverlay: true,
+        quickSummonOpen: true,
+        chordPrefix: "g",
+        nodePeekOpen: true,
+        region: "sidecar-ask",
+        isTextInput: true,
+      }),
+      null,
+      1000,
+    ),
+    "close-overlay",
+  );
+
+  // Layer 3: quickSummonOpen preempts chordPrefix, nodePeekOpen, sidecar-ask, terminal, text input
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        quickSummonOpen: true,
+        chordPrefix: "g",
+        nodePeekOpen: true,
+        region: "quick-summon",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "close-quick-summon",
+  );
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        quickSummonOpen: true,
+        region: "terminal",
+        isTextInput: true,
+      }),
+      null,
+      1000,
+    ),
+    "close-quick-summon",
+  );
+
+  // Layer 4: chordPrefix !== null preempts nodePeekOpen, sidecar-ask, terminal, text input
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        chordPrefix: "[",
+        nodePeekOpen: true,
+        region: "sidecar-ask",
+        isTextInput: true,
+      }),
+      null,
+      1000,
+    ),
+    "cancel-chord",
+  );
+
+  // Layer 5: nodePeekOpen preempts sidecar-ask, terminal, text input, streaming
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        nodePeekOpen: true,
+        region: "sidecar-ask",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "close-node-peek",
+  );
+
+  // Layer 6: sidecar-ask blurs text input first, then closes sidecar on next Esc
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        region: "sidecar-ask",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "blur-input",
+  );
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        region: "sidecar-ask",
+        isTextInput: false,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "close-sidecar",
+  );
+
+  // Layer 7: terminal passes Esc through to PTY
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        region: "terminal",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "noop",
+  );
+
+  // Layer 8: text input in other regions blurs input without killing stream
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({
+        region: "composer",
+        isTextInput: true,
+        isStreaming: true,
+      }),
+      900,
+      1000,
+    ),
+    "blur-input",
+  );
+
+  // Layer 9: streaming 1200ms double-tap abort / idle return-stream
+  assert.equal(
+    resolveEscapeLayer(baseCtx({ isStreaming: true }), null, 1000),
+    "confirm-stop",
+  );
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({ isStreaming: true }),
+      1000,
+      1000 + ESC_STOP_WINDOW_MS,
+    ),
+    "stop-run",
+  );
+  assert.equal(
+    resolveEscapeLayer(
+      baseCtx({ isStreaming: true }),
+      1000,
+      1000 + ESC_STOP_WINDOW_MS + 1,
+    ),
+    "confirm-stop",
+  );
+  assert.equal(
+    resolveEscapeLayer(baseCtx({ region: "inspector" }), null, 1000),
+    "return-stream",
+  );
+});
+
+test("quick-summon Mod+1..3 inputSafe commands cleanly preempt global nav.focus-* regardless of order", () => {
+  const picked: string[] = [];
+  const globalNavCmds: CommandDefinition[] = [
+    cmd("nav.focus-sidebar", ["mod+1"], {
+      inputSafe: true,
+      regions: ["sidebar"],
+    }),
+    cmd("nav.focus-stream", ["mod+2"], {
+      inputSafe: true,
+      regions: ["stream", "composer"],
+    }),
+    cmd("nav.toggle-inspector", ["mod+3"], {
+      inputSafe: true,
+      regions: ["inspector"],
+      when: () => true,
+    }),
+  ];
+  const quickSummonCmds = createQuickSummonModeCommands({
+    onSelectCapture: () => picked.push("capture"),
+    onSelectDispatch: () => picked.push("dispatch"),
+    onSelectAsk: () => picked.push("ask"),
+  });
+
+  // Also test minimal quick-summon commands without manual priority (regionBonus breaks tie over nav.toggle-inspector)
+  const minimalQuickSummonCmds: CommandDefinition[] = [
+    cmd("qs.mod1", ["mod+1"], {
+      inputSafe: true,
+      regions: ["quick-summon"],
+      when: (c) => c.region === "quick-summon",
+    }),
+    cmd("qs.mod2", ["mod+2"], {
+      inputSafe: true,
+      regions: ["quick-summon"],
+      when: (c) => c.region === "quick-summon",
+    }),
+    cmd("qs.mod3", ["mod+3"], {
+      inputSafe: true,
+      regions: ["quick-summon"],
+      when: (c) => c.region === "quick-summon",
+    }),
+  ];
+
+  const qsInputCtx = baseCtx({
+    region: "quick-summon",
+    isTextInput: true,
+    quickSummonOpen: true,
+  });
+  const qsButtonCtx = baseCtx({
+    region: "quick-summon",
+    isTextInput: false,
+    quickSummonOpen: true,
+  });
+
+  for (const ordered of [
+    [...globalNavCmds, ...quickSummonCmds],
+    [...quickSummonCmds, ...globalNavCmds],
+  ]) {
+    for (const ctx of [qsInputCtx, qsButtonCtx]) {
+      assert.equal(
+        matchCommand(ordered, "mod+1", ctx, true)?.id,
+        "quick-summon.mode-capture",
+      );
+      assert.equal(
+        matchCommand(ordered, "mod+2", ctx, true)?.id,
+        "quick-summon.mode-dispatch",
+      );
+      assert.equal(
+        matchCommand(ordered, "mod+3", ctx, true)?.id,
+        "quick-summon.mode-ask",
+      );
+      assert.equal(
+        matchCommand(ordered, "mod+3", ctx, false)?.id,
+        "quick-summon.mode-ask",
+      );
+    }
+
+    // Outside quick-summon, Mod+1..3 cleanly resolve to global nav.focus-*
+    for (const region of [
+      "sidebar",
+      "stream",
+      "composer",
+      "inspector",
+      "sidecar-ask",
+    ] as const) {
+      const outsideCtx = baseCtx({ region, isTextInput: region === "composer" });
+      assert.equal(
+        matchCommand(ordered, "mod+1", outsideCtx, true)?.id,
+        "nav.focus-sidebar",
+      );
+      assert.equal(
+        matchCommand(ordered, "mod+2", outsideCtx, true)?.id,
+        "nav.focus-stream",
+      );
+      assert.equal(
+        matchCommand(ordered, "mod+3", outsideCtx, true)?.id,
+        "nav.toggle-inspector",
+      );
+    }
+  }
+
+  // Even without explicit priority, quick-summon region specificity beats global nav.toggle-inspector (which has `when`)
+  for (const ordered of [
+    [...globalNavCmds, ...minimalQuickSummonCmds],
+    [...minimalQuickSummonCmds, ...globalNavCmds],
+  ]) {
+    assert.equal(
+      matchCommand(ordered, "mod+1", qsInputCtx, true)?.id,
+      "qs.mod1",
+    );
+    assert.equal(
+      matchCommand(ordered, "mod+2", qsInputCtx, true)?.id,
+      "qs.mod2",
+    );
+    assert.equal(
+      matchCommand(ordered, "mod+3", qsInputCtx, true)?.id,
+      "qs.mod3",
+    );
+  }
+
+  matchCommand(quickSummonCmds, "mod+1", qsInputCtx, true)?.run();
+  matchCommand(quickSummonCmds, "mod+2", qsInputCtx, true)?.run();
+  matchCommand(quickSummonCmds, "mod+3", qsInputCtx, true)?.run();
+  assert.deepEqual(picked, ["capture", "dispatch", "ask"]);
+});
+
+test("Phase 4 canonical bindings and chords (Mod+J, Mod+Shift+J, Mod+Shift+C, [ s, ] s, g m/w, g p, Mod+[)", () => {
+  assert.equal(QUICK_SUMMON_COMMAND_ID, "chief.quick-summon");
+  assert.deepEqual(QUICK_SUMMON_BINDINGS, ["mod+j"]);
+  assert.equal(SIDECAR_TOGGLE_COMMAND_ID, "sidecar.toggle");
+  assert.deepEqual(SIDECAR_TOGGLE_BINDINGS, ["mod+shift+j"]);
+  assert.equal(
+    VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID,
+    "chief.toggle-viewport-context",
+  );
+  assert.deepEqual(VIEWPORT_CONTEXT_TOGGLE_BINDINGS, ["mod+shift+c"]);
+  assert.equal(SUBAGENT_PREV_SIBLING_COMMAND_ID, "chord.subagent-prev");
+  assert.deepEqual(SUBAGENT_PREV_SIBLING_BINDINGS, ["[ s"]);
+  assert.equal(SUBAGENT_NEXT_SIBLING_COMMAND_ID, "chord.subagent-next");
+  assert.deepEqual(SUBAGENT_NEXT_SIBLING_BINDINGS, ["] s"]);
+  assert.deepEqual(OVERVIEW_COMMAND_BINDINGS, ["g m", "g w"]);
+  assert.deepEqual(PARENT_SESSION_COMMAND_BINDINGS, ["g p"]);
+  assert.deepEqual(NAV_BACK_STACK_BINDINGS, ["mod+["]);
+
+  const cmds: CommandDefinition[] = [
+    cmd(QUICK_SUMMON_COMMAND_ID, QUICK_SUMMON_BINDINGS, {
+      inputSafe: true,
+      terminalSafe: true,
+    }),
+    cmd(SIDECAR_TOGGLE_COMMAND_ID, SIDECAR_TOGGLE_BINDINGS, {
+      inputSafe: true,
+      terminalSafe: true,
+    }),
+    cmd(VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID, VIEWPORT_CONTEXT_TOGGLE_BINDINGS, {
+      inputSafe: true,
+    }),
+    cmd(SUBAGENT_PREV_SIBLING_COMMAND_ID, SUBAGENT_PREV_SIBLING_BINDINGS, {
+      chordLabel: "上一个子代理",
+      when: (c) => !c.hasOverlay,
+    }),
+    cmd(SUBAGENT_NEXT_SIBLING_COMMAND_ID, SUBAGENT_NEXT_SIBLING_BINDINGS, {
+      chordLabel: "下一个子代理",
+      when: (c) => !c.hasOverlay,
+    }),
+    cmd("work.open-ledger", OVERVIEW_COMMAND_BINDINGS, {
+      chordLabel: "全局总览",
+      when: (c) => !c.hasOverlay,
+    }),
+    cmd("chord.parent-session", PARENT_SESSION_COMMAND_BINDINGS, {
+      chordLabel: "父会话",
+      when: (c) => !c.hasOverlay,
+    }),
+    cmd("nav.back-stack", NAV_BACK_STACK_BINDINGS, {
+      when: (c) => !c.hasOverlay,
+    }),
+  ];
+
+  // Key event normalization across macOS and Linux/Windows
+  assert.equal(normalizeKeyEvent({ key: "j", metaKey: true }, true), "mod+j");
+  assert.equal(normalizeKeyEvent({ key: "j", ctrlKey: true }, false), "mod+j");
+  assert.equal(
+    normalizeKeyEvent({ key: "J", metaKey: true, shiftKey: true }, true),
+    "mod+shift+j",
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "C", ctrlKey: true, shiftKey: true }, false),
+    "mod+shift+c",
+  );
+  assert.equal(normalizeKeyEvent({ key: "[", metaKey: true }, true), "mod+[");
+  assert.equal(normalizeKeyEvent({ key: "[", ctrlKey: true }, false), "mod+[");
+  assert.equal(normalizeKeyEvent({ key: "[" }, true), "[");
+  assert.equal(normalizeKeyEvent({ key: "]" }, false), "]");
+
+  // Direct matching for Mod+J, Mod+Shift+J, Mod+Shift+C, Mod+[
+  const composerCtx = baseCtx({ region: "composer", isTextInput: true });
+  const termCtx = baseCtx({ region: "terminal" });
+  const streamCtx = baseCtx({ region: "stream" });
+  assert.equal(
+    matchCommand(cmds, "mod+j", composerCtx, true)?.id,
+    QUICK_SUMMON_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "mod+j", termCtx, false)?.id,
+    QUICK_SUMMON_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "mod+shift+j", composerCtx, true)?.id,
+    SIDECAR_TOGGLE_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "mod+shift+j", termCtx, true)?.id,
+    SIDECAR_TOGGLE_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "mod+shift+c", composerCtx, true)?.id,
+    VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "mod+[", streamCtx, true)?.id,
+    "nav.back-stack",
+  );
+
+  // Chords: [ s, ] s, g m, g w, g p
+  assert.equal(isChordPrefix(cmds, "[", streamCtx, true), true);
+  assert.equal(isChordPrefix(cmds, "]", streamCtx, false), true);
+  assert.equal(isChordPrefix(cmds, "g", streamCtx, true), true);
+  assert.equal(
+    matchCommand(cmds, "s", baseCtx({ chordPrefix: "[" }), true)?.id,
+    SUBAGENT_PREV_SIBLING_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "s", baseCtx({ chordPrefix: "]" }), false)?.id,
+    SUBAGENT_NEXT_SIBLING_COMMAND_ID,
+  );
+  assert.equal(
+    matchCommand(cmds, "m", baseCtx({ chordPrefix: "g" }), true)?.id,
+    "work.open-ledger",
+  );
+  assert.equal(
+    matchCommand(cmds, "w", baseCtx({ chordPrefix: "g" }), false)?.id,
+    "work.open-ledger",
+  );
+  assert.equal(
+    matchCommand(cmds, "p", baseCtx({ chordPrefix: "g" }), true)?.id,
+    "chord.parent-session",
+  );
+
+  // Chord hints for [ and ]
+  assert.deepEqual(
+    getChordHints(cmds, "[", streamCtx, true).map((e) => ({
+      key: e.key,
+      label: e.label,
+    })),
+    [{ key: "s", label: "上一个子代理" }],
+  );
+  assert.deepEqual(
+    getChordHints(cmds, "]", streamCtx, false).map((e) => ({
+      key: e.key,
+      label: e.label,
+    })),
+    [{ key: "s", label: "下一个子代理" }],
+  );
+
+  // Chords are suppressed when QuickSummonBar is open or during IME keyCode 229
+  assert.equal(
+    isChordPrefix(cmds, "[", baseCtx({ quickSummonOpen: true }), true),
+    false,
+  );
+  assert.equal(
+    isChordPrefix(cmds, "g", baseCtx({ keyCode: 229 }), true),
+    false,
+  );
+  assert.deepEqual(
+    getChordHints(cmds, "g", baseCtx({ quickSummonOpen: true }), true),
+    [],
+  );
+
+  // Display formatting
+  assert.equal(formatBinding("mod+j", true), "⌘J");
+  assert.equal(formatBinding("mod+shift+j", true), "⌘⇧J");
+  assert.equal(formatBinding("mod+shift+c", false), "Ctrl+Shift+C");
+  assert.equal(formatBinding("[ s", true), "[ S");
+  assert.equal(formatBinding("] s", false), "] S");
+  assert.equal(formatBinding("mod+[", true), "⌘[");
+  assert.deepEqual(formatBindingKeycaps("[ s", true), ["[", "S"]);
+  assert.deepEqual(formatBindingKeycaps("mod+[", false), ["Ctrl", "["]);
+});
+
+test("Decision-card single keys remain blocked in quick-summon/sidecar-ask and scoped to bottom-dock or [data-decision-queue]", () => {
+  const approvalCmds = createApprovalCommands({
+    isDestructive: false,
+    onAllowOnce: () => {},
+    onAllowSession: () => {},
+    onDeny: () => {},
+    onFocusRedirect: () => {},
+  });
+  const destructiveCmds = createApprovalCommands({
+    isDestructive: true,
+    onAllowOnce: () => {},
+    onAllowSession: () => {},
+    onDeny: () => {},
+    onFocusRedirect: () => {},
+  });
+
+  // New regions (quick-summon, sidecar-ask) and quickSummonOpen=true must block single-key approvals
+  for (const blockedCtx of [
+    baseCtx({
+      region: "quick-summon",
+      hasPendingApproval: true,
+      approvalRisk: "standard",
+    }),
+    baseCtx({
+      region: "sidecar-ask",
+      hasPendingApproval: true,
+      approvalRisk: "standard",
+    }),
+    baseCtx({
+      region: "stream",
+      quickSummonOpen: true,
+      hasPendingApproval: true,
+      approvalRisk: "standard",
+    }),
+    baseCtx({
+      region: "bottom-dock",
+      keyCode: 229,
+      hasPendingApproval: true,
+      approvalRisk: "standard",
+    }),
+  ]) {
+    assert.equal(isBottomDockShortcutContext(blockedCtx), false);
+    assert.equal(isDecisionQueueShortcutContext(blockedCtx), false);
+    for (const k of ["1", "y", "2", "n", "r"]) {
+      assert.equal(matchCommand(approvalCmds, k, blockedCtx, false), null);
+    }
+  }
+
+  // Strictly scoped decision queue context allows bottom-dock and [data-decision-queue] container only
+  const inQueueCtx = baseCtx({
+    region: "stream",
+    inDecisionQueue: true,
+    hasPendingApproval: true,
+    approvalRisk: "standard",
+  });
+  const bareStreamCtx = baseCtx({
+    region: "stream",
+    inDecisionQueue: false,
+    hasPendingApproval: true,
+    approvalRisk: "standard",
+  });
+  assert.equal(isDecisionQueueShortcutContext(inQueueCtx), true);
+  assert.equal(isDecisionQueueShortcutContext(bareStreamCtx), false);
+  assert.equal(
+    isDecisionQueueShortcutContext(
+      baseCtx({ region: "bottom-dock", hasPendingApproval: true }),
+    ),
+    true,
+  );
+  // Even with inDecisionQueue=true, text input, overlay, quickSummonOpen, or terminal still block
+  assert.equal(
+    isDecisionQueueShortcutContext(
+      baseCtx({ region: "stream", inDecisionQueue: true, isTextInput: true }),
+    ),
+    false,
+  );
+  assert.equal(
+    isDecisionQueueShortcutContext(
+      baseCtx({ region: "terminal", inDecisionQueue: true }),
+    ),
+    false,
+  );
+  assert.equal(
+    isDecisionQueueShortcutContext(
+      baseCtx({
+        region: "stream",
+        inDecisionQueue: true,
+        quickSummonOpen: true,
+      }),
+    ),
+    false,
+  );
+
+  // Destructive Shift+Enter inside [data-decision-queue] is allowed, blocked when quickSummonOpen=true
+  assert.equal(
+    matchCommand(
+      destructiveCmds,
+      "shift+enter",
+      baseCtx({
+        region: "inspector",
+        inDecisionQueue: true,
+        hasPendingApproval: true,
+        approvalRisk: "destructive",
+      }),
+      false,
+    )?.id,
+    "dock.approval.allow-destructive",
+  );
+  assert.equal(
+    matchCommand(
+      destructiveCmds,
+      "shift+enter",
+      baseCtx({
+        region: "bottom-dock",
+        quickSummonOpen: true,
+        hasPendingApproval: true,
+        approvalRisk: "destructive",
+      }),
+      false,
+    ),
+    null,
+  );
 });

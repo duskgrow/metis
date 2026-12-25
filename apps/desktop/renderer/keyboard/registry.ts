@@ -12,14 +12,57 @@ export const CHORD_TIMEOUT_MS = 1500;
 export const ESC_STOP_WINDOW_MS = 1200;
 export const SPACE_PEEK_HOLD_MS = 240;
 
+export const FOCUS_REGION_IDS: readonly FocusRegionId[] = [
+  "sidebar",
+  "stream",
+  "composer",
+  "bottom-dock",
+  "inspector",
+  "terminal",
+  "quick-summon",
+  "sidecar-ask",
+] as const;
+
 export const TERMINAL_TOGGLE_COMMAND_ID = "nav.toggle-terminal";
 export const TERMINAL_TOGGLE_BINDINGS: readonly string[] = ["mod+4", "ctrl+`"];
+
+export const QUICK_SUMMON_COMMAND_ID = "chief.quick-summon";
+export const QUICK_SUMMON_BINDINGS: readonly string[] = ["mod+j"];
+
+export const SIDECAR_TOGGLE_COMMAND_ID = "sidecar.toggle";
+export const SIDECAR_TOGGLE_BINDINGS: readonly string[] = ["mod+shift+j"];
+
+export const VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID =
+  "chief.toggle-viewport-context";
+export const VIEWPORT_CONTEXT_TOGGLE_BINDINGS: readonly string[] = [
+  "mod+shift+c",
+];
+
+export const SUBAGENT_PREV_SIBLING_COMMAND_ID = "chord.subagent-prev";
+export const SUBAGENT_PREV_SIBLING_BINDINGS: readonly string[] = ["[ s"];
+
+export const SUBAGENT_NEXT_SIBLING_COMMAND_ID = "chord.subagent-next";
+export const SUBAGENT_NEXT_SIBLING_BINDINGS: readonly string[] = ["] s"];
+
+export const OVERVIEW_COMMAND_BINDINGS: readonly string[] = ["g m", "g w"];
+export const PARENT_SESSION_COMMAND_BINDINGS: readonly string[] = ["g p"];
+export const NAV_BACK_STACK_BINDINGS: readonly string[] = ["mod+["];
 
 export const BOTTOM_DOCK_SAFE_REGIONS: ReadonlySet<FocusRegionId> = new Set([
   "bottom-dock",
   "stream",
   "composer",
 ]);
+
+export function isImeComposingEvent(
+  e: Pick<KeyEventLike, "isComposing" | "keyCode">,
+): boolean {
+  return Boolean(e.isComposing) || e.keyCode === 229;
+}
+
+function isImeComposingContext(ctx: KeyContext): boolean {
+  return ctx.isComposing || ctx.keyCode === 229;
+}
 
 const MODIFIER_KEYS = new Set([
   "Shift",
@@ -232,7 +275,7 @@ function isCommandAllowedInContext(
   effectiveKey: string,
   ctx: KeyContext,
 ): boolean {
-  if (ctx.isComposing) return false;
+  if (isImeComposingContext(ctx)) return false;
   if (ctx.region === "terminal" && cmd.terminalSafe !== true) return false;
   if (ctx.isTextInput && cmd.inputSafe !== true && effectiveKey !== "escape")
     return false;
@@ -246,7 +289,7 @@ export function matchCommand(
   ctx: KeyContext,
   isMac: boolean = isMacPlatform(),
 ): CommandDefinition | null {
-  if (ctx.isComposing || !key) return null;
+  if (isImeComposingContext(ctx) || !key) return null;
   const rawEffective = ctx.chordPrefix ? `${ctx.chordPrefix} ${key}` : key;
   const effectiveKey = canonicalizeBindingForPlatform(rawEffective, isMac);
 
@@ -259,7 +302,8 @@ export function matchCommand(
     );
     if (!binds || !isCommandAllowedInContext(cmd, effectiveKey, ctx)) continue;
 
-    const score = (cmd.when ? 100 : 0) + (cmd.priority ?? 0);
+    const regionBonus = cmd.regions?.includes(ctx.region) ? 50 : 0;
+    const score = (cmd.when ? 100 : 0) + regionBonus + (cmd.priority ?? 0);
     if (score >= bestScore) {
       bestScore = score;
       best = cmd;
@@ -274,8 +318,15 @@ export function isChordPrefix(
   ctx: KeyContext,
   isMac: boolean = isMacPlatform(),
 ): boolean {
-  if (ctx.isComposing || ctx.chordPrefix !== null || ctx.hasOverlay || !key)
+  if (
+    isImeComposingContext(ctx) ||
+    ctx.chordPrefix !== null ||
+    ctx.hasOverlay ||
+    ctx.quickSummonOpen === true ||
+    !key
+  ) {
     return false;
+  }
   const prefix = `${canonicalizeBindingForPlatform(key, isMac)} `;
 
   for (const cmd of commands) {
@@ -293,11 +344,25 @@ export function resolveEscapeLayer(
   nowMs: number,
   confirmWindowMs: number = ESC_STOP_WINDOW_MS,
 ): EscapeAction {
-  if (ctx.isComposing) return "noop";
+  // Layer 1: IME composition guard (isComposing || keyCode === 229)
+  if (isImeComposingContext(ctx)) return "noop";
+  // Layer 2: Modal overlays or ShortcutSheet
   if (ctx.hasOverlay) return "close-overlay";
-  if (ctx.chordPrefix) return "cancel-chord";
+  // Layer 3: Non-modal QuickSummonBar
+  if (ctx.quickSummonOpen === true) return "close-quick-summon";
+  // Layer 4: Active key chord prefix
+  if (ctx.chordPrefix !== null && ctx.chordPrefix !== "") return "cancel-chord";
+  // Layer 5: In-place L1 graph node peek
+  if (ctx.nodePeekOpen === true) return "close-node-peek";
+  // Layer 6: Sidecar Ask pane (blur text input first, close pane on subsequent Esc)
+  if (ctx.region === "sidecar-ask") {
+    return ctx.isTextInput ? "blur-input" : "close-sidecar";
+  }
+  // Layer 7: Terminal PTY pass-through
   if (ctx.region === "terminal") return "noop";
+  // Layer 8: Focused text input blur
   if (ctx.isTextInput) return "blur-input";
+  // Layer 9: Streaming 1200ms double-Esc abort / idle return to stream
   if (ctx.isStreaming) {
     if (
       lastEscAt !== null &&
@@ -318,7 +383,14 @@ export function getChordHints(
   isMac: boolean = isMacPlatform(),
 ): readonly ChordHintEntry[] {
   if (!prefix) return [];
-  if (ctx && (ctx.isComposing || ctx.hasOverlay)) return [];
+  if (
+    ctx &&
+    (isImeComposingContext(ctx) ||
+      ctx.hasOverlay ||
+      ctx.quickSummonOpen === true)
+  ) {
+    return [];
+  }
   const normalizedPrefix = canonicalizeBindingForPlatform(prefix, isMac);
   const matchPrefix = `${normalizedPrefix} `;
   const entries: ChordHintEntry[] = [];
@@ -431,8 +503,81 @@ export function resolveSpacePeekUp(
 }
 
 export function isBottomDockShortcutContext(ctx: KeyContext): boolean {
-  if (ctx.isComposing || ctx.hasOverlay || ctx.isTextInput) return false;
-  return BOTTOM_DOCK_SAFE_REGIONS.has(ctx.region);
+  if (
+    isImeComposingContext(ctx) ||
+    ctx.hasOverlay ||
+    ctx.quickSummonOpen === true ||
+    ctx.isTextInput ||
+    ctx.region === "terminal"
+  ) {
+    return false;
+  }
+  return BOTTOM_DOCK_SAFE_REGIONS.has(ctx.region) || ctx.inDecisionQueue === true;
+}
+
+export function isDecisionQueueShortcutContext(ctx: KeyContext): boolean {
+  if (
+    isImeComposingContext(ctx) ||
+    ctx.hasOverlay ||
+    ctx.quickSummonOpen === true ||
+    ctx.isTextInput ||
+    ctx.region === "terminal"
+  ) {
+    return false;
+  }
+  return ctx.region === "bottom-dock" || ctx.inDecisionQueue === true;
+}
+
+export interface QuickSummonModeCommandHandlers {
+  onSelectCapture: () => void;
+  onSelectDispatch: () => void;
+  onSelectAsk: () => void;
+}
+
+export function createQuickSummonModeCommands(
+  handlers: QuickSummonModeCommandHandlers,
+): CommandDefinition[] {
+  const isQuickSummonFocused = (ctx: KeyContext): boolean =>
+    !ctx.hasOverlay && ctx.region === "quick-summon";
+
+  return [
+    {
+      id: "quick-summon.mode-capture",
+      title: "随手唤起：记一笔",
+      category: "输入",
+      defaultBindings: ["mod+1"],
+      regions: ["quick-summon"],
+      inputSafe: true,
+      paletteHidden: true,
+      priority: 60,
+      when: isQuickSummonFocused,
+      run: handlers.onSelectCapture,
+    },
+    {
+      id: "quick-summon.mode-dispatch",
+      title: "随手唤起：派后台",
+      category: "输入",
+      defaultBindings: ["mod+2"],
+      regions: ["quick-summon"],
+      inputSafe: true,
+      paletteHidden: true,
+      priority: 60,
+      when: isQuickSummonFocused,
+      run: handlers.onSelectDispatch,
+    },
+    {
+      id: "quick-summon.mode-ask",
+      title: "随手唤起：随便问",
+      category: "输入",
+      defaultBindings: ["mod+3"],
+      regions: ["quick-summon"],
+      inputSafe: true,
+      paletteHidden: true,
+      priority: 60,
+      when: isQuickSummonFocused,
+      run: handlers.onSelectAsk,
+    },
+  ];
 }
 
 export interface ApprovalCommandHandlers {

@@ -11,13 +11,15 @@ export interface ShortcutSheetProps {
 
 const CATEGORY_ORDER: readonly CommandCategory[] = ['导航', '会话', '输入', '审批', '审阅', '视图', '连接与同步']
 
-const REGION_LABELS: Readonly<Record<FocusRegionId, string>> = {
+export const REGION_LABELS: Readonly<Record<FocusRegionId, string>> = {
   sidebar: '侧边栏',
   stream: '对话流',
   composer: '输入框',
   'bottom-dock': '底部面板',
   inspector: '审阅面板',
   terminal: '终端',
+  'quick-summon': '随手唤起',
+  'sidecar-ask': '便签问答',
 }
 
 function makeProbeContext(region: FocusRegionId): KeyContext {

@@ -12,8 +12,10 @@ import {
   CHORD_HINT_DELAY_MS,
   CHORD_TIMEOUT_MS,
   ESC_STOP_WINDOW_MS,
+  FOCUS_REGION_IDS,
   isChordPrefix,
   isCommandRepeatAllowed,
+  isImeComposingEvent,
   isMacPlatform,
   matchCommand,
   normalizeKeyEvent,
@@ -26,14 +28,21 @@ import type {
   KeyContext,
 } from "./types";
 
+const VALID_FOCUS_REGIONS: ReadonlySet<string> = new Set(FOCUS_REGION_IDS);
+
 export interface KeyboardProviderProps {
   children: ReactNode;
   hasOverlay?: boolean;
+  quickSummonOpen?: boolean;
+  nodePeekOpen?: boolean;
   hasPendingApproval?: boolean;
   approvalRisk?: ApprovalRiskLevel;
   hasPendingQuestion?: boolean;
   isStreaming?: boolean;
   onCloseOverlay?: () => void;
+  onCloseQuickSummon?: () => void;
+  onCloseNodePeek?: () => void;
+  onCloseSidecar?: () => void;
   onStopRun?: () => void;
   onFocusRegion?: (region: FocusRegionId) => void;
 }
@@ -51,12 +60,31 @@ export interface KeyboardContextValue {
   setShortcutSheetOpen: (open: boolean) => void;
   hasOverlay: boolean;
   registerOverlay: () => () => void;
+  quickSummonOpen: boolean;
+  setQuickSummonOpen: (open: boolean) => void;
+  registerQuickSummon: (onClose?: () => void) => () => void;
+  nodePeekOpen: boolean;
+  setNodePeekOpen: (open: boolean) => void;
+  registerNodePeek: (onClose?: () => void) => () => void;
+  registerSidecarClose: (onClose: () => void) => () => void;
   commands: readonly CommandDefinition[];
   registerCommands: (cmds: readonly CommandDefinition[]) => () => void;
   isMac: boolean;
 }
 
 const KeyboardContext = createContext<KeyboardContextValue | null>(null);
+
+function invokeLatestHandler(
+  handlers: ReadonlyMap<symbol, () => void>,
+  fallback?: () => void,
+): void {
+  let latest: (() => void) | undefined;
+  for (const fn of handlers.values()) {
+    latest = fn;
+  }
+  if (latest) latest();
+  else fallback?.();
+}
 
 function isTextInputElement(el: Element | null): boolean {
   if (!el) return false;
@@ -73,21 +101,28 @@ function detectRegion(
   el: Element | null,
   fallback: FocusRegionId,
 ): FocusRegionId {
-  return (
-    (el
-      ?.closest?.("[data-focus-region]")
-      ?.getAttribute("data-focus-region") as FocusRegionId | null) ?? fallback
-  );
+  const attr = el
+    ?.closest?.("[data-focus-region]")
+    ?.getAttribute("data-focus-region");
+  if (attr && VALID_FOCUS_REGIONS.has(attr)) {
+    return attr as FocusRegionId;
+  }
+  return fallback;
 }
 
 export function KeyboardProvider({
   children,
   hasOverlay = false,
+  quickSummonOpen: quickSummonOpenProp = false,
+  nodePeekOpen: nodePeekOpenProp = false,
   hasPendingApproval = false,
   approvalRisk = "none",
   hasPendingQuestion = false,
   isStreaming = false,
   onCloseOverlay,
+  onCloseQuickSummon,
+  onCloseNodePeek,
+  onCloseSidecar,
   onStopRun,
   onFocusRegion,
 }: KeyboardProviderProps) {
@@ -99,13 +134,26 @@ export function KeyboardProvider({
   const [escStopHint, setEscStopHint] = useState(false);
   const [shortcutSheetOpen, setShortcutSheetOpen] = useState(false);
   const [overlayCount, setOverlayCount] = useState(0);
+  const [quickSummonStateOpen, setQuickSummonStateOpen] = useState(false);
+  const [quickSummonRegCount, setQuickSummonRegCount] = useState(0);
+  const [nodePeekStateOpen, setNodePeekStateOpen] = useState(false);
+  const [nodePeekRegCount, setNodePeekRegCount] = useState(0);
   const [commandsVersion, setCommandsVersion] = useState(0);
 
   const effectiveHasOverlay = Boolean(hasOverlay) || overlayCount > 0;
+  const effectiveQuickSummonOpen =
+    Boolean(quickSummonOpenProp) ||
+    quickSummonStateOpen ||
+    quickSummonRegCount > 0;
+  const effectiveNodePeekOpen =
+    Boolean(nodePeekOpenProp) || nodePeekStateOpen || nodePeekRegCount > 0;
 
   const registryRef = useRef<Map<symbol, readonly CommandDefinition[]>>(
     new Map(),
   );
+  const quickSummonHandlersRef = useRef<Map<symbol, () => void>>(new Map());
+  const nodePeekHandlersRef = useRef<Map<symbol, () => void>>(new Map());
+  const sidecarHandlersRef = useRef<Map<symbol, () => void>>(new Map());
   const prevRegionRef = useRef<FocusRegionId>("stream");
   const lastEscAtRef = useRef<number | null>(null);
   const timersRef = useRef<{
@@ -153,7 +201,7 @@ export function KeyboardProvider({
         `[data-focus-region="${id}"]`,
       );
       if (box) {
-        const primary =
+        const rawPrimary =
           id === "terminal"
             ? (box.querySelector<HTMLElement>(
                 ".terminal-tab-pane.active .xterm-helper-textarea",
@@ -164,6 +212,10 @@ export function KeyboardProvider({
               box.querySelector<HTMLElement>(".xterm-helper-textarea") ??
               box.querySelector<HTMLElement>('[data-focus-primary="true"]'))
             : box.querySelector<HTMLElement>('[data-focus-primary="true"]');
+        const primary =
+          rawPrimary && (rawPrimary as HTMLButtonElement).disabled
+            ? null
+            : rawPrimary;
         (primary ?? box).focus({ preventScroll: true });
       }
     },
@@ -190,6 +242,43 @@ export function KeyboardProvider({
       if (released) return;
       released = true;
       setOverlayCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+
+  const registerQuickSummon = useCallback((onClose?: () => void) => {
+    const token = Symbol("kb-quick-summon");
+    setQuickSummonRegCount((c) => c + 1);
+    if (onClose) quickSummonHandlersRef.current.set(token, onClose);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      quickSummonHandlersRef.current.delete(token);
+      setQuickSummonRegCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+
+  const registerNodePeek = useCallback((onClose?: () => void) => {
+    const token = Symbol("kb-node-peek");
+    setNodePeekRegCount((c) => c + 1);
+    if (onClose) nodePeekHandlersRef.current.set(token, onClose);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      nodePeekHandlersRef.current.delete(token);
+      setNodePeekRegCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+
+  const registerSidecarClose = useCallback((onClose: () => void) => {
+    const token = Symbol("kb-sidecar-close");
+    sidecarHandlersRef.current.set(token, onClose);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      sidecarHandlersRef.current.delete(token);
     };
   }, []);
 
@@ -231,10 +320,11 @@ export function KeyboardProvider({
     };
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target instanceof Element ? e.target : null;
-      const region = target
+      const attr = target
         ?.closest?.("[data-focus-region]")
-        ?.getAttribute("data-focus-region") as FocusRegionId | null;
-      if (region) {
+        ?.getAttribute("data-focus-region");
+      if (attr && VALID_FOCUS_REGIONS.has(attr)) {
+        const region = attr as FocusRegionId;
         setActiveRegion((prev) => {
           if (prev !== region) prevRegionRef.current = prev;
           return region;
@@ -257,11 +347,22 @@ export function KeyboardProvider({
       if (!key) return;
 
       const activeEl = document.activeElement;
+      const hasDomOverlay =
+        typeof document.querySelector === "function" &&
+        Boolean(
+          document.querySelector(
+            ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop, .work-drawer-backdrop",
+          ),
+        );
       const ctx: KeyContext = {
         region: detectRegion(activeEl, activeRegion),
         isTextInput: isTextInputElement(activeEl),
-        isComposing: e.isComposing || e.keyCode === 229,
-        hasOverlay: effectiveHasOverlay || shortcutSheetOpen,
+        isComposing: isImeComposingEvent(e),
+        keyCode: e.keyCode,
+        hasOverlay: effectiveHasOverlay || shortcutSheetOpen || hasDomOverlay,
+        quickSummonOpen: effectiveQuickSummonOpen,
+        nodePeekOpen: effectiveNodePeekOpen,
+        inDecisionQueue: Boolean(activeEl?.closest?.("[data-decision-queue]")),
         hasPendingApproval,
         approvalRisk,
         hasPendingQuestion,
@@ -281,8 +382,19 @@ export function KeyboardProvider({
         if (action === "close-overlay") {
           if (shortcutSheetOpen) setShortcutSheetOpen(false);
           else if (hasOverlay) onCloseOverlay?.();
+        } else if (action === "close-quick-summon") {
+          setQuickSummonStateOpen(false);
+          invokeLatestHandler(
+            quickSummonHandlersRef.current,
+            onCloseQuickSummon,
+          );
         } else if (action === "cancel-chord") {
           clearChord();
+        } else if (action === "close-node-peek") {
+          setNodePeekStateOpen(false);
+          invokeLatestHandler(nodePeekHandlersRef.current, onCloseNodePeek);
+        } else if (action === "close-sidecar") {
+          invokeLatestHandler(sidecarHandlersRef.current, onCloseSidecar);
         } else if (action === "blur-input") {
           if (activeEl instanceof HTMLElement) activeEl.blur();
         } else if (action === "confirm-stop") {
@@ -354,13 +466,18 @@ export function KeyboardProvider({
     clearChordTimers,
     commands,
     effectiveHasOverlay,
+    effectiveNodePeekOpen,
+    effectiveQuickSummonOpen,
     focusRegion,
     hasOverlay,
     hasPendingApproval,
     hasPendingQuestion,
     isMac,
     isStreaming,
+    onCloseNodePeek,
     onCloseOverlay,
+    onCloseQuickSummon,
+    onCloseSidecar,
     onStopRun,
     pendingChord,
     shortcutSheetOpen,
@@ -380,6 +497,13 @@ export function KeyboardProvider({
       setShortcutSheetOpen,
       hasOverlay: effectiveHasOverlay || shortcutSheetOpen,
       registerOverlay,
+      quickSummonOpen: effectiveQuickSummonOpen,
+      setQuickSummonOpen: setQuickSummonStateOpen,
+      registerQuickSummon,
+      nodePeekOpen: effectiveNodePeekOpen,
+      setNodePeekOpen: setNodePeekStateOpen,
+      registerNodePeek,
+      registerSidecarClose,
       commands,
       registerCommands,
       isMac,
@@ -388,12 +512,17 @@ export function KeyboardProvider({
       activeRegion,
       commands,
       effectiveHasOverlay,
+      effectiveNodePeekOpen,
+      effectiveQuickSummonOpen,
       escStopHint,
       focusRegion,
       isMac,
       pendingChord,
       registerCommands,
+      registerNodePeek,
       registerOverlay,
+      registerQuickSummon,
+      registerSidecarClose,
       shortcutSheetOpen,
       showChordHint,
       sidebarCursorId,
@@ -406,6 +535,11 @@ export function KeyboardProvider({
       {children}
     </KeyboardContext.Provider>
   );
+}
+
+export function useOptionalKeyboard(): KeyboardContextValue | null {
+  const ctx = useContext(KeyboardContext);
+  return ctx;
 }
 
 export function useKeyboard(): KeyboardContextValue {
@@ -422,4 +556,53 @@ export function useRegisterOverlay(active: boolean): void {
     if (!active || !registerOverlay) return;
     return registerOverlay();
   }, [active, registerOverlay]);
+}
+
+export function useRegisterQuickSummon(
+  active: boolean,
+  onClose?: () => void,
+): void {
+  const ctx = useContext(KeyboardContext);
+  const registerQuickSummon = ctx?.registerQuickSummon;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const hasOnClose = Boolean(onClose);
+  useEffect(() => {
+    if (!active || !registerQuickSummon) return;
+    return registerQuickSummon(
+      hasOnClose ? () => onCloseRef.current?.() : undefined,
+    );
+  }, [active, hasOnClose, registerQuickSummon]);
+}
+
+export function useRegisterNodePeek(
+  active: boolean,
+  onClose?: () => void,
+): void {
+  const ctx = useContext(KeyboardContext);
+  const registerNodePeek = ctx?.registerNodePeek;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const hasOnClose = Boolean(onClose);
+  useEffect(() => {
+    if (!active || !registerNodePeek) return;
+    return registerNodePeek(
+      hasOnClose ? () => onCloseRef.current?.() : undefined,
+    );
+  }, [active, hasOnClose, registerNodePeek]);
+}
+
+export function useRegisterSidecarClose(
+  active: boolean,
+  onClose?: () => void,
+): void {
+  const ctx = useContext(KeyboardContext);
+  const registerSidecarClose = ctx?.registerSidecarClose;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const hasOnClose = Boolean(onClose);
+  useEffect(() => {
+    if (!active || !hasOnClose || !registerSidecarClose) return;
+    return registerSidecarClose(() => onCloseRef.current?.());
+  }, [active, hasOnClose, registerSidecarClose]);
 }

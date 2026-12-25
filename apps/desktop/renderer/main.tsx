@@ -14,6 +14,7 @@ import './styles/git-picker.css'
 import './styles/archive-view.css'
 import './styles/work-view.css'
 import './styles/work-os-shell.css'
+import './styles/quick-summon.css'
 
 hydrateAppearanceFromStorage()
 

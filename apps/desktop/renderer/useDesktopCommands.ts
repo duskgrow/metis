@@ -21,8 +21,21 @@ import type { InspectorTab } from "./components/InspectorPane";
 import type { SettingsTab } from "./components/SettingsModal";
 import { useKeyboard, type KeyboardContextValue } from "./keyboard/context";
 import {
+  NAV_BACK_STACK_BINDINGS,
+  OVERVIEW_COMMAND_BINDINGS,
+  PARENT_SESSION_COMMAND_BINDINGS,
+  QUICK_SUMMON_BINDINGS,
+  QUICK_SUMMON_COMMAND_ID,
+  SIDECAR_TOGGLE_BINDINGS,
+  SIDECAR_TOGGLE_COMMAND_ID,
+  SUBAGENT_NEXT_SIBLING_BINDINGS,
+  SUBAGENT_NEXT_SIBLING_COMMAND_ID,
+  SUBAGENT_PREV_SIBLING_BINDINGS,
+  SUBAGENT_PREV_SIBLING_COMMAND_ID,
   TERMINAL_TOGGLE_BINDINGS,
   TERMINAL_TOGGLE_COMMAND_ID,
+  VIEWPORT_CONTEXT_TOGGLE_BINDINGS,
+  VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID,
 } from "./keyboard/registry";
 import type { CommandDefinition, FocusRegionId } from "./keyboard/types";
 
@@ -43,10 +56,17 @@ export interface DesktopCommandBindings {
   codeWorkspaceEnabled?: boolean;
   terminalOpen: boolean;
   hasTerminalSession?: boolean;
+  sidecarOpen?: boolean;
+  sharedBottomDock?: boolean;
+  bottomDockActiveTab?: "terminal" | "sidecar";
+  onActivateBottomDockTab?: (tab: "terminal" | "sidecar") => void;
   composerTextareaRef: MutableRefObject<HTMLElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
   onOpenWorkLedger?: () => void;
   onQuickCapture?: () => void;
+  onToggleQuickSummon?: () => void;
+  onToggleSidecar?: () => void;
+  onToggleViewportContext?: () => void;
   onNavBack?: () => void;
   canNavBack?: boolean;
   toggleArchiveView?: () => void;
@@ -63,6 +83,32 @@ export interface DesktopCommandBindings {
   openExternalFile?: () => void;
   onSelectSession?: (sessionId: string) => void;
   onToggleTheme?: () => void;
+}
+
+export function findSiblingSubagentSessionId(
+  sessions: readonly SessionItem[],
+  activeSession: SessionItem | null,
+  delta: -1 | 1,
+): string | null {
+  if (
+    !activeSession ||
+    activeSession.origin !== "subagent" ||
+    !activeSession.parentSessionId
+  ) {
+    return null;
+  }
+  const peers = sessions.filter(
+    (s) =>
+      !s.archived &&
+      !s.isDraft &&
+      s.origin === "subagent" &&
+      s.parentSessionId === activeSession.parentSessionId,
+  );
+  if (peers.length <= 1) return null;
+  const idx = peers.findIndex((s) => s.id === activeSession.id);
+  if (idx < 0) return peers[0]?.id ?? null;
+  const next = peers[(idx + delta + peers.length) % peers.length];
+  return next && next.id !== activeSession.id ? next.id : null;
 }
 
 export function pickNextAttentionSessionId(
@@ -173,6 +219,8 @@ export function useSyncFocusRegions(
     );
     syncEl('[data-testid="inspector-pane"]', "inspector", true);
     syncEl('[data-testid="terminal-dock"]', "terminal", true);
+    syncEl('[data-testid="quick-summon-bar"]', "quick-summon", true);
+    syncEl('[data-testid="sidecar-ask-pane"]', "sidecar-ask", true);
     if (composerTextareaRef.current)
       composerTextareaRef.current.dataset.focusRegion = "composer";
   }, [activeRegion, composerTextareaRef, ...deps]);
@@ -255,11 +303,27 @@ export function createDesktopCommands(
   };
   const toggleTerminal = (focusOnlyWhenOpen: boolean) => {
     const s = ref.current;
+    const activateTerminalTab = () => {
+      s.onActivateBottomDockTab?.("terminal");
+      requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+    };
+    if (
+      s.terminalOpen &&
+      s.sharedBottomDock &&
+      s.bottomDockActiveTab !== "terminal"
+    ) {
+      if (s.canvasMode && s.canvasMode !== "session" && !s.hasTerminalSession) {
+        if (!s.activeSession) return;
+        s.setPrimaryTab("sessions");
+      }
+      activateTerminalTab();
+      return;
+    }
     if (s.canvasMode && s.canvasMode !== "session") {
       if (s.hasTerminalSession) {
         if (!s.terminalOpen) {
           s.setTerminalOpen(true);
-          requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+          activateTerminalTab();
         } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "terminal") {
           s.kb.focusRegion("terminal");
         } else {
@@ -271,12 +335,12 @@ export function createDesktopCommands(
       if (!s.activeSession) return;
       s.setPrimaryTab("sessions");
       if (!s.terminalOpen) s.setTerminalOpen(true);
-      requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+      activateTerminalTab();
       return;
     }
     if (!s.terminalOpen) {
       s.setTerminalOpen(true);
-      requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+      activateTerminalTab();
     } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "terminal") {
       s.kb.focusRegion("terminal");
     } else {
@@ -464,6 +528,48 @@ export function createDesktopCommands(
       },
       ...(hasActiveSession
         ? [
+            {
+              id: "session.goal-handoff",
+              title: "目标级交接至新会话",
+              category: "会话" as const,
+              description: "提取当前目标与进展要点，在新会话中干净接续执行",
+              keywords: [
+                "handoff",
+                "goal",
+                "continue",
+                "fresh",
+                "session",
+                "目标级交接",
+                "交接",
+                "新会话",
+              ],
+              defaultBindings: [] as readonly string[],
+              when: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (
+                  s.canvasMode !== "session" ||
+                  !cur ||
+                  cur.isDraft ||
+                  cur.archived ||
+                  cur.origin === "subagent"
+                ) {
+                  return false;
+                }
+                const host = s.snapshot.hosts.find((h) => h.id === cur.hostId);
+                if (
+                  host &&
+                  host.status !== "online" &&
+                  host.status !== "degraded"
+                ) {
+                  return false;
+                }
+                return true;
+              },
+              run: () => {
+                window.dispatchEvent(new CustomEvent("metis:goal-handoff"));
+              },
+            },
             {
               id: "session.export-markdown",
               title: "导出当前会话为 Markdown",
@@ -803,19 +909,73 @@ export function createDesktopCommands(
         },
       },
       {
-        id: "work.quick-capture",
-        title: "快速记录事项",
+        id: QUICK_SUMMON_COMMAND_ID,
+        title: "随手唤起",
         category: "导航",
-        description: "切至事项账本并聚焦快速输入框",
-        keywords: ["metis", "work", "capture", "quick", "记一笔", "事项"],
-        defaultBindings: ["mod+j"],
+        description: "随手记一笔、派后台或发起便签问答",
+        keywords: [
+          "metis",
+          "summon",
+          "quick",
+          "capture",
+          "dispatch",
+          "ask",
+          "随手唤起",
+          "记一笔",
+          "派后台",
+          "随便问",
+        ],
+        defaultBindings: QUICK_SUMMON_BINDINGS,
         inputSafe: true,
         terminalSafe: true,
+        regions: ["quick-summon"],
         run: () => {
           const s = ref.current;
-          if (s.onQuickCapture) s.onQuickCapture();
+          if (s.onToggleQuickSummon) s.onToggleQuickSummon();
+          else if (s.onQuickCapture) s.onQuickCapture();
           else if (s.onOpenWorkLedger) s.onOpenWorkLedger();
           else s.setPrimaryTab("work");
+        },
+      },
+      {
+        id: SIDECAR_TOGGLE_COMMAND_ID,
+        title: "切换便签问答",
+        category: "视图",
+        description: "展开或收起便签问答面板",
+        keywords: [
+          "sidecar",
+          "ask",
+          "note",
+          "便签",
+          "问答",
+          "随便问",
+        ],
+        defaultBindings: SIDECAR_TOGGLE_BINDINGS,
+        inputSafe: true,
+        terminalSafe: true,
+        regions: ["sidecar-ask"],
+        run: () => {
+          ref.current.onToggleSidecar?.();
+        },
+      },
+      {
+        id: VIEWPORT_CONTEXT_TOGGLE_COMMAND_ID,
+        title: "切换附带当前视野",
+        category: "输入",
+        description: "切换随手唤起与便签问答是否默认附带当前工作区或文件视野",
+        keywords: [
+          "viewport",
+          "context",
+          "sidecar",
+          "ask",
+          "视野",
+          "上下文",
+          "便签",
+        ],
+        defaultBindings: VIEWPORT_CONTEXT_TOGGLE_BINDINGS,
+        inputSafe: true,
+        run: () => {
+          ref.current.onToggleViewportContext?.();
         },
       },
       {
@@ -824,7 +984,7 @@ export function createDesktopCommands(
         chordLabel: "全局总览",
         category: "导航",
         keywords: ["work", "ledger", "overview", "graph", "metis", "全局", "总览", "图谱", "事项"],
-        defaultBindings: ["g m", "g w"],
+        defaultBindings: OVERVIEW_COMMAND_BINDINGS,
         when: (ctx) => !ctx.hasOverlay,
         run: () => {
           const s = ref.current;
@@ -838,7 +998,7 @@ export function createDesktopCommands(
         category: "导航",
         description: "按导航栈返回上一层并还原图谱视口位置与筛选",
         keywords: ["back", "return", "nav", "stack", "viewport", "返回", "上一层", "图谱"],
-        defaultBindings: ["mod+["],
+        defaultBindings: NAV_BACK_STACK_BINDINGS,
         when: (ctx) =>
           !ctx.hasOverlay &&
           Boolean(ref.current.onNavBack) &&
@@ -1051,7 +1211,7 @@ export function createDesktopCommands(
           "子代理",
           "返回",
         ],
-        defaultBindings: ["g p"],
+        defaultBindings: PARENT_SESSION_COMMAND_BINDINGS,
         when: (ctx) =>
           !ctx.hasOverlay &&
           Boolean(
@@ -1069,6 +1229,81 @@ export function createDesktopCommands(
           else {
             s.setPrimaryTab("sessions");
             void s.bridge.selectSession(parentId);
+          }
+        },
+      },
+      {
+        id: SUBAGENT_PREV_SIBLING_COMMAND_ID,
+        title: "切换到上一个同级子代理",
+        chordLabel: "上一个子代理",
+        category: "导航",
+        description: "在同一父会话的同级子代理间向前切换",
+        keywords: [
+          "subagent",
+          "sibling",
+          "prev",
+          "previous",
+          "子代理",
+          "同级",
+          "上一个",
+        ],
+        defaultBindings: SUBAGENT_PREV_SIBLING_BINDINGS,
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          findSiblingSubagentSessionId(
+            ref.current.snapshot.sessions,
+            ref.current.activeSession,
+            -1,
+          ) !== null,
+        run: () => {
+          const s = ref.current;
+          const targetId = findSiblingSubagentSessionId(
+            s.snapshot.sessions,
+            s.activeSession,
+            -1,
+          );
+          if (!targetId) return;
+          if (s.onSelectSession) s.onSelectSession(targetId);
+          else {
+            s.setPrimaryTab("sessions");
+            void s.bridge.selectSession(targetId);
+          }
+        },
+      },
+      {
+        id: SUBAGENT_NEXT_SIBLING_COMMAND_ID,
+        title: "切换到下一个同级子代理",
+        chordLabel: "下一个子代理",
+        category: "导航",
+        description: "在同一父会话的同级子代理间向后切换",
+        keywords: [
+          "subagent",
+          "sibling",
+          "next",
+          "子代理",
+          "同级",
+          "下一个",
+        ],
+        defaultBindings: SUBAGENT_NEXT_SIBLING_BINDINGS,
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          findSiblingSubagentSessionId(
+            ref.current.snapshot.sessions,
+            ref.current.activeSession,
+            1,
+          ) !== null,
+        run: () => {
+          const s = ref.current;
+          const targetId = findSiblingSubagentSessionId(
+            s.snapshot.sessions,
+            s.activeSession,
+            1,
+          );
+          if (!targetId) return;
+          if (s.onSelectSession) s.onSelectSession(targetId);
+          else {
+            s.setPrimaryTab("sessions");
+            void s.bridge.selectSession(targetId);
           }
         },
       },
@@ -1281,6 +1516,7 @@ export function createDesktopCommands(
           }
           if (s.diffPanelOpen) regions.push("inspector");
           if (s.terminalOpen) regions.push("terminal");
+          if (s.sidecarOpen) regions.push("sidecar-ask");
           const idx = regions.indexOf(s.kb.activeRegion);
           const next = regions[(idx + 1) % regions.length] ?? "stream";
           if (
@@ -1289,6 +1525,24 @@ export function createDesktopCommands(
             s.snapshot.activeSessionId
           ) {
             s.kb.setSidebarCursorId(s.snapshot.activeSessionId);
+          }
+          if (
+            next === "terminal" &&
+            s.sharedBottomDock &&
+            s.bottomDockActiveTab !== "terminal"
+          ) {
+            s.onActivateBottomDockTab?.("terminal");
+            requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+            return;
+          }
+          if (
+            next === "sidecar-ask" &&
+            s.sharedBottomDock &&
+            s.bottomDockActiveTab !== "sidecar"
+          ) {
+            s.onActivateBottomDockTab?.("sidecar");
+            requestAnimationFrame(() => s.kb.focusRegion("sidecar-ask"));
+            return;
           }
           s.kb.focusRegion(next);
         },

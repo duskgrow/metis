@@ -1,5 +1,12 @@
 export type FocusRegionId =
-  "sidebar" | "stream" | "composer" | "bottom-dock" | "inspector" | "terminal";
+  | "sidebar"
+  | "stream"
+  | "composer"
+  | "bottom-dock"
+  | "inspector"
+  | "terminal"
+  | "quick-summon"
+  | "sidecar-ask";
 
 export type ApprovalRiskLevel = "none" | "standard" | "destructive";
 
@@ -13,6 +20,10 @@ export interface KeyContext {
   hasPendingQuestion: boolean;
   isStreaming: boolean;
   chordPrefix: string | null;
+  readonly quickSummonOpen?: boolean;
+  readonly nodePeekOpen?: boolean;
+  readonly inDecisionQueue?: boolean;
+  readonly keyCode?: number;
 }
 
 export type CommandCategory =
@@ -51,7 +62,10 @@ export interface KeyEventLike {
 export type EscapeAction =
   | "noop"
   | "close-overlay"
+  | "close-quick-summon"
   | "cancel-chord"
+  | "close-node-peek"
+  | "close-sidecar"
   | "blur-input"
   | "confirm-stop"
   | "stop-run"
