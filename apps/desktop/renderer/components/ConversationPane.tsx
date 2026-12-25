@@ -288,6 +288,7 @@ export interface ConversationPaneProps {
   linkedWork?: WorkRecordDto | null;
   onOpenWorkHome?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
+  onFocusProjectInGraph?: (projectKey: string) => void;
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
@@ -1387,6 +1388,7 @@ export function ConversationPane({
   linkedWork,
   onOpenWorkHome,
   onOpenBridge,
+  onFocusProjectInGraph,
   availableWorks,
   onBindToWork,
   onUnbindFromWork,
@@ -3291,6 +3293,7 @@ export function ConversationPane({
         linkedWork={effectiveLinkedWork}
         onOpenWorkHome={onOpenWorkHome}
         onOpenBridge={onOpenBridge}
+        onFocusProjectInGraph={onFocusProjectInGraph}
         availableWorks={
           canMutateWorkBinding ? effectiveAvailableWorks : undefined
         }

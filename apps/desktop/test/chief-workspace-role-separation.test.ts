@@ -525,8 +525,8 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
 
   const bridge = createMockBridge("normal");
 
-  // Sidebar ('按项目') rendering
-  const sidebarHtml = renderToStaticMarkup(
+  // Sidebar ('按项目') rendering: L0 overview defaults workspaces to 1-level collapsed & hides Sidecar
+  const sidebarOverviewHtml = renderToStaticMarkup(
     React.createElement(
       KeyboardProvider,
       null,
@@ -545,22 +545,74 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
       ),
     ),
   );
+  assert.ok(
+    sidebarOverviewHtml.includes('data-testid="sidebar-nav-overview"'),
+    "Sidebar must render unified 全局总览 entry",
+  );
   assert.equal(
-    sidebarHtml.includes("SIDECAR_INTERNAL_SECRET"),
+    sidebarOverviewHtml.includes("SIDECAR_INTERNAL_SECRET"),
     false,
     "Sidecar session must never render in Sidebar",
   );
-  assert.equal(sidebarHtml.includes('data-workspace-id="ws-ghost-sidecar"'), false);
-  assert.ok(
-    sidebarHtml.includes("WORK_BOUND_ORCHESTRATOR"),
-    "Work-bound orchestrator must render under Work",
-  );
-  assert.ok(
-    sidebarHtml.includes("HUMAN_INDEPENDENT"),
-    "Human session must render in 独立对话",
+  assert.equal(
+    sidebarOverviewHtml.includes('data-workspace-id="ws-ghost-sidecar"'),
+    false,
   );
   assert.equal(
-    sidebarHtml.includes('data-testid="sidebar-ws-works-scratch"'),
+    sidebarOverviewHtml.includes('data-testid="sidebar-ws-works-scratch"'),
+    false,
+  );
+
+  // Sidebar ('按项目') with active bound orchestrator auto-expands owning workspace & Work sessions
+  const activeOrchSnap: DesktopSnapshot = {
+    ...snap,
+    activeSessionId: boundOrch.id,
+  };
+  const sidebarActiveHtml = renderToStaticMarkup(
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge,
+            snapshot: activeOrchSnap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(Sidebar, {
+          snapshot: activeOrchSnap,
+          canvasMode: "session",
+          onSelectTab: () => {},
+          onSelectSession: () => {},
+          onArchiveToggle: () => {},
+          onCreateSession: () => {},
+          onOpenSettings: () => {},
+        }),
+      ),
+    ),
+  );
+  assert.equal(
+    sidebarActiveHtml.includes("SIDECAR_INTERNAL_SECRET"),
+    false,
+    "Sidecar session must never render in expanded Sidebar",
+  );
+  assert.equal(
+    sidebarActiveHtml.includes('data-workspace-id="ws-ghost-sidecar"'),
+    false,
+  );
+  assert.ok(
+    sidebarActiveHtml.includes("WORK_BOUND_ORCHESTRATOR"),
+    "Work-bound orchestrator must render under auto-expanded Work",
+  );
+  assert.ok(
+    sidebarActiveHtml.includes("HUMAN_INDEPENDENT"),
+    "Human session must render in 独立对话 inside auto-expanded workspace",
+  );
+  assert.equal(
+    sidebarActiveHtml.includes('data-testid="sidebar-ws-works-scratch"'),
     false,
   );
 
@@ -671,10 +723,11 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
     cwd: "/home/u/project/repo-b",
     archived: false,
     isDraft: false,
-    status: "running",
+    status: "idle",
   };
   const snapWithRepoB: DesktopSnapshot = {
     ...snap,
+    activeSessionId: repoBClaimedSession.id,
     hosts: [
       {
         ...snap.hosts[0]!,
@@ -720,7 +773,7 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
         },
         React.createElement(Sidebar, {
           snapshot: snapWithRepoB,
-          canvasMode: "work_ledger",
+          canvasMode: "session",
           onSelectTab: () => {},
           onSelectSession: () => {},
           onArchiveToggle: () => {},
@@ -735,6 +788,10 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
     repoBMatches.length,
     1,
     "claimed session whose cwd workspace has 0 mounted Works must render ONLY once under its owning Work",
+  );
+  assert.ok(
+    sidebarDedupHtml.includes('data-empty-workspace="true" data-workspace-id="ws-repo-b"'),
+    "repo-b workspace must remain empty when its only session is claimed by metis Work",
   );
 });
 

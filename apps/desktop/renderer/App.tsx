@@ -8,6 +8,16 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Check, Folder, X } from "lucide-react";
+import {
+  createDefaultGraphViewportMemory,
+  popWorkbenchNavStop,
+  pushWorkbenchNavStop,
+  selectUnifiedDecisionQueue,
+  truncateWorkbenchNavStackTo,
+  type GraphViewportMemory,
+  type WorkbenchLedgerTab,
+  type WorkbenchNavStop,
+} from "@metis/client-core";
 import { useMetisBridge } from "./bridge/context";
 import {
   composerDrafts,
@@ -107,13 +117,17 @@ import {
 import { TerminalDock } from "./components/TerminalDock";
 import { TopBar } from "./components/TopBar";
 import { UndoToast } from "./components/UndoToast";
-import { WorkLedgerView } from "./components/WorkLedgerView";
+import {
+  WorkLedgerView,
+  type WorkInspectorTarget,
+} from "./components/WorkLedgerView";
 import { WorktreeCreateModal } from "./components/WorktreeCreateModal";
 import { WorktreeRemoveConfirmModal } from "./components/WorktreeRemoveConfirmModal";
 import { CapabilityPacksModal } from "./components/CapabilityPacksModal";
 import {
   DEFAULT_CAPABILITY_PACKS,
   collectHostWorkMap,
+  extractWorkWorkspaces,
   isCapabilityPackInstalled,
 } from "./components/bridge-view-utils";
 import { KeyboardProvider, useKeyboard } from "./keyboard/context";
@@ -267,7 +281,36 @@ function DesktopWorkspace({
     testId?: string;
   } | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<WorkId | null>(null);
+  const [selectedWorkHostId, setSelectedWorkHostId] = useState<string | null>(
+    null,
+  );
+  const [hostScope, setHostScope] = useState<"all" | string>("all");
+  const [ledgerTab, setLedgerTab] = useState<WorkbenchLedgerTab>("graph");
+  const [graphViewport, setGraphViewport] = useState<GraphViewportMemory>(() =>
+    createDefaultGraphViewportMemory(),
+  );
+  const [graphHighlightLabel, setGraphHighlightLabel] = useState<string | null>(
+    null,
+  );
+  const [navStack, setNavStack] = useState<readonly WorkbenchNavStop[]>([]);
+  const [inspectorOverride, setInspectorOverride] = useState<{
+    readonly hostId: string;
+    readonly cwd: string;
+    readonly project?: string;
+  } | null>(null);
   const [quickCaptureFocusNonce, setQuickCaptureFocusNonce] = useState(0);
+  const navStackRef = useRef<readonly WorkbenchNavStop[]>(navStack);
+  navStackRef.current = navStack;
+  const graphViewportRef = useRef<GraphViewportMemory>(graphViewport);
+  graphViewportRef.current = graphViewport;
+  const ledgerTabRef = useRef<WorkbenchLedgerTab>(ledgerTab);
+  ledgerTabRef.current = ledgerTab;
+  const canvasModeRef = useRef<CanvasMode>(canvasMode);
+  canvasModeRef.current = canvasMode;
+  const selectedWorkIdRef = useRef<WorkId | null>(selectedWorkId);
+  selectedWorkIdRef.current = selectedWorkId;
+  const selectedWorkHostIdRef = useRef<string | null>(selectedWorkHostId);
+  selectedWorkHostIdRef.current = selectedWorkHostId;
   const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [packsNodeId, setPacksNodeId] = useState("");
   const [workspaceHighlightNonce, setWorkspaceHighlightNonce] = useState(0);
@@ -361,18 +404,10 @@ function DesktopWorkspace({
       ),
     [activeSession, activeWorkspace, snapshot.sessions],
   );
-  const borrowedSessionId = useMemo(() => {
-    if (
-      !activeSession ||
-      activeSession.isDraft ||
-      activeSession.origin === "subagent" ||
-      isAcpSessionId(activeSession.id) ||
-      Boolean(activeSession.provider?.startsWith("acp:"))
-    ) {
-      return terminalSessionId;
-    }
-    return undefined;
-  }, [activeSession, terminalSessionId]);
+  const decisionQueue = useMemo(
+    () => selectUnifiedDecisionQueue(snapshot, hostScope),
+    [hostScope, snapshot],
+  );
   const fallbackHost =
     visibleHosts.find((h) => h.status === "online") ??
     visibleHosts[0] ??
@@ -422,20 +457,6 @@ function DesktopWorkspace({
     : activeSession
       ? !activeSession.isRemote
       : activeNodeId === "local" || activeNodeId === "";
-  const activeDiffRevision =
-    activeNodeId && activeWorkspaceCwd?.trim()
-      ? snapshot.diffRevisionByCwd?.[
-          diffRevisionKey(activeNodeId, activeWorkspaceCwd.trim())
-        ]
-      : undefined;
-  const activeGitStatusFingerprint =
-    activeNodeId && activeWorkspaceCwd?.trim()
-      ? computeGitStatusFingerprint(
-          snapshot.gitStatusByCwd[
-            workspaceGitKey(activeNodeId, activeWorkspaceCwd.trim())
-          ],
-        )
-      : undefined;
   const activeContextHostOnline = Boolean(
     activeNodeId &&
       snapshot.hosts.find((h) => h.id === activeNodeId)?.status === "online",
@@ -465,14 +486,95 @@ function DesktopWorkspace({
       : undefined;
     return packs && packs.length > 0 ? packs : DEFAULT_CAPABILITY_PACKS;
   }, [effectivePacksNodeId, snapshot.workByNode]);
-  const selectedWorkRecord = useMemo(() => {
+  const selectedWorkEntry = useMemo(() => {
     if (!selectedWorkId) return null;
-    for (const hostState of Object.values(snapshot.workByNode ?? {})) {
+    if (selectedWorkHostId) {
+      const preferred = collectHostWorkMap(
+        snapshot.workByNode?.[selectedWorkHostId],
+      ).get(selectedWorkId);
+      if (preferred) return { hostId: selectedWorkHostId, work: preferred };
+    }
+    for (const [hostId, hostState] of Object.entries(snapshot.workByNode ?? {})) {
       const hit = collectHostWorkMap(hostState).get(selectedWorkId);
-      if (hit) return hit;
+      if (hit) return { hostId, work: hit };
     }
     return null;
-  }, [selectedWorkId, snapshot.workByNode]);
+  }, [selectedWorkHostId, selectedWorkId, snapshot.workByNode]);
+  const selectedWorkRecord = selectedWorkEntry?.work ?? null;
+  const selectedWorkCwd = useMemo(() => {
+    if (!selectedWorkEntry) return undefined;
+    const { hostId, work } = selectedWorkEntry;
+    const host = snapshot.hosts.find((h) => h.id === hostId);
+    const wsEntries = host?.workspaceEntries ?? [];
+    for (const ws of extractWorkWorkspaces(work)) {
+      if (ws.startsWith("/") || ws.startsWith("~") || /^[A-Za-z]:[\\/]/.test(ws)) {
+        return ws;
+      }
+      const matched = wsEntries.find(
+        (e) => e.project.toLowerCase() === ws.toLowerCase(),
+      );
+      if (matched?.cwd) return matched.cwd;
+    }
+    if (work.projectKey) {
+      const matched = wsEntries.find(
+        (e) => e.project.toLowerCase() === work.projectKey!.toLowerCase(),
+      );
+      if (matched?.cwd) return matched.cwd;
+    }
+    return undefined;
+  }, [selectedWorkEntry, snapshot.hosts]);
+
+  // Clear sessionless inspector override whenever user enters a Session canvas
+  useEffect(() => {
+    if (canvasMode === "session" && inspectorOverride !== null) {
+      setInspectorOverride(null);
+    }
+  }, [canvasMode, inspectorOverride]);
+
+  const isSessionCanvas = canvasMode === "session";
+  const activeInspectorNodeId = isSessionCanvas
+    ? activeNodeId
+    : inspectorOverride?.hostId ?? selectedWorkEntry?.hostId ?? activeNodeId;
+  const activeInspectorWorkspaceId = isSessionCanvas
+    ? activeWorkspaceId
+    : inspectorOverride?.project ??
+      selectedWorkRecord?.projectKey ??
+      activeWorkspaceId;
+  const activeInspectorCwd = isSessionCanvas
+    ? activeWorkspaceCwd
+    : inspectorOverride?.cwd ?? selectedWorkCwd ?? activeWorkspaceCwd;
+  const activeInspectorSessionId = isSessionCanvas
+    ? activeSession?.id
+    : undefined;
+  const activeInspectorHost =
+    snapshot.hosts.find((h) => h.id === activeInspectorNodeId) ?? activeHost;
+  const activeInspectorHostName =
+    (isSessionCanvas ? activeSession?.hostName : undefined) ??
+    activeInspectorHost?.name ??
+    "本机";
+  const activeInspectorIsLocalHost = activeInspectorHost
+    ? activeInspectorHost.isLocal || activeInspectorHost.kind === "local-private"
+    : isActiveNodeLocal;
+  const activeInspectorHostOnline = Boolean(
+    activeInspectorNodeId &&
+      snapshot.hosts.find((h) => h.id === activeInspectorNodeId)?.status ===
+        "online",
+  );
+  const activeInspectorDiffRevision =
+    activeInspectorNodeId && activeInspectorCwd?.trim()
+      ? snapshot.diffRevisionByCwd?.[
+          diffRevisionKey(activeInspectorNodeId, activeInspectorCwd.trim())
+        ]
+      : undefined;
+  const activeInspectorGitStatusFingerprint =
+    activeInspectorNodeId && activeInspectorCwd?.trim()
+      ? computeGitStatusFingerprint(
+          snapshot.gitStatusByCwd[
+            workspaceGitKey(activeInspectorNodeId, activeInspectorCwd.trim())
+          ],
+        )
+      : undefined;
+
   const activeWorkTitle =
     canvasMode === "work_item" ? (selectedWorkRecord?.title ?? null) : null;
   const activeSessionLinkedWork = useMemo(() => {
@@ -487,8 +589,13 @@ function DesktopWorkspace({
     if (!codeWorkspaceEnabled) {
       if (terminalOpen) setTerminalOpen(false);
       if (inspectorTab !== "artifacts") setInspectorTab("artifacts");
+      if (canvasMode !== "session" && diffOpen) {
+        setDiffOpen(false);
+        setInspectorFull(false);
+        setInspectorOverride(null);
+      }
     }
-  }, [codeWorkspaceEnabled, inspectorTab, terminalOpen]);
+  }, [canvasMode, codeWorkspaceEnabled, diffOpen, inspectorTab, terminalOpen]);
 
   const gitStatusByCwdRef = useRef(snapshot.gitStatusByCwd);
   gitStatusByCwdRef.current = snapshot.gitStatusByCwd;
@@ -861,40 +968,295 @@ function DesktopWorkspace({
     (next: boolean | ((v: boolean) => boolean)) => {
       setDiffOpen((prev) => {
         const resolved = typeof next === "function" ? next(prev) : next;
-        if (!resolved) setInspectorFull(false);
+        if (!resolved) {
+          setInspectorFull(false);
+          setInspectorOverride(null);
+        }
         return resolved;
       });
     },
     [],
   );
+
+  const effectiveOverviewHostId =
+    hostScope !== "all" && snapshot.hosts.some((h) => h.id === hostScope)
+      ? hostScope
+      : activeNodeId;
+
+  const buildCurrentNavStop = useCallback((): WorkbenchNavStop | null => {
+    const mode = canvasModeRef.current;
+    if (mode === "work_ledger") {
+      return {
+        layer: "L0_overview",
+        hostId: effectiveOverviewHostId,
+        ledgerTab: ledgerTabRef.current,
+        viewport: graphViewportRef.current,
+      };
+    }
+    if (mode === "work_item" && selectedWorkIdRef.current) {
+      return {
+        layer: "L2_work",
+        hostId:
+          selectedWorkHostIdRef.current ??
+          selectedWorkEntry?.hostId ??
+          effectiveOverviewHostId,
+        workId: selectedWorkIdRef.current,
+      };
+    }
+    if (mode === "session" && activeSession) {
+      return {
+        layer: "L3_session",
+        hostId: activeSession.hostId,
+        sessionId: activeSession.id,
+        workId: activeSessionLinkedWork?.id ?? null,
+      };
+    }
+    return null;
+  }, [
+    activeSession,
+    activeSessionLinkedWork?.id,
+    effectiveOverviewHostId,
+    selectedWorkEntry?.hostId,
+  ]);
+
+  const pushCurrentNavStop = useCallback(() => {
+    const stop = buildCurrentNavStop();
+    if (!stop) return;
+    setNavStack((prev) => {
+      const next = pushWorkbenchNavStop(prev, stop);
+      navStackRef.current = next;
+      return next;
+    });
+  }, [buildCurrentNavStop]);
+
+  const applyNavStop = useCallback(
+    (stop: WorkbenchNavStop) => {
+      setOpenedArchivedFromView(false);
+      if (stop.layer === "L0_overview") {
+        setLedgerTab(stop.ledgerTab);
+        setGraphViewport(stop.viewport);
+        if (
+          stop.hostId &&
+          hostScope !== "all" &&
+          stop.hostId !== hostScope &&
+          snapshot.hosts.some((h) => h.id === stop.hostId)
+        ) {
+          setHostScope(stop.hostId);
+        }
+        setSelectedWorkId(null);
+        setSelectedWorkHostId(null);
+        setCanvasMode("work_ledger");
+        return;
+      }
+      if (stop.layer === "L2_work") {
+        setSelectedWorkId(stop.workId);
+        setSelectedWorkHostId(stop.hostId || null);
+        setCanvasMode("work_item");
+        return;
+      }
+      setCanvasMode("session");
+      void bridge.selectSession(stop.sessionId);
+    },
+    [bridge, hostScope, setCanvasMode, snapshot.hosts],
+  );
+
+  const handlePopNavStack = useCallback(() => {
+    const popped = popWorkbenchNavStop(navStackRef.current);
+    if (popped.stop) {
+      navStackRef.current = popped.stack;
+      setNavStack(popped.stack);
+      applyNavStop(popped.stop);
+      return;
+    }
+    if (canvasModeRef.current === "work_item") {
+      setSelectedWorkId(null);
+      setSelectedWorkHostId(null);
+      setCanvasMode("work_ledger");
+    } else if (canvasModeRef.current === "session") {
+      setSelectedWorkId(null);
+      setSelectedWorkHostId(null);
+      setCanvasMode("work_ledger");
+    }
+  }, [applyNavStop, setCanvasMode]);
+
   const openWorkLedger = useCallback(() => {
     setSelectedWorkId(null);
+    setSelectedWorkHostId(null);
     setOpenedArchivedFromView(false);
     setCanvasMode("work_ledger");
-    if (activeNodeId) {
-      if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
-      if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
+    if (effectiveOverviewHostId) {
+      if (bridge.loadWorkDigest)
+        void bridge.loadWorkDigest(effectiveOverviewHostId);
+      if (bridge.loadWorkBridge)
+        void bridge.loadWorkBridge(effectiveOverviewHostId);
     }
-  }, [activeNodeId, bridge, setCanvasMode]);
+  }, [bridge, effectiveOverviewHostId, setCanvasMode]);
+
+  const handleBackToOverview = useCallback(() => {
+    const truncated = truncateWorkbenchNavStackTo(navStackRef.current, {
+      layer: "L0_overview",
+    });
+    if (truncated.stop) {
+      navStackRef.current = truncated.stack;
+      setNavStack(truncated.stack);
+      applyNavStop(truncated.stop);
+      return;
+    }
+    openWorkLedger();
+  }, [applyNavStop, openWorkLedger]);
+
+  const handleBackToWorkHome = useCallback(
+    (workId: WorkId) => {
+      const truncated = truncateWorkbenchNavStackTo(navStackRef.current, {
+        layer: "L2_work",
+        workId,
+      });
+      if (truncated.stop) {
+        navStackRef.current = truncated.stack;
+        setNavStack(truncated.stack);
+        applyNavStop(truncated.stop);
+        return;
+      }
+      setSelectedWorkId(workId);
+      setSelectedWorkHostId(activeSession?.hostId ?? null);
+      setOpenedArchivedFromView(false);
+      setCanvasMode("work_item");
+    },
+    [activeSession?.hostId, applyNavStop, setCanvasMode],
+  );
+
+  const handleFocusProjectInGraph = useCallback(
+    (projectKey: string, opts?: { readonly toggle?: boolean; readonly hostId?: string }) => {
+      const clean = projectKey.trim();
+      const shouldToggleOff =
+        Boolean(opts?.toggle) &&
+        canvasModeRef.current === "work_ledger" &&
+        ledgerTabRef.current === "graph" &&
+        graphViewportRef.current.projectFilter.toLowerCase() ===
+          clean.toLowerCase();
+      const nextProject = shouldToggleOff ? "" : clean;
+
+      if (opts?.hostId && hostScope !== "all" && opts.hostId !== hostScope) {
+        setHostScope(opts.hostId);
+      }
+
+      if (canvasModeRef.current !== "work_ledger") {
+        const truncated = truncateWorkbenchNavStackTo(navStackRef.current, {
+          layer: "L0_overview",
+        });
+        if (truncated.stop && truncated.stop.layer === "L0_overview") {
+          navStackRef.current = truncated.stack;
+          setNavStack(truncated.stack);
+          setGraphViewport({
+            ...truncated.stop.viewport,
+            projectFilter: nextProject,
+            selectedNodeId: null,
+          });
+        } else {
+          setGraphViewport((prev) => ({
+            ...prev,
+            projectFilter: nextProject,
+            selectedNodeId: null,
+          }));
+        }
+      } else {
+        setGraphViewport((prev) => ({
+          ...prev,
+          projectFilter: nextProject,
+          selectedNodeId: null,
+        }));
+      }
+      setLedgerTab("graph");
+      setSelectedWorkId(null);
+      setSelectedWorkHostId(null);
+      setOpenedArchivedFromView(false);
+      setCanvasMode("work_ledger");
+    },
+    [hostScope, setCanvasMode],
+  );
+
+  const handleFocusLiveActivityInGraph = useCallback(() => {
+    const activeIds = new Set<WorkId>();
+    for (const [hostId, hostState] of Object.entries(snapshot.workByNode ?? {})) {
+      if (hostScope !== "all" && hostId !== hostScope) continue;
+      const bindings = hostState?.bridge?.sessionBindings ?? {};
+      for (const s of snapshot.sessions) {
+        if (s.archived || s.hostId !== hostId) continue;
+        if (
+          s.status === "running" ||
+          s.status === "approval" ||
+          s.status === "question"
+        ) {
+          const wid = bindings[s.id] ?? s.pendingWorkId;
+          if (wid) activeIds.add(wid);
+        }
+      }
+      for (const w of collectHostWorkMap(hostState).values()) {
+        if (w.status === "active" || w.status === "blocked") {
+          activeIds.add(w.id);
+        }
+      }
+    }
+    setGraphHighlightLabel("正在发生");
+    setGraphViewport((prev) => ({
+      ...prev,
+      projectFilter: "",
+      selectedNodeId: null,
+      highlightedNodeIds: activeIds.size > 0 ? [...activeIds] : undefined,
+    }));
+    setLedgerTab("graph");
+    setSelectedWorkId(null);
+    setSelectedWorkHostId(null);
+    setOpenedArchivedFromView(false);
+    setCanvasMode("work_ledger");
+  }, [hostScope, setCanvasMode, snapshot.sessions, snapshot.workByNode]);
+
+  const handleOpenWorkInspector = useCallback(
+    (target: WorkInspectorTarget) => {
+      if (!codeWorkspaceEnabled) return;
+      setInspectorOverride({
+        hostId: target.hostId,
+        cwd: target.cwd,
+        ...(target.project ? { project: target.project } : {}),
+      });
+      setInspectorTab(target.tab ?? "diff");
+      setDiffOpenScoped(true);
+      requestAnimationFrame(() => kb.focusRegion("inspector"));
+    },
+    [codeWorkspaceEnabled, kb, setDiffOpenScoped],
+  );
+
   const selectPrimaryTab = useCallback(
     (tab: PrimaryTab) => {
       setOpenedArchivedFromView(false);
       if (tab === "work") {
         setCanvasMode(selectedWorkId ? "work_item" : "work_ledger");
-        if (activeNodeId) {
-          if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
-          if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
+        if (effectiveOverviewHostId) {
+          if (bridge.loadWorkDigest)
+            void bridge.loadWorkDigest(effectiveOverviewHostId);
+          if (bridge.loadWorkBridge)
+            void bridge.loadWorkBridge(effectiveOverviewHostId);
         }
       } else {
+        if (canvasModeRef.current !== "session") {
+          pushCurrentNavStop();
+        }
         setCanvasMode("session");
       }
     },
-    [activeNodeId, bridge, selectedWorkId, setCanvasMode],
+    [
+      bridge,
+      effectiveOverviewHostId,
+      pushCurrentNavStop,
+      selectedWorkId,
+      setCanvasMode,
+    ],
   );
   const handleSelectSidebarTab = useCallback(
     (tab: PrimaryTab) => {
       if (tab === "work") {
         setSelectedWorkId(null);
+        setSelectedWorkHostId(null);
         openWorkLedger();
         return;
       }
@@ -904,20 +1266,55 @@ function DesktopWorkspace({
   );
   const handleQuickNewWork = useCallback(() => {
     setSelectedWorkId(null);
+    setSelectedWorkHostId(null);
     openWorkLedger();
     setQuickCaptureFocusNonce((n) => n + 1);
   }, [openWorkLedger]);
   const handleSelectWorkId = useCallback(
-    (workId: WorkId | null) => {
+    (workId: WorkId | null, explicitHostId?: string) => {
+      const resolvedHostId =
+        workId === null
+          ? null
+          : explicitHostId &&
+              snapshot.hosts.some((h) => h.id === explicitHostId)
+            ? explicitHostId
+            : (() => {
+                for (const [hid, hState] of Object.entries(
+                  snapshot.workByNode ?? {},
+                )) {
+                  if (collectHostWorkMap(hState).has(workId)) return hid;
+                }
+                return effectiveOverviewHostId || null;
+              })();
+      if (workId !== null) {
+        if (
+          canvasModeRef.current !== "work_item" ||
+          selectedWorkIdRef.current !== workId ||
+          selectedWorkHostIdRef.current !== resolvedHostId
+        ) {
+          pushCurrentNavStop();
+        }
+      }
       setSelectedWorkId(workId);
+      setSelectedWorkHostId(resolvedHostId);
       setOpenedArchivedFromView(false);
       setCanvasMode(workId ? "work_item" : "work_ledger");
-      if (activeNodeId) {
-        if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
-        if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
+      const targetHostId = resolvedHostId || effectiveOverviewHostId;
+      if (targetHostId) {
+        if (bridge.loadWorkDigest)
+          void bridge.loadWorkDigest(targetHostId);
+        if (bridge.loadWorkBridge)
+          void bridge.loadWorkBridge(targetHostId);
       }
     },
-    [activeNodeId, bridge, setCanvasMode],
+    [
+      bridge,
+      effectiveOverviewHostId,
+      pushCurrentNavStop,
+      setCanvasMode,
+      snapshot.hosts,
+      snapshot.workByNode,
+    ],
   );
   const handleOpenPacks = useCallback(
     (hostId?: string) => {
@@ -1139,11 +1536,12 @@ function DesktopWorkspace({
   }, [kb, setCmdOpen, setSettingsOpen]);
   const selectAttentionSession = useCallback(
     (id: string) => {
+      pushCurrentNavStop();
       selectPrimaryTab("sessions");
       void bridge.selectSession(id);
       kb.focusRegion("stream");
     },
-    [bridge, kb, selectPrimaryTab],
+    [bridge, kb, pushCurrentNavStop, selectPrimaryTab],
   );
   const focusNextAttention = useCallback(() => {
     if (nextOtherPending) {
@@ -1187,10 +1585,13 @@ function DesktopWorkspace({
   const selectSession = useCallback(
     (id: string) => {
       workSessionCreateSeqRef.current += 1;
+      if (canvasModeRef.current !== "session" || activeSession?.id !== id) {
+        pushCurrentNavStop();
+      }
       selectPrimaryTab("sessions");
       void bridge.selectSession(id);
     },
-    [bridge, selectPrimaryTab],
+    [activeSession?.id, bridge, pushCurrentNavStop, selectPrimaryTab],
   );
 
   const openExternalFileInput = useCallback(() => {
@@ -1227,11 +1628,16 @@ function DesktopWorkspace({
     sidebarOpen,
     diffPanelOpen: diffOpen,
     inspectorTab,
+    hasInspectorCwd: Boolean(activeInspectorCwd),
+    codeWorkspaceEnabled,
     terminalOpen,
+    hasTerminalSession: Boolean(terminalSessionId),
     composerTextareaRef: composerRef,
     setPrimaryTab: handleSelectSidebarTab,
     onOpenWorkLedger: openWorkLedger,
     onQuickCapture: handleQuickNewWork,
+    onNavBack: handlePopNavStack,
+    canNavBack: navStack.length > 0 || canvasMode !== "work_ledger",
     toggleArchiveView,
     setSidebarOpen,
     setDiffPanelOpen: setDiffOpenScoped,
@@ -1248,7 +1654,10 @@ function DesktopWorkspace({
     onToggleTheme: toggleTheme,
   });
 
-  const toggleDiff = () => setDiffOpenScoped((open) => !open);
+  const toggleDiff = () => {
+    if (canvasModeRef.current !== "session" && !codeWorkspaceEnabled) return;
+    setDiffOpenScoped((open) => !open);
+  };
   const openDiffFile = useCallback((path: string, turnSeq?: number) => {
     jumpSeqRef.current += 1;
     setFocusedDiffTarget({
@@ -1327,13 +1736,28 @@ function DesktopWorkspace({
   }, [kb]);
   const handleOpenWorkspaceInspector = useCallback(
     (ctx: ActiveWorkspaceContext, tab: InspectorTab) => {
+      if (canvasModeRef.current !== "session") {
+        if (!codeWorkspaceEnabled) return;
+        const targetCwd = ctx.worktreePath?.trim() || ctx.cwd?.trim();
+        if (targetCwd) {
+          setInspectorOverride({
+            hostId: ctx.hostId,
+            cwd: targetCwd,
+            ...(ctx.project ? { project: ctx.project } : {}),
+          });
+          setInspectorTab(tab);
+          setDiffOpenScoped(true);
+          requestAnimationFrame(() => kb.focusRegion("inspector"));
+          return;
+        }
+      }
       selectPrimaryTab("sessions");
       void bridge.selectWorkspace(ctx, { selectRecentSession: true });
       setInspectorTab(tab);
       setDiffOpenScoped(true);
       requestAnimationFrame(() => kb.focusRegion("inspector"));
     },
-    [bridge, kb, selectPrimaryTab, setDiffOpenScoped],
+    [bridge, codeWorkspaceEnabled, kb, selectPrimaryTab, setDiffOpenScoped],
   );
   const handleOpenWorkspaceFiles = useCallback(
     (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "files"),
@@ -1485,6 +1909,9 @@ function DesktopWorkspace({
   const createSession = useCallback(
     (hostId: string, project: string, initialDraftGit?: DraftGitConfig) => {
       workSessionCreateSeqRef.current += 1;
+      if (canvasModeRef.current !== "session") {
+        pushCurrentNavStop();
+      }
       selectPrimaryTab("sessions");
       void bridge.createSession(hostId, project, initialDraftGit);
       focusComposer();
@@ -1492,7 +1919,13 @@ function DesktopWorkspace({
         notifyWorkspaceSwitch(project);
       }
     },
-    [bridge, focusComposer, notifyWorkspaceSwitch, selectPrimaryTab],
+    [
+      bridge,
+      focusComposer,
+      notifyWorkspaceSwitch,
+      pushCurrentNavStop,
+      selectPrimaryTab,
+    ],
   );
   const handleCreateWorkSession = useCallback(
     async (
@@ -1522,6 +1955,9 @@ function DesktopWorkspace({
           : work.status === "review"
             ? "reviewer"
             : "orchestrator";
+      if (canvasModeRef.current !== "session") {
+        pushCurrentNavStop();
+      }
       selectPrimaryTab("sessions");
       const created = await bridge.createSession(
         targetHostId,
@@ -1550,6 +1986,7 @@ function DesktopWorkspace({
       activeNodeId,
       bridge,
       focusComposer,
+      pushCurrentNavStop,
       selectPrimaryTab,
       snapshot.hosts,
     ],
@@ -1799,7 +2236,9 @@ function DesktopWorkspace({
           setCmdOpen(true);
         }}
         onSelectAttentionSession={selectAttentionSession}
-        onSelectAttentionWork={(workId) => handleSelectWorkId(workId)}
+        onSelectAttentionWork={(workId, hostId) =>
+          handleSelectWorkId(workId, hostId)
+        }
       />
       <div
         className={`workspace-body ${sidebarOpen ? "" : "sidebar-collapsed"}`}
@@ -1811,10 +2250,24 @@ function DesktopWorkspace({
             primaryTab={primaryTab}
             archiveViewOpen={canvasMode === "archive"}
             selectedWorkId={selectedWorkId}
+            selectedWorkHostId={selectedWorkHostId}
+            hostScope={hostScope}
+            onChangeHostScope={(scope) => setHostScope(scope)}
+            decisionQueueCount={decisionQueue.totalCount}
             onSelectTab={handleSelectSidebarTab}
             onSelectWorkLedger={openWorkLedger}
             onQuickNewWork={handleQuickNewWork}
+            onQuickDispatch={handleQuickNewWork}
             onSelectWorkId={handleSelectWorkId}
+            onFocusWorkspaceInGraph={(projectKey) =>
+              handleFocusProjectInGraph(projectKey, { toggle: true })
+            }
+            focusedGraphProject={
+              canvasMode === "work_ledger"
+                ? graphViewport.projectFilter || null
+                : null
+            }
+            onFocusLiveActivityInGraph={handleFocusLiveActivityInGraph}
             onCreateWorkSession={(work, cwd, hostId) =>
               void handleCreateWorkSession(work, cwd, hostId)
             }
@@ -1847,11 +2300,27 @@ function DesktopWorkspace({
               <WorkLedgerView
                 snapshot={snapshot}
                 selectedWorkId={canvasMode === "work_item" ? selectedWorkId : null}
+                selectedWorkHostId={
+                  canvasMode === "work_item" ? selectedWorkHostId : null
+                }
+                hostScope={hostScope}
+                onChangeHostScope={(scope) => setHostScope(scope)}
+                ledgerTab={ledgerTab}
+                onChangeLedgerTab={setLedgerTab}
+                graphViewport={graphViewport}
+                onChangeGraphViewport={setGraphViewport}
+                graphHighlightLabel={graphHighlightLabel}
+                onClearGraphHighlight={() => setGraphHighlightLabel(null)}
                 quickCaptureFocusNonce={quickCaptureFocusNonce}
                 onSelectWorkId={handleSelectWorkId}
+                onBackFromWork={handleBackToOverview}
+                onFocusProjectInGraph={(projectKey) =>
+                  handleFocusProjectInGraph(projectKey)
+                }
                 onSelectSession={selectSession}
                 onCreateWorkSession={handleCreateWorkSession}
                 onOpenSubagent={selectSession}
+                onOpenWorkInspector={handleOpenWorkInspector}
                 onOpenPacks={handleOpenPacks}
                 onOpenFile={handleOpenReferencedFile}
                 onAnswerPendingQuestion={(id, answer, target) =>
@@ -1937,39 +2406,71 @@ function DesktopWorkspace({
                   openSettings("models", provider)
                 }
                 isRegionActive={kb.activeRegion === "stream"}
-                onOpenBridge={openWorkLedger}
-                onOpenWorkHome={(workId) => handleSelectWorkId(workId)}
+                onOpenBridge={handleBackToOverview}
+                onOpenWorkHome={handleBackToWorkHome}
+                onFocusProjectInGraph={(projectKey) =>
+                  handleFocusProjectInGraph(projectKey)
+                }
               />
             )}
             {(inspectorMounted || diffOpen) && (
               <InspectorPane
-                visible={canvasMode === "session" && diffOpen}
-                nodeId={activeNodeId}
-                workspaceId={activeWorkspaceId}
-                sessionId={activeSession?.id}
-                cwd={activeWorkspaceCwd}
-                additionalDirectories={activeSession?.additionalDirectories}
-                isLocalHost={isActiveNodeLocal}
-                isDraftSession={Boolean(activeSession?.isDraft)}
-                borrowedSessionId={borrowedSessionId}
-                hostName={activeHostName}
+                visible={
+                  diffOpen &&
+                  (canvasMode === "session"
+                    ? Boolean(activeInspectorCwd) || inspectorTab === "artifacts"
+                    : codeWorkspaceEnabled && Boolean(activeInspectorCwd))
+                }
+                nodeId={activeInspectorNodeId}
+                workspaceId={activeInspectorWorkspaceId}
+                sessionId={activeInspectorSessionId}
+                cwd={activeInspectorCwd}
+                additionalDirectories={
+                  isSessionCanvas ? activeSession?.additionalDirectories : undefined
+                }
+                isLocalHost={activeInspectorIsLocalHost}
+                isDraftSession={
+                  isSessionCanvas ? Boolean(activeSession?.isDraft) : false
+                }
+                hostName={activeInspectorHostName}
                 activeTab={inspectorTab}
                 onChangeTab={setInspectorTab}
-                diffRevision={activeDiffRevision}
-                gitStatusFingerprint={activeGitStatusFingerprint}
+                diffRevision={activeInspectorDiffRevision}
+                gitStatusFingerprint={activeInspectorGitStatusFingerprint}
                 focusedDiffTarget={focusedDiffTarget}
                 focusedFileTarget={focusedFileTarget}
-                focusedArtifactTarget={focusedArtifactTarget}
-                artifacts={activeSession?.artifacts}
-                hasUnreadArtifacts={Boolean(activeSession?.hasUnreadArtifacts)}
-                hostOffline={!activeContextHostOnline && Boolean(activeNodeId)}
+                focusedArtifactTarget={
+                  isSessionCanvas ? focusedArtifactTarget : null
+                }
+                artifacts={isSessionCanvas ? activeSession?.artifacts : undefined}
+                hasUnreadArtifacts={
+                  isSessionCanvas
+                    ? Boolean(activeSession?.hasUnreadArtifacts)
+                    : false
+                }
+                hostOffline={
+                  !activeInspectorHostOnline && Boolean(activeInspectorNodeId)
+                }
                 onMarkArtifactsRead={handleMarkArtifactsRead}
                 onReturnFocusToCanvas={() => kb.focusRegion("stream")}
-                availableTurns={availableTurns}
+                availableTurns={isSessionCanvas ? availableTurns : undefined}
                 inlineComments={comments}
                 onAddComment={addComment}
                 onRemoveComment={removeComment}
                 onSendComments={sendComments}
+                onCreateSessionWithComments={(_list, formattedMarkdown) => {
+                  const targetHost = activeInspectorNodeId || activeNodeId;
+                  const targetProj =
+                    activeInspectorWorkspaceId || activeWorkspaceId;
+                  if (!targetHost || !targetProj) return;
+                  createSession(targetHost, targetProj);
+                  addComposerAttachment({
+                    id: `review-cmt-${Date.now()}`,
+                    kind: "paste",
+                    label: "代码审阅意见",
+                    content: formattedMarkdown,
+                  });
+                }}
                 fullWidth={inspectorFull}
                 onToggleFullWidth={() => setInspectorFull((v) => !v)}
                 onAddAttachment={addComposerAttachment}
@@ -1979,7 +2480,9 @@ function DesktopWorkspace({
                   if (event.nodeId && event.cwd) {
                     void bridge.refreshWorkspaceGit(event.nodeId, event.cwd, {
                       mode: "head",
-                      ...(activeSession && !activeSession.isDraft
+                      ...(isSessionCanvas &&
+                      activeSession &&
+                      !activeSession.isDraft
                         ? { sessionId: activeSession.id }
                         : {}),
                     });
@@ -1988,13 +2491,16 @@ function DesktopWorkspace({
                   setWorktreeNotice({
                     id: ++worktreeNoticeSeqRef.current,
                     tone: "info",
-                    message: `已保存 ${fileName} 并同步给当前对话`,
+                    message: isSessionCanvas
+                      ? `已保存 ${fileName} 并同步给当前对话`
+                      : `已保存 ${fileName}`,
                     testId: "file-self-edit-toast",
                   });
                 }}
                 onClose={() => {
                   setDiffOpen(false);
                   setInspectorFull(false);
+                  setInspectorOverride(null);
                 }}
               />
             )}
@@ -2079,13 +2585,11 @@ function DesktopWorkspace({
               nodeId={activeNodeId}
               hostName={activeHostName}
               sessionId={terminalSessionId}
-              draftRequiresMessage={Boolean(
-                activeSession?.isDraft && !terminalSessionId,
-              )}
+              draftRequiresMessage={Boolean(!terminalSessionId)}
               isLiveMode={snapshot.isLiveMode}
               cwd={activeCwd}
               theme={theme}
-              visible={canvasMode === "session" && terminalOpen}
+              visible={terminalOpen}
               onClose={() => setTerminalOpen(false)}
             />
           )}
@@ -2127,6 +2631,10 @@ function DesktopWorkspace({
         terminalOpen={terminalOpen}
         onClose={() => setCmdOpen(false)}
         onSelectSession={selectSession}
+        onSelectWorkId={(workId, hostId) => handleSelectWorkId(workId, hostId)}
+        onSelectProject={(projectKey, hostId) =>
+          handleFocusProjectInGraph(projectKey, { hostId })
+        }
         onSelectWorkspace={handleSelectWorkspace}
         onCreateSession={createSession}
         onToggleDiffPanel={toggleDiff}

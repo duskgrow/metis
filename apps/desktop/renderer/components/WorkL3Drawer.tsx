@@ -49,6 +49,28 @@ interface WorkL3DrawerProps {
   onOpenFile?: (target: ParsedFileReference) => void;
 }
 
+export function resolveWorkL3DrawerDiffTarget(
+  nodeId: string,
+  detail: Pick<WorkDetailResponse, "mount" | "work" | "linkedCwd">,
+): {
+  readonly hostId: string;
+  readonly workspaceId: string;
+  readonly cwd: string;
+} | null {
+  const cwd = detail.linkedCwd?.trim();
+  if (!cwd) return null;
+  const mountHostId =
+    typeof detail.mount?.config?.hostId === "string" &&
+    detail.mount.config.hostId.trim()
+      ? detail.mount.config.hostId.trim()
+      : "";
+  return {
+    hostId: mountHostId || nodeId,
+    workspaceId: detail.mount?.id ?? detail.work.projectKey ?? detail.work.id,
+    cwd,
+  };
+}
+
 export function WorkL3Drawer({
   nodeId,
   workId,
@@ -251,7 +273,10 @@ export function WorkL3Drawer({
     setSelectionPop({ rect, text: text.slice(0, MAX_SNIPPET_CHARS) });
   }, []);
 
-  const hasLinkedCwd = Boolean(detail?.linkedCwd);
+  const diffTarget = detail
+    ? resolveWorkL3DrawerDiffTarget(nodeId, detail)
+    : null;
+  const hasLinkedCwd = Boolean(diffTarget);
 
   return (
     <div
@@ -630,13 +655,12 @@ export function WorkL3Drawer({
             </div>
           ) : (
             <div className="work-l3-diff-pane">
-              {detail.linkedCwd ? (
+              {diffTarget ? (
                 <DiffView
-                  nodeId={nodeId}
-                  workspaceId={
-                    detail.mount?.id ?? detail.work.projectKey ?? detail.work.id
-                  }
-                  cwd={detail.linkedCwd}
+                  hostId={diffTarget.hostId}
+                  nodeId={diffTarget.hostId}
+                  workspaceId={diffTarget.workspaceId}
+                  cwd={diffTarget.cwd}
                   active={tab === "diff"}
                   comments={[]}
                   onAddComment={() => {}}

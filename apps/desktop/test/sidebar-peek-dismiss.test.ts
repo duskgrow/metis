@@ -1765,7 +1765,7 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
     h.clickElement(projectBtn);
 
     const projectSessionIds = h.container
-      .querySelectorAll("[data-session-id]")
+      .querySelectorAll(".ws-tree-group [data-session-id]")
       .filter((el) => el.getAttribute("data-subagent") !== "true")
       .map((el) => el.getAttribute("data-session-id"));
     assert.deepEqual(projectSessionIds, [
@@ -1796,12 +1796,14 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
     assert.ok(wsChevron);
     h.clickElement(wsChevron);
 
-    const collapsedUnreadDot = h.container.querySelector(
-      ".ws-tree-meta .status-dot.dot-unread",
+    // Calm UI progressive disclosure: collapsed workspace header stays quiet when no running/approval items exist
+    const collapsedPeripheralDot = h.container.querySelector(
+      ".ws-tree-meta .tree-collapsed-dot",
     );
-    assert.ok(
-      collapsedUnreadDot,
-      "collapsed workspace header should surface .dot-unread when unseen completions exist without higher urgency",
+    assert.equal(
+      collapsedPeripheralDot,
+      null,
+      "collapsed workspace header should remain calm with no peripheral urgent dot when only idle/unread sessions exist",
     );
   } finally {
     h.unmount();

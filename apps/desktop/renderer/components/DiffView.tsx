@@ -28,7 +28,8 @@ import {
   X,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
-import { isDraftSessionId } from "../bridge/snapshot-utils";
+import { normalizeWorkspacePath } from "../bridge/path-utils";
+import { isDraftSessionId, writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
@@ -118,6 +119,7 @@ export interface WorkspaceDiffQueryOpts {
 }
 
 export interface DiffViewProps {
+  hostId?: string;
   nodeId: string;
   workspaceId: string;
   sessionId?: string;
@@ -139,6 +141,10 @@ export interface DiffViewProps {
   onAddComment: (comment: Omit<InlineDiffComment, "id">) => void;
   onRemoveComment: (id: string) => void;
   onSendComments: () => void;
+  onCreateSessionWithComments?: (
+    comments: readonly InlineDiffComment[],
+    formattedMarkdown: string,
+  ) => void;
   onAddAttachment?: (item: ComposerAttachment) => void;
 }
 
@@ -311,6 +317,7 @@ export interface ResolvedDiffWorkspaceContext {
 }
 
 export function resolveDiffWorkspaceContext(params: {
+  hostId?: string;
   nodeId?: string;
   workspaceId?: string;
   sessionId?: string;
@@ -321,15 +328,27 @@ export function resolveDiffWorkspaceContext(params: {
     "activeSessionId" | "activeWorkspace" | "draftSession" | "hosts" | "isLiveMode" | "sessions"
   > | null;
 }): ResolvedDiffWorkspaceContext {
-  const { nodeId, workspaceId, sessionId, cwd, isDraftSession = false, snapshot } =
-    params;
-  const rawSessionId = (sessionId ?? snapshot?.activeSessionId ?? "").trim();
+  const {
+    hostId,
+    nodeId,
+    workspaceId,
+    sessionId,
+    cwd,
+    isDraftSession = false,
+    snapshot,
+  } = params;
+  const explicitSessionId = sessionId?.trim() || "";
+  const explicitCwd = cwd?.trim() || undefined;
+  // When explicit cwd is provided without an explicit sessionId, keep rawSessionId empty
+  // and never fall back to an unrelated background snapshot.activeSessionId.
+  const rawSessionId =
+    explicitSessionId ||
+    (explicitCwd ? "" : (snapshot?.activeSessionId ?? "").trim());
   const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
   const effectiveSessionId = isDraft ? "" : rawSessionId;
   const matchedSession = rawSessionId
     ? snapshot?.sessions.find((s) => s.id === rawSessionId)
     : undefined;
-  const explicitCwd = cwd?.trim() || undefined;
   const activeWs = snapshot?.activeWorkspace ?? null;
   const activeWsCwd =
     activeWs?.worktreePath?.trim() || activeWs?.cwd?.trim() || undefined;
@@ -343,6 +362,7 @@ export function resolveDiffWorkspaceContext(params: {
     !rawSessionId && !explicitCwd && Boolean(activeWs);
   const effectiveNodeId =
     (preferActiveWorkspaceMeta ? activeWs?.hostId?.trim() : undefined) ||
+    hostId?.trim() ||
     nodeId?.trim() ||
     matchedSession?.hostId?.trim() ||
     (isDraft ? snapshot?.draftSession?.hostId?.trim() : undefined) ||
@@ -359,7 +379,16 @@ export function resolveDiffWorkspaceContext(params: {
     !effectiveSessionId && !isDraft && Boolean(effectiveCwd);
   const missingContext =
     Boolean(snapshot?.isLiveMode) && !effectiveSessionId && !effectiveCwd;
-  const hasSessionTarget = Boolean(rawSessionId);
+  const hasBoundSession = Boolean(
+    rawSessionId &&
+      (!snapshot ||
+        matchedSession ||
+        (isDraft &&
+          (!snapshot.draftSession || snapshot.draftSession.id === rawSessionId))),
+  );
+  const hasSessionTarget = Boolean(
+    hasBoundSession || (isDraft && Boolean(snapshot?.draftSession)),
+  );
   return {
     rawSessionId,
     isDraft,
@@ -371,6 +400,72 @@ export function resolveDiffWorkspaceContext(params: {
     missingContext,
     hasSessionTarget,
   };
+}
+
+export function buildWorkingTreeSummaryKey(params: {
+  readonly nodeId: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
+}): string {
+  const normalizedCwd = normalizeWorkspacePath(params.cwd);
+  if (normalizedCwd) {
+    return `${params.nodeId}::wt::${normalizedCwd}`;
+  }
+  return `${params.nodeId}::wt-session::${params.sessionId ?? ""}`;
+}
+
+export function buildTurnSummaryKey(params: {
+  readonly nodeId: string;
+  readonly sessionId: string;
+  readonly turnSeq: number | null | undefined;
+}): string {
+  return `${params.nodeId}::turn::${params.sessionId}::${params.turnSeq ?? ""}`;
+}
+
+export function buildDiffSummaryKey(params: {
+  readonly mode: WorkspaceDiffScope;
+  readonly nodeId: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
+  readonly turnSeq?: number | null;
+}): string {
+  if (params.mode === "working-tree") {
+    return buildWorkingTreeSummaryKey({
+      nodeId: params.nodeId,
+      cwd: params.cwd,
+      sessionId: params.sessionId,
+    });
+  }
+  return buildTurnSummaryKey({
+    nodeId: params.nodeId,
+    sessionId: params.sessionId ?? "",
+    turnSeq: params.turnSeq,
+  });
+}
+
+export function formatInlineDiffCommentsMarkdown(
+  comments: readonly InlineDiffComment[],
+): string {
+  if (comments.length === 0) return "";
+  const lines: string[] = ["## 代码评审意见", ""];
+  comments.forEach((c, idx) => {
+    const ext = c as ExtendedInlineDiffComment;
+    const lineTag =
+      ext.endLine !== undefined && ext.endLine !== c.line
+        ? `${c.line}-${ext.endLine}`
+        : `${c.line}`;
+    const sideTag = ext.side === "old" ? " (旧)" : "";
+    lines.push(`${idx + 1}. \`${c.filePath}:${lineTag}\`${sideTag}`);
+    lines.push(`   ${c.body.trim()}`);
+    if (ext.codeExcerpt?.trim()) {
+      lines.push("   ```");
+      for (const excerptLine of ext.codeExcerpt.trimEnd().split("\n")) {
+        lines.push(`   ${excerptLine}`);
+      }
+      lines.push("   ```");
+    }
+  });
+  return lines.join("\n");
 }
 
 export function buildDiffQueryOpts(params: {
@@ -1583,6 +1678,7 @@ function DiffHunkSection({
 }
 
 export function DiffView({
+  hostId,
   nodeId,
   workspaceId,
   sessionId,
@@ -1603,6 +1699,7 @@ export function DiffView({
   onAddComment,
   onRemoveComment,
   onSendComments,
+  onCreateSessionWithComments,
   onAddAttachment,
 }: DiffViewProps) {
   const { bridge, snapshot } = useMetisBridge();
@@ -1615,6 +1712,7 @@ export function DiffView({
     missingContext,
     hasSessionTarget,
   } = resolveDiffWorkspaceContext({
+    hostId,
     nodeId,
     workspaceId,
     sessionId,
@@ -1677,6 +1775,7 @@ export function DiffView({
 
   const [composer, setComposer] = useState<CommentComposerState | null>(null);
   const [draftBody, setDraftBody] = useState("");
+  const [copiedComments, setCopiedComments] = useState(false);
   const [popover, setPopover] = useState<TextPopoverState | null>(null);
   const [gutterDrag, setGutterDrag] = useState<GutterDragState | null>(null);
   const [flashRowKey, setFlashRowKey] = useState<string | null>(null);
@@ -1697,6 +1796,7 @@ export function DiffView({
   const selectingTextRef = useRef(false);
   const composerRef = useRef<CommentComposerState | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const copiedCommentsTimerRef = useRef<number | null>(null);
   const pendingBracketRef = useRef<{
     key: "[" | "]";
     timer: number;
@@ -1735,6 +1835,10 @@ export function DiffView({
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      if (copiedCommentsTimerRef.current !== null) {
+        window.clearTimeout(copiedCommentsTimerRef.current);
+        copiedCommentsTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1747,14 +1851,26 @@ export function DiffView({
 
   useEffect(() => clearPendingBracket, [clearPendingBracket]);
 
-  const sessionScopeKey = `${effectiveNodeId}::${effectiveWorkspaceId}::${effectiveSessionId}::${effectiveCwd ?? ""}`;
-  const workingTreeSummaryKey = `${sessionScopeKey}::working-tree::`;
-  const prevScopeSessionRef = useRef<string>(sessionScopeKey);
+  const normalizedCwd = normalizeWorkspacePath(effectiveCwd);
+  const workingTreeSummaryKey = buildWorkingTreeSummaryKey({
+    nodeId: effectiveNodeId,
+    cwd: normalizedCwd || effectiveCwd,
+    sessionId: effectiveSessionId,
+  });
+  const turnSessionScopeKey = `${effectiveNodeId}::${effectiveSessionId}`;
+  const prevWorkingTreeScopeRef = useRef<string>(workingTreeSummaryKey);
+  const prevTurnSessionScopeRef = useRef<string>(turnSessionScopeKey);
+  const prevTurnScopeEffectiveModeRef =
+    useRef<WorkspaceDiffScope>(effectiveMode);
 
-  // Reset transient selection/turn state when switching node/workspace/session/cwd
+  // Reset working-tree state ONLY when (effectiveNodeId, normalizedCwd) changes so
+  // switching sessions inside the same worktree preserves selectedPath and detailState.
   useEffect(() => {
-    if (prevScopeSessionRef.current === sessionScopeKey) return;
-    prevScopeSessionRef.current = sessionScopeKey;
+    if (prevWorkingTreeScopeRef.current === workingTreeSummaryKey) return;
+    prevWorkingTreeScopeRef.current = workingTreeSummaryKey;
+    prevTurnSessionScopeRef.current = turnSessionScopeKey;
+    prevTurnScopeEffectiveModeRef.current =
+      focusedTurnSeq != null && allowTurnMode ? "turn" : "working-tree";
     clearPendingBracket();
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
@@ -1783,7 +1899,55 @@ export function DiffView({
       setSelectedTurnSeq(null);
     }
   }, [
-    sessionScopeKey,
+    workingTreeSummaryKey,
+    turnSessionScopeKey,
+    focusedFilePath,
+    focusedTurnSeq,
+    allowTurnMode,
+    clearPendingBracket,
+  ]);
+
+  // Keep mode === "turn" strictly bound to (effectiveSessionId, effectiveTurnSeq):
+  // when switching sessions inside the same worktree, reset turn-mode state without
+  // wiping working-tree selection or detail state.
+  useEffect(() => {
+    const prevEffectiveMode = prevTurnScopeEffectiveModeRef.current;
+    prevTurnScopeEffectiveModeRef.current = effectiveMode;
+    if (prevTurnSessionScopeRef.current === turnSessionScopeKey) return;
+    prevTurnSessionScopeRef.current = turnSessionScopeKey;
+    if (prevEffectiveMode !== "turn" && effectiveMode !== "turn") {
+      if (focusedTurnSeq == null) {
+        setSelectedTurnSeq(null);
+      }
+      return;
+    }
+    clearPendingBracket();
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setPopover(null);
+    setComposer(null);
+    setDraftBody("");
+    gutterDragRef.current = null;
+    setGutterDrag(null);
+    setFlashRowKey(null);
+    setCollapsedHunks(new Set());
+    setSummaryState(null);
+    setDetailState(null);
+    setSummaryError(null);
+    setFileDetailError(null);
+    setSelectedPath(focusedFilePath ?? null);
+    if (focusedTurnSeq != null && allowTurnMode) {
+      setMode("turn");
+      setSelectedTurnSeq(focusedTurnSeq);
+    } else {
+      setMode("working-tree");
+      setSelectedTurnSeq(null);
+    }
+  }, [
+    turnSessionScopeKey,
+    effectiveMode,
     focusedFilePath,
     focusedTurnSeq,
     allowTurnMode,
@@ -1827,7 +1991,13 @@ export function DiffView({
   const currentTurnSubagentTurns = currentTurnEntry?.subagentTurns;
   const currentTurnRevision = currentTurnEntry?.revision;
 
-  const summaryKey = `${sessionScopeKey}::${effectiveMode}::${effectiveTurnSeq ?? ""}`;
+  const summaryKey = buildDiffSummaryKey({
+    mode: effectiveMode,
+    nodeId: effectiveNodeId,
+    cwd: normalizedCwd || effectiveCwd,
+    sessionId: effectiveSessionId,
+    turnSeq: effectiveTurnSeq,
+  });
 
   // Instant 0ms cache lookup for summary
   const result = useMemo<WorkspaceDiffResultShape | null>(() => {
@@ -3141,6 +3311,29 @@ export function DiffView({
     onSendComments();
   };
 
+  const handleCopyComments = () => {
+    const markdown = formatInlineDiffCommentsMarkdown(activeComments);
+    if (!markdown) return;
+    void writeClipboardText(markdown);
+    setCopiedComments(true);
+    if (copiedCommentsTimerRef.current !== null) {
+      window.clearTimeout(copiedCommentsTimerRef.current);
+    }
+    copiedCommentsTimerRef.current = window.setTimeout(() => {
+      copiedCommentsTimerRef.current = null;
+      setCopiedComments(false);
+    }, 1600);
+  };
+
+  const handleCreateSessionWithComments = () => {
+    if (!onCreateSessionWithComments || activeComments.length === 0) return;
+    const markdown = formatInlineDiffCommentsMarkdown(activeComments);
+    setPopover(null);
+    gutterDragRef.current = null;
+    setGutterDrag(null);
+    onCreateSessionWithComments(activeComments, markdown);
+  };
+
   const handleInputKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
@@ -4191,7 +4384,7 @@ export function DiffView({
             <RefreshCw size={12} className={isRefreshing ? "spin-icon" : ""} />
           </button>
 
-          {activeComments.length > 0 && (
+          {activeComments.length > 0 && hasSessionTarget && (
             <button
               type="button"
               className="btn-primary diff-batch-send-btn"
@@ -4199,8 +4392,39 @@ export function DiffView({
               data-testid="diff-batch-send"
             >
               <Send size={12} />
-              <span className="tnum">带入对话 ({activeComments.length})</span>
+              <span className="tnum">发送至对话 ({activeComments.length})</span>
             </button>
+          )}
+
+          {activeComments.length > 0 && !hasSessionTarget && (
+            <>
+              <button
+                type="button"
+                className="btn-secondary diff-batch-copy-btn"
+                onClick={handleCopyComments}
+                data-testid="diff-batch-copy"
+              >
+                <Copy size={12} />
+                <span className="tnum">
+                  {copiedComments
+                    ? "已复制评审意见"
+                    : `复制评审意见 (${activeComments.length})`}
+                </span>
+              </button>
+              {onCreateSessionWithComments && (
+                <button
+                  type="button"
+                  className="btn-primary diff-batch-send-btn"
+                  onClick={handleCreateSessionWithComments}
+                  data-testid="diff-batch-new-session"
+                >
+                  <MessageSquarePlus size={12} />
+                  <span className="tnum">
+                    带着意见新建对话 ({activeComments.length})
+                  </span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

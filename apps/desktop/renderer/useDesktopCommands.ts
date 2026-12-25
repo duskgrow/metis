@@ -39,11 +39,16 @@ export interface DesktopCommandBindings {
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
   inspectorTab?: InspectorTab;
+  hasInspectorCwd?: boolean;
+  codeWorkspaceEnabled?: boolean;
   terminalOpen: boolean;
+  hasTerminalSession?: boolean;
   composerTextareaRef: MutableRefObject<HTMLElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
   onOpenWorkLedger?: () => void;
   onQuickCapture?: () => void;
+  onNavBack?: () => void;
+  canNavBack?: boolean;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
@@ -208,9 +213,29 @@ export function createDesktopCommands(
     hasActiveArtifacts = false,
     hasThemeToggle,
   } = flags;
+  const isInspectorDisabledOffSession = (s: DesktopCommandBindings): boolean =>
+    Boolean(
+      s.canvasMode &&
+        s.canvasMode !== "session" &&
+        s.codeWorkspaceEnabled === false,
+    );
   const toggleInspector = (focusOnlyWhenOpen: boolean) => {
     const s = ref.current;
+    if (isInspectorDisabledOffSession(s)) return;
     if (s.canvasMode && s.canvasMode !== "session") {
+      if (s.hasInspectorCwd) {
+        if (!s.diffPanelOpen) {
+          s.setDiffPanelOpen(true);
+          requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+        } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "inspector") {
+          s.kb.focusRegion("inspector");
+        } else {
+          s.setDiffPanelOpen(false);
+          s.setInspectorFullWidth(false);
+          s.kb.focusRegion("stream");
+        }
+        return;
+      }
       if (!s.activeSession) return;
       s.setPrimaryTab("sessions");
       if (!s.diffPanelOpen) s.setDiffPanelOpen(true);
@@ -231,6 +256,18 @@ export function createDesktopCommands(
   const toggleTerminal = (focusOnlyWhenOpen: boolean) => {
     const s = ref.current;
     if (s.canvasMode && s.canvasMode !== "session") {
+      if (s.hasTerminalSession) {
+        if (!s.terminalOpen) {
+          s.setTerminalOpen(true);
+          requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+        } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "terminal") {
+          s.kb.focusRegion("terminal");
+        } else {
+          s.setTerminalOpen(false);
+          s.kb.focusRegion("stream");
+        }
+        return;
+      }
       if (!s.activeSession) return;
       s.setPrimaryTab("sessions");
       if (!s.terminalOpen) s.setTerminalOpen(true);
@@ -368,6 +405,7 @@ export function createDesktopCommands(
         defaultBindings: ["mod+3"],
         inputSafe: true,
         regions: ["inspector"],
+        when: () => !isInspectorDisabledOffSession(ref.current),
         run: () => toggleInspector(true),
       },
       {
@@ -782,16 +820,46 @@ export function createDesktopCommands(
       },
       {
         id: "work.open-ledger",
-        title: "前往事项账本",
-        chordLabel: "事项账本",
+        title: "前往全局总览",
+        chordLabel: "全局总览",
         category: "导航",
-        keywords: ["work", "ledger", "tasks", "metis", "事项", "账本"],
+        keywords: ["work", "ledger", "overview", "graph", "metis", "全局", "总览", "图谱", "事项"],
         defaultBindings: ["g m", "g w"],
         when: (ctx) => !ctx.hasOverlay,
         run: () => {
           const s = ref.current;
           if (s.onOpenWorkLedger) s.onOpenWorkLedger();
           else s.setPrimaryTab("work");
+        },
+      },
+      {
+        id: "nav.back-stack",
+        title: "返回上一层视图",
+        category: "导航",
+        description: "按导航栈返回上一层并还原图谱视口位置与筛选",
+        keywords: ["back", "return", "nav", "stack", "viewport", "返回", "上一层", "图谱"],
+        defaultBindings: ["mod+["],
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          Boolean(ref.current.onNavBack) &&
+          ref.current.canNavBack !== false,
+        run: () => {
+          ref.current.onNavBack?.();
+        },
+      },
+      {
+        id: "nav.back-stack-jump",
+        title: "返回上一层视图（快捷跳转）",
+        category: "导航",
+        defaultBindings: ["ctrl+o"],
+        paletteHidden: true,
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          !ctx.isTextInput &&
+          Boolean(ref.current.onNavBack) &&
+          ref.current.canNavBack !== false,
+        run: () => {
+          ref.current.onNavBack?.();
         },
       },
       {
@@ -812,10 +880,18 @@ export function createDesktopCommands(
         description: "在右侧审阅面板打开当前工作区代码改动",
         keywords: ["diff", "changes", "review", "审阅", "改动", "差异"],
         defaultBindings: ["g d"],
-        when: (ctx) => !ctx.hasOverlay,
+        when: (ctx) =>
+          !ctx.hasOverlay && !isInspectorDisabledOffSession(ref.current),
         run: () => {
           const s = ref.current;
+          if (isInspectorDisabledOffSession(s)) return;
           if (s.canvasMode && s.canvasMode !== "session") {
+            if (s.hasInspectorCwd) {
+              s.setInspectorTab?.("diff");
+              s.setDiffPanelOpen(true);
+              requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+              return;
+            }
             if (!s.activeSession) return;
             s.setPrimaryTab("sessions");
             s.setInspectorTab?.("diff");
@@ -856,12 +932,16 @@ export function createDesktopCommands(
           "浏览",
         ],
         defaultBindings: ["g f"],
-        when: (ctx) => !ctx.hasOverlay,
+        when: (ctx) =>
+          !ctx.hasOverlay && !isInspectorDisabledOffSession(ref.current),
         run: () => {
           const s = ref.current;
+          if (isInspectorDisabledOffSession(s)) return;
           if (s.canvasMode && s.canvasMode !== "session") {
-            if (!s.activeSession) return;
-            s.setPrimaryTab("sessions");
+            if (!s.hasInspectorCwd) {
+              if (!s.activeSession) return;
+              s.setPrimaryTab("sessions");
+            }
           }
           s.setInspectorTab?.("files");
           s.setDiffPanelOpen(true);

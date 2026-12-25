@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Edit3,
+  FileDiff,
   FileText,
   FolderGit2,
   FolderMinus,
@@ -40,6 +41,7 @@ import type {
   WorkBridgeResponse,
   WorkDecayingReviewRating,
   WorkDetailResponse,
+  WorkEdgeDto,
   WorkGlassBoxCardDto,
   WorkId,
   WorkLifeCheckInOutcome,
@@ -48,6 +50,7 @@ import type {
   WorkspaceEntry,
 } from "../bridge/types";
 import { MarkdownBody } from "./MarkdownBody";
+import { WorkInteractiveDag } from "./WorkInteractiveDag";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
   BRIDGE_EDITABLE_STATUSES,
@@ -67,10 +70,12 @@ export interface WorkItemHomeViewProps {
   readonly workId: WorkId;
   readonly bridgeData: WorkBridgeResponse | null;
   readonly allWorks: readonly WorkRecordDto[];
+  readonly graphEdges?: readonly WorkEdgeDto[];
   readonly sessions: readonly SessionItem[];
   readonly hostWorkspaces: readonly WorkspaceEntry[];
   readonly installedPacks: readonly CapabilityPackDto[];
   readonly onBack: () => void;
+  readonly onFocusProjectInGraph?: (projectKey: string) => void;
   readonly onSelectWork: (workId: WorkId) => void;
   readonly onSelectSession?: (sessionId: string) => void;
   readonly onOpenSubagent?: (subagentId: string) => void;
@@ -78,6 +83,12 @@ export interface WorkItemHomeViewProps {
     work: WorkRecordDto,
     cwd?: string | null,
   ) => Promise<void> | void;
+  readonly onOpenWorkInspector?: (ctx: {
+    readonly hostId: string;
+    readonly cwd: string;
+    readonly project?: string;
+    readonly tab?: "diff" | "files";
+  }) => void;
   readonly onOpenFile?: (
     target: ParsedFileReference,
     options?: OpenFileReferenceOptions,
@@ -106,14 +117,17 @@ export function WorkItemHomeView({
   workId,
   bridgeData,
   allWorks,
+  graphEdges,
   sessions,
   hostWorkspaces,
   installedPacks,
   onBack,
+  onFocusProjectInGraph,
   onSelectWork,
   onSelectSession,
   onOpenSubagent,
   onCreateWorkSession,
+  onOpenWorkInspector,
   onOpenFile,
   onRequestFriction,
   onAskMetis,
@@ -261,10 +275,20 @@ export function WorkItemHomeView({
     return list;
   }, [bridgeNode?.workspaces, work]);
 
-  const effectiveWorkCwd = useMemo(
-    () => detail?.linkedCwd?.trim() || workspaces[0] || undefined,
-    [detail?.linkedCwd, workspaces],
-  );
+  const effectiveWorkCwd = useMemo(() => {
+    const direct = detail?.linkedCwd?.trim() || detail?.mount?.rootPath?.trim();
+    if (direct) return direct;
+    const projectKey = work?.projectKey?.trim() || workspaces[0];
+    if (projectKey) {
+      const matched = hostWorkspaces.find(
+        (ws) =>
+          ws.project.toLowerCase() === projectKey.toLowerCase() ||
+          ws.cwd === projectKey,
+      );
+      if (matched?.cwd?.trim()) return matched.cwd.trim();
+    }
+    return workspaces[0] || undefined;
+  }, [detail?.linkedCwd, detail?.mount?.rootPath, hostWorkspaces, work?.projectKey, workspaces]);
 
   const handleOpenWorkFile = useMemo(() => {
     if (!onOpenFile) return undefined;
@@ -432,8 +456,60 @@ export function WorkItemHomeView({
     );
   }, [boundSessions, nodeId, sessions]);
 
+  const mergedEdges = useMemo(() => {
+    const seen = new Set<string>();
+    const out: WorkEdgeDto[] = [];
+    for (const src of [detail?.edges ?? [], graphEdges ?? []]) {
+      for (const e of src) {
+        const key = `${e.fromId}->${e.toId}:${e.kind}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(e);
+      }
+    }
+    return out;
+  }, [detail?.edges, graphEdges]);
+
+  const neighborhoodWorks = useMemo(() => {
+    const map = new Map<
+      WorkId,
+      {
+        readonly id: WorkId;
+        readonly title: string;
+        readonly status: WorkStatus;
+        readonly projectKey: string | null;
+      }
+    >();
+    for (const [id, record] of worksById.entries()) {
+      map.set(id, {
+        id: record.id,
+        title: record.title,
+        status: record.status,
+        projectKey: record.projectKey,
+      });
+    }
+    for (const e of mergedEdges) {
+      for (const id of [e.fromId, e.toId]) {
+        if (!map.has(id)) {
+          map.set(id, {
+            id,
+            title: id,
+            status: "ready",
+            projectKey: work?.projectKey ?? null,
+          });
+        }
+      }
+    }
+    return [...map.values()];
+  }, [mergedEdges, work?.projectKey, worksById]);
+
+  const hasNeighborhoodEdges = useMemo(
+    () => mergedEdges.some((e) => e.fromId === workId || e.toId === workId),
+    [mergedEdges, workId],
+  );
+
   const relations = useMemo(() => {
-    const edges = detail?.edges ?? [];
+    const edges = mergedEdges;
     const upstream: Array<{ readonly id: WorkId; readonly title: string; readonly status?: WorkStatus; readonly reason: string }> = [];
     const downstream: Array<{ readonly id: WorkId; readonly title: string; readonly status?: WorkStatus; readonly reason: string }> = [];
     const conflicts: Array<{ readonly id: WorkId; readonly title: string; readonly kind: "contradicts" | "supersedes"; readonly reason: string }> = [];
@@ -481,7 +557,7 @@ export function WorkItemHomeView({
       }
     }
     return { upstream, downstream, conflicts };
-  }, [detail?.edges, workId, worksById]);
+  }, [mergedEdges, workId, worksById]);
 
   const handleStatusChange = async (nextStatus: WorkStatus) => {
     if (!work || !bridge.updateWork || busyAction) return;
@@ -930,11 +1006,17 @@ export function WorkItemHomeView({
     return parts.join(" · ");
   }, [work]);
 
+  const crumbProject = work?.projectKey?.trim() || workspaces[0] || "";
+
   return (
     <div className="bridge-home-view" data-testid="work-item-home-view">
       {/* Top 44px Breadcrumb Header */}
       <header className="work-header bridge-home-header">
-        <div className="work-header-left bridge-home-crumbs">
+        <nav
+          className="work-header-left bridge-home-crumbs"
+          aria-label="事项层级导航"
+          data-testid="work-home-breadcrumb"
+        >
           <button
             type="button"
             className="bridge-back-btn"
@@ -942,23 +1024,57 @@ export function WorkItemHomeView({
             data-testid="work-home-back"
           >
             <ArrowLeft size={13} aria-hidden="true" />
-            <span>事项账本</span>
+            <span>全局总览</span>
           </button>
           <span className="bridge-lineage-sep" aria-hidden="true">
             ›
           </span>
-          <span className="bridge-home-crumb-ws">
-            {workspaces[0] ?? "未绑定目录"}
-          </span>
+          {crumbProject && onFocusProjectInGraph ? (
+            <button
+              type="button"
+              className="bridge-home-crumb-ws is-link"
+              onClick={() => onFocusProjectInGraph(crumbProject)}
+              title={`在全局图谱中聚焦项目「${crumbProject}」`}
+              data-testid="work-home-crumb-project"
+            >
+              {crumbProject}
+            </button>
+          ) : (
+            <span className="bridge-home-crumb-ws">
+              {crumbProject || "未绑定目录"}
+            </span>
+          )}
           <span className="bridge-lineage-sep" aria-hidden="true">
             ›
           </span>
           <h2 className="work-head-title bridge-home-crumb-title">
             {work?.title ?? "加载中…"}
           </h2>
-        </div>
+        </nav>
 
         <div className="work-header-right">
+          {work &&
+            effectiveWorkCwd &&
+            codeWorkspaceEnabled &&
+            onOpenWorkInspector && (
+              <button
+                type="button"
+                className="work-btn work-btn-sm work-btn-secondary"
+                onClick={() =>
+                  onOpenWorkInspector({
+                    hostId: nodeId,
+                    cwd: effectiveWorkCwd,
+                    project: work.projectKey ?? undefined,
+                    tab: "diff",
+                  })
+                }
+                title={`无需进入会话，直接审阅 ${effectiveWorkCwd} 的文件与改动`}
+                data-testid="work-home-open-inspector"
+              >
+                <FileDiff size={12} aria-hidden="true" />
+                <span>查看文件与 Diff</span>
+              </button>
+            )}
           {work && onAskMetis && (
             <button
               type="button"
@@ -1475,8 +1591,9 @@ export function WorkItemHomeView({
                 </div>
               </section>
 
-              {/* Upstream Blockers & Downstream Impacted */}
-              {(relations.upstream.length > 0 ||
+              {/* Upstream Blockers, Downstream Impacted & 1-Hop Interactive Neighborhood Subgraph */}
+              {(hasNeighborhoodEdges ||
+                relations.upstream.length > 0 ||
                 relations.downstream.length > 0 ||
                 relations.conflicts.length > 0) && (
                 <section
@@ -1490,6 +1607,25 @@ export function WorkItemHomeView({
                     </div>
                   </div>
 
+                  {hasNeighborhoodEdges && (
+                    <div className="bridge-home-neighborhood-dag-wrap">
+                      <WorkInteractiveDag
+                        works={neighborhoodWorks}
+                        edges={mergedEdges}
+                        mode="neighborhood"
+                        centerWorkId={workId}
+                        direction="LR"
+                        onSelectWork={(targetId) => {
+                          if (targetId !== workId) onSelectWork(targetId);
+                        }}
+                        testId="work-home-neighborhood-dag"
+                      />
+                    </div>
+                  )}
+
+                  {(relations.upstream.length > 0 ||
+                    relations.downstream.length > 0 ||
+                    relations.conflicts.length > 0) && (
                   <div className="bridge-deps-grid">
                     {relations.upstream.length > 0 && (
                       <div className="bridge-deps-col">
@@ -1575,6 +1711,7 @@ export function WorkItemHomeView({
                       </div>
                     )}
                   </div>
+                  )}
                 </section>
               )}
 

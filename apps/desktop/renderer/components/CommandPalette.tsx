@@ -16,6 +16,7 @@ import {
   FolderTree,
   GitFork,
   Keyboard,
+  Layers,
   MessageSquare,
   Moon,
   PanelLeft,
@@ -38,9 +39,12 @@ import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
   ThemeMode,
+  WorkId,
 } from "../bridge/types";
 import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
+import { collectHostWorkMap } from "./bridge-view-utils";
 import { formatHostStatusFull } from "./host-status-utils";
+import { WORK_STATUS_LABEL } from "./work-view-utils";
 import { formatBinding, formatBindingKeycaps } from "../keyboard/registry";
 import type {
   ApprovalRiskLevel,
@@ -56,6 +60,8 @@ export interface CommandPaletteProps {
   terminalOpen?: boolean;
   onClose: () => void;
   onSelectSession: (sessionId: string) => void;
+  onSelectWorkId?: (workId: WorkId, hostId?: string) => void;
+  onSelectProject?: (projectKey: string, hostId?: string) => void;
   onSelectWorkspace?: (ctx: ActiveWorkspaceContext) => void;
   onCreateSession: (hostId: string, project: string) => void;
   onToggleDiffPanel?: () => void;
@@ -66,6 +72,7 @@ export interface CommandPaletteProps {
 }
 
 type EntryIconKind =
+  | "work"
   | "session"
   | "subagent"
   | "workspace"
@@ -86,8 +93,8 @@ type EntryIconKind =
   | "refresh"
   | "command";
 
-type PaletteGroup = "会话" | "工作区" | "节点" | "操作";
-type PaletteScope = "all" | "command" | "session" | "workspace" | "host";
+type PaletteGroup = "事项" | "会话" | "工作区" | "节点" | "操作";
+type PaletteScope = "all" | "command" | "work" | "session" | "workspace" | "host";
 
 interface PaletteEntry {
   id: string;
@@ -111,19 +118,29 @@ const SCOPE_PREFIX_OPTIONS: readonly {
   readonly prefix: string;
   readonly label: string;
 }[] = [
+  { scope: "work", prefix: "!", label: "事项" },
   { scope: "command", prefix: ">", label: "命令" },
   { scope: "session", prefix: "#", label: "会话" },
   { scope: "workspace", prefix: "~", label: "工作区" },
   { scope: "host", prefix: "@", label: "节点" },
 ];
 
-const GROUP_ORDER: readonly PaletteGroup[] = ["会话", "工作区", "节点", "操作"];
+const GROUP_ORDER: readonly PaletteGroup[] = [
+  "事项",
+  "会话",
+  "工作区",
+  "节点",
+  "操作",
+];
 
 export function parsePaletteQuery(raw: string): {
   scope: PaletteScope;
   term: string;
 } {
   const trimmed = raw.trimStart();
+  if (trimmed.startsWith("!") || trimmed.startsWith("！")) {
+    return { scope: "work", term: trimmed.slice(1).trim() };
+  }
   if (trimmed.startsWith(">")) {
     return { scope: "command", term: trimmed.slice(1).trim() };
   }
@@ -141,6 +158,7 @@ export function parsePaletteQuery(raw: string): {
 
 function matchesScope(group: PaletteGroup, scope: PaletteScope): boolean {
   if (scope === "all") return true;
+  if (scope === "work") return group === "事项";
   if (scope === "command") return group === "操作";
   if (scope === "session") return group === "会话";
   if (scope === "workspace") return group === "工作区";
@@ -203,6 +221,7 @@ function resolveCommandIcon(cmd: CommandDefinition): EntryIconKind {
 }
 
 function EntryIcon({ icon, theme }: { icon: EntryIconKind; theme: ThemeMode }) {
+  if (icon === "work") return <Layers size={14} />;
   if (icon === "session") return <MessageSquare size={14} />;
   if (icon === "subagent") return <Bot size={14} />;
   if (icon === "workspace") return <Folder size={14} />;
@@ -231,6 +250,8 @@ export function CommandPalette({
   theme,
   onClose,
   onSelectSession,
+  onSelectWorkId,
+  onSelectProject,
   onSelectWorkspace,
   onCreateSession,
   onToggleTheme,
@@ -304,6 +325,55 @@ export function CommandPalette({
   }, [activeSession, snapshot.activeWorkspace, activeHost, snapshot.hosts]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
+    const worksEntries: PaletteEntry[] = [];
+    if (onSelectWorkId) {
+      const seenWorkIds = new Set<string>();
+      const visibleHostMap = new Map(visibleHosts.map((h) => [h.id, h]));
+      const multiHost = visibleHosts.length > 1;
+      for (const [hostId, hostState] of Object.entries(
+        snapshot.workByNode ?? {},
+      )) {
+        const host = visibleHostMap.get(hostId);
+        if (!host || !hostState) continue;
+        for (const work of collectHostWorkMap(hostState).values()) {
+          const dedupKey = `${hostId}:${work.id}`;
+          if (seenWorkIds.has(dedupKey)) continue;
+          if (work.status === "composted" || work.status === "superseded") {
+            continue;
+          }
+          seenWorkIds.add(dedupKey);
+          const statusLabel = WORK_STATUS_LABEL[work.status] ?? work.status;
+          worksEntries.push({
+            id: `work:${hostId}:${work.id}`,
+            group: "事项",
+            title: work.title,
+            badge: statusLabel,
+            subtitle: [
+              multiHost || !host.isLocal ? host.name : "",
+              work.projectKey || "未绑定目录",
+              work.summary,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            keywords: [
+              work.title,
+              work.id,
+              work.projectKey ?? "",
+              work.summary,
+              work.status,
+              statusLabel,
+              host.name,
+              "work item task 事项 任务",
+            ]
+              .filter(Boolean)
+              .join(" "),
+            icon: "work",
+            run: () => onSelectWorkId(work.id, hostId),
+          });
+        }
+      }
+    }
+
     const visibleSessions = snapshot.sessions.filter(
       (s) => !isHiddenInternalSessionItem(s),
     );
@@ -357,6 +427,10 @@ export function CommandPalette({
     const multiHost = visibleHosts.length > 1;
     const repoNameByRoot = new Map<string, string>();
     const selectWs = (ctx: ActiveWorkspaceContext) => {
+      if (onSelectProject && !ctx.worktreePath) {
+        onSelectProject(ctx.project, ctx.hostId);
+        return;
+      }
       if (onSelectWorkspace) onSelectWorkspace(ctx);
       else onCreateSession(ctx.hostId, ctx.project);
     };
@@ -592,12 +666,13 @@ export function CommandPalette({
       });
     }
 
-    return [...sessions, ...workspaces, ...hosts, ...actions];
+    return [...worksEntries, ...sessions, ...workspaces, ...hosts, ...actions];
   }, [
     kb.activeRegion,
     kb.commands,
     kb.isMac,
     snapshot.sessions,
+    snapshot.workByNode,
     snapshot.gitStatusByCwd,
     snapshot.worktreesByRepo,
     visibleHosts,
@@ -606,6 +681,8 @@ export function CommandPalette({
     snapshot.pendingQuestionsBySession,
     theme,
     onSelectSession,
+    onSelectWorkId,
+    onSelectProject,
     onSelectWorkspace,
     onCreateSession,
     onToggleTheme,
@@ -789,7 +866,7 @@ export function CommandPalette({
               setActiveIndex(0);
             }}
             onKeyDown={onKeyDown}
-            placeholder="搜索或命令…（> 命令 · # 会话 · ~ 工作区 · @ 节点）"
+            placeholder="搜索事项、会话或命令…（! 事项 · > 命令 · # 会话 · ~ 工作区 · @ 节点）"
           />
           <kbd className="kbd mono">Esc</kbd>
         </div>

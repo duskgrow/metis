@@ -131,7 +131,14 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await quickNewMenu.waitFor({ state: 'hidden', timeout: 5000 })
 
     // Enter an existing session from the unified Sidebar for ConversationPane interactive checks
-    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    const sidebarSessionRow = page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first()
+    if (!(await sidebarSessionRow.isVisible().catch(() => false))) {
+      const expandBtn = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
+      if (await expandBtn.isVisible().catch(() => false)) {
+        await expandBtn.click()
+      }
+    }
+    await sidebarSessionRow.click()
     const mainPane = page.locator('[data-testid="main-pane"]')
     await mainPane.locator('[data-testid="conversation-pane"], .composer-textarea').first().waitFor({ state: 'visible', timeout: 5000 })
 
@@ -332,7 +339,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
   ]
   page.on('pageerror', onErr); page.on('console', onCon)
   try {
-    // 1. WorkLedgerView default landing renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
+    // 1. WorkLedgerView Graph-First L0 landing renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
     for (const [theme, vp] of [
       ['dark', { name: '1440x900', width: 1440, height: 900 }],
       ['light', { name: '1440x900', width: 1440, height: 900 }],
@@ -340,12 +347,18 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
       await page.goto(`${baseUrl}/?fixture=normal&theme=${theme}`, { waitUntil: 'networkidle' })
-      const workTab = page.locator('[data-testid="sidebar-tab-work"]')
-      const tabText = (await workTab.textContent()) ?? ''
-      if (!tabText.includes('事项账本')) assertions.push(`sidebar-tab-work expected 事项账本 label, got: ${tabText}`)
+      const overviewNav = page.locator('[data-testid="sidebar-nav-overview"]')
+      await overviewNav.waitFor({ state: 'visible', timeout: 10000 })
+      const navText = (await overviewNav.textContent()) ?? ''
+      if (!navText.includes('全局总览')) assertions.push(`sidebar-nav-overview expected 全局总览 label, got: ${navText}`)
 
       await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="work-interactive-dag"]').waitFor({ state: 'visible', timeout: 10000 })
       await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+      const graphTabSelected = await page.locator('[data-testid="ledger-tab-graph"]').getAttribute('aria-selected')
+      if (graphTabSelected !== 'true') {
+        assertions.push(`work-ledger-view expected default graph tab aria-selected="true" at ${theme}/${vp.name}, got ${graphTabSelected}`)
+      }
       const deadButtons = await page.evaluate(() => ({
         orbCount: document.querySelectorAll('[data-testid="topbar-metis-orb"]').length,
         askBtnCount: document.querySelectorAll('[data-testid="ledger-ask-metis-btn"], [data-testid="work-quick-capture-metis"]').length,
@@ -354,7 +367,9 @@ async function verifyWorkViewSmoke(page, baseUrl) {
         assertions.push(`interim phases 1-3 must hide dead Metis Chief triggers at ${theme}/${vp.name}: ${JSON.stringify(deadButtons)}`)
       }
       const check = await page.evaluate((banned) => {
-        const text = document.querySelector('[data-testid="work-ledger-view"]')?.textContent ?? ''
+        const ledgerText = document.querySelector('[data-testid="work-ledger-view"]')?.textContent ?? ''
+        const sidebarText = document.querySelector('[data-testid="sidebar"]')?.textContent ?? ''
+        const text = `${ledgerText}\n${sidebarText}`
         const matchesTerm = (term) => {
           if (/^[A-Za-z0-9_]+$/.test(term)) {
             const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -368,35 +383,139 @@ async function verifyWorkViewSmoke(page, baseUrl) {
         }
       }, BANNED_JARGON)
       if (check.overflow) assertions.push(`work-ledger-view horizontal overflow at ${theme}/${vp.name}`)
-      if (check.jargon.length > 0) assertions.push(`work-ledger-view leaked banned copy at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
+      if (check.jargon.length > 0) assertions.push(`work-ledger-view/sidebar leaked banned copy at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
       const file = join(SNAPSHOT_DIR, `work-ledger-${theme}-${vp.name}.png`)
       await page.screenshot({ path: file }); captured.push(file)
     }
 
-    // 2. WorkLedgerView quick capture + graph tab + WorkItemHomeView + session -> Mod+J quick capture return
+    // 2. Progressive Disclosure L0 -> L1 Peek (zero viewport displacement) -> L2 (1-hop neighborhood + sessionless Inspector) -> L3 (4-level breadcrumb) -> Mod+[ restores L0 viewport
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
     await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
 
+    // Progressive Sidebar: workspaces start collapsed at 1-level depth
+    const collapsedWorkspaceCount = await page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').count()
+    if (collapsedWorkspaceCount < 1) {
+      assertions.push(`progressive sidebar expected collapsed workspaces by default, got ${collapsedWorkspaceCount}`)
+    }
+
+    // L0 interactive SVG DAG: zoom in, single-click node -> L1 peek opens with ZERO viewport displacement
+    const dag = page.locator('[data-testid="work-interactive-dag"]')
+    await dag.waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('button[aria-label="放大图谱"]').click()
+    const zoomBefore = await dag.getAttribute('data-dag-zoom')
+    const panXBefore = await dag.getAttribute('data-dag-pan-x')
+    const panYBefore = await dag.getAttribute('data-dag-pan-y')
+    if (!zoomBefore || zoomBefore === '1') {
+      assertions.push(`expected zoom-in button to change data-dag-zoom from 1, got ${zoomBefore}`)
+    }
+
+    const desktopNode = page.locator('[data-testid="work-dag-node-wrk_bridge_desktop"]')
+    await desktopNode.click()
+    const nodePeek = page.locator('[data-testid="work-graph-node-peek"]')
+    await nodePeek.waitFor({ state: 'visible', timeout: 5000 })
+    const zoomDuringPeek = await dag.getAttribute('data-dag-zoom')
+    const panXDuringPeek = await dag.getAttribute('data-dag-pan-x')
+    const panYDuringPeek = await dag.getAttribute('data-dag-pan-y')
+    if (zoomDuringPeek !== zoomBefore || panXDuringPeek !== panXBefore || panYDuringPeek !== panYBefore) {
+      assertions.push(`L1 node peek displaced DAG viewport: before=(${zoomBefore},${panXBefore},${panYBefore}) during=(${zoomDuringPeek},${panXDuringPeek},${panYDuringPeek})`)
+    }
+    const peekFile = join(SNAPSHOT_DIR, 'work-graph-l1-peek-dark-1440x900.png')
+    await page.screenshot({ path: peekFile }); captured.push(peekFile)
+
+    // Esc closes L1 peek without displacing viewport
+    await page.keyboard.press('Escape')
+    await nodePeek.waitFor({ state: 'hidden', timeout: 5000 })
+    if ((await dag.getAttribute('data-dag-zoom')) !== zoomBefore) {
+      assertions.push('Esc closing L1 node peek unexpectedly changed DAG zoom')
+    }
+
+    // Source / Export toggle reveals sanitized Mermaid source and toggles back cleanly
+    const sourceToggle = page.locator('[data-testid="work-graph-source-toggle"]')
+    await sourceToggle.click()
+    await page.locator('[data-testid="work-graph-mermaid-source"]').waitFor({ state: 'visible', timeout: 5000 })
+    await sourceToggle.click()
+    await dag.waitFor({ state: 'visible', timeout: 5000 })
+
+    // Double-click DAG node -> L2 WorkItemHomeView with 1-hop interactive neighborhood DAG + sessionless InspectorPane
+    await desktopNode.dblclick()
+    const home = page.locator('[data-testid="work-item-home-view"]')
+    await home.waitFor({ state: 'visible', timeout: 5000 })
+    await home.locator('[data-testid="work-home-neighborhood-dag"]').waitFor({ state: 'visible', timeout: 5000 })
+    const homeAskCount = await home.locator('[data-testid="work-home-ask-metis"]').count()
+    if (homeAskCount > 0) assertions.push(`WorkItemHomeView rendered dead ask-metis button in Phase 2: count=${homeAskCount}`)
+
+    const homeCheck = await page.evaluate((banned) => {
+      const text = document.querySelector('[data-testid="work-item-home-view"]')?.textContent ?? ''
+      const matchesTerm = (term) => {
+        if (/^[A-Za-z0-9_]+$/.test(term)) {
+          const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text)
+        }
+        return text.includes(term)
+      }
+      return {
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        jargon: banned.filter(matchesTerm),
+      }
+    }, BANNED_JARGON)
+    if (homeCheck.overflow) assertions.push('work-item-home-view horizontal overflow at dark/1440x900')
+    if (homeCheck.jargon.length > 0) assertions.push(`work-item-home-view leaked banned copy: ${homeCheck.jargon.join(', ')}`)
+
+    // Open sessionless InspectorPane directly from L2 WorkItemHomeView
+    await home.locator('[data-testid="work-home-open-inspector"]').click()
+    const inspector = page.locator('[data-testid="inspector-pane"]')
+    await inspector.waitFor({ state: 'visible', timeout: 5000 })
+    await inspector.locator('[data-testid="inspector-tab-diff"]').waitFor({ state: 'visible', timeout: 5000 })
+    await inspector.locator('[data-testid="inspector-tab-files"]').waitFor({ state: 'visible', timeout: 5000 })
+    const sessionlessArtifactsCount = await inspector.locator('[data-testid="inspector-tab-artifacts"]').count()
+    if (sessionlessArtifactsCount > 0) {
+      assertions.push(`sessionless InspectorPane on L2 should hide artifacts tab, got count=${sessionlessArtifactsCount}`)
+    }
+    const homeInspFile = join(SNAPSHOT_DIR, 'work-home-l2-inspector-dark-1440x900.png')
+    await page.screenshot({ path: homeInspFile }); captured.push(homeInspFile)
+    await inspector.locator('button[aria-label="关闭审阅面板"]').click()
+    await inspector.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // Drill down from L2 to L3 bound session -> verify 4-level breadcrumb
+    await home.locator('[data-testid="work-home-sessions-section"] .bridge-session-link').first().click()
+    await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const bridgeCrumbText = (await page.locator('[data-testid="thread-work-bridge-btn"]').textContent()) ?? ''
+    if (!bridgeCrumbText.includes('全局总览')) {
+      assertions.push(`L3 ThreadHeader breadcrumb expected 全局总览, got: ${bridgeCrumbText}`)
+    }
+    await page.locator('[data-testid="thread-work-breadcrumb"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="thread-crumb-project-btn"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="thread-work-home-btn"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="main-pane"] .thread-title-btn').waitFor({ state: 'visible', timeout: 5000 })
+
+    // Mod+[ pops workbenchNavStack twice (L3 -> L2 -> L0) and restores memorized L0 zoom
+    const modKey = process.platform === 'darwin' ? 'Meta' : 'Control'
+    await page.keyboard.press(`${modKey}+[`)
+    await home.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press(`${modKey}+[`)
+    await dag.waitFor({ state: 'visible', timeout: 5000 })
+    const restoredZoom = await dag.getAttribute('data-dag-zoom')
+    if (restoredZoom !== zoomBefore) {
+      assertions.push(`Mod+[ return to L0 failed to restore memorized zoom: expected=${zoomBefore}, got=${restoredZoom}`)
+    }
+
+    // Quick Capture on list tab + Mod+J return from session
+    await page.locator('[data-testid="ledger-tab-list"]').click()
     const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
     await quickInput.fill('记一个无需代码目录的新想法')
     await quickInput.press('Enter')
     await page.locator('[data-testid="bridge-standalone-section"]', { hasText: '记一个无需代码目录的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
 
-    await page.locator('[data-testid="ledger-tab-graph"]').click()
-    await page.locator('[data-testid="work-graph-view"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="ledger-tab-overview"]').click()
-
-    await page.locator('[data-testid="bridge-work-node-wrk_bridge_desktop"]').click()
-    const home = page.locator('[data-testid="work-item-home-view"]')
-    await home.waitFor({ state: 'visible', timeout: 5000 })
-    const homeAskCount = await home.locator('[data-testid="work-home-ask-metis"]').count()
-    if (homeAskCount > 0) assertions.push(`WorkItemHomeView rendered dead ask-metis button in Phase 1: count=${homeAskCount}`)
-
-    // Navigate to a session and verify Mod+J routes back to WorkLedgerView and focuses quick capture
-    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    const s1InSidebar = page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first()
+    if (!(await s1InSidebar.isVisible().catch(() => false))) {
+      const expandBtn = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
+      if (await expandBtn.isVisible().catch(() => false)) {
+        await expandBtn.click()
+      }
+    }
+    await s1InSidebar.click()
     await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
-    const modKey = process.platform === 'darwin' ? 'Meta' : 'Control'
     await page.keyboard.press(`${modKey}+j`)
     await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 5000 })
 

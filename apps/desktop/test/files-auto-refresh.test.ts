@@ -62,6 +62,7 @@ registerHooks({
 
 const {
   areFileTreesEqual,
+  buildFilesWorkspaceScopeKey,
   createFilesCacheStore,
   fetchTreeWithExpandedDirs,
   isFileNotFoundError,
@@ -623,4 +624,74 @@ test("recordFilesWorkspaceSignal keeps signal and stale scope tracking bounded",
   assert.ok(store.lastSeenSignals.size <= 64);
   assert.ok(store.staleScopes.size <= 64);
   assert.equal(store.staleScopes.has("local::/repo-79::s-79"), true);
+});
+
+test("buildFilesWorkspaceScopeKey normalizes (hostId, cwd) so switching sessions in the same worktree reuses FilesCacheStore", () => {
+  const scopeSessionA = buildFilesWorkspaceScopeKey({
+    nodeId: "local",
+    cwd: "/home/dev/metis/",
+    sessionId: "s-1",
+  });
+  const scopeSessionB = buildFilesWorkspaceScopeKey({
+    nodeId: "local",
+    cwd: "/home/dev/metis",
+    sessionId: "s-2",
+  });
+  const scopeSessionless = buildFilesWorkspaceScopeKey({
+    nodeId: "local",
+    cwd: "/home/dev/metis",
+    sessionId: undefined,
+  });
+  const scopeOtherHost = buildFilesWorkspaceScopeKey({
+    nodeId: "remote-1",
+    cwd: "/home/dev/metis",
+    sessionId: "s-3",
+  });
+  const scopeOtherWorktree = buildFilesWorkspaceScopeKey({
+    nodeId: "local",
+    cwd: "/home/dev/metis-wt2",
+    sessionId: "s-1",
+  });
+
+  assert.equal(scopeSessionA, "local::cwd::/home/dev/metis");
+  assert.equal(scopeSessionB, scopeSessionA);
+  assert.equal(scopeSessionless, scopeSessionA);
+  assert.notEqual(scopeOtherHost, scopeSessionA);
+  assert.notEqual(scopeOtherWorktree, scopeSessionA);
+
+  // Windows path variants normalize identically
+  assert.equal(
+    buildFilesWorkspaceScopeKey({
+      nodeId: "win-1",
+      cwd: "C:\\Users\\dev\\metis\\",
+      sessionId: "s-1",
+    }),
+    buildFilesWorkspaceScopeKey({
+      nodeId: "win-1",
+      cwd: "c:/Users/dev/metis",
+      sessionId: "s-2",
+    }),
+  );
+
+  // Cache populated under session A is directly reused under session B & sessionless view
+  const store = createFilesCacheStore();
+  const cachedTree: WorkspaceFileNode[] = [
+    {
+      name: "src",
+      path: "src",
+      kind: "dir",
+      children: [{ name: "app.ts", path: "src/app.ts", kind: "file" }],
+    },
+  ];
+  store.treeCache.set(scopeSessionA, cachedTree);
+  store.expandedCache.set(scopeSessionA, { src: true });
+  store.fileContentCache.set(`${scopeSessionA}::src/app.ts`, "export const ok = 1;");
+
+  assert.equal(store.treeCache.get(scopeSessionB), cachedTree);
+  assert.deepEqual(store.expandedCache.get(scopeSessionless), { src: true });
+  assert.equal(
+    store.fileContentCache.get(`${scopeSessionB}::src/app.ts`),
+    "export const ok = 1;",
+  );
+  assert.equal(store.treeCache.get(scopeOtherWorktree), undefined);
 });

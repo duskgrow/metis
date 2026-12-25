@@ -1,31 +1,48 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   ArrowRight,
+  Code2,
   GitBranch,
   Layers,
   RefreshCw,
   Sparkles,
+  X,
 } from "lucide-react";
 import type { WorkGraphResponse, WorkId } from "../bridge/types";
 import { MermaidDiagram } from "./MermaidDiagram";
+import {
+  WorkInteractiveDag,
+  type WorkDagViewport,
+} from "./WorkInteractiveDag";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
   WORK_STATUS_LABEL,
   formatWorkAccessibleLabel,
 } from "./work-view-utils";
 
-interface WorkGraphViewProps {
-  graph: WorkGraphResponse | null | undefined;
-  loading: boolean;
-  projectFilter: string;
-  projects: readonly string[];
-  includeTerminal: boolean;
-  direction: "LR" | "TD";
-  onChangeProject: (project: string) => void;
-  onToggleTerminal: (next: boolean) => void;
-  onChangeDirection: (dir: "LR" | "TD") => void;
-  onRefresh: () => void;
-  onSelectWork: (workId: WorkId) => void;
+export interface WorkGraphViewProps {
+  readonly graph: WorkGraphResponse | null | undefined;
+  readonly loading: boolean;
+  readonly projectFilter: string;
+  readonly projects: readonly string[];
+  readonly includeTerminal: boolean;
+  readonly direction: "LR" | "TD";
+  readonly onChangeProject: (project: string) => void;
+  readonly onToggleTerminal: (next: boolean) => void;
+  readonly onChangeDirection: (dir: "LR" | "TD") => void;
+  readonly onRefresh: () => void;
+  readonly onSelectWork: (workId: WorkId) => void;
+  readonly onPeekWork?: (workId: WorkId) => void;
+  readonly onBackgroundClick?: () => void;
+  readonly selectedNodeId?: WorkId | null;
+  readonly viewport?: WorkDagViewport;
+  readonly onViewportChange?: (next: WorkDagViewport) => void;
+  readonly highlightedNodeIds?: readonly WorkId[] | null;
+  readonly highlightLabel?: string | null;
+  readonly onClearHighlight?: () => void;
+  readonly activeWorkIds?: readonly WorkId[] | ReadonlySet<WorkId>;
+  readonly blockedWorkIds?: readonly WorkId[] | ReadonlySet<WorkId>;
+  readonly hideSidebar?: boolean;
 }
 
 export function WorkGraphView({
@@ -40,12 +57,27 @@ export function WorkGraphView({
   onChangeDirection,
   onRefresh,
   onSelectWork,
+  onPeekWork,
+  onBackgroundClick,
+  selectedNodeId = null,
+  viewport,
+  onViewportChange,
+  highlightedNodeIds = null,
+  highlightLabel = null,
+  onClearHighlight,
+  activeWorkIds,
+  blockedWorkIds,
+  hideSidebar = false,
 }: WorkGraphViewProps) {
+  const [sourceMode, setSourceMode] = useState(false);
+
   const readySet = useMemo(
     () => new Set((graph?.readyFrontier ?? []).map((entry) => entry.work.id)),
     [graph?.readyFrontier],
   );
 
+  const works = graph?.works ?? [];
+  const edges = graph?.edges ?? [];
   const mermaidCode = graph?.mermaid?.trim() ?? "";
 
   return (
@@ -59,6 +91,7 @@ export function WorkGraphView({
               aria-label="图谱项目筛选"
               value={projectFilter}
               onChange={(e) => onChangeProject(e.target.value)}
+              data-testid="work-graph-project-filter"
             >
               <option value="">全部项目</option>
               {projects.map((p) => (
@@ -94,12 +127,48 @@ export function WorkGraphView({
               纵向 TD
             </button>
           </div>
+
+          {highlightedNodeIds && highlightedNodeIds.length > 0 && (
+            <span
+              className="work-graph-highlight-chip"
+              data-testid="work-graph-highlight-chip"
+            >
+              <span>
+                {highlightLabel ? `${highlightLabel} · ` : ""}
+                已高亮 {highlightedNodeIds.length} 项
+              </span>
+              {onClearHighlight && (
+                <button
+                  type="button"
+                  className="work-graph-highlight-clear"
+                  onClick={onClearHighlight}
+                  aria-label="清除图谱高亮"
+                  title="清除高亮"
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="work-graph-meta mono tnum">
           <span>
-            节点 {graph?.works.length ?? 0} · 关系边 {graph?.edges.length ?? 0}
+            节点 {works.length} · 关系边 {edges.length}
           </span>
+          <button
+            type="button"
+            className={`work-btn work-btn-xs ${
+              sourceMode ? "work-btn-accent" : "work-btn-secondary"
+            }`}
+            aria-pressed={sourceMode}
+            onClick={() => setSourceMode((v) => !v)}
+            title="切换交互图谱与 Mermaid 源码 / 导出视图"
+            data-testid="work-graph-source-toggle"
+          >
+            <Code2 size={12} aria-hidden="true" />
+            <span>源码 / 导出</span>
+          </button>
           <button
             type="button"
             className="work-icon-btn"
@@ -113,105 +182,141 @@ export function WorkGraphView({
         </div>
       </div>
 
-      <div className="work-graph-layout">
+      <div
+        className={`work-graph-layout${hideSidebar ? " is-full-canvas" : ""}`}
+      >
         <div className="work-graph-canvas">
-          {loading && !mermaidCode ? (
+          {loading && works.length === 0 && !mermaidCode ? (
             <div className="work-graph-empty">正在生成跨项目关系图谱…</div>
-          ) : mermaidCode ? (
-            <MermaidDiagram code={mermaidCode} />
+          ) : sourceMode ? (
+            mermaidCode ? (
+              <div
+                className="work-graph-mermaid-wrap"
+                data-testid="work-graph-mermaid-source"
+              >
+                <MermaidDiagram code={mermaidCode} />
+              </div>
+            ) : (
+              <div className="work-graph-empty">
+                <GitBranch size={18} />
+                <span>当前筛选下暂无可导出的 Mermaid 源码</span>
+              </div>
+            )
+          ) : works.length > 0 ? (
+            <WorkInteractiveDag
+              works={works}
+              edges={edges}
+              mode="full"
+              direction={direction}
+              readyFrontier={graph?.readyFrontier}
+              activeWorkIds={activeWorkIds}
+              blockedWorkIds={blockedWorkIds}
+              selectedNodeId={selectedNodeId}
+              highlightedNodeIds={highlightedNodeIds}
+              viewport={viewport}
+              onViewportChange={onViewportChange}
+              onPeekWork={onPeekWork}
+              onSelectWork={onSelectWork}
+              onBackgroundClick={onBackgroundClick}
+            />
           ) : (
             <div className="work-graph-empty">
               <GitBranch size={18} />
-              <span>当前筛选下暂无可展示的 Work 图谱节点</span>
+              <span>当前筛选下暂无可展示的事项图谱节点</span>
             </div>
           )}
         </div>
 
-        <aside className="work-graph-sidebar" aria-label="图谱节点与待开始事项">
-          {graph && graph.readyFrontier.length > 0 && (
+        {!hideSidebar && (
+          <aside className="work-graph-sidebar" aria-label="图谱节点与待开始事项">
+            {graph && graph.readyFrontier.length > 0 && (
+              <div className="work-graph-section">
+                <div className="work-graph-section-head">
+                  <Sparkles size={12} />
+                  <span>可立即推进</span>
+                  <span className="work-count-chip tnum">
+                    {graph.readyFrontier.length}
+                  </span>
+                </div>
+                <div className="work-graph-list">
+                  {graph.readyFrontier.map((entry) => {
+                    const frontierLabel = formatWorkAccessibleLabel(
+                      entry.work.title,
+                      entry.work.status,
+                    );
+                    return (
+                      <button
+                        key={entry.work.id}
+                        type="button"
+                        className="work-graph-node-item frontier"
+                        onClick={() => onSelectWork(entry.work.id)}
+                        title={frontierLabel}
+                        aria-label={frontierLabel}
+                      >
+                        <WorkStatusMark
+                          status={entry.work.status}
+                          size={12}
+                          decorative
+                        />
+                        <div className="work-graph-node-main">
+                          <span className="work-graph-node-title">
+                            {entry.work.title}
+                          </span>
+                          <span className="work-graph-node-sub mono tnum">
+                            {entry.work.projectKey ?? "无项目"} · 分值{" "}
+                            {entry.computedScore.toFixed(0)}
+                            {entry.downstreamBlocksCount > 0
+                              ? ` · 阻塞下游 ${entry.downstreamBlocksCount}`
+                              : ""}
+                          </span>
+                        </div>
+                        <ArrowRight size={12} className="work-graph-node-arrow" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="work-graph-section">
               <div className="work-graph-section-head">
-                <Sparkles size={12} />
-                <span>待开始事项</span>
-                <span className="work-count-chip tnum">
-                  {graph.readyFrontier.length}
-                </span>
+                <Layers size={12} />
+                <span>图谱节点列表（点击查看详情）</span>
+                <span className="work-count-chip tnum">{works.length}</span>
               </div>
               <div className="work-graph-list">
-                {graph.readyFrontier.map((entry) => {
-                  const frontierLabel = formatWorkAccessibleLabel(
-                    entry.work.title,
-                    entry.work.status,
-                  );
-                  return (
-                    <button
-                      key={entry.work.id}
-                      type="button"
-                      className="work-graph-node-item frontier"
-                      onClick={() => onSelectWork(entry.work.id)}
-                      title={frontierLabel}
-                      aria-label={frontierLabel}
-                    >
-                      <WorkStatusMark
-                        status={entry.work.status}
-                        size={12}
-                        decorative
-                      />
-                      <div className="work-graph-node-main">
-                        <span className="work-graph-node-title">
-                          {entry.work.title}
-                        </span>
-                        <span className="work-graph-node-sub mono tnum">
-                          {entry.work.projectKey ?? "无项目"} · 分值{" "}
-                          {entry.computedScore.toFixed(0)}
-                          {entry.downstreamBlocksCount > 0
-                            ? ` · 阻塞下游 ${entry.downstreamBlocksCount}`
-                            : ""}
-                        </span>
-                      </div>
-                      <ArrowRight size={12} className="work-graph-node-arrow" />
-                    </button>
-                  );
-                })}
+                {works.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    className={`work-graph-node-item${
+                      selectedNodeId === w.id ? " is-selected" : ""
+                    }`}
+                    onClick={() =>
+                      onPeekWork ? onPeekWork(w.id) : onSelectWork(w.id)
+                    }
+                    onDoubleClick={() => onSelectWork(w.id)}
+                    data-testid={`work-graph-node-${w.id}`}
+                  >
+                    <WorkStatusMark status={w.status} size={12} decorative />
+                    <div className="work-graph-node-main">
+                      <span className="work-graph-node-title">{w.title}</span>
+                      <span className="work-graph-node-sub mono">
+                        {WORK_STATUS_LABEL[w.status]}
+                        {w.projectKey ? ` · ${w.projectKey}` : " · 无工作区"}
+                        {readySet.has(w.id) ? " · 可立即推进" : ""}
+                      </span>
+                    </div>
+                    <ArrowRight size={12} className="work-graph-node-arrow" />
+                  </button>
+                ))}
+                {works.length === 0 && (
+                  <div className="work-muted-hint">暂无节点</div>
+                )}
               </div>
             </div>
-          )}
-
-          <div className="work-graph-section">
-            <div className="work-graph-section-head">
-              <Layers size={12} />
-              <span>图谱节点列表（点击查看详情）</span>
-              <span className="work-count-chip tnum">
-                {graph?.works.length ?? 0}
-              </span>
-            </div>
-            <div className="work-graph-list">
-              {(graph?.works ?? []).map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  className="work-graph-node-item"
-                  onClick={() => onSelectWork(w.id)}
-                  data-testid={`work-graph-node-${w.id}`}
-                >
-                  <WorkStatusMark status={w.status} size={12} decorative />
-                  <div className="work-graph-node-main">
-                    <span className="work-graph-node-title">{w.title}</span>
-                    <span className="work-graph-node-sub mono">
-                      {WORK_STATUS_LABEL[w.status]}
-                      {w.projectKey ? ` · ${w.projectKey}` : " · 无工作区"}
-                      {readySet.has(w.id) ? " · 前沿" : ""}
-                    </span>
-                  </div>
-                  <ArrowRight size={12} className="work-graph-node-arrow" />
-                </button>
-              ))}
-              {(!graph || graph.works.length === 0) && (
-                <div className="work-muted-hint">暂无节点</div>
-              )}
-            </div>
-          </div>
-        </aside>
+          </aside>
+        )}
       </div>
     </div>
   );

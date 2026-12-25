@@ -48,9 +48,13 @@ export function resolveVisibleInspectorTabs(
   artifactCount: number,
   activeTab: InspectorTab,
   codeWorkspaceEnabled = true,
+  hasSession = true,
 ): readonly InspectorTab[] {
   if (!codeWorkspaceEnabled) {
-    return ARTIFACTS_ONLY_TABS;
+    return hasSession ? ARTIFACTS_ONLY_TABS : [];
+  }
+  if (!hasSession) {
+    return BASE_INSPECTOR_TABS;
   }
   return artifactCount > 0 || activeTab === "artifacts"
     ? (["diff", "files", "artifacts"] as const)
@@ -207,7 +211,6 @@ interface InspectorPaneProps {
   additionalDirectories?: readonly string[];
   isLocalHost?: boolean;
   isDraftSession?: boolean;
-  borrowedSessionId?: string;
   hostName: string;
   activeTab: InspectorTab;
   onChangeTab: (tab: InspectorTab) => void;
@@ -227,6 +230,10 @@ interface InspectorPaneProps {
   onAddComment: (comment: Omit<InlineDiffComment, "id">) => void;
   onRemoveComment: (id: string) => void;
   onSendComments: () => void;
+  readonly onCreateSessionWithComments?: (
+    comments: readonly InlineDiffComment[],
+    formattedMarkdown: string,
+  ) => void;
   fullWidth: boolean;
   onToggleFullWidth: () => void;
   onAddAttachment?: (item: ComposerAttachment) => void;
@@ -293,7 +300,6 @@ export function InspectorPane({
   additionalDirectories,
   isLocalHost,
   isDraftSession = false,
-  borrowedSessionId,
   hostName,
   activeTab,
   onChangeTab,
@@ -313,6 +319,7 @@ export function InspectorPane({
   onAddComment,
   onRemoveComment,
   onSendComments,
+  onCreateSessionWithComments,
   fullWidth,
   onToggleFullWidth,
   onAddAttachment,
@@ -387,14 +394,16 @@ export function InspectorPane({
         snapshot?.hosts.find((h) => h.id === effectiveNodeId)?.status ===
           "offline",
     );
+  const hasBoundSession = Boolean(sessionId?.trim());
   const visibleTabs = resolveVisibleInspectorTabs(
     effectiveArtifactCount,
     activeTab,
     codeWorkspaceEnabled,
+    hasBoundSession,
   );
   const effectiveActiveTab: InspectorTab = visibleTabs.includes(activeTab)
     ? activeTab
-    : (visibleTabs[0] ?? "artifacts");
+    : (visibleTabs[0] ?? (codeWorkspaceEnabled ? "diff" : "artifacts"));
   const showDiffTab = visibleTabs.includes("diff");
   const showFilesTab = visibleTabs.includes("files");
   const showArtifactsTab = visibleTabs.includes("artifacts");
@@ -415,7 +424,7 @@ export function InspectorPane({
     codeWorkspaceEnabled && effectiveActiveTab === "files",
   );
   const [artifactsMounted, setArtifactsMounted] = useState(
-    effectiveActiveTab === "artifacts",
+    showArtifactsTab && effectiveActiveTab === "artifacts",
   );
   const widthRef = useRef(width);
   widthRef.current = width;
@@ -496,20 +505,26 @@ export function InspectorPane({
   };
 
   useEffect(() => {
-    if (!codeWorkspaceEnabled && activeTab !== "artifacts") {
+    if (!codeWorkspaceEnabled && hasBoundSession && activeTab !== "artifacts") {
       onChangeTab("artifacts");
+    } else if (
+      codeWorkspaceEnabled &&
+      !hasBoundSession &&
+      activeTab === "artifacts"
+    ) {
+      onChangeTab("diff");
     }
-  }, [activeTab, codeWorkspaceEnabled, onChangeTab]);
+  }, [activeTab, codeWorkspaceEnabled, hasBoundSession, onChangeTab]);
 
   useEffect(() => {
     if (codeWorkspaceEnabled && effectiveActiveTab === "diff") {
       setDiffMounted(true);
     } else if (codeWorkspaceEnabled && effectiveActiveTab === "files") {
       setFilesMounted(true);
-    } else if (effectiveActiveTab === "artifacts") {
+    } else if (showArtifactsTab && effectiveActiveTab === "artifacts") {
       setArtifactsMounted(true);
     }
-  }, [codeWorkspaceEnabled, effectiveActiveTab]);
+  }, [codeWorkspaceEnabled, effectiveActiveTab, showArtifactsTab]);
 
   useEffect(() => {
     if (
@@ -765,6 +780,7 @@ export function InspectorPane({
               }}
             >
               <DiffView
+                hostId={effectiveNodeId}
                 nodeId={effectiveNodeId}
                 workspaceId={effectiveWorkspaceId}
                 sessionId={sessionId}
@@ -788,6 +804,7 @@ export function InspectorPane({
                 onAddComment={onAddComment}
                 onRemoveComment={onRemoveComment}
                 onSendComments={onSendComments}
+                onCreateSessionWithComments={onCreateSessionWithComments}
                 onAddAttachment={onAddAttachment}
               />
             </div>
@@ -811,7 +828,6 @@ export function InspectorPane({
                   additionalDirectories={effectiveAdditionalDirectories}
                   isLocalHost={effectiveIsLocalHost}
                   isDraftSession={isDraftSession}
-                  borrowedSessionId={borrowedSessionId}
                   wide={isWide}
                   active={visible && effectiveActiveTab === "files"}
                   drawerToggleNonce={
@@ -831,7 +847,8 @@ export function InspectorPane({
                 />
               </div>
             )}
-          {(artifactsMounted || effectiveActiveTab === "artifacts") && (
+          {showArtifactsTab &&
+            (artifactsMounted || effectiveActiveTab === "artifacts") && (
             <div
               style={{
                 display: effectiveActiveTab === "artifacts" ? "flex" : "none",

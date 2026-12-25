@@ -44,7 +44,7 @@ interface TopBarProps {
   onToggleChiefDrawer?: () => void;
   onOpenCommandPalette: () => void;
   onSelectAttentionSession: (sessionId: string) => void;
-  onSelectAttentionWork?: (workId: WorkId) => void;
+  onSelectAttentionWork?: (workId: WorkId, hostId?: string) => void;
 }
 
 export function TopBar({
@@ -159,13 +159,13 @@ export function TopBar({
   const handleSelectAttention = (item: UnifiedAttentionItem) => {
     setAttentionOpen(false);
     if (item.source === "work" && item.workId && onSelectAttentionWork) {
-      onSelectAttentionWork(item.workId);
+      onSelectAttentionWork(item.workId, item.hostId);
       return;
     }
     if (item.sessionId) {
       onSelectAttentionSession(item.sessionId);
     } else if (item.workId && onSelectAttentionWork) {
-      onSelectAttentionWork(item.workId);
+      onSelectAttentionWork(item.workId, item.hostId);
     }
   };
 
@@ -208,7 +208,7 @@ export function TopBar({
             {isWorkMode ? (
               activeWorkTitle ? (
                 <>
-                  <span className="breadcrumb-project">事项账本</span>
+                  <span className="breadcrumb-project">全局总览</span>
                   <span className="breadcrumb-sep" aria-hidden="true">
                     /
                   </span>
@@ -217,7 +217,7 @@ export function TopBar({
                   </span>
                 </>
               ) : (
-                <span className="breadcrumb-current">事项账本</span>
+                <span className="breadcrumb-current">全局总览</span>
               )
             ) : effectiveMode === "archive" ? (
               <span className="breadcrumb-current">已归档</span>

@@ -195,6 +195,731 @@
   gap: 12px;
 }
 
+/* ---------------- Phase 2: Graph-First L0–L3 Progressive Disclosure ---------------- */
+.work-scroll.is-graph-primary {
+  display: flex;
+  flex-direction: column;
+}
+
+.ledger-graph-container {
+  max-width: none;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 16px 16px;
+}
+
+.ledger-quiet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ledger-quiet-pill svg {
+  color: var(--metis-status-online);
+  flex-shrink: 0;
+}
+
+.ledger-quiet-restore {
+  margin-left: 4px;
+  color: var(--metis-accent);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.work-scroll.is-graph-primary {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ledger-graph-container {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 16px 14px;
+}
+
+.ledger-graph-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  align-items: stretch;
+}
+
+.ledger-graph-workspace.has-decision-rail {
+  grid-template-columns: minmax(0, 1fr) minmax(276px, 340px);
+}
+
+.ledger-graph-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ledger-graph-stage > .work-graph-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.work-graph-layout.is-full-canvas {
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.work-graph-layout.is-full-canvas > .work-graph-canvas {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+}
+
+@media (max-width: 980px) {
+  .work-scroll.is-graph-primary {
+    overflow-y: auto;
+  }
+  .ledger-graph-container,
+  .ledger-graph-workspace,
+  .ledger-graph-stage {
+    height: auto;
+  }
+  .ledger-graph-workspace.has-decision-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ledger-graph-stage {
+    min-height: 420px;
+  }
+  .work-graph-layout.is-full-canvas > .work-graph-canvas {
+    min-height: 360px;
+  }
+}
+
+.work-graph-highlight-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 44%, transparent);
+  background: var(--metis-accent-subtle);
+  color: var(--metis-accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.work-graph-highlight-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  color: inherit;
+}
+
+.work-graph-highlight-clear:hover {
+  background: color-mix(in oklch, var(--metis-accent) 18%, transparent);
+}
+
+.work-graph-mermaid-wrap {
+  padding: 12px;
+  overflow: auto;
+}
+
+/* ---------------- Native Interactive SVG DAG ---------------- */
+.work-dag-surface {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 320px;
+  overflow: hidden;
+  border-radius: var(--metis-radius-md);
+  background:
+    radial-gradient(
+      circle at 1px 1px,
+      color-mix(in oklch, var(--metis-border-subtle) 58%, transparent) 1px,
+      transparent 0
+    )
+    0 0 / 20px 20px;
+  background-color: var(--metis-bg-canvas);
+  cursor: grab;
+  user-select: none;
+}
+
+.work-dag-surface.is-neighborhood {
+  flex: 0 0 auto;
+  height: 224px;
+  min-height: 196px;
+  max-height: 280px;
+  border: 1px solid var(--metis-border-hairline);
+}
+
+.work-dag-surface.is-dragging {
+  cursor: grabbing;
+}
+
+.work-dag-empty {
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--metis-text-muted);
+  font-size: 12.5px;
+}
+
+.work-dag-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.work-dag-cluster-frame {
+  fill: color-mix(in oklch, var(--metis-bg-surface) 78%, transparent);
+  stroke: var(--metis-border-hairline);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.work-dag-cluster-label {
+  fill: var(--metis-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--metis-font-mono);
+}
+
+.work-dag-edge {
+  transition: opacity 120ms ease;
+}
+
+.work-dag-edge.is-dimmed {
+  opacity: 0.28;
+}
+
+.work-dag-edge-path {
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  transition: stroke-width 110ms ease;
+}
+
+.work-dag-edge.is-highlighted .work-dag-edge-path {
+  stroke-width: 2.25;
+}
+
+.work-dag-edge-path.kind-blocks {
+  stroke: var(--metis-text-secondary);
+}
+
+.work-dag-arrow-fill.kind-blocks {
+  fill: var(--metis-text-secondary);
+}
+
+.work-dag-edge-path.kind-contradicts {
+  stroke: var(--metis-status-danger);
+  stroke-dasharray: 5 3;
+  stroke-width: 1.8;
+}
+
+.work-dag-arrow-fill.kind-contradicts {
+  fill: var(--metis-status-danger);
+}
+
+.work-dag-edge-path.kind-parent_of {
+  stroke: color-mix(in oklch, var(--metis-accent) 72%, var(--metis-text-muted));
+}
+
+.work-dag-arrow-fill.kind-parent_of {
+  fill: color-mix(in oklch, var(--metis-accent) 72%, var(--metis-text-muted));
+}
+
+.work-dag-edge-path.kind-relates_to {
+  stroke: var(--metis-text-muted);
+  stroke-dasharray: 2 3;
+}
+
+.work-dag-arrow-fill.kind-relates_to {
+  fill: var(--metis-text-muted);
+}
+
+.work-dag-edge-path.kind-supersedes {
+  stroke: var(--metis-work-review);
+  stroke-dasharray: 6 3 2 3;
+}
+
+.work-dag-arrow-fill.kind-supersedes {
+  fill: var(--metis-work-review);
+}
+
+.work-dag-edge-path.kind-discovered_from {
+  stroke: var(--metis-accent);
+  stroke-dasharray: 4 3;
+}
+
+.work-dag-arrow-fill.kind-discovered_from {
+  fill: var(--metis-accent);
+}
+
+.work-dag-edge-badge rect {
+  fill: var(--metis-bg-elevated);
+  stroke: var(--metis-border-subtle);
+  stroke-width: 1;
+}
+
+.work-dag-edge-badge.kind-contradicts rect {
+  fill: color-mix(in oklch, var(--metis-status-danger) 14%, var(--metis-bg-surface));
+  stroke: color-mix(in oklch, var(--metis-status-danger) 55%, transparent);
+}
+
+.work-dag-edge-badge text {
+  fill: var(--metis-text-secondary);
+  font-size: 9.5px;
+  font-weight: 500;
+}
+
+.work-dag-edge-badge.kind-contradicts text {
+  fill: var(--metis-status-danger);
+}
+
+.work-dag-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 120ms ease;
+}
+
+.work-dag-node.is-dimmed {
+  opacity: 0.28;
+}
+
+.work-dag-node-card {
+  fill: var(--metis-bg-surface);
+  stroke: var(--metis-border-subtle);
+  stroke-width: 1.2;
+  transition:
+    stroke 100ms ease,
+    fill 100ms ease;
+}
+
+.work-dag-node:hover .work-dag-node-card,
+.work-dag-node:focus-visible .work-dag-node-card {
+  stroke: var(--metis-accent);
+  stroke-width: 1.8;
+  fill: var(--metis-bg-elevated);
+}
+
+.work-dag-node.is-selected .work-dag-node-card,
+.work-dag-node.is-center .work-dag-node-card {
+  stroke: var(--metis-accent);
+  stroke-width: 2;
+  fill: color-mix(in oklch, var(--metis-accent) 8%, var(--metis-bg-surface));
+}
+
+.work-dag-node.is-ready-frontier .work-dag-node-card {
+  stroke: color-mix(in oklch, var(--metis-work-ready) 68%, var(--metis-border-subtle));
+  stroke-width: 1.6;
+}
+
+.work-dag-node-frontier-ring {
+  fill: none;
+  stroke: color-mix(in oklch, var(--metis-work-ready) 36%, transparent);
+  stroke-width: 2;
+}
+
+.work-dag-node-ready-pill circle {
+  fill: var(--metis-work-ready);
+}
+
+.work-dag-node-title {
+  fill: var(--metis-text-primary);
+  font-size: 12.5px;
+  font-weight: 560;
+}
+
+.work-dag-node-sub {
+  fill: var(--metis-text-muted);
+  font-size: 10.5px;
+  font-family: var(--metis-font-mono);
+}
+
+.work-dag-node-pulse {
+  fill: none;
+  stroke-width: 1.5;
+  animation: metis-dag-node-pulse 1.9s ease-in-out infinite;
+}
+
+.work-dag-node-pulse.is-running {
+  stroke: var(--metis-work-active);
+}
+
+.work-dag-node-pulse.is-blocked {
+  stroke: var(--metis-work-blocked);
+}
+
+.work-dag-controls {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-subtle);
+  background: color-mix(in oklch, var(--metis-bg-elevated) 92%, transparent);
+  box-shadow: var(--metis-shadow-sm);
+}
+
+.work-dag-ctrl-btn {
+  height: 22px;
+  min-width: 22px;
+  padding: 0 5px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+}
+
+.work-dag-ctrl-btn:hover:not(:disabled) {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+.work-dag-ctrl-btn:disabled {
+  opacity: 0.42;
+}
+
+.work-dag-ctrl-pct {
+  min-width: 40px;
+}
+
+.work-dag-ctrl-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--metis-border-hairline);
+  margin: 0 2px;
+}
+
+/* ---------------- L1 In-Place Node Peek (Zero Viewport Displacement) ---------------- */
+.work-graph-node-peek {
+  position: absolute;
+  top: 52px;
+  right: 12px;
+  bottom: 12px;
+  width: min(400px, calc(100% - 24px));
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-strong);
+  background: var(--metis-bg-elevated);
+  box-shadow: var(--metis-shadow-md);
+  overflow: hidden;
+}
+
+.work-peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  flex-shrink: 0;
+}
+
+.work-peek-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.work-peek-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.work-peek-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.work-peek-run-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-surface);
+  font-size: 11.5px;
+}
+
+.work-peek-run-strip.is-running {
+  border-color: color-mix(in oklch, var(--metis-status-working) 45%, transparent);
+}
+
+.work-peek-run-strip.is-approval,
+.work-peek-run-strip.is-question {
+  border-color: color-mix(in oklch, var(--metis-status-approval) 50%, transparent);
+}
+
+.work-peek-run-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--metis-text-secondary);
+}
+
+.work-peek-run-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--metis-status-working);
+  flex-shrink: 0;
+}
+
+.work-peek-run-role {
+  font-weight: 560;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.work-peek-run-status {
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+}
+
+.work-peek-run-elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--metis-text-muted);
+}
+
+.work-peek-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-peek-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  flex-shrink: 0;
+}
+
+/* ---------------- Auto-Collapsing Decision & Triage Rail ---------------- */
+.ledger-decision-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+}
+
+.ledger-rail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ledger-triage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ledger-triage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+}
+
+.ledger-triage-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  min-width: 0;
+}
+
+.ledger-triage-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ledger-triage-hint {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  line-height: 1.4;
+}
+
+.ledger-triage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------------- L2 Neighborhood & Breadcrumb Links ---------------- */
+.bridge-home-neighborhood-dag-wrap {
+  margin-bottom: 10px;
+}
+
+.bridge-home-crumb-ws.is-link {
+  border-radius: var(--metis-radius-sm);
+  padding: 2px 6px;
+  color: var(--metis-text-secondary);
+  transition:
+    background-color 90ms ease,
+    color 90ms ease;
+}
+
+.bridge-home-crumb-ws.is-link:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+/* ---------------- L3 Four-Level Breadcrumb & Sibling Switcher ---------------- */
+.thread-four-level-crumb {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.thread-work-crumb-project {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--metis-radius-sm);
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+  white-space: nowrap;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-work-crumb-project:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+.thread-siblings-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--metis-radius-sm);
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+
+.thread-siblings-trigger:hover,
+.thread-siblings-trigger.open {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+.thread-siblings-popover {
+  min-width: 240px;
+  max-width: 320px;
+}
+
+/* ---------------- Clickable Lens Highlights ---------------- */
+.work-lens-tide-cell.is-clickable,
+.work-lens-pillar-pill.is-clickable {
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color 90ms ease,
+    background-color 90ms ease;
+}
+
+.work-lens-tide-cell.is-clickable:hover,
+.work-lens-pillar-pill.is-clickable:hover {
+  border-color: var(--metis-accent);
+  background: var(--metis-bg-hover);
+}
+
+@keyframes metis-dag-node-pulse {
+  0%,
+  100% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 0.16;
+  }
+}
+
 @keyframes metis-chief-pulse {
   0%,
   100% {
@@ -208,11 +933,16 @@
 @media (prefers-reduced-motion: reduce) {
   .metis-orb-dot.tone-running,
   .metis-orb-dot.tone-attention,
-  .sidebar-metis-dot.tone-working {
+  .sidebar-metis-dot.tone-working,
+  .work-dag-node-pulse {
     animation: none;
   }
   .metis-summon-orb,
-  .sidebar-chord-hint {
+  .sidebar-chord-hint,
+  .work-dag-edge,
+  .work-dag-node,
+  .work-dag-node-card,
+  .work-dag-edge-path {
     transition: none;
   }
 }

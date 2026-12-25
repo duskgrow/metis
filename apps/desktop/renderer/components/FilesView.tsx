@@ -47,6 +47,7 @@ import {
   isImageFilePath,
   isSvgFilePath,
   normalizeAdditionalDirectories,
+  normalizeWorkspacePath,
   openLocalDirectory,
   parseUserPathInput,
   pathBaseName,
@@ -57,9 +58,7 @@ import {
 } from "../bridge/path-utils";
 import {
   emitInfoToast,
-  findBorrowableSessionId,
   isDraftSessionId,
-  resolveHostTerminalSessionId,
   writeClipboardText,
 } from "../bridge/snapshot-utils";
 import { buildSafeImageDataUrlFromMedia } from "../bridge/svg-sanitize";
@@ -197,7 +196,6 @@ interface FilesViewProps {
   additionalDirectories?: readonly string[];
   isLocalHost?: boolean;
   isDraftSession?: boolean;
-  borrowedSessionId?: string;
   wide?: boolean;
   active?: boolean;
   drawerToggleNonce?: number;
@@ -887,52 +885,39 @@ export interface ResolvedFilesWorkspaceContext {
 }
 
 export function resolveFilesWorkspaceContext(params: {
+  hostId?: string;
   nodeId?: string;
   sessionId?: string;
   cwd?: string;
   isDraftSession?: boolean;
-  borrowedSessionId?: string;
   snapshot?: Pick<
     DesktopSnapshot,
     "activeSessionId" | "activeWorkspace" | "draftSession" | "hosts" | "sessions"
   > | null;
 }): ResolvedFilesWorkspaceContext {
   const {
+    hostId,
     nodeId,
     sessionId,
     cwd,
     isDraftSession = false,
-    borrowedSessionId,
     snapshot,
   } = params;
+  const explicitSessionId = sessionId?.trim() || undefined;
+  const explicitCwd = cwd?.trim() || undefined;
+  // When an explicit cwd is provided without an explicit sessionId, never fall back
+  // to an unrelated background snapshot.activeSessionId.
   const rawSessionId =
-    (sessionId ?? snapshot?.activeSessionId ?? "").trim() || undefined;
+    explicitSessionId ??
+    (explicitCwd ? undefined : snapshot?.activeSessionId?.trim() || undefined);
   const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
   const isAcp = Boolean(rawSessionId && rawSessionId.startsWith("acp-"));
   const matchedSession = rawSessionId
     ? snapshot?.sessions.find((s) => s.id === rawSessionId)
     : undefined;
   const isSubagent = matchedSession?.origin === "subagent";
-  const resolvedBorrowed =
-    isDraft || isSubagent
-      ? (borrowedSessionId?.trim() ||
-        (snapshot
-          ? isSubagent
-            ? resolveHostTerminalSessionId(
-                snapshot.sessions,
-                matchedSession,
-                snapshot.activeWorkspace,
-              )
-            : findBorrowableSessionId(snapshot.sessions, snapshot.draftSession)
-          : undefined))
-      : undefined;
   const effectiveSessionId =
-    isDraft || isSubagent
-      ? resolvedBorrowed
-      : isAcp
-        ? undefined
-        : rawSessionId;
-  const explicitCwd = cwd?.trim() || undefined;
+    isDraft || isSubagent || isAcp ? undefined : rawSessionId;
   const activeWs = snapshot?.activeWorkspace ?? null;
   const activeWsCwd =
     activeWs?.worktreePath?.trim() || activeWs?.cwd?.trim() || undefined;
@@ -946,6 +931,7 @@ export function resolveFilesWorkspaceContext(params: {
     !rawSessionId && !explicitCwd && Boolean(activeWs);
   const effectiveNodeId =
     (preferActiveWorkspaceMeta ? activeWs?.hostId?.trim() : undefined) ||
+    hostId?.trim() ||
     nodeId?.trim() ||
     matchedSession?.hostId?.trim() ||
     (isDraft ? snapshot?.draftSession?.hostId?.trim() : undefined) ||
@@ -953,7 +939,16 @@ export function resolveFilesWorkspaceContext(params: {
     snapshot?.hosts[0]?.id ||
     "";
   const missingWorkspaceContext = !effectiveCwd && !effectiveSessionId;
-  const hasActiveComposer = Boolean(rawSessionId);
+  const hasBoundSession = Boolean(
+    rawSessionId &&
+      (!snapshot ||
+        matchedSession ||
+        (isDraft &&
+          (!snapshot.draftSession || snapshot.draftSession.id === rawSessionId))),
+  );
+  const hasActiveComposer = Boolean(
+    hasBoundSession || (isDraft && Boolean(snapshot?.draftSession)),
+  );
   return {
     rawSessionId,
     isDraft,
@@ -964,6 +959,18 @@ export function resolveFilesWorkspaceContext(params: {
     missingWorkspaceContext,
     hasActiveComposer,
   };
+}
+
+export function buildFilesWorkspaceScopeKey(params: {
+  readonly nodeId: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
+}): string {
+  const normalizedCwd = normalizeWorkspacePath(params.cwd);
+  if (normalizedCwd) {
+    return `${params.nodeId}::cwd::${normalizedCwd}`;
+  }
+  return `${params.nodeId}::session::${params.sessionId ?? ""}`;
 }
 
 export function buildFilesRequestOpts(
@@ -1592,7 +1599,6 @@ export function FilesView({
   additionalDirectories,
   isLocalHost,
   isDraftSession = false,
-  borrowedSessionId,
   wide = false,
   active = true,
   drawerToggleNonce = 0,
@@ -1615,7 +1621,6 @@ export function FilesView({
     sessionId,
     cwd,
     isDraftSession,
-    borrowedSessionId,
     snapshot,
   });
   const matchedHost = effectiveNodeId
@@ -1629,7 +1634,11 @@ export function FilesView({
     [additionalDirectories, effectiveCwd],
   );
   const canQuoteToChat = Boolean(onAddAttachment && hasActiveComposer);
-  const scopeKey = `${effectiveNodeId}::${effectiveCwd ?? ""}::${effectiveSessionId ?? ""}`;
+  const scopeKey = buildFilesWorkspaceScopeKey({
+    nodeId: effectiveNodeId,
+    cwd: effectiveCwd,
+    sessionId: effectiveSessionId,
+  });
   const [tree, setTree] = useState<WorkspaceFileNode[]>(() =>
     !missingWorkspaceContext ? (treeCache.get(scopeKey) ?? []) : [],
   );

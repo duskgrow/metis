@@ -30,6 +30,7 @@ export interface WorkLensPanelProps {
   readonly evolving?: boolean;
   readonly onRefresh: () => void;
   readonly onSelectWork: (workId: WorkId) => void;
+  readonly onHighlightWorks?: (workIds: readonly WorkId[], label: string) => void;
   readonly onProposeEvolution?: () => void;
 }
 
@@ -38,11 +39,13 @@ function LearningLensStrip({
   loading,
   onRefresh,
   onSelectWork,
+  onHighlightWorks,
 }: {
   readonly view: WorkLearningLensView;
   readonly loading: boolean;
   readonly onRefresh: () => void;
   readonly onSelectWork: (workId: WorkId) => void;
+  readonly onHighlightWorks?: (workIds: readonly WorkId[], label: string) => void;
 }) {
   const retentionPct = Math.round(view.stats.averageRetention * 100);
   const totalBase = Math.max(1, view.stats.total);
@@ -50,24 +53,28 @@ function LearningLensStrip({
     {
       id: "within24h",
       label: "24h 内",
+      items: view.tide.within24h,
       count: view.tide.within24h.length,
       tone: "approval",
     },
     {
       id: "within7d",
       label: "7d 内",
+      items: view.tide.within7d,
       count: view.tide.within7d.length,
       tone: "working",
     },
     {
       id: "within14d",
       label: "14d 内",
+      items: view.tide.within14d,
       count: view.tide.within14d.length,
       tone: "accent",
     },
     {
       id: "stable",
       label: "稳定",
+      items: view.tide.stable,
       count: view.tide.stable.length,
       tone: "online",
     },
@@ -124,7 +131,35 @@ function LearningLensStrip({
             bucket.count > 0
               ? Math.max(10, Math.round((bucket.count / totalBase) * 100))
               : 0;
-          return (
+          const canHighlight = Boolean(onHighlightWorks && bucket.count > 0);
+          return canHighlight ? (
+            <button
+              key={bucket.id}
+              type="button"
+              className="work-lens-tide-cell is-clickable"
+              data-testid={`work-learning-bucket-${bucket.id}`}
+              onClick={() =>
+                onHighlightWorks?.(
+                  bucket.items.map((item) => item.work.id),
+                  `间隔复习 · ${bucket.label}`,
+                )
+              }
+              title={`在图谱中高亮 ${bucket.label} 事项 (${bucket.count})`}
+            >
+              <div className="work-lens-tide-top">
+                <span className="work-lens-tide-label">{bucket.label}</span>
+                <span className={`work-lens-tide-count tnum tone-${bucket.tone}`}>
+                  {bucket.count}
+                </span>
+              </div>
+              <div className="work-lens-tide-track" aria-hidden="true">
+                <div
+                  className={`work-lens-tide-fill tone-${bucket.tone}`}
+                  style={{ width: `${widthPct}%` }}
+                />
+              </div>
+            </button>
+          ) : (
             <div
               key={bucket.id}
               className="work-lens-tide-cell"
@@ -189,11 +224,13 @@ function LifeLensStrip({
   loading,
   onRefresh,
   onSelectWork,
+  onHighlightWorks,
 }: {
   readonly view: WorkLifeLensView;
   readonly loading: boolean;
   readonly onRefresh: () => void;
   readonly onSelectWork: (workId: WorkId) => void;
+  readonly onHighlightWorks?: (workIds: readonly WorkId[], label: string) => void;
 }) {
   return (
     <section
@@ -241,25 +278,53 @@ function LifeLensStrip({
       {/* Pillar Balance Pills */}
       {view.pillarSummary.length > 0 && (
         <div className="work-lens-pillars" data-testid="work-life-pillars">
-          {view.pillarSummary.map((pillar) => (
-            <div
-              key={pillar.pillar}
-              className="work-lens-pillar-pill"
-              data-testid={`work-life-pillar-${pillar.pillar}`}
-            >
-              <span className="work-lens-pillar-name">
-                {formatLifePillarLabel(pillar.pillar)}
-              </span>
-              <span className="work-lens-pillar-stat tnum">
-                {pillar.totalRhythms} 项 · 均连胜 {pillar.averageStreak}
-              </span>
-              {pillar.dueForGentleNudge > 0 && (
-                <span className="work-micro-tag status-review tnum">
-                  提醒 {pillar.dueForGentleNudge}
+          {view.pillarSummary.map((pillar) => {
+            const pillarWorkIds = view.rhythms
+              .filter((item) => item.pillar === pillar.pillar)
+              .map((item) => item.work.id);
+            const canHighlight = Boolean(
+              onHighlightWorks && pillarWorkIds.length > 0,
+            );
+            const label = formatLifePillarLabel(pillar.pillar);
+            return canHighlight ? (
+              <button
+                key={pillar.pillar}
+                type="button"
+                className="work-lens-pillar-pill is-clickable"
+                data-testid={`work-life-pillar-${pillar.pillar}`}
+                onClick={() =>
+                  onHighlightWorks?.(pillarWorkIds, `周期习惯 · ${label}`)
+                }
+                title={`在图谱中高亮「${label}」相关事项`}
+              >
+                <span className="work-lens-pillar-name">{label}</span>
+                <span className="work-lens-pillar-stat tnum">
+                  {pillar.totalRhythms} 项 · 均连胜 {pillar.averageStreak}
                 </span>
-              )}
-            </div>
-          ))}
+                {pillar.dueForGentleNudge > 0 && (
+                  <span className="work-micro-tag status-review tnum">
+                    提醒 {pillar.dueForGentleNudge}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <div
+                key={pillar.pillar}
+                className="work-lens-pillar-pill"
+                data-testid={`work-life-pillar-${pillar.pillar}`}
+              >
+                <span className="work-lens-pillar-name">{label}</span>
+                <span className="work-lens-pillar-stat tnum">
+                  {pillar.totalRhythms} 项 · 均连胜 {pillar.averageStreak}
+                </span>
+                {pillar.dueForGentleNudge > 0 && (
+                  <span className="work-micro-tag status-review tnum">
+                    提醒 {pillar.dueForGentleNudge}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -299,12 +364,14 @@ function EvolutionLensStrip({
   loading,
   evolving,
   onRefresh,
+  onHighlightWorks,
   onProposeEvolution,
 }: {
   readonly view: WorkEvolutionLensView;
   readonly loading: boolean;
   readonly evolving: boolean;
   readonly onRefresh: () => void;
+  readonly onHighlightWorks?: (workIds: readonly WorkId[], label: string) => void;
   readonly onProposeEvolution?: () => void;
 }) {
   const unaddressedKeys = new Set(
@@ -415,6 +482,35 @@ function EvolutionLensStrip({
                       {cluster.projectKey}
                     </span>
                   )}
+                  {onHighlightWorks &&
+                    view.openMetaWorks.length > 0 && (() => {
+                      const matchedIds = view.openMetaWorks
+                        .filter(
+                          (w) =>
+                            !cluster.projectKey ||
+                            w.projectKey === cluster.projectKey,
+                        )
+                        .map((w) => w.id);
+                      const targetIds =
+                        matchedIds.length > 0
+                          ? matchedIds
+                          : view.openMetaWorks.map((w) => w.id);
+                      return (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-ghost"
+                          onClick={() =>
+                            onHighlightWorks(
+                              targetIds,
+                              `流程复盘 · ${FRICTION_KIND_LABEL[cluster.kind]}`,
+                            )
+                          }
+                          data-testid={`work-friction-highlight-${cluster.patternKey}`}
+                        >
+                          在图谱中高亮
+                        </button>
+                      );
+                    })()}
                 </div>
 
                 <div className="work-lens-cluster-proposal">
@@ -461,6 +557,7 @@ export function WorkLensPanel({
   evolving = false,
   onRefresh,
   onSelectWork,
+  onHighlightWorks,
   onProposeEvolution,
 }: WorkLensPanelProps) {
   if (unsupported) {
@@ -528,6 +625,7 @@ export function WorkLensPanel({
         loading={loading}
         onRefresh={onRefresh}
         onSelectWork={onSelectWork}
+        onHighlightWorks={onHighlightWorks}
       />
     );
   }
@@ -539,6 +637,7 @@ export function WorkLensPanel({
         loading={loading}
         onRefresh={onRefresh}
         onSelectWork={onSelectWork}
+        onHighlightWorks={onHighlightWorks}
       />
     );
   }
@@ -549,6 +648,7 @@ export function WorkLensPanel({
       loading={loading}
       evolving={evolving}
       onRefresh={onRefresh}
+      onHighlightWorks={onHighlightWorks}
       onProposeEvolution={onProposeEvolution}
     />
   );

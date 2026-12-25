@@ -114,12 +114,20 @@ interface ThreadHeaderProps {
   linkedWork?: WorkRecordDto | null;
   onOpenWorkHome?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
+  onFocusProjectInGraph?: (projectKey: string) => void;
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: () => void | Promise<void>;
 }
 
-type HeaderPopover = "worktree" | "branch" | "plain-ws" | "work-bind" | "menu" | null;
+type HeaderPopover =
+  | "worktree"
+  | "branch"
+  | "plain-ws"
+  | "work-bind"
+  | "siblings"
+  | "menu"
+  | null;
 
 export function ThreadHeader({
   session,
@@ -153,6 +161,7 @@ export function ThreadHeader({
   linkedWork = null,
   onOpenWorkHome,
   onOpenBridge,
+  onFocusProjectInGraph,
   availableWorks,
   onBindToWork,
   onUnbindFromWork,
@@ -179,6 +188,7 @@ export function ThreadHeader({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plainWsRef = useRef<HTMLDivElement | null>(null);
   const workBindRef = useRef<HTMLDivElement | null>(null);
+  const siblingsRef = useRef<HTMLDivElement | null>(null);
   const wtTriggerRef = useRef<HTMLButtonElement | null>(null);
   const branchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const wtReqSeqRef = useRef(0);
@@ -242,7 +252,8 @@ export function ThreadHeader({
     if (
       openPicker !== "menu" &&
       openPicker !== "plain-ws" &&
-      openPicker !== "work-bind"
+      openPicker !== "work-bind" &&
+      openPicker !== "siblings"
     ) {
       return;
     }
@@ -264,6 +275,12 @@ export function ThreadHeader({
         openPicker === "work-bind" &&
         workBindRef.current &&
         !workBindRef.current.contains(target)
+      ) {
+        setOpenPicker(null);
+      } else if (
+        openPicker === "siblings" &&
+        siblingsRef.current &&
+        !siblingsRef.current.contains(target)
       ) {
         setOpenPicker(null);
       }
@@ -1064,9 +1081,203 @@ export function ThreadHeader({
     effectiveDirtyCount,
   ]);
 
+  // Sibling & subagent switcher candidates aligned with g p / [ s / ] s
+  const siblingSwitchCandidates = useMemo(() => {
+    const allSessions = (snapshot?.sessions ?? []).filter(
+      (s) => !s.archived && !s.isDraft && s.origin !== "sidecar",
+    );
+    const items: Array<{
+      readonly id: string;
+      readonly title: string;
+      readonly status: SessionItem["status"];
+      readonly relation: "parent" | "sibling" | "subagent" | "work_peer";
+      readonly shortcut?: string;
+    }> = [];
+    const seen = new Set<string>();
+
+    const push = (
+      s: SessionItem,
+      relation: "parent" | "sibling" | "subagent" | "work_peer",
+      shortcut?: string,
+    ) => {
+      if (seen.has(s.id)) return;
+      seen.add(s.id);
+      items.push({
+        id: s.id,
+        title: s.subagentLabel || s.subagentName || s.title,
+        status: s.status,
+        relation,
+        ...(shortcut ? { shortcut } : {}),
+      });
+    };
+
+    if (isSubagent && session.parentSessionId) {
+      if (parentSession) push(parentSession, "parent", "g p");
+      const peers = allSessions.filter(
+        (s) =>
+          s.origin === "subagent" &&
+          s.parentSessionId === session.parentSessionId,
+      );
+      for (const peer of peers) {
+        push(peer, "sibling", peer.id === session.id ? undefined : "[ s / ] s");
+      }
+    } else {
+      const children = allSessions.filter(
+        (s) => s.origin === "subagent" && s.parentSessionId === session.id,
+      );
+      for (const child of children) push(child, "subagent");
+
+      if (linkedWork) {
+        const bindings =
+          snapshot?.workByNode?.[session.hostId]?.bridge?.sessionBindings ?? {};
+        for (const s of allSessions) {
+          if (s.origin === "subagent") continue;
+          if (
+            bindings[s.id] === linkedWork.id ||
+            s.pendingWorkId === linkedWork.id
+          ) {
+            push(s, "work_peer");
+          }
+        }
+      } else {
+        const sameProject = allSessions
+          .filter(
+            (s) =>
+              s.origin !== "subagent" &&
+              s.hostId === session.hostId &&
+              s.project === session.project,
+          )
+          .slice(0, 8);
+        for (const peer of sameProject) push(peer, "sibling");
+      }
+    }
+    return items;
+  }, [
+    isSubagent,
+    linkedWork,
+    parentSession,
+    session.hostId,
+    session.id,
+    session.parentSessionId,
+    session.project,
+    snapshot?.sessions,
+    snapshot?.workByNode,
+  ]);
+
+  const handleJumpSession = useCallback(
+    (targetId: string) => {
+      setOpenPicker(null);
+      if (targetId === session.id) return;
+      if (onSelectSession) onSelectSession(targetId);
+      else void bridge.selectSession(targetId);
+    },
+    [bridge, onSelectSession, session.id],
+  );
+
+  const crumbProjectLabel =
+    linkedWork?.projectKey?.trim() || mainProjectName || "";
+
   return (
     <div className="thread-header thread-header-surface">
       <div className="thread-header-left">
+        {/* 4-Level Return Breadcrumb: 全局总览 › <项目> [› <事项>] › <会话 ▾> */}
+        {(onOpenBridge || onFocusProjectInGraph || linkedWork) && (
+          <nav
+            className="thread-work-crumb thread-four-level-crumb"
+            aria-label="会话层级导航"
+            data-testid={
+              linkedWork ? "thread-work-breadcrumb" : "thread-nav-breadcrumb"
+            }
+          >
+            <button
+              type="button"
+              className="thread-work-crumb-root"
+              onClick={() => {
+                if (onOpenBridge) onOpenBridge();
+                else if (linkedWork) onOpenWorkHome?.(linkedWork.id);
+              }}
+              title="返回全局总览 (g m)"
+              data-testid="thread-work-bridge-btn"
+            >
+              <Layers size={11} aria-hidden="true" />
+              <span>全局总览</span>
+            </button>
+
+            {crumbProjectLabel && (
+              <>
+                <ChevronRight
+                  size={11}
+                  className="thread-work-crumb-sep"
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  className="thread-work-crumb-project"
+                  onClick={() => {
+                    if (onFocusProjectInGraph) {
+                      onFocusProjectInGraph(crumbProjectLabel);
+                    } else if (onOpenBridge) {
+                      onOpenBridge();
+                    }
+                  }}
+                  title={`在全局图谱中聚焦「${crumbProjectLabel}」`}
+                  data-testid="thread-crumb-project-btn"
+                >
+                  <span>{crumbProjectLabel}</span>
+                </button>
+              </>
+            )}
+
+            {!isDraft && linkedWork && (
+              <>
+                <ChevronRight
+                  size={11}
+                  className="thread-work-crumb-sep"
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  className="thread-work-crumb-title"
+                  onClick={() => {
+                    if (onOpenWorkHome) onOpenWorkHome(linkedWork.id);
+                    else onOpenBridge?.();
+                  }}
+                  title={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
+                  aria-label={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
+                  data-testid="thread-work-home-btn"
+                >
+                  <WorkStatusMark
+                    status={linkedWork.status}
+                    size={11}
+                    pulse={false}
+                    decorative
+                  />
+                  <span>{linkedWork.title}</span>
+                </button>
+                {!isSubagent && onUnbindFromWork && (
+                  <button
+                    type="button"
+                    className="thread-work-crumb-unbind"
+                    disabled={workBindBusy}
+                    onClick={() => void handleUnbindWork()}
+                    aria-label="取消关联"
+                    title="取消关联到事项"
+                    data-testid="thread-work-unbind-btn"
+                  >
+                    <X size={10} aria-hidden="true" />
+                  </button>
+                )}
+              </>
+            )}
+
+            <ChevronRight
+              size={11}
+              className="thread-work-crumb-sep"
+              aria-hidden="true"
+            />
+          </nav>
+        )}
+
         {isDraft ? (
           <>
             <span className="thread-title-btn thread-title-draft">新会话</span>
@@ -1192,6 +1403,73 @@ export function ThreadHeader({
           </button>
         )}
 
+        {/* Sibling / Subagent Switcher (<会话 ▾>) aligned with g p / [ s / ] s */}
+        {!isDraft && siblingSwitchCandidates.length > 1 && (
+          <div className="pop-anchor thread-siblings-anchor" ref={siblingsRef}>
+            <button
+              type="button"
+              className={`thread-siblings-trigger${openPicker === "siblings" ? " open" : ""}`}
+              onClick={() =>
+                setOpenPicker((v) => (v === "siblings" ? null : "siblings"))
+              }
+              aria-expanded={openPicker === "siblings"}
+              aria-haspopup="dialog"
+              aria-label="切换同事项或子代理会话"
+              title="切换关联会话 / 子代理 (g p · [ s · ] s)"
+              data-testid="thread-session-switcher-trigger"
+            >
+              <ChevronDown size={11} aria-hidden="true" />
+            </button>
+            {openPicker === "siblings" && (
+              <div
+                className="popover-menu drop-down thread-siblings-popover"
+                role="dialog"
+                aria-label="切换关联会话与子代理"
+                data-testid="thread-session-switcher-popover"
+              >
+                <div className="popover-label">
+                  {isSubagent
+                    ? "父会话与同级子代理"
+                    : linkedWork
+                      ? `「${linkedWork.title}」关联会话`
+                      : "同项目会话"}
+                </div>
+                <div className="thread-work-bind-list">
+                  {siblingSwitchCandidates.map((cand) => {
+                    const isCurrent = cand.id === session.id;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        className={`popover-item thread-work-bind-option${
+                          isCurrent ? " is-current" : ""
+                        }`}
+                        onClick={() => handleJumpSession(cand.id)}
+                        data-testid={`thread-sibling-option-${cand.id}`}
+                      >
+                        <span
+                          className={`bridge-session-dot is-${cand.status}`}
+                          aria-hidden="true"
+                        />
+                        <span className="thread-work-bind-option-title">
+                          {cand.relation === "subagent" ? `↳ ${cand.title}` : cand.title}
+                        </span>
+                        {isCurrent ? (
+                          <span className="work-muted-hint">当前</span>
+                        ) : cand.shortcut ? (
+                          <kbd className="kbd mono">{cand.shortcut}</kbd>
+                        ) : cand.relation === "parent" ? (
+                          <span className="work-muted-hint">父会话</span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {!isDraft && !isSubagent && forkParentSessionId &&
           (forkParentSession ? (
             <button
@@ -1237,64 +1515,9 @@ export function ThreadHeader({
             </span>
           ))}
 
-        {!isDraft && !isSubagent && linkedWork ? (
-          <div
-            className="thread-work-crumb"
-            data-testid="thread-work-breadcrumb"
-          >
-            <button
-              type="button"
-              className="thread-work-crumb-root"
-              onClick={() => {
-                if (onOpenBridge) onOpenBridge();
-                else onOpenWorkHome?.(linkedWork.id);
-              }}
-              title="打开事项账本"
-              data-testid="thread-work-bridge-btn"
-            >
-              <Layers size={11} aria-hidden="true" />
-              <span>事项账本</span>
-            </button>
-            <ChevronRight
-              size={11}
-              className="thread-work-crumb-sep"
-              aria-hidden="true"
-            />
-            <button
-              type="button"
-              className="thread-work-crumb-title"
-              onClick={() => {
-                if (onOpenWorkHome) onOpenWorkHome(linkedWork.id);
-                else onOpenBridge?.();
-              }}
-              title={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
-              aria-label={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
-              data-testid="thread-work-home-btn"
-            >
-              <WorkStatusMark
-                status={linkedWork.status}
-                size={11}
-                pulse={false}
-                decorative
-              />
-              <span>{linkedWork.title}</span>
-            </button>
-            {onUnbindFromWork && (
-              <button
-                type="button"
-                className="thread-work-crumb-unbind"
-                disabled={workBindBusy}
-                onClick={() => void handleUnbindWork()}
-                aria-label="取消关联"
-                title="取消关联到事项"
-                data-testid="thread-work-unbind-btn"
-              >
-                <X size={10} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        ) : !isDraft &&
+        {!isDraft &&
           !isSubagent &&
+          !linkedWork &&
           !isArchived &&
           bindableWorks.length > 0 &&
           onBindToWork ? (

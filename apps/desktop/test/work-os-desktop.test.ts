@@ -2059,7 +2059,7 @@ test("P0-5: WorkView clears offline deadlock and auto-reloads Work digest when h
     });
     assert.ok(container.querySelector('[data-testid="work-offline-state"]'));
     const refreshBtnOffline = container.querySelector(
-      'button[aria-label="刷新事项账本"]',
+      '[data-testid="ledger-refresh-btn"]',
     )!;
     assert.equal(refreshBtnOffline.disabled, true);
     assert.deepEqual(loadedHosts, []);
@@ -2082,7 +2082,7 @@ test("P0-5: WorkView clears offline deadlock and auto-reloads Work digest when h
     assert.ok(container.querySelector('[data-testid="work-ledger-view"]'));
     assert.ok(container.querySelector('[data-testid="bridge-pending-card"]'));
     const refreshBtnOnline = container.querySelector(
-      'button[aria-label="刷新事项账本"]',
+      '[data-testid="ledger-refresh-btn"]',
     )!;
     assert.equal(refreshBtnOnline.disabled, false);
   } finally {
@@ -2280,7 +2280,10 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       fallbackModal!.querySelector('[data-testid="work-friction-cancel"]')!.click();
     });
 
-    // 2) Enter WorkItemHomeView and click '替换为新方案' -> composted & superseded terminal works MUST be excluded
+    // 2) Switch to 列表 tab, enter WorkItemHomeView and click '替换为新方案' -> composted & superseded terminal works MUST be excluded
+    await act(async () => {
+      container.querySelector('[data-testid="ledger-tab-list"]')!.click();
+    });
     const desktopNode = container.querySelector(
       '[data-testid="bridge-work-node-wrk_bridge_desktop"]',
     )!;
@@ -2398,6 +2401,9 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
       );
     });
 
+    await act(async () => {
+      container.querySelector('[data-testid="ledger-tab-list"]')!.click();
+    });
     await act(async () => {
       setControlValue(
         container.querySelector('[data-testid="work-quick-capture-input"]')!,
@@ -3305,10 +3311,10 @@ test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane c
       );
     });
 
-    // Pinned 事项账本 entry with unified pending badge
-    const workTab = container.querySelector('[data-testid="sidebar-tab-work"]')!;
-    assert.ok(workTab.textContent.includes("事项账本"));
-    assert.ok(container.querySelector('[data-testid="sidebar-work-badge"]'));
+    // Pinned 全局总览 entry with unified pending badge
+    const workTab = container.querySelector('[data-testid="sidebar-nav-overview"]')!;
+    assert.ok(workTab.textContent.includes("全局总览"));
+    assert.ok(container.querySelector('[data-testid="sidebar-overview-badge"]'));
 
     // Footer 能力包 trigger works
     const packsBtn = container.querySelector('[data-testid="sidebar-packs-trigger"]')!;
@@ -4220,7 +4226,7 @@ test("ThreadHeader renders Work breadcrumb when bound and 1-click 关联到事�
 
     const crumb = container.querySelector('[data-testid="thread-work-breadcrumb"]');
     assert.ok(crumb, "expected thread-work-breadcrumb when bound");
-    assert.ok(crumb!.textContent.includes("事项账本"));
+    assert.ok(crumb!.textContent.includes("全局总览"));
     assert.ok(crumb!.textContent.includes(targetWork.title));
 
     await act(async () => {
@@ -5072,7 +5078,7 @@ test("P0-4: draft pendingWorkId prevents same-workspace normal draft & external 
       );
     });
 
-    // Switch Sidebar to project mode where work rows expose .sidebar-work-add-btn buttons
+    // Switch Sidebar to project mode and expand workspace rows so work rows expose .sidebar-work-add-btn buttons
     const projectTabBtn = container
       .querySelectorAll(".segmented-mini button")
       .find((b) => b.textContent.includes("按项目"));
@@ -5080,6 +5086,13 @@ test("P0-4: draft pendingWorkId prevents same-workspace normal draft & external 
     await act(async () => {
       projectTabBtn!.click();
     });
+    for (const chevron of container.querySelectorAll("button.ws-tree-chevron")) {
+      if ((chevron.getAttribute("aria-label") ?? "").startsWith("展开 ")) {
+        await act(async () => {
+          chevron.click();
+        });
+      }
+    }
     const startBtns = container.querySelectorAll(".sidebar-work-add-btn");
     assert.ok(
       startBtns.length >= 2,
@@ -5609,11 +5622,11 @@ test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unifie
       container.querySelector('[data-testid="work-ledger-view"]'),
       "App must land directly on WorkLedgerView on startup",
     );
-    const workLedgerNavBtn = container.querySelector('[data-testid="sidebar-tab-work"]');
-    assert.ok(workLedgerNavBtn, "Expected pinned 事项账本 nav button");
+    const workLedgerNavBtn = container.querySelector('[data-testid="sidebar-nav-overview"]');
+    assert.ok(workLedgerNavBtn, "Expected pinned 全局总览 nav button");
     assert.ok(
       workLedgerNavBtn!.className.includes("active"),
-      "Pinned 事项账本 nav button must be active on startup",
+      "Pinned 全局总览 nav button must be active on startup",
     );
     assert.equal(
       container.querySelector('[data-testid="topbar-metis-orb"]'),
@@ -5631,16 +5644,16 @@ test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unifie
       "Legacy competing [会话 | 控制室] tablist must be removed",
     );
 
-    // Quick-new '+' menu opens with 新建独立对话 & 新建事项
+    // Quick-new '+' menu opens with 新建独立对话 & 记一笔事项 & 派发后台任务
     const quickNewBtn = container.querySelector('[data-testid="sidebar-quick-new"]');
-    assert.ok(quickNewBtn, "Expected compact + quick-new button beside 控制室");
+    assert.ok(quickNewBtn, "Expected compact + quick-new button beside 全局总览");
     await act(async () => {
       quickNewBtn!.click();
     });
     const quickMenu = container.querySelector('[data-testid="sidebar-quick-new-menu"]');
     assert.ok(quickMenu, "Expected quick-new menu to open");
     assert.ok(quickMenu!.textContent.includes("新建独立对话"));
-    assert.ok(quickMenu!.textContent.includes("新建事项"));
+    assert.ok(quickMenu!.textContent.includes("记一笔事项"));
 
     // Fix 1: Legacy workspace copilot Sparkles button removed in Phase 3B
     assert.equal(
@@ -6113,7 +6126,7 @@ test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disc
     assert.equal(metisDoneToggle!.getAttribute("aria-expanded"), "false");
     assert.match(metisDoneToggle!.textContent, /已完成 \(\d+\)/);
 
-    // Unmounted done work must also be folded by default
+    // Unmounted group defaults to 1-level collapsed; expanding it reveals default-collapsed 已完成 (N) toggle
     assert.equal(
       container.querySelector(
         '[data-testid="sidebar-work-row-wrk_done_unmounted"]',
@@ -6121,6 +6134,13 @@ test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disc
       null,
       "done unmounted work must be collapsed by default",
     );
+    const unmountedToggle = container.querySelector(
+      '[data-testid="sidebar-unmounted-works-group"] button',
+    );
+    assert.ok(unmountedToggle, "expected 未绑定目录 collapsible group header");
+    await act(async () => {
+      unmountedToggle!.click();
+    });
     const unmountedDoneToggle = container.querySelector(
       '[data-testid="sidebar-done-works-toggle-unmounted"]',
     );
@@ -6326,6 +6346,17 @@ test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disc
       null,
       "workspace with only done works must not be marked empty",
     );
+    const doneOnlyChevron = doneOnlyGroup!.querySelector(
+      "button.ws-tree-chevron",
+    );
+    if (
+      doneOnlyChevron &&
+      (doneOnlyChevron.getAttribute("aria-label") ?? "").startsWith("展开 ")
+    ) {
+      await act(async () => {
+        doneOnlyChevron.click();
+      });
+    }
     const doneOnlyToggle = container.querySelector(
       '[data-testid="sidebar-done-works-toggle-done-only-repo"]',
     );

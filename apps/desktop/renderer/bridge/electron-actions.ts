@@ -2329,11 +2329,17 @@ export function createElectronExtraActions(
       emit();
     },
     async getWorkspaceDiff(nodeId, _workspaceId, opts) {
+      const mode =
+        opts?.mode ?? (opts?.seq !== undefined ? "turn" : "working-tree");
       const explicitSid = opts?.sessionId?.trim() || undefined;
       const explicitCwd = opts?.cwd?.trim() || undefined;
+      // When explicit cwd is supplied without an explicit sessionId (except turn mode),
+      // route directly via (hostId, cwd) and never silently fall back to state.activeSessionId.
       const rawSid =
         explicitSid ??
-        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+        (explicitCwd && mode !== "turn"
+          ? undefined
+          : state.activeSessionId?.trim() || undefined);
       const isDraft = Boolean(
         isDraftSessionId(rawSid) ||
           (!rawSid &&
@@ -2345,8 +2351,6 @@ export function createElectronExtraActions(
       const matchedSession = rawSid
         ? state.sessions.find((s) => s.id === rawSid)
         : undefined;
-      const mode =
-        opts?.mode ?? (opts?.seq !== undefined ? "turn" : "working-tree");
       const effectiveNodeId =
         opts?.hostId?.trim() ||
         nodeId?.trim() ||
