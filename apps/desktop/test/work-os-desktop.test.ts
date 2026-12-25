@@ -1054,6 +1054,9 @@ const { WorkGlassCard } = await import(
 const { WorkFrictionConfirm } = await import(
   "../renderer/components/WorkFrictionConfirm.tsx"
 );
+const { WorkItemHomeView } = await import(
+  "../renderer/components/WorkItemHomeView.tsx"
+);
 const { WorkL3Drawer } = await import("../renderer/components/WorkL3Drawer.tsx");
 const { SubagentInstrumentBar } = await import(
   "../renderer/components/SubagentInstrumentBar.tsx"
@@ -2782,7 +2785,7 @@ test("P1-NEW-1: WorkGlassCard conflict card hides direct status-jump buttons, an
     const conflictBarLabels = conflictActionBar
       .querySelectorAll("button")
       .map((btn) => btn.textContent.trim());
-    for (const forbidden of ["就绪", "进行中", "待审", "完成", "改向"]) {
+    for (const forbidden of ["待开始", "进行中", "待确认", "已完成", "改向"]) {
       assert.ok(
         !conflictBarLabels.includes(forbidden),
         `conflict card must not expose direct status-jump button '${forbidden}'`,
@@ -5324,7 +5327,7 @@ test("P1-3 & P1-4: all 8 canonical server pack slots map to clean Chinese labels
       type: "work.transitioned",
       payload: { toStatus: "blocked", reason: "等待接口" },
     }),
-    "状态调整为「待处理」（等待接口）",
+    "状态调整为「阻塞」（等待接口）",
   );
 });
 
@@ -5891,6 +5894,689 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
   } finally {
     process.off("unhandledRejection", onUnhandled);
     composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disclosure with auto-expand on selection/search and status-inclusive tooltips", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const bridge = createMockBridge("normal");
+  const baseSnap = await bridge.getSnapshot();
+
+  // Add a done work with a bound session + nested subagent in metis workspace, and a done unmounted work
+  const localWorkState = baseSnap.workByNode!.local!;
+  const doneBoundWork = {
+    ...localWorkState.works![0]!,
+    id: "wrk_done_bound" as WorkId,
+    title: "已完成的工作区事项",
+    status: "done" as const,
+    projectKey: "metis",
+    traits: { workspaces: ["metis"] },
+  };
+  const doneUnmountedWork = {
+    ...localWorkState.works![0]!,
+    id: "wrk_done_unmounted" as WorkId,
+    title: "已完成的独立想法",
+    status: "done" as const,
+    projectKey: null,
+    traits: {},
+  };
+  const activeReadyWork = {
+    ...localWorkState.works![0]!,
+    id: "wrk_active_ready" as WorkId,
+    title: "待开始的渲染重构",
+    status: "ready" as const,
+    projectKey: "metis",
+    traits: { workspaces: ["metis"] },
+  };
+
+  const doneRootSession = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_done_root",
+    title: "已完成执行主会话",
+    hostId: "local",
+    project: "metis",
+    archived: false,
+    origin: undefined,
+    parentSessionId: undefined,
+  };
+  const doneChildSubagent = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_done_child",
+    title: "已完成子代理",
+    hostId: "local",
+    project: "metis",
+    archived: false,
+    origin: "subagent" as const,
+    parentSessionId: "ses_done_root",
+    subagentLabel: "worker-done",
+  };
+  const crossWsDoneSession = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_cross_ws_done",
+    title: "跨仓联动发布校验",
+    hostId: "local",
+    project: "metis-mobile",
+    cwd: "/work/metis-mobile",
+    archived: false,
+    origin: undefined,
+    parentSessionId: undefined,
+  };
+  const doneOnlyWorkspaceEntry = {
+    id: "ws-done-only",
+    project: "done-only-repo",
+    cwd: "/work/done-only-repo",
+    isGitRepo: false,
+  };
+  const doneOnlyWork = {
+    ...localWorkState.works![0]!,
+    id: "wrk_done_only_repo" as WorkId,
+    title: "唯一已完成事项",
+    status: "done" as const,
+    projectKey: "done-only-repo",
+    traits: { workspaces: ["done-only-repo"] },
+  };
+
+  const snap: DesktopSnapshot = {
+    ...baseSnap,
+    activeSessionId: baseSnap.sessions[0]?.id ?? null,
+    hosts: baseSnap.hosts.map((h) =>
+      h.id === "local"
+        ? {
+            ...h,
+            workspaceEntries: [
+              ...(h.workspaceEntries ?? []),
+              doneOnlyWorkspaceEntry,
+            ],
+          }
+        : h,
+    ),
+    sessions: [
+      ...baseSnap.sessions,
+      doneRootSession,
+      doneChildSubagent,
+      crossWsDoneSession,
+    ],
+    workByNode: {
+      ...baseSnap.workByNode,
+      local: {
+        ...localWorkState,
+        works: [
+          ...localWorkState.works!,
+          activeReadyWork,
+          doneBoundWork,
+          doneUnmountedWork,
+          doneOnlyWork,
+        ],
+        bridge: {
+          ...localWorkState.bridge!,
+          sessionBindings: {
+            ...localWorkState.bridge!.sessionBindings,
+            ses_done_root: "wrk_done_bound",
+            ses_cross_ws_done: "wrk_done_bound",
+          },
+        },
+      },
+    },
+  };
+
+  const renderSidebar = async (opts?: {
+    snapshot?: DesktopSnapshot;
+    canvasMode?: "chief" | "session" | "work_ledger" | "work_item" | "archive";
+    selectedWorkId?: WorkId | null;
+  }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge,
+                snapshot: opts?.snapshot ?? snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(Sidebar, {
+              snapshot: opts?.snapshot ?? snap,
+              canvasMode: opts?.canvasMode ?? "session",
+              selectedWorkId: opts?.selectedWorkId ?? null,
+              defaultGroupBy: "project",
+              onSelectTab: () => {},
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+              onCreateSession: () => {},
+              onOpenSettings: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+  };
+
+  try {
+    // 1. Default state: active work visible with WorkStatusMark + status tooltip/aria-label; done works collapsed!
+    await renderSidebar();
+
+    const activeRow = container.querySelector(
+      '[data-testid="sidebar-work-row-wrk_active_ready"]',
+    );
+    assert.ok(activeRow, "active ready work must be visible by default");
+    const activeMain = activeRow!.querySelector(".sidebar-work-main")!;
+    assert.equal(activeMain.getAttribute("title"), "待开始的渲染重构 · 待开始");
+    assert.equal(
+      activeMain.getAttribute("aria-label"),
+      "待开始的渲染重构 · 待开始",
+    );
+    const activeMark = activeRow!.querySelector(".work-status-mark");
+    assert.ok(activeMark, "Sidebar work row must render <WorkStatusMark />");
+    assert.equal(activeMark!.getAttribute("data-work-status"), "ready");
+    assert.equal(activeMark!.getAttribute("data-work-glyph"), "hollow-circle");
+
+    // Done work must be folded into default-collapsed 已完成 (N) disclosure
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+      null,
+      "done workspace work must be collapsed by default",
+    );
+    const metisDoneToggle = container.querySelector(
+      '[data-testid="sidebar-done-works-toggle-metis"]',
+    );
+    assert.ok(metisDoneToggle, "expected 已完成 (N) toggle under metis workspace");
+    assert.equal(metisDoneToggle!.getAttribute("aria-expanded"), "false");
+    assert.match(metisDoneToggle!.textContent, /已完成 \(\d+\)/);
+
+    // Unmounted done work must also be folded by default
+    assert.equal(
+      container.querySelector(
+        '[data-testid="sidebar-work-row-wrk_done_unmounted"]',
+      ),
+      null,
+      "done unmounted work must be collapsed by default",
+    );
+    const unmountedDoneToggle = container.querySelector(
+      '[data-testid="sidebar-done-works-toggle-unmounted"]',
+    );
+    assert.ok(
+      unmountedDoneToggle,
+      "expected 已完成 (N) toggle under 未绑定目录 group",
+    );
+    assert.equal(unmountedDoneToggle!.getAttribute("aria-expanded"), "false");
+
+    // 2. Manual click expands & collapses 已完成 (N), showing dimmed .is-done row + status tooltip
+    await act(async () => {
+      metisDoneToggle!.click();
+    });
+    assert.equal(metisDoneToggle!.getAttribute("aria-expanded"), "true");
+    const doneRow = container.querySelector(
+      '[data-testid="sidebar-work-row-wrk_done_bound"]',
+    );
+    assert.ok(doneRow, "clicking 已完成 (N) toggle must reveal done works");
+    assert.ok(
+      doneRow!.className.includes("is-done"),
+      "done Sidebar row must have is-done visual de-emphasis class",
+    );
+    const doneMain = doneRow!.querySelector(".sidebar-work-main")!;
+    assert.equal(doneMain.getAttribute("title"), "已完成的工作区事项 · 已完成");
+    assert.equal(
+      doneMain.getAttribute("aria-label"),
+      "已完成的工作区事项 · 已完成",
+    );
+    assert.equal(
+      doneRow!.querySelector(".work-status-mark")?.getAttribute("data-work-glyph"),
+      "filled-check",
+    );
+
+    await act(async () => {
+      metisDoneToggle!.click();
+    });
+    assert.equal(metisDoneToggle!.getAttribute("aria-expanded"), "false");
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+      null,
+    );
+
+    // 3. Auto-expand when selectedWorkId hits a done work (in work_item mode)
+    await renderSidebar({
+      canvasMode: "work_item",
+      selectedWorkId: "wrk_done_bound",
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "true",
+      "selecting a done work must auto-expand 已完成 (N)",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+    );
+
+    // Manual collapse while selected must still be honored
+    await act(async () => {
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .click();
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "false",
+    );
+
+    // 4. Auto-expand when activeSessionId hits a nested subagent bound to a done work!
+    await renderSidebar({
+      canvasMode: "session",
+      selectedWorkId: null,
+      snapshot: { ...snap, activeSessionId: "ses_done_child" },
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "true",
+      "selecting a nested subagent of a done work bound session must auto-expand 已完成 (N)",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+    );
+
+    // 5. Auto-expand when sidebar search matches a done work, and collapse back when cleared!
+    await renderSidebar({ canvasMode: "session", selectedWorkId: null });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "false",
+    );
+    const filterBtn = container.querySelector('button[aria-label="筛选会话"]')!;
+    await act(async () => {
+      filterBtn.click();
+    });
+    const filterInput = container.querySelector(".sidebar-filter-input")!;
+    await act(async () => {
+      setControlValue(filterInput, "已完成的工作区事项");
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "true",
+      "sidebar search matching a done work must auto-expand 已完成 (N)",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+    );
+
+    await act(async () => {
+      setControlValue(filterInput, "");
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "false",
+      "clearing search must return 已完成 (N) to default collapsed state",
+    );
+
+    // 6. Searching a nested subagent under a done work must auto-expand 已完成 (N) & NEVER leak Layer 2 session into 独立对话
+    await act(async () => {
+      setControlValue(filterInput, "worker-done");
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "true",
+      "subagent search hit must auto-expand 已完成 (N)",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+    );
+    assert.equal(
+      container.querySelector(
+        '[data-testid="sidebar-unbound-sessions-metis"] [data-session-id="ses_done_root"]',
+      ),
+      null,
+      "Layer 2 bound session must NEVER leak into 独立对话 when matched via subagent search",
+    );
+
+    // 7. Cross-workspace bound session search retains owning workspace metis and NEVER leaks into metis-mobile 独立对话
+    await act(async () => {
+      setControlValue(filterInput, "跨仓联动发布校验");
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "true",
+      "cross-workspace bound session search must retain owning workspace and auto-expand 已完成 (N)",
+    );
+    assert.ok(
+      container.querySelector(
+        '[data-testid="sidebar-work-sessions-wrk_done_bound"] [data-session-id="ses_cross_ws_done"]',
+      ),
+    );
+    assert.equal(
+      container.querySelector(
+        '[data-testid="sidebar-unbound-sessions-metis-mobile"] [data-session-id="ses_cross_ws_done"]',
+      ),
+      null,
+      "cross-workspace Layer 2 session must NEVER leak into target workspace 独立对话",
+    );
+
+    // 8. Searching only workspace name keeps done works folded (does not explode 50 historical done works open)
+    await act(async () => {
+      setControlValue(filterInput, "metis");
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "false",
+      "filtering by workspace name alone must not auto-expand 已完成 (N)",
+    );
+
+    await act(async () => {
+      setControlValue(filterInput, "");
+    });
+
+    // 9. Boundary workspaces: 0-done workspace hides 已完成 toggle; done-only workspace renders 已完成 (1) and is not empty
+    assert.equal(
+      container.querySelector(
+        '[data-testid="sidebar-done-works-toggle-metis-mobile"]',
+      ),
+      null,
+      "workspace with 0 done works must silently hide 已完成 disclosure",
+    );
+    const doneOnlyGroup = container.querySelector(
+      '[data-workspace-id="ws-done-only"]',
+    );
+    assert.ok(doneOnlyGroup, "expected done-only workspace group");
+    assert.equal(
+      doneOnlyGroup!.getAttribute("data-empty-workspace"),
+      null,
+      "workspace with only done works must not be marked empty",
+    );
+    const doneOnlyToggle = container.querySelector(
+      '[data-testid="sidebar-done-works-toggle-done-only-repo"]',
+    );
+    assert.ok(doneOnlyToggle);
+    assert.equal(doneOnlyToggle!.getAttribute("aria-expanded"), "false");
+    assert.ok(doneOnlyToggle!.textContent.includes("已完成 (1)"));
+
+    // 10. Collapsed parent workspace: search temporarily reveals matching done work; selecting done work auto-expands collapsed parent!
+    const metisChevron = container.querySelector(
+      'button.ws-tree-chevron[aria-label="折叠 metis"]',
+    );
+    assert.ok(metisChevron, "expected collapse chevron for metis workspace");
+    await act(async () => {
+      metisChevron!.click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-ws-works-metis"]'),
+      null,
+      "collapsing metis workspace must hide its works",
+    );
+    await act(async () => {
+      setControlValue(filterInput, "已完成的工作区事项");
+    });
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+      "search must temporarily reveal matching done work inside collapsed workspace",
+    );
+    await act(async () => {
+      setControlValue(filterInput, "");
+    });
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-ws-works-metis"]'),
+      null,
+      "clearing search restores collapsed workspace state",
+    );
+    await renderSidebar({
+      canvasMode: "work_item",
+      selectedWorkId: "wrk_done_bound",
+    });
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_done_bound"]'),
+      "selecting a done work must auto-expand its collapsed parent workspace and 已完成 (N)",
+    );
+
+    // 11. Keyboard navigation skips hidden sessions bound to collapsed done works (zero unmounted phantom focus targets)
+    await renderSidebar({
+      canvasMode: "session",
+      selectedWorkId: null,
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="sidebar-done-works-toggle-metis"]')!
+        .getAttribute("aria-expanded"),
+      "false",
+    );
+    assert.equal(
+      container.querySelector('[data-session-id="ses_done_root"]'),
+      null,
+      "bound session of collapsed done work must not be mounted",
+    );
+    assert.equal(
+      container.querySelector('[data-focus-primary="true"]')?.getAttribute("data-session-id") ===
+        "ses_done_root",
+      false,
+      "primaryFocusId must never point to an unmounted done-work session",
+    );
+
+    assertZeroBannedJargon(container.textContent, "Sidebar Work 6 DOM");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status unknown, ThreadHeader popover & WorkL3Drawer adopt WorkStatusMark + canonical labels", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const snap = await baseBridge.getSnapshot();
+  const knownUpstream = {
+    ...snap.workByNode!.local!.works![0]!,
+    id: "wrk_known_up" as WorkId,
+    title: "已知上游事项",
+    status: "ready" as const,
+  };
+  const focusWork = {
+    ...snap.workByNode!.local!.works![0]!,
+    id: "wrk_focus_deps" as WorkId,
+    title: "依赖验证主事项",
+    status: "review" as const,
+  };
+  const testBridge = {
+    ...baseBridge,
+    async getWorkDetail(_nodeId: string, workId: WorkId) {
+      return {
+        ok: true,
+        supported: true,
+        detail: {
+          work: focusWork,
+          mount: null,
+          linkedCwd: null,
+          artifacts: [],
+          events: [],
+          edges: [
+            {
+              fromId: knownUpstream.id,
+              toId: workId,
+              kind: "blocks" as const,
+              reason: "known peer",
+              createdAt: "2026-12-25T09:00:00.000Z",
+            },
+            {
+              fromId: "wrk_unknown_peer" as WorkId,
+              toId: workId,
+              kind: "blocks" as const,
+              reason: "unfetched peer",
+              createdAt: "2026-12-25T09:00:00.000Z",
+            },
+          ],
+          runs: [],
+          children: [],
+          heritagePreview: { workId, items: [] },
+        },
+      };
+    },
+  };
+
+  try {
+    // 1. WorkItemHomeView upstream deps: known peer gets hollow-circle + tooltip; unknown peer does NOT fabricate active mark!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: focusWork.id,
+              bridgeData: snap.workByNode!.local!.bridge!,
+              allWorks: [focusWork, knownUpstream],
+              sessions: snap.sessions,
+              hostWorkspaces: [],
+              installedPacks: snap.workByNode!.local!.bridge!.installedPacks,
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const depCards = container.querySelectorAll(".bridge-dep-card");
+    assert.equal(depCards.length, 2);
+    assert.equal(depCards[0]!.getAttribute("title"), "已知上游事项 · 待开始");
+    assert.equal(depCards[0]!.getAttribute("aria-label"), "已知上游事项 · 待开始");
+    assert.equal(
+      depCards[0]!.querySelector(".work-status-mark")?.getAttribute("data-work-glyph"),
+      "hollow-circle",
+    );
+    assert.equal(depCards[1]!.getAttribute("title"), "wrk_unknown_peer");
+    assert.equal(
+      depCards[1]!.querySelector(".work-status-mark"),
+      null,
+      "unknown peer dependency must NOT fabricate an active status mark",
+    );
+
+    // 2. WorkL3Drawer displays <WorkStatusMark /> + canonical label once detail loads
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkL3Drawer, {
+              nodeId: "local",
+              workId: focusWork.id,
+              onClose: () => {},
+              onSelectWork: () => {},
+              onOpenAsk: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const drawerMark = container.querySelector(
+      '[data-testid="work-l3-drawer"] .work-status-mark',
+    );
+    assert.ok(drawerMark, "WorkL3Drawer must render <WorkStatusMark /> once loaded");
+    assert.equal(drawerMark!.getAttribute("data-work-status"), "review");
+    assert.equal(drawerMark!.getAttribute("data-work-glyph"), "eye");
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-l3-drawer"]')!
+        .textContent.includes("待确认"),
+    );
+
+    // 3. ThreadHeader work-bind popover renders <WorkStatusMark /> and canonical WORK_STATUS_LABEL
+    const shapingWork = {
+      ...focusWork,
+      id: "wrk_bind_shaping" as WorkId,
+      title: "构想事项",
+      status: "shaping" as const,
+    };
+    const blockedWork = {
+      ...focusWork,
+      id: "wrk_bind_blocked" as WorkId,
+      title: "阻塞事项",
+      status: "blocked" as const,
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(ThreadHeader, {
+              session: snap.sessions[0]!,
+              hosts: snap.hosts,
+              sidebarOpen: true,
+              density: "comfortable",
+              onChangeDensity: () => {},
+              onRenameSession: async () => {},
+              onArchiveToggle: async () => {},
+              onExportMarkdown: () => {},
+              onOpenDiff: () => {},
+              onOpenSettings: () => {},
+              availableWorks: [shapingWork, blockedWork, knownUpstream, focusWork],
+              onBindToWork: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="thread-work-bind-trigger"]')!.click();
+    });
+    const pop = container.querySelector('[data-testid="thread-work-bind-popover"]')!;
+    assert.ok(pop);
+    const blockedOpt = pop.querySelector(
+      '[data-testid="thread-work-bind-option-wrk_bind_blocked"]',
+    )!;
+    assert.ok(blockedOpt.textContent.includes("阻塞"));
+    assert.equal(
+      blockedOpt.querySelector(".work-status-mark")?.getAttribute("data-work-glyph"),
+      "alert-circle",
+    );
+    const shapingOpt = pop.querySelector(
+      '[data-testid="thread-work-bind-option-wrk_bind_shaping"]',
+    )!;
+    assert.ok(shapingOpt.textContent.includes("构想"));
+    assert.equal(
+      shapingOpt.querySelector(".work-status-mark")?.getAttribute("data-work-glyph"),
+      "dashed-circle",
+    );
+  } finally {
     await act(async () => {
       root.unmount();
     });

@@ -27,6 +27,7 @@ import { useRegisterOverlay } from "../keyboard/context";
 import { DiffView } from "./DiffView";
 import { MarkdownBody } from "./MarkdownBody";
 import { SelectionPopover } from "./SelectionPopover";
+import { WorkStatusMark } from "./WorkStatusMark";
 import { formatArtifactBytes } from "./artifacts-utils";
 import { MAX_SNIPPET_CHARS, getSelectionRect } from "./selection-utils";
 import {
@@ -269,7 +270,16 @@ export function WorkL3Drawer({
       >
         <div className="work-drawer-header">
           <div className="work-drawer-title-group">
-            <Layers size={15} className="work-drawer-icon" />
+            {detail ? (
+              <WorkStatusMark
+                status={detail.work.status}
+                size={14}
+                decorative
+                className="work-drawer-icon"
+              />
+            ) : (
+              <Layers size={15} className="work-drawer-icon" />
+            )}
             <div className="work-drawer-title-stack">
               <h3 className="work-drawer-title">
                 {detail?.work.title ?? "加载中…"}

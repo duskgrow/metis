@@ -50,14 +50,15 @@ import { WorkGraphView } from "./WorkGraphView";
 import { WorkItemHomeView } from "./WorkItemHomeView";
 import { WorkL3Drawer } from "./WorkL3Drawer";
 import { WorkLensPanel } from "./WorkLensPanel";
+import { WorkStatusMark } from "./WorkStatusMark";
 import {
-  BRIDGE_STATUS_LABEL,
   DEFAULT_CAPABILITY_PACKS,
   buildFallbackBridgeResponse,
   formatBridgeClockTime,
   formatBridgeRelativeTime,
   mergeBridgePendingInteractions,
 } from "./bridge-view-utils";
+import { WORK_STATUS_LABEL } from "./work-view-utils";
 
 type LedgerTab = "overview" | "graph" | "lenses";
 
@@ -1507,14 +1508,16 @@ export function WorkLedgerView({
                                     onClick={() => onSelectWorkId(node.work.id)}
                                     data-testid={`bridge-work-node-${node.work.id}`}
                                   >
-                                    <span
-                                      className={`work-status-dot status-${node.work.status}`}
+                                    <WorkStatusMark
+                                      status={node.work.status}
+                                      size={12}
+                                      decorative
                                     />
                                     <span className="bridge-chain-node-title">
                                       {node.work.title}
                                     </span>
                                     <span className="bridge-chain-node-status">
-                                      {BRIDGE_STATUS_LABEL[node.work.status]}
+                                      {WORK_STATUS_LABEL[node.work.status]}
                                     </span>
                                   </button>
                                 </div>
@@ -1555,8 +1558,10 @@ export function WorkLedgerView({
                                   className="bridge-standalone-main"
                                   onClick={() => onSelectWorkId(node.work.id)}
                                 >
-                                  <span
-                                    className={`work-status-dot status-${node.work.status}`}
+                                  <WorkStatusMark
+                                    status={node.work.status}
+                                    size={12}
+                                    decorative
                                   />
                                   <span className="bridge-standalone-title">
                                     {node.work.title}
@@ -1564,8 +1569,10 @@ export function WorkLedgerView({
                                   <span className="bridge-ws-chip is-compact">
                                     {node.workspaceLabel ?? "未绑定目录"}
                                   </span>
-                                  <span className="bridge-standalone-status">
-                                    {BRIDGE_STATUS_LABEL[node.work.status]}
+                                  <span
+                                    className={`bridge-standalone-status status-${node.work.status}`}
+                                  >
+                                    {WORK_STATUS_LABEL[node.work.status]}
                                   </span>
                                   {node.subtaskProgress.total > 0 && (
                                     <span className="bridge-subtask-inline tnum">

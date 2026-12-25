@@ -113,16 +113,55 @@ export function formatEvolutionResultBanner(
   return `流程复盘完成：新增 ${createdCount} 条改进项 / 跳过 ${skippedCount} 条已有项`;
 }
 
+export const WORK_STATUS_VALUES: readonly WorkStatus[] = [
+  "shaping",
+  "ready",
+  "active",
+  "blocked",
+  "review",
+  "done",
+  "superseded",
+  "composted",
+];
+
+/** Canonical Chinese Work status labels (single source of truth across Desktop). */
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
-  shaping: "想法",
+  shaping: "构想",
   ready: "待开始",
   active: "进行中",
-  blocked: "阻塞/分歧",
+  blocked: "阻塞",
   review: "待确认",
   done: "已完成",
   superseded: "已替换",
   composted: "已放弃",
 };
+
+const WORK_STATUS_SET: ReadonlySet<string> = new Set(WORK_STATUS_VALUES);
+
+export function isWorkStatus(raw: string): raw is WorkStatus {
+  return WORK_STATUS_SET.has(raw);
+}
+
+export function normalizeWorkStatus(
+  raw: string | undefined | null,
+): WorkStatus | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  return isWorkStatus(trimmed) ? trimmed : null;
+}
+
+export function formatWorkStatusLabel(raw: string | undefined | null): string {
+  const status = normalizeWorkStatus(raw);
+  if (status) return WORK_STATUS_LABEL[status];
+  return typeof raw === "string" ? raw : "";
+}
+
+export function formatWorkAccessibleLabel(
+  title: string,
+  status: WorkStatus,
+): string {
+  return `${title} · ${WORK_STATUS_LABEL[status]}`;
+}
 
 export const WORK_CADENCE_LABEL: Readonly<Record<WorkCadence, string>> = {
   once: "一次交付",

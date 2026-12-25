@@ -85,6 +85,11 @@ import {
 } from "../bridge/session-tree";
 import { ArchiveConfirmModal } from "./ArchiveConfirmModal";
 import { HostScopeHeader } from "./HostScopeHeader";
+import { WorkStatusMark } from "./WorkStatusMark";
+import {
+  WORK_STATUS_LABEL,
+  formatWorkAccessibleLabel,
+} from "./work-view-utils";
 import {
   SessionContextMenu,
   type ContextMenuState,
@@ -1001,6 +1006,7 @@ function buildProjectTree(
   gitStatusByCwd: Readonly<Record<string, WorkspaceGitStatus>>,
   searchQuery: string,
   forest: SubagentForest,
+  matchedWorkWsKeys?: ReadonlySet<string>,
 ): WorkspaceTreeNode[] {
   const hostById = new Map<string, HostNode>();
   const accumulators = new Map<string, WorkspaceAccumulator>();
@@ -1284,8 +1290,18 @@ function buildProjectTree(
           wt.path.toLowerCase().includes(q),
       );
     const anySessionMatches = acc.sessions.length > 0;
+    const anyWorkMatches =
+      !q ||
+      (matchedWorkWsKeys?.has(`${acc.hostId}::${acc.project.toLowerCase()}`) ??
+        false);
 
-    if (q && !wsMatchesQuery && !anyWtMatchesQuery && !anySessionMatches) {
+    if (
+      q &&
+      !wsMatchesQuery &&
+      !anyWtMatchesQuery &&
+      !anySessionMatches &&
+      !anyWorkMatches
+    ) {
       continue;
     }
 
@@ -1439,6 +1455,9 @@ export function Sidebar({
   const [subagentExpandOverrides, setSubagentExpandOverrides] = useState<
     Record<string, boolean>
   >({});
+  const [doneWorkGroupOverrides, setDoneWorkGroupOverrides] = useState<
+    Readonly<Record<string, { readonly open: boolean; readonly sig: string }>>
+  >({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [groupMenu, setGroupMenu] = useState<WorkspaceGroupMenuState | null>(
@@ -1467,6 +1486,7 @@ export function Sidebar({
   const spacePressRef = useRef<SpacePeekPressState | null>(null);
   const spaceHoldTimerRef = useRef<number | null>(null);
   const lastDiscoveredKeyRef = useRef<string | null>(null);
+  const lastAutoExpandedWorkSelectionRef = useRef<string>("");
 
   const updateCollapsedNodes = useCallback(
     (updater: (prev: Set<string>) => Set<string>) => {
@@ -1517,6 +1537,16 @@ export function Sidebar({
       });
     },
     [updateCollapsedNodes],
+  );
+
+  const toggleDoneWorkGroup = useCallback(
+    (groupKey: string, autoSig: string, currentExpanded: boolean) => {
+      setDoneWorkGroupOverrides((prev) => ({
+        ...prev,
+        [groupKey]: { open: !currentExpanded, sig: autoSig },
+      }));
+    },
+    [],
   );
 
   const setNodeCollapsed = useCallback(
@@ -1724,6 +1754,27 @@ export function Sidebar({
     () => new Map(snapshot.sessions.map((s) => [s.id, s])),
     [snapshot.sessions],
   );
+  const activeSessionAncestorIds = useMemo(() => {
+    const ids = new Set<string>();
+    let curId: string | null | undefined = snapshot.activeSessionId;
+    while (curId && !ids.has(curId)) {
+      ids.add(curId);
+      curId = allSessionsById.get(curId)?.parentSessionId;
+    }
+    return ids;
+  }, [allSessionsById, snapshot.activeSessionId]);
+  const effectiveCanvasMode: CanvasMode =
+    canvasMode ??
+    (archiveViewOpen
+      ? "archive"
+      : primaryTab === "work"
+        ? selectedWorkId
+          ? "work_item"
+          : "work_ledger"
+        : "session");
+  const isSessionCanvasActive = effectiveCanvasMode === "session";
+  const trimmedFilterQuery = filterText.trim().toLowerCase();
+  const hasFilterQuery = trimmedFilterQuery.length > 0;
   const workBindingsByHost = useMemo(
     () => buildWorkBindingsByHostMap(snapshot.workByNode),
     [snapshot.workByNode],
@@ -1913,6 +1964,42 @@ export function Sidebar({
     return list;
   }, [groupBy, statusGroups, activeForest, subagentExpandOpts]);
 
+  const matchedWorkWsKeys = useMemo(() => {
+    const q = trimmedFilterQuery;
+    if (!q || groupBy !== "project") return undefined;
+    const keys = new Set<string>();
+    for (const host of scopedHosts) {
+      const hostState = snapshot.workByNode?.[host.id];
+      if (!hostState || hostState.status !== "ready") continue;
+      const bindings = hostState.bridge?.sessionBindings ?? {};
+      const hostRootSessions = activeForest.rootSessions.filter(
+        (s) => !s.archived && s.hostId === host.id,
+      );
+      for (const work of collectHostWorkMap(hostState).values()) {
+        if (work.status === "composted" || work.status === "superseded") {
+          continue;
+        }
+        const workspaces = extractWorkWorkspaces(work);
+        if (workspaces.length === 0) continue;
+        const boundMatch = hostRootSessions.some(
+          (s) => bindings[s.id] === work.id,
+        );
+        const workHay =
+          `${work.title} ${work.summary} ${WORK_STATUS_LABEL[work.status]} ${workspaces.join(" ")}`.toLowerCase();
+        if (workHay.includes(q) || boundMatch) {
+          keys.add(`${host.id}::${workspaces[0]!.toLowerCase()}`);
+        }
+      }
+    }
+    return keys;
+  }, [
+    activeForest.rootSessions,
+    groupBy,
+    scopedHosts,
+    snapshot.workByNode,
+    trimmedFilterQuery,
+  ]);
+
   const projectTree = useMemo(
     () =>
       groupBy === "project"
@@ -1925,6 +2012,7 @@ export function Sidebar({
             snapshot.gitStatusByCwd,
             filterText,
             activeForest,
+            matchedWorkWsKeys,
           )
         : [],
     [
@@ -1936,8 +2024,263 @@ export function Sidebar({
       snapshot.worktreesByRepo,
       snapshot.gitStatusByCwd,
       filterText,
+      matchedWorkWsKeys,
     ],
   );
+
+  const workTreeIndex = useMemo(() => {
+    const hasBridgeByHost = new Map<string, boolean>();
+    const bindingsByHost = new Map<string, Readonly<Record<string, WorkId>>>();
+    const allBoundSessionIdsByHost = new Map<string, ReadonlySet<string>>();
+    const worksByHostAndWs = new Map<
+      string,
+      Array<{
+        readonly work: WorkRecordDto;
+        readonly workspaces: readonly string[];
+        readonly mountCwd: string | null;
+        readonly boundSessions: readonly SessionItem[];
+        readonly searchMatchedSelf: boolean;
+      }>
+    >();
+    const unmountedWorks: Array<{
+      readonly hostId: string;
+      readonly hostName: string;
+      readonly hostOffline: boolean;
+      readonly work: WorkRecordDto;
+      readonly boundSessions: SessionItem[];
+      readonly searchMatchedSelf: boolean;
+    }> = [];
+
+    const needle = trimmedFilterQuery;
+    const statusOrder: Readonly<Record<string, number>> = {
+      blocked: 0,
+      review: 1,
+      active: 2,
+      ready: 3,
+      shaping: 4,
+      done: 5,
+    };
+
+    const sessionMatchesSpecific = (s: SessionItem, q: string): boolean =>
+      s.title.toLowerCase().includes(q) ||
+      s.branch.toLowerCase().includes(q) ||
+      (s.subagentLabel?.toLowerCase().includes(q) ?? false) ||
+      (s.subagentName?.toLowerCase().includes(q) ?? false) ||
+      (activeForest.childrenByParent.get(s.id) ?? []).some((sub) =>
+        sessionMatchesSpecific(sub, q),
+      );
+
+    const sortWorks = <T extends { readonly work: WorkRecordDto }>(list: T[]) =>
+      list.sort((a, b) => {
+        const ra = statusOrder[a.work.status] ?? 9;
+        const rb = statusOrder[b.work.status] ?? 9;
+        if (ra !== rb) return ra - rb;
+        return b.work.updatedAt.localeCompare(a.work.updatedAt);
+      });
+
+    const renderedWsKeys = new Set(
+      projectTree.map((ws) => `${ws.hostId}::${ws.project.toLowerCase()}`),
+    );
+
+    for (const host of scopedHosts) {
+      const hostState = snapshot.workByNode?.[host.id];
+      if (!hostState || hostState.status !== "ready") continue;
+      const workMap = collectHostWorkMap(hostState);
+      const hasBridge = Boolean(hostState.bridge) || workMap.size > 0;
+      if (!hasBridge) continue;
+      hasBridgeByHost.set(host.id, true);
+      const bindings = hostState.bridge?.sessionBindings ?? {};
+      bindingsByHost.set(host.id, bindings);
+      const renderedWorkIds = new Set<WorkId>();
+
+      const mountByWorkId = new Map<WorkId, string | null>();
+      if (hostState.bridge) {
+        for (const c of hostState.bridge.connectedClusters) {
+          for (const n of c.nodes) {
+            mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+          }
+        }
+        for (const n of hostState.bridge.standaloneWorks) {
+          mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+        }
+      }
+
+      const hostSessions = activeForest.rootSessions.filter(
+        (s) => !s.archived && s.hostId === host.id,
+      );
+
+      for (const work of workMap.values()) {
+        if (work.status === "composted" || work.status === "superseded") {
+          continue;
+        }
+        const workspaces = extractWorkWorkspaces(work);
+        const boundSessions = hostSessions.filter(
+          (s) => bindings[s.id] === work.id,
+        );
+        let searchMatchedSelf = false;
+        if (needle) {
+          const boundMatch = boundSessions.length > 0;
+          const workOwnHay =
+            `${work.title} ${work.summary} ${WORK_STATUS_LABEL[work.status]}`.toLowerCase();
+          const workWsHay = workspaces.join(" ").toLowerCase();
+          if (
+            !workOwnHay.includes(needle) &&
+            !workWsHay.includes(needle) &&
+            !boundMatch
+          ) {
+            continue;
+          }
+          searchMatchedSelf =
+            workOwnHay.includes(needle) ||
+            boundSessions.some((s) => sessionMatchesSpecific(s, needle));
+        }
+        if (workspaces.length === 0) {
+          renderedWorkIds.add(work.id);
+          unmountedWorks.push({
+            hostId: host.id,
+            hostName: host.name,
+            hostOffline: offlineHosts.has(host.id),
+            work,
+            boundSessions,
+            searchMatchedSelf,
+          });
+          continue;
+        }
+        const primaryWsKey = `${host.id}::${workspaces[0]!.toLowerCase()}`;
+        if (renderedWsKeys.has(primaryWsKey)) {
+          renderedWorkIds.add(work.id);
+        }
+        const bucket = worksByHostAndWs.get(primaryWsKey) ?? [];
+        bucket.push({
+          work,
+          workspaces,
+          mountCwd: mountByWorkId.get(work.id) ?? null,
+          boundSessions,
+          searchMatchedSelf,
+        });
+        worksByHostAndWs.set(primaryWsKey, bucket);
+      }
+      const hostBoundSessionIds = new Set<string>();
+      for (const [sid, wid] of Object.entries(bindings)) {
+        if (renderedWorkIds.has(wid)) {
+          hostBoundSessionIds.add(sid);
+        }
+      }
+      allBoundSessionIdsByHost.set(host.id, hostBoundSessionIds);
+    }
+
+    for (const bucket of worksByHostAndWs.values()) {
+      sortWorks(bucket);
+    }
+    sortWorks(unmountedWorks);
+
+    return {
+      hasBridgeByHost,
+      bindingsByHost,
+      allBoundSessionIdsByHost,
+      worksByHostAndWs,
+      unmountedWorks,
+    };
+  }, [
+    activeForest.childrenByParent,
+    activeForest.rootSessions,
+    offlineHosts,
+    projectTree,
+    scopedHosts,
+    snapshot.workByNode,
+    trimmedFilterQuery,
+  ]);
+
+  const resolveDoneWorkGroupState = useCallback(
+    (
+      groupKey: string,
+      doneRows: ReadonlyArray<{
+        readonly work: WorkRecordDto;
+        readonly boundSessions: readonly SessionItem[];
+        readonly searchMatchedSelf: boolean;
+      }>,
+    ): { readonly autoSig: string; readonly isExpanded: boolean } => {
+      const hasSearchDoneHit =
+        hasFilterQuery && doneRows.some((entry) => entry.searchMatchedSelf);
+      const hasSelectedDone = doneRows.some(
+        (entry) =>
+          (effectiveCanvasMode === "work_item" &&
+            selectedWorkId === entry.work.id) ||
+          (isSessionCanvasActive &&
+            entry.boundSessions.some((s) => activeSessionAncestorIds.has(s.id))),
+      );
+      const autoSig = hasSearchDoneHit
+        ? `search:${trimmedFilterQuery}`
+        : hasSelectedDone
+          ? `sel:${effectiveCanvasMode === "work_item" ? (selectedWorkId ?? "") : (snapshot.activeSessionId ?? "")}`
+          : "";
+      const override = doneWorkGroupOverrides[groupKey];
+      const isExpanded =
+        override && override.sig === autoSig ? override.open : Boolean(autoSig);
+      return { autoSig, isExpanded };
+    },
+    [
+      activeSessionAncestorIds,
+      doneWorkGroupOverrides,
+      effectiveCanvasMode,
+      hasFilterQuery,
+      isSessionCanvasActive,
+      selectedWorkId,
+      snapshot.activeSessionId,
+      trimmedFilterQuery,
+    ],
+  );
+
+  const hiddenDoneBoundSessionIds = useMemo(() => {
+    const hidden = new Set<string>();
+    if (groupBy !== "project") return hidden;
+    for (const ws of projectTree) {
+      const entries =
+        workTreeIndex.worksByHostAndWs.get(
+          `${ws.hostId}::${ws.project.toLowerCase()}`,
+        ) ?? [];
+      const doneRows = entries.filter((entry) => entry.work.status === "done");
+      if (doneRows.length === 0) continue;
+      const { isExpanded } = resolveDoneWorkGroupState(
+        `done-works::${ws.key}`,
+        doneRows,
+      );
+      if (!isExpanded) {
+        for (const entry of doneRows) {
+          for (const s of entry.boundSessions) {
+            hidden.add(s.id);
+          }
+        }
+      }
+    }
+    const doneUnmounted = workTreeIndex.unmountedWorks.filter(
+      (entry) => entry.work.status === "done",
+    );
+    if (doneUnmounted.length > 0) {
+      const unmountedCollapsed =
+        !hasFilterQuery && collapsedNodes.has("unmounted::works");
+      const { isExpanded } = resolveDoneWorkGroupState(
+        "done-works::unmounted",
+        doneUnmounted,
+      );
+      if (unmountedCollapsed || !isExpanded) {
+        for (const entry of doneUnmounted) {
+          for (const s of entry.boundSessions) {
+            hidden.add(s.id);
+          }
+        }
+      }
+    }
+    return hidden;
+  }, [
+    collapsedNodes,
+    groupBy,
+    hasFilterQuery,
+    projectTree,
+    resolveDoneWorkGroupState,
+    workTreeIndex.unmountedWorks,
+    workTreeIndex.worksByHostAndWs,
+  ]);
 
   const projectTreeRef = useRef(projectTree);
   projectTreeRef.current = projectTree;
@@ -1987,6 +2330,75 @@ export function Sidebar({
     draftGitMode,
     draftWorktreePath,
     expandNodeIds,
+  ]);
+
+  useEffect(() => {
+    if (groupBy !== "project") return;
+    const selectionKey =
+      effectiveCanvasMode === "work_item" && selectedWorkId
+        ? `work:${selectedWorkId}`
+        : isSessionCanvasActive && snapshot.activeSessionId
+          ? `session:${snapshot.activeSessionId}`
+          : "";
+    if (selectionKey === lastAutoExpandedWorkSelectionRef.current) {
+      return;
+    }
+    lastAutoExpandedWorkSelectionRef.current = selectionKey;
+    // Clear stale selection-scoped done-group dismissals when navigating to another work/session
+    setDoneWorkGroupOverrides((prev) => {
+      let changed = false;
+      const next: Record<string, { readonly open: boolean; readonly sig: string }> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.sig.startsWith("sel:")) {
+          changed = true;
+          continue;
+        }
+        next[k] = v;
+      }
+      return changed ? next : prev;
+    });
+    if (!selectionKey) return;
+    const toExpand: string[] = [];
+    for (const ws of projectTree) {
+      const entries =
+        workTreeIndex.worksByHostAndWs.get(
+          `${ws.hostId}::${ws.project.toLowerCase()}`,
+        ) ?? [];
+      const hitsWsWork = entries.some(
+        (entry) =>
+          (effectiveCanvasMode === "work_item" &&
+            selectedWorkId === entry.work.id) ||
+          (isSessionCanvasActive &&
+            entry.boundSessions.some((s) => activeSessionAncestorIds.has(s.id))),
+      );
+      if (hitsWsWork) {
+        toExpand.push(ws.nodeId);
+      }
+    }
+    const hitsUnmounted = workTreeIndex.unmountedWorks.some(
+      (entry) =>
+        (effectiveCanvasMode === "work_item" &&
+          selectedWorkId === entry.work.id) ||
+        (isSessionCanvasActive &&
+          entry.boundSessions.some((s) => activeSessionAncestorIds.has(s.id))),
+    );
+    if (hitsUnmounted) {
+      toExpand.push("unmounted::works");
+    }
+    if (toExpand.length > 0) {
+      expandNodeIds(toExpand);
+    }
+  }, [
+    activeSessionAncestorIds,
+    effectiveCanvasMode,
+    expandNodeIds,
+    groupBy,
+    isSessionCanvasActive,
+    projectTree,
+    selectedWorkId,
+    snapshot.activeSessionId,
+    workTreeIndex.unmountedWorks,
+    workTreeIndex.worksByHostAndWs,
   ]);
 
   const visibleTreeNodes = useMemo((): VisibleTreeNode[] => {
@@ -2072,7 +2484,7 @@ export function Sidebar({
     };
 
     for (const ws of projectTree) {
-      const wsCollapsed = collapsedNodes.has(ws.nodeId);
+      const wsCollapsed = !hasFilterQuery && collapsedNodes.has(ws.nodeId);
       const wsChildrenIds: string[] = [];
       if (ws.isThreeLevel) {
         for (const wt of ws.worktrees) wsChildrenIds.push(wt.nodeId);
@@ -2080,7 +2492,9 @@ export function Sidebar({
       } else {
         if (ws.pendingWorktreeDraft) wsChildrenIds.push(ws.pendingWorktreeDraft.id);
         if (ws.flatDraft) wsChildrenIds.push(ws.flatDraft.id);
-        for (const s of ws.flatSessions) wsChildrenIds.push(s.id);
+        for (const s of ws.flatSessions) {
+          if (!hiddenDoneBoundSessionIds.has(s.id)) wsChildrenIds.push(s.id);
+        }
       }
       nodes.push({
         kind: "workspace",
@@ -2102,10 +2516,12 @@ export function Sidebar({
 
       if (ws.isThreeLevel) {
         for (const wt of ws.worktrees) {
-          const wtCollapsed = collapsedNodes.has(wt.nodeId);
+          const wtCollapsed = !hasFilterQuery && collapsedNodes.has(wt.nodeId);
           const wtChildrenIds: string[] = [];
           if (wt.draft) wtChildrenIds.push(wt.draft.id);
-          for (const s of wt.sessions) wtChildrenIds.push(s.id);
+          for (const s of wt.sessions) {
+            if (!hiddenDoneBoundSessionIds.has(s.id)) wtChildrenIds.push(s.id);
+          }
           nodes.push({
             kind: "worktree",
             id: wt.nodeId,
@@ -2131,6 +2547,7 @@ export function Sidebar({
             });
           }
           for (const s of wt.sessions) {
+            if (hiddenDoneBoundSessionIds.has(s.id)) continue;
             pushSessionAndSubagents(s, wt.nodeId, ws, {
               isDraft: false,
               worktree: wt.worktree,
@@ -2155,6 +2572,7 @@ export function Sidebar({
           });
         }
         for (const s of ws.flatSessions) {
+          if (hiddenDoneBoundSessionIds.has(s.id)) continue;
           pushSessionAndSubagents(s, ws.nodeId, ws, {
             isDraft: false,
           });
@@ -2162,7 +2580,15 @@ export function Sidebar({
       }
     }
     return nodes;
-  }, [groupBy, projectTree, collapsedNodes, activeForest, subagentExpandOpts]);
+  }, [
+    groupBy,
+    projectTree,
+    collapsedNodes,
+    activeForest,
+    subagentExpandOpts,
+    hasFilterQuery,
+    hiddenDoneBoundSessionIds,
+  ]);
 
   const orderedIds = useMemo(
     () =>
@@ -3458,16 +3884,6 @@ export function Sidebar({
   const filterKey =
     getCommandPrimaryBinding(kb.commands, "sidebar.filter", kb.isMac, "/") ??
     "/";
-  const effectiveCanvasMode: CanvasMode =
-    canvasMode ??
-    (archiveViewOpen
-      ? "archive"
-      : primaryTab === "work"
-        ? selectedWorkId
-          ? "work_item"
-          : "work_ledger"
-        : "session");
-  const isSessionCanvasActive = effectiveCanvasMode === "session";
   const chiefChordKey =
     getCommandPrimaryBinding(kb.commands, "chief.open-stage", kb.isMac, "g m") ??
     "g m";
@@ -3811,145 +4227,6 @@ export function Sidebar({
       !snapshot.activeSessionId &&
       !snapshot.draftSession,
   );
-
-  const workTreeIndex = useMemo(() => {
-    const hasBridgeByHost = new Map<string, boolean>();
-    const bindingsByHost = new Map<string, Readonly<Record<string, WorkId>>>();
-    const allBoundSessionIdsByHost = new Map<string, ReadonlySet<string>>();
-    const worksByHostAndWs = new Map<
-      string,
-      Array<{
-        readonly work: WorkRecordDto;
-        readonly workspaces: readonly string[];
-        readonly mountCwd: string | null;
-      }>
-    >();
-    const unmountedWorks: Array<{
-      readonly hostId: string;
-      readonly hostName: string;
-      readonly hostOffline: boolean;
-      readonly work: WorkRecordDto;
-      readonly boundSessions: SessionItem[];
-    }> = [];
-
-    const needle = filterText.trim().toLowerCase();
-    const statusOrder: Readonly<Record<string, number>> = {
-      blocked: 0,
-      review: 1,
-      active: 2,
-      ready: 3,
-      shaping: 4,
-      done: 5,
-    };
-
-    const sortWorks = <T extends { readonly work: WorkRecordDto }>(list: T[]) =>
-      list.sort((a, b) => {
-        const ra = statusOrder[a.work.status] ?? 9;
-        const rb = statusOrder[b.work.status] ?? 9;
-        if (ra !== rb) return ra - rb;
-        return b.work.updatedAt.localeCompare(a.work.updatedAt);
-      });
-
-    const renderedWsKeys = new Set(
-      projectTree.map((ws) => `${ws.hostId}::${ws.project.toLowerCase()}`),
-    );
-
-    for (const host of scopedHosts) {
-      const hostState = snapshot.workByNode?.[host.id];
-      if (!hostState || hostState.status !== "ready") continue;
-      const workMap = collectHostWorkMap(hostState);
-      const hasBridge = Boolean(hostState.bridge) || workMap.size > 0;
-      if (!hasBridge) continue;
-      hasBridgeByHost.set(host.id, true);
-      const bindings = hostState.bridge?.sessionBindings ?? {};
-      bindingsByHost.set(host.id, bindings);
-      const renderedWorkIds = new Set<WorkId>();
-
-      const mountByWorkId = new Map<WorkId, string | null>();
-      if (hostState.bridge) {
-        for (const c of hostState.bridge.connectedClusters) {
-          for (const n of c.nodes) {
-            mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
-          }
-        }
-        for (const n of hostState.bridge.standaloneWorks) {
-          mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
-        }
-      }
-
-      const hostSessions = activeForest.rootSessions.filter(
-        (s) => !s.archived && s.hostId === host.id,
-      );
-
-      for (const work of workMap.values()) {
-        if (work.status === "composted" || work.status === "superseded") {
-          continue;
-        }
-        const workspaces = extractWorkWorkspaces(work);
-        if (needle) {
-          const boundMatch = hostSessions.some(
-            (s) =>
-              bindings[s.id] === work.id &&
-              matchesSessionQuery(s, needle),
-          );
-          const workHay = `${work.title} ${work.summary} ${workspaces.join(" ")}`.toLowerCase();
-          if (!workHay.includes(needle) && !boundMatch) continue;
-        }
-        if (workspaces.length === 0) {
-          renderedWorkIds.add(work.id);
-          const boundSessions = hostSessions.filter(
-            (s) => bindings[s.id] === work.id,
-          );
-          unmountedWorks.push({
-            hostId: host.id,
-            hostName: host.name,
-            hostOffline: offlineHosts.has(host.id),
-            work,
-            boundSessions,
-          });
-          continue;
-        }
-        const primaryWsKey = `${host.id}::${workspaces[0]!.toLowerCase()}`;
-        if (renderedWsKeys.has(primaryWsKey)) {
-          renderedWorkIds.add(work.id);
-        }
-        const bucket = worksByHostAndWs.get(primaryWsKey) ?? [];
-        bucket.push({
-          work,
-          workspaces,
-          mountCwd: mountByWorkId.get(work.id) ?? null,
-        });
-        worksByHostAndWs.set(primaryWsKey, bucket);
-      }
-      const hostBoundSessionIds = new Set<string>();
-      for (const [sid, wid] of Object.entries(bindings)) {
-        if (renderedWorkIds.has(wid)) {
-          hostBoundSessionIds.add(sid);
-        }
-      }
-      allBoundSessionIdsByHost.set(host.id, hostBoundSessionIds);
-    }
-
-    for (const bucket of worksByHostAndWs.values()) {
-      sortWorks(bucket);
-    }
-    sortWorks(unmountedWorks);
-
-    return {
-      hasBridgeByHost,
-      bindingsByHost,
-      allBoundSessionIdsByHost,
-      worksByHostAndWs,
-      unmountedWorks,
-    };
-  }, [
-    activeForest.rootSessions,
-    filterText,
-    offlineHosts,
-    projectTree,
-    scopedHosts,
-    snapshot.workByNode,
-  ]);
 
   const isMainListEmpty =
     groupBy === "status"
@@ -4364,7 +4641,7 @@ export function Sidebar({
         ) : (
           <>
             {projectTree.map((ws) => {
-              const isCollapsed = collapsedNodes.has(ws.nodeId);
+              const isCollapsed = !hasFilterQuery && collapsedNodes.has(ws.nodeId);
               const isMenuOpen = groupMenu?.groupKey === ws.key;
               const isWsCursor = activeTreeFocusId === ws.nodeId;
               const wsCtx = buildWorkspaceContext(ws);
@@ -4623,91 +4900,159 @@ export function Sidebar({
 
                   {!isCollapsed && (
                     <>
-                      {wsWorkRows.length > 0 && (
-                        <div
-                          className="sidebar-ws-works"
-                          role="group"
-                          data-testid={`sidebar-ws-works-${ws.project}`}
-                        >
-                          {wsWorkRows.map((entry) => {
-                            const isActiveWork =
-                              effectiveCanvasMode === "work_item" &&
-                              selectedWorkId === entry.work.id;
-                            return (
+                      {wsWorkRows.length > 0 && (() => {
+                        const activeWorkRows = wsWorkRows.filter(
+                          (entry) => entry.work.status !== "done",
+                        );
+                        const doneWorkRows = wsWorkRows.filter(
+                          (entry) => entry.work.status === "done",
+                        );
+                        const doneGroupKey = `done-works::${ws.key}`;
+                        const {
+                          autoSig: doneAutoSig,
+                          isExpanded: isDoneExpanded,
+                        } = resolveDoneWorkGroupState(doneGroupKey, doneWorkRows);
+
+                        const renderWsWorkNode = (
+                          entry: (typeof wsWorkRows)[number],
+                        ) => {
+                          const isActiveWork =
+                            effectiveCanvasMode === "work_item" &&
+                            selectedWorkId === entry.work.id;
+                          const isDoneWork = entry.work.status === "done";
+                          const accessibleLabel = formatWorkAccessibleLabel(
+                            entry.work.title,
+                            entry.work.status,
+                          );
+                          return (
+                            <div
+                              key={entry.work.id}
+                              className="sidebar-work-node"
+                            >
                               <div
-                                key={entry.work.id}
-                                className="sidebar-work-node"
+                                className={`sidebar-work-row status-${entry.work.status}${isDoneWork ? " is-done" : ""}${isActiveWork ? " active" : ""}`}
+                                data-testid={`sidebar-work-row-${entry.work.id}`}
+                                data-work-id={entry.work.id}
+                                data-work-status={entry.work.status}
                               >
-                                <div
-                                  className={`sidebar-work-row${isActiveWork ? " active" : ""}`}
-                                  data-testid={`sidebar-work-row-${entry.work.id}`}
-                                  data-work-id={entry.work.id}
+                                <button
+                                  type="button"
+                                  className="sidebar-work-main"
+                                  onClick={() =>
+                                    onSelectWorkId?.(entry.work.id)
+                                  }
+                                  title={accessibleLabel}
+                                  aria-label={accessibleLabel}
                                 >
+                                  <WorkStatusMark
+                                    status={entry.work.status}
+                                    size={12}
+                                    decorative
+                                  />
+                                  <span className="sidebar-work-title">
+                                    {entry.work.title}
+                                  </span>
+                                  {entry.workspaces.length > 1 && (
+                                    <span
+                                      className="sidebar-work-xws tnum"
+                                      title={`关联空间：${entry.workspaces.join("、")}`}
+                                    >
+                                      +{entry.workspaces.length - 1}
+                                    </span>
+                                  )}
+                                </button>
+                                {onCreateWorkSession && (
                                   <button
                                     type="button"
-                                    className="sidebar-work-main"
-                                    onClick={() =>
-                                      onSelectWorkId?.(entry.work.id)
+                                    className="icon-btn sidebar-work-add-btn"
+                                    disabled={ws.hostOffline}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onCreateWorkSession(
+                                        entry.work,
+                                        entry.mountCwd ?? ws.cwd ?? null,
+                                        ws.hostId,
+                                      );
+                                    }}
+                                    aria-label={`在「${entry.work.title}」下新建对话`}
+                                    title={
+                                      ws.hostOffline
+                                        ? "节点离线"
+                                        : "在此事项下新建对话"
                                     }
-                                    title={entry.work.title}
+                                    data-testid={`sidebar-work-add-session-${entry.work.id}`}
                                   >
-                                    <span
-                                      className={`work-status-dot status-${entry.work.status}`}
-                                      aria-hidden="true"
-                                    />
-                                    <span className="sidebar-work-title">
-                                      {entry.work.title}
-                                    </span>
-                                    {entry.workspaces.length > 1 && (
-                                      <span
-                                        className="sidebar-work-xws tnum"
-                                        title={`关联空间：${entry.workspaces.join("、")}`}
-                                      >
-                                        +{entry.workspaces.length - 1}
-                                      </span>
-                                    )}
+                                    <Plus size={11} />
                                   </button>
-                                  {onCreateWorkSession && (
-                                    <button
-                                      type="button"
-                                      className="icon-btn sidebar-work-add-btn"
-                                      disabled={ws.hostOffline}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onCreateWorkSession(
-                                          entry.work,
-                                          entry.mountCwd ?? ws.cwd ?? null,
-                                          ws.hostId,
-                                        );
-                                      }}
-                                      aria-label={`在「${entry.work.title}」下新建对话`}
-                                      title={
-                                        ws.hostOffline
-                                          ? "节点离线"
-                                          : "在此事项下新建对话"
-                                      }
-                                      data-testid={`sidebar-work-add-session-${entry.work.id}`}
-                                    >
-                                      <Plus size={11} />
-                                    </button>
+                                )}
+                              </div>
+                              {entry.boundSessions.length > 0 && (
+                                <div
+                                  className="sidebar-work-sessions"
+                                  role="group"
+                                  data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                                >
+                                  {entry.boundSessions.map((s) =>
+                                    renderSessionWithSubagents(s, true, false),
                                   )}
                                 </div>
-                                {entry.boundSessions.length > 0 && (
+                              )}
+                            </div>
+                          );
+                        };
+
+                        return (
+                          <div
+                            className="sidebar-ws-works"
+                            role="group"
+                            data-testid={`sidebar-ws-works-${ws.project}`}
+                          >
+                            {activeWorkRows.map(renderWsWorkNode)}
+                            {doneWorkRows.length > 0 && (
+                              <div
+                                className="sidebar-done-works"
+                                data-testid={`sidebar-done-works-${ws.project}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="sidebar-done-works-toggle"
+                                  aria-expanded={isDoneExpanded}
+                                  onClick={() =>
+                                    toggleDoneWorkGroup(
+                                      doneGroupKey,
+                                      doneAutoSig,
+                                      isDoneExpanded,
+                                    )
+                                  }
+                                  data-testid={`sidebar-done-works-toggle-${ws.project}`}
+                                >
+                                  {isDoneExpanded ? (
+                                    <ChevronDown size={11} aria-hidden="true" />
+                                  ) : (
+                                    <ChevronRight size={11} aria-hidden="true" />
+                                  )}
+                                  <WorkStatusMark
+                                    status="done"
+                                    size={11}
+                                    decorative
+                                    className="sidebar-done-works-icon"
+                                  />
+                                  <span>已完成 ({doneWorkRows.length})</span>
+                                </button>
+                                {isDoneExpanded && (
                                   <div
-                                    className="sidebar-work-sessions"
+                                    className="sidebar-done-works-list"
                                     role="group"
-                                    data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                                    data-testid={`sidebar-done-works-list-${ws.project}`}
                                   >
-                                    {entry.boundSessions.map((s) =>
-                                      renderSessionWithSubagents(s, true, false),
-                                    )}
+                                    {doneWorkRows.map(renderWsWorkNode)}
                                   </div>
                                 )}
                               </div>
-                            );
-                          })}
-                        </div>
-                      )}
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {wsWorkRows.length > 0 ? (
                         unboundWorktreeSessionsCount > 0 && (
@@ -5130,7 +5475,10 @@ export function Sidebar({
               );
             })}
 
-            {workTreeIndex.unmountedWorks.length > 0 && (
+            {workTreeIndex.unmountedWorks.length > 0 && (() => {
+              const isUnmountedCollapsed =
+                !hasFilterQuery && collapsedNodes.has("unmounted::works");
+              return (
               <div
                 className="session-group ws-tree-group sidebar-unmounted-group"
                 data-testid="sidebar-unmounted-works-group"
@@ -5138,11 +5486,11 @@ export function Sidebar({
                 <button
                   type="button"
                   className="ws-tree-header sidebar-unmounted-header"
-                  aria-expanded={!collapsedNodes.has("unmounted::works")}
+                  aria-expanded={!isUnmountedCollapsed}
                   onClick={() => toggleNodeCollapsed("unmounted::works")}
                 >
                   <span className="ws-tree-chevron" aria-hidden="true">
-                    {collapsedNodes.has("unmounted::works") ? (
+                    {isUnmountedCollapsed ? (
                       <ChevronRight size={12} />
                     ) : (
                       <ChevronDown size={12} />
@@ -5158,76 +5506,145 @@ export function Sidebar({
                     </span>
                   </span>
                 </button>
-                {!collapsedNodes.has("unmounted::works") && (
-                  <div className="sidebar-ws-works" role="group">
-                    {workTreeIndex.unmountedWorks.map((entry) => {
-                      const isActiveWork =
-                        effectiveCanvasMode === "work_item" &&
-                        selectedWorkId === entry.work.id;
-                      return (
-                        <div key={entry.work.id} className="sidebar-work-node">
-                          <div
-                            className={`sidebar-work-row${isActiveWork ? " active" : ""}`}
-                            data-testid={`sidebar-work-row-${entry.work.id}`}
-                            data-work-id={entry.work.id}
+                {!isUnmountedCollapsed && (() => {
+                  const activeUnmounted = workTreeIndex.unmountedWorks.filter(
+                    (entry) => entry.work.status !== "done",
+                  );
+                  const doneUnmounted = workTreeIndex.unmountedWorks.filter(
+                    (entry) => entry.work.status === "done",
+                  );
+                  const doneGroupKey = "done-works::unmounted";
+                  const {
+                    autoSig: doneAutoSig,
+                    isExpanded: isDoneExpanded,
+                  } = resolveDoneWorkGroupState(doneGroupKey, doneUnmounted);
+
+                  const renderUnmountedNode = (
+                    entry: (typeof workTreeIndex.unmountedWorks)[number],
+                  ) => {
+                    const isActiveWork =
+                      effectiveCanvasMode === "work_item" &&
+                      selectedWorkId === entry.work.id;
+                    const isDoneWork = entry.work.status === "done";
+                    const accessibleLabel = formatWorkAccessibleLabel(
+                      entry.work.title,
+                      entry.work.status,
+                    );
+                    return (
+                      <div key={entry.work.id} className="sidebar-work-node">
+                        <div
+                          className={`sidebar-work-row status-${entry.work.status}${isDoneWork ? " is-done" : ""}${isActiveWork ? " active" : ""}`}
+                          data-testid={`sidebar-work-row-${entry.work.id}`}
+                          data-work-id={entry.work.id}
+                          data-work-status={entry.work.status}
+                        >
+                          <button
+                            type="button"
+                            className="sidebar-work-main"
+                            onClick={() => onSelectWorkId?.(entry.work.id)}
+                            title={accessibleLabel}
+                            aria-label={accessibleLabel}
                           >
+                            <WorkStatusMark
+                              status={entry.work.status}
+                              size={12}
+                              decorative
+                            />
+                            <span className="sidebar-work-title">
+                              {entry.work.title}
+                            </span>
+                          </button>
+                          {onCreateWorkSession && (
                             <button
                               type="button"
-                              className="sidebar-work-main"
-                              onClick={() => onSelectWorkId?.(entry.work.id)}
-                              title={entry.work.title}
+                              className="icon-btn sidebar-work-add-btn"
+                              disabled={entry.hostOffline}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onCreateWorkSession(
+                                  entry.work,
+                                  null,
+                                  entry.hostId,
+                                );
+                              }}
+                              aria-label={`在「${entry.work.title}」下新建对话`}
+                              title={
+                                entry.hostOffline
+                                  ? "节点离线"
+                                  : "在此事项下新建对话"
+                              }
+                              data-testid={`sidebar-work-add-session-${entry.work.id}`}
                             >
-                              <span
-                                className={`work-status-dot status-${entry.work.status}`}
-                                aria-hidden="true"
-                              />
-                              <span className="sidebar-work-title">
-                                {entry.work.title}
-                              </span>
+                              <Plus size={11} />
                             </button>
-                            {onCreateWorkSession && (
-                              <button
-                                type="button"
-                                className="icon-btn sidebar-work-add-btn"
-                                disabled={entry.hostOffline}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onCreateWorkSession(
-                                    entry.work,
-                                    null,
-                                    entry.hostId,
-                                  );
-                                }}
-                                aria-label={`在「${entry.work.title}」下新建对话`}
-                                title={
-                                  entry.hostOffline
-                                    ? "节点离线"
-                                    : "在此事项下新建对话"
-                                }
-                                data-testid={`sidebar-work-add-session-${entry.work.id}`}
-                              >
-                                <Plus size={11} />
-                              </button>
+                          )}
+                        </div>
+                        {entry.boundSessions.length > 0 && (
+                          <div
+                            className="sidebar-work-sessions"
+                            role="group"
+                            data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                          >
+                            {entry.boundSessions.map((s) =>
+                              renderSessionWithSubagents(s, true, false),
                             )}
                           </div>
-                          {entry.boundSessions.length > 0 && (
+                        )}
+                      </div>
+                    );
+                  };
+
+                  return (
+                    <div className="sidebar-ws-works" role="group">
+                      {activeUnmounted.map(renderUnmountedNode)}
+                      {doneUnmounted.length > 0 && (
+                        <div
+                          className="sidebar-done-works"
+                          data-testid="sidebar-done-works-unmounted"
+                        >
+                          <button
+                            type="button"
+                            className="sidebar-done-works-toggle"
+                            aria-expanded={isDoneExpanded}
+                            onClick={() =>
+                              toggleDoneWorkGroup(
+                                doneGroupKey,
+                                doneAutoSig,
+                                isDoneExpanded,
+                              )
+                            }
+                            data-testid="sidebar-done-works-toggle-unmounted"
+                          >
+                            {isDoneExpanded ? (
+                              <ChevronDown size={11} aria-hidden="true" />
+                            ) : (
+                              <ChevronRight size={11} aria-hidden="true" />
+                            )}
+                            <WorkStatusMark
+                              status="done"
+                              size={11}
+                              decorative
+                              className="sidebar-done-works-icon"
+                            />
+                            <span>已完成 ({doneUnmounted.length})</span>
+                          </button>
+                          {isDoneExpanded && (
                             <div
-                              className="sidebar-work-sessions"
+                              className="sidebar-done-works-list"
                               role="group"
-                              data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                              data-testid="sidebar-done-works-list-unmounted"
                             >
-                              {entry.boundSessions.map((s) =>
-                                renderSessionWithSubagents(s, true, false),
-                              )}
+                              {doneUnmounted.map(renderUnmountedNode)}
                             </div>
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
-            )}
+              );
+            })()}
           </>
         )}
       </div>

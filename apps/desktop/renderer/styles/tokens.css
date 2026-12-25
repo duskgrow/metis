@@ -296,6 +296,16 @@ samp,
   --metis-tool-web: oklch(0.72 0.092 192);
   --metis-tool-error: oklch(0.66 0.152 25);
 
+  /* Dedicated Work Status OKLCH Palette (Stone Dark — 5-point hue separation) */
+  --metis-work-shaping: var(--metis-text-muted);
+  --metis-work-ready: oklch(0.72 0.108 238);
+  --metis-work-active: oklch(0.76 0.13 82);
+  --metis-work-review: oklch(0.73 0.128 308);
+  --metis-work-blocked: oklch(0.66 0.165 26);
+  --metis-work-done: oklch(0.68 0.12 145);
+  --metis-work-superseded: var(--metis-status-offline);
+  --metis-work-composted: var(--metis-status-offline);
+
   --metis-radius-sm: 6px;
   --metis-radius-md: 10px;
   --metis-radius-lg: 16px;
@@ -400,6 +410,16 @@ samp,
     --metis-tool-agent: oklch(0.73 0.112 292);
     --metis-tool-web: oklch(0.73 0.1 198);
     --metis-tool-error: oklch(0.67 0.168 24);
+
+    /* Dedicated Work Status OKLCH Palette (Slate Dark) */
+    --metis-work-shaping: var(--metis-text-muted);
+    --metis-work-ready: oklch(0.73 0.118 240);
+    --metis-work-active: oklch(0.78 0.138 78);
+    --metis-work-review: oklch(0.74 0.138 306);
+    --metis-work-blocked: oklch(0.67 0.182 25);
+    --metis-work-done: oklch(0.7 0.14 152);
+    --metis-work-superseded: var(--metis-status-offline);
+    --metis-work-composted: var(--metis-status-offline);
   }
 
   /* Dusk Dark (静谧微蓝 — Zed One Dark × Mist) */
@@ -467,6 +487,16 @@ samp,
     --metis-tool-agent: oklch(0.73 0.112 308);
     --metis-tool-web: oklch(0.74 0.096 196);
     --metis-tool-error: oklch(0.68 0.15 18);
+
+    /* Dedicated Work Status OKLCH Palette (Dusk Dark) */
+    --metis-work-shaping: var(--metis-text-muted);
+    --metis-work-ready: oklch(0.74 0.112 238);
+    --metis-work-active: oklch(0.79 0.115 84);
+    --metis-work-review: oklch(0.74 0.13 308);
+    --metis-work-blocked: oklch(0.68 0.155 18);
+    --metis-work-done: oklch(0.73 0.115 142);
+    --metis-work-superseded: var(--metis-status-offline);
+    --metis-work-composted: var(--metis-status-offline);
   }
 }
 
@@ -553,6 +583,16 @@ samp,
   --metis-tool-agent: oklch(0.5 0.108 308);
   --metis-tool-web: oklch(0.48 0.098 192);
   --metis-tool-error: oklch(0.53 0.17 25);
+
+  /* Dedicated Work Status OKLCH Palette (Stone Light) */
+  --metis-work-shaping: var(--metis-text-muted);
+  --metis-work-ready: oklch(0.5 0.108 238);
+  --metis-work-active: oklch(0.54 0.112 74);
+  --metis-work-review: oklch(0.49 0.132 308);
+  --metis-work-blocked: oklch(0.52 0.178 25);
+  --metis-work-done: oklch(0.49 0.125 144);
+  --metis-work-superseded: var(--metis-status-offline);
+  --metis-work-composted: var(--metis-status-offline);
 
   /* Pele Mermaid SVG Semantic Mapping (Light — inherits active atmosphere) */
   --pele-bg: var(--metis-bg-elevated);
@@ -656,6 +696,16 @@ samp,
     --metis-tool-agent: oklch(0.5 0.12 292);
     --metis-tool-web: oklch(0.48 0.106 198);
     --metis-tool-error: oklch(0.54 0.18 24);
+
+    /* Dedicated Work Status OKLCH Palette (Slate Light) */
+    --metis-work-shaping: var(--metis-text-muted);
+    --metis-work-ready: oklch(0.5 0.114 240);
+    --metis-work-active: oklch(0.54 0.112 74);
+    --metis-work-review: oklch(0.49 0.145 306);
+    --metis-work-blocked: oklch(0.53 0.19 25);
+    --metis-work-done: oklch(0.5 0.138 150);
+    --metis-work-superseded: var(--metis-status-offline);
+    --metis-work-composted: var(--metis-status-offline);
   }
 
   /* Dusk Light (静谧微蓝 — Zed One Light × Mist) */
@@ -723,6 +773,16 @@ samp,
     --metis-tool-agent: oklch(0.49 0.125 308);
     --metis-tool-web: oklch(0.47 0.105 196);
     --metis-tool-error: oklch(0.53 0.17 20);
+
+    /* Dedicated Work Status OKLCH Palette (Dusk Light) */
+    --metis-work-shaping: var(--metis-text-muted);
+    --metis-work-ready: oklch(0.49 0.106 238);
+    --metis-work-active: oklch(0.53 0.11 76);
+    --metis-work-review: oklch(0.48 0.136 308);
+    --metis-work-blocked: oklch(0.52 0.172 20);
+    --metis-work-done: oklch(0.49 0.13 144);
+    --metis-work-superseded: var(--metis-status-offline);
+    --metis-work-composted: var(--metis-status-offline);
   }
 }
 

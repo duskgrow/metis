@@ -764,12 +764,32 @@
   border-left-color: var(--metis-status-approval);
 }
 
+.chief-inline-card.tone-ready {
+  border-left-color: var(--metis-work-ready);
+}
+
+.chief-inline-card.tone-review {
+  border-left-color: var(--metis-work-review);
+}
+
 .chief-inline-card.tone-online {
   border-left-color: var(--metis-status-online);
 }
 
 .chief-inline-card.tone-danger {
   border-left-color: var(--metis-status-danger);
+}
+
+.chief-work-card.tone-working {
+  border-left-color: var(--metis-work-active);
+}
+
+.chief-work-card.tone-online {
+  border-left-color: var(--metis-work-done);
+}
+
+.chief-work-card.tone-danger {
+  border-left-color: var(--metis-work-blocked);
 }
 
 .chief-approval-card {
@@ -806,6 +826,14 @@
 
 .chief-card-dot.tone-approval {
   background: var(--metis-status-approval);
+}
+
+.chief-card-dot.tone-ready {
+  background: var(--metis-work-ready);
+}
+
+.chief-card-dot.tone-review {
+  background: var(--metis-work-review);
 }
 
 .chief-card-dot.tone-online {
@@ -879,11 +907,26 @@
 .chief-card-state.tone-approval {
   color: var(--metis-status-approval);
 }
+.chief-card-state.tone-ready {
+  color: var(--metis-work-ready);
+}
+.chief-card-state.tone-review {
+  color: var(--metis-work-review);
+}
 .chief-card-state.tone-online {
   color: var(--metis-status-online);
 }
 .chief-card-state.tone-danger {
   color: var(--metis-status-danger);
+}
+.chief-work-card .chief-card-state.tone-working {
+  color: var(--metis-work-active);
+}
+.chief-work-card .chief-card-state.tone-online {
+  color: var(--metis-work-done);
+}
+.chief-work-card .chief-card-state.tone-danger {
+  color: var(--metis-work-blocked);
 }
 
 .chief-card-meta {

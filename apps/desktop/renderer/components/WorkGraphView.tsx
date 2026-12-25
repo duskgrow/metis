@@ -8,7 +8,11 @@ import {
 } from "lucide-react";
 import type { WorkGraphResponse, WorkId } from "../bridge/types";
 import { MermaidDiagram } from "./MermaidDiagram";
-import { WORK_STATUS_LABEL } from "./work-view-utils";
+import { WorkStatusMark } from "./WorkStatusMark";
+import {
+  WORK_STATUS_LABEL,
+  formatWorkAccessibleLabel,
+} from "./work-view-utils";
 
 interface WorkGraphViewProps {
   graph: WorkGraphResponse | null | undefined;
@@ -134,28 +138,41 @@ export function WorkGraphView({
                 </span>
               </div>
               <div className="work-graph-list">
-                {graph.readyFrontier.map((entry) => (
-                  <button
-                    key={entry.work.id}
-                    type="button"
-                    className="work-graph-node-item frontier"
-                    onClick={() => onSelectWork(entry.work.id)}
-                  >
-                    <div className="work-graph-node-main">
-                      <span className="work-graph-node-title">
-                        {entry.work.title}
-                      </span>
-                      <span className="work-graph-node-sub mono tnum">
-                        {entry.work.projectKey ?? "无项目"} · 分值{" "}
-                        {entry.computedScore.toFixed(0)}
-                        {entry.downstreamBlocksCount > 0
-                          ? ` · 阻塞下游 ${entry.downstreamBlocksCount}`
-                          : ""}
-                      </span>
-                    </div>
-                    <ArrowRight size={12} className="work-graph-node-arrow" />
-                  </button>
-                ))}
+                {graph.readyFrontier.map((entry) => {
+                  const frontierLabel = formatWorkAccessibleLabel(
+                    entry.work.title,
+                    entry.work.status,
+                  );
+                  return (
+                    <button
+                      key={entry.work.id}
+                      type="button"
+                      className="work-graph-node-item frontier"
+                      onClick={() => onSelectWork(entry.work.id)}
+                      title={frontierLabel}
+                      aria-label={frontierLabel}
+                    >
+                      <WorkStatusMark
+                        status={entry.work.status}
+                        size={12}
+                        decorative
+                      />
+                      <div className="work-graph-node-main">
+                        <span className="work-graph-node-title">
+                          {entry.work.title}
+                        </span>
+                        <span className="work-graph-node-sub mono tnum">
+                          {entry.work.projectKey ?? "无项目"} · 分值{" "}
+                          {entry.computedScore.toFixed(0)}
+                          {entry.downstreamBlocksCount > 0
+                            ? ` · 阻塞下游 ${entry.downstreamBlocksCount}`
+                            : ""}
+                        </span>
+                      </div>
+                      <ArrowRight size={12} className="work-graph-node-arrow" />
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -177,7 +194,7 @@ export function WorkGraphView({
                   onClick={() => onSelectWork(w.id)}
                   data-testid={`work-graph-node-${w.id}`}
                 >
-                  <span className={`work-status-dot status-${w.status}`} />
+                  <WorkStatusMark status={w.status} size={12} decorative />
                   <div className="work-graph-node-main">
                     <span className="work-graph-node-title">{w.title}</span>
                     <span className="work-graph-node-sub mono">

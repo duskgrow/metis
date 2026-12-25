@@ -1363,6 +1363,51 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   background: var(--metis-bg-active);
   color: var(--metis-text-primary);
 }
+.sidebar-work-row.is-done {
+  color: var(--metis-text-muted);
+}
+.sidebar-work-row.is-done .sidebar-work-title {
+  font-weight: 450;
+}
+.sidebar-work-row.is-done:hover {
+  color: var(--metis-text-secondary);
+}
+.sidebar-work-row.is-done.active {
+  color: var(--metis-text-primary);
+}
+.sidebar-done-works {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+}
+.sidebar-done-works-toggle {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  text-align: left;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.sidebar-done-works-toggle:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-secondary);
+}
+.sidebar-done-works-icon {
+  opacity: 0.78;
+}
+.sidebar-done-works-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 6px;
+}
 .sidebar-work-main {
   flex: 1;
   min-width: 0;
@@ -1890,7 +1935,8 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   .wt-tree-actions,
   .session-hover-actions,
   .subagent-toggle-pill,
-  .subagent-peek-more-btn {
+  .subagent-peek-more-btn,
+  .sidebar-done-works-toggle {
     transition: none;
   }
 }

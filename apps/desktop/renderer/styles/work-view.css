@@ -418,6 +418,10 @@
   border-left: 2px solid var(--metis-status-danger);
 }
 
+.work-glass-card.rail-review {
+  border-left: 2px solid var(--metis-work-review);
+}
+
 .work-glass-card.rail-approval {
   border-left: 2px solid var(--metis-status-approval);
 }
@@ -479,37 +483,65 @@
   gap: 5px;
 }
 
-.work-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+/* Dual-Coded 12px Work Status Mark (Shape + Dedicated OKLCH Hue) */
+.work-status-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  background: var(--metis-text-muted);
+  line-height: 0;
+  overflow: visible;
+  color: var(--metis-work-shaping);
 }
 
-.work-status-dot.status-review {
-  background: var(--metis-status-approval);
+.work-status-mark svg {
+  display: block;
 }
 
-.work-status-dot.status-blocked {
-  background: var(--metis-status-danger);
+.work-status-mark.status-shaping {
+  color: var(--metis-work-shaping);
 }
 
-.work-status-dot.status-active {
-  background: var(--metis-status-working);
+.work-status-mark.status-ready {
+  color: var(--metis-work-ready);
 }
 
-.work-status-dot.status-ready {
-  background: var(--metis-status-unread);
+.work-status-mark.status-active {
+  color: var(--metis-work-active);
 }
 
-.work-status-dot.status-done {
-  background: var(--metis-status-online);
+.work-status-mark.status-review {
+  color: var(--metis-work-review);
 }
 
-.work-status-dot.status-composted,
-.work-status-dot.status-superseded {
-  background: var(--metis-status-offline);
+.work-status-mark.status-blocked {
+  color: var(--metis-work-blocked);
+}
+
+.work-status-mark.status-done {
+  color: var(--metis-work-done);
+}
+
+.work-status-mark.status-superseded {
+  color: var(--metis-work-superseded);
+}
+
+.work-status-mark.status-composted {
+  color: var(--metis-work-composted);
+}
+
+.work-status-mark.status-active.is-pulsing .work-status-active-core {
+  animation: metis-work-active-pulse 2s ease-in-out infinite;
+}
+
+@keyframes metis-work-active-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
 }
 
 /* Crisp 6px Micro-Tags (no 999px capsule spam) */
@@ -527,32 +559,42 @@
   white-space: nowrap;
 }
 
+.work-micro-tag.status-shaping,
+.work-micro-tag.status-superseded,
+.work-micro-tag.status-composted {
+  color: var(--metis-work-shaping);
+  border-color: var(--metis-border-hairline);
+}
+
 .work-micro-tag.status-review {
-  color: var(--metis-status-approval);
-  border-color: color-mix(in oklch, var(--metis-status-approval) 40%, transparent);
-  background: color-mix(in oklch, var(--metis-status-approval) 10%, transparent);
+  color: var(--metis-work-review);
+  border-color: color-mix(in oklch, var(--metis-work-review) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-review) 10%, transparent);
 }
 
 .work-micro-tag.status-blocked,
 .work-micro-tag.tone-danger {
-  color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 42%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 11%, transparent);
+  color: var(--metis-work-blocked);
+  border-color: color-mix(in oklch, var(--metis-work-blocked) 42%, transparent);
+  background: color-mix(in oklch, var(--metis-work-blocked) 11%, transparent);
 }
 
 .work-micro-tag.status-ready {
-  color: var(--metis-status-unread);
-  border-color: color-mix(in oklch, var(--metis-status-unread) 40%, transparent);
+  color: var(--metis-work-ready);
+  border-color: color-mix(in oklch, var(--metis-work-ready) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-ready) 9%, transparent);
 }
 
 .work-micro-tag.status-active {
-  color: var(--metis-status-working);
-  border-color: color-mix(in oklch, var(--metis-status-working) 40%, transparent);
+  color: var(--metis-work-active);
+  border-color: color-mix(in oklch, var(--metis-work-active) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-active) 10%, transparent);
 }
 
 .work-micro-tag.status-done {
-  color: var(--metis-status-online);
-  border-color: color-mix(in oklch, var(--metis-status-online) 40%, transparent);
+  color: var(--metis-work-done);
+  border-color: color-mix(in oklch, var(--metis-work-done) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-done) 9%, transparent);
 }
 
 .work-micro-tag.tone-degraded {
@@ -3337,6 +3379,7 @@
   padding: 6px 10px;
   border-radius: var(--metis-radius-sm);
   border: 1px solid var(--metis-border-subtle);
+  border-left-width: 2px;
   background: var(--metis-bg-canvas);
   display: inline-flex;
   align-items: center;
@@ -3346,8 +3389,40 @@
   transition: border-color 90ms ease, background-color 90ms ease;
 }
 
+.bridge-chain-node.status-shaping,
+.bridge-chain-node.status-superseded,
+.bridge-chain-node.status-composted {
+  border-left-color: var(--metis-work-shaping);
+}
+
+.bridge-chain-node.status-ready {
+  border-left-color: var(--metis-work-ready);
+}
+
+.bridge-chain-node.status-active {
+  border-left-color: var(--metis-work-active);
+}
+
+.bridge-chain-node.status-review {
+  border-left-color: var(--metis-work-review);
+}
+
+.bridge-chain-node.status-blocked {
+  border-left-color: var(--metis-work-blocked);
+}
+
+.bridge-chain-node.status-done {
+  border-left-color: var(--metis-work-done);
+}
+
+.bridge-chain-node.status-done .bridge-chain-node-title {
+  color: var(--metis-text-secondary);
+}
+
 .bridge-chain-node:hover {
-  border-color: var(--metis-accent);
+  border-top-color: var(--metis-accent);
+  border-right-color: var(--metis-accent);
+  border-bottom-color: var(--metis-accent);
   background: var(--metis-bg-hover);
 }
 
@@ -3365,6 +3440,26 @@
   font-size: 11px;
   color: var(--metis-text-muted);
   white-space: nowrap;
+}
+
+.bridge-chain-node.status-ready .bridge-chain-node-status {
+  color: var(--metis-work-ready);
+}
+
+.bridge-chain-node.status-active .bridge-chain-node-status {
+  color: var(--metis-work-active);
+}
+
+.bridge-chain-node.status-review .bridge-chain-node-status {
+  color: var(--metis-work-review);
+}
+
+.bridge-chain-node.status-blocked .bridge-chain-node-status {
+  color: var(--metis-work-blocked);
+}
+
+.bridge-chain-node.status-done .bridge-chain-node-status {
+  color: var(--metis-work-done);
 }
 
 .bridge-cluster-live-pills,
@@ -3450,6 +3545,26 @@
 .bridge-subtask-inline {
   font-size: 11.5px;
   color: var(--metis-text-muted);
+}
+
+.bridge-standalone-status.status-ready {
+  color: var(--metis-work-ready);
+}
+
+.bridge-standalone-status.status-active {
+  color: var(--metis-work-active);
+}
+
+.bridge-standalone-status.status-review {
+  color: var(--metis-work-review);
+}
+
+.bridge-standalone-status.status-blocked {
+  color: var(--metis-work-blocked);
+}
+
+.bridge-standalone-status.status-done {
+  color: var(--metis-work-done);
 }
 
 /* Day-1 Zero-Works Live Panel & Unbound Sessions List */
@@ -3713,30 +3828,6 @@
   fill: var(--metis-text-muted);
   font-size: 11px;
   font-family: var(--metis-font-sans);
-}
-
-.bridge-svg-dot {
-  fill: var(--metis-text-muted);
-}
-
-.bridge-svg-dot.status-active {
-  fill: var(--metis-status-working);
-}
-
-.bridge-svg-dot.status-done {
-  fill: var(--metis-status-online);
-}
-
-.bridge-svg-dot.status-blocked {
-  fill: var(--metis-status-danger);
-}
-
-.bridge-svg-dot.status-review {
-  fill: var(--metis-status-approval);
-}
-
-.bridge-svg-dot.status-ready {
-  fill: var(--metis-status-unread);
 }
 
 .bridge-causal-side {
@@ -4376,6 +4467,43 @@
   color: var(--metis-text-primary);
 }
 
+.bridge-pill-status.status-shaping,
+.bridge-pill-status.status-superseded,
+.bridge-pill-status.status-composted {
+  color: var(--metis-work-shaping);
+  border-color: var(--metis-border-hairline);
+}
+
+.bridge-pill-status.status-ready {
+  color: var(--metis-work-ready);
+  border-color: color-mix(in oklch, var(--metis-work-ready) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-ready) 9%, var(--metis-bg-surface));
+}
+
+.bridge-pill-status.status-active {
+  color: var(--metis-work-active);
+  border-color: color-mix(in oklch, var(--metis-work-active) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-active) 10%, var(--metis-bg-surface));
+}
+
+.bridge-pill-status.status-review {
+  color: var(--metis-work-review);
+  border-color: color-mix(in oklch, var(--metis-work-review) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-review) 10%, var(--metis-bg-surface));
+}
+
+.bridge-pill-status.status-blocked {
+  color: var(--metis-work-blocked);
+  border-color: color-mix(in oklch, var(--metis-work-blocked) 44%, transparent);
+  background: color-mix(in oklch, var(--metis-work-blocked) 10%, var(--metis-bg-surface));
+}
+
+.bridge-pill-status.status-done {
+  color: var(--metis-work-done);
+  border-color: color-mix(in oklch, var(--metis-work-done) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-work-done) 9%, var(--metis-bg-surface));
+}
+
 .bridge-meta-time {
   font-size: 11px;
   color: var(--metis-text-muted);
@@ -4663,6 +4791,26 @@
 .bridge-subitem-status {
   font-size: 11px;
   color: var(--metis-text-muted);
+}
+
+.bridge-subitem-status.status-ready {
+  color: var(--metis-work-ready);
+}
+
+.bridge-subitem-status.status-active {
+  color: var(--metis-work-active);
+}
+
+.bridge-subitem-status.status-review {
+  color: var(--metis-work-review);
+}
+
+.bridge-subitem-status.status-blocked {
+  color: var(--metis-work-blocked);
+}
+
+.bridge-subitem-status.status-done {
+  color: var(--metis-work-done);
 }
 
 .bridge-check-item {
@@ -4980,7 +5128,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .work-view .spin {
+  .work-view .spin,
+  .work-status-mark.status-active.is-pulsing .work-status-active-core {
     animation: none;
   }
   .work-stat-tile,

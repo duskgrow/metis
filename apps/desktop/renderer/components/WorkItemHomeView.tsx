@@ -48,15 +48,19 @@ import type {
   WorkspaceEntry,
 } from "../bridge/types";
 import { MarkdownBody } from "./MarkdownBody";
+import { WorkStatusMark } from "./WorkStatusMark";
 import {
   BRIDGE_EDITABLE_STATUSES,
-  BRIDGE_STATUS_LABEL,
   extractWorkWorkspaces,
   formatBridgeRelativeTime,
   formatWorkEventHuman,
   isCapabilityPackInstalled,
   isWorkSpecLocked,
 } from "./bridge-view-utils";
+import {
+  WORK_STATUS_LABEL,
+  formatWorkAccessibleLabel,
+} from "./work-view-utils";
 
 export interface WorkItemHomeViewProps {
   readonly nodeId: string;
@@ -495,7 +499,7 @@ export function WorkItemHomeView({
         setError(res.error ?? "更新状态失败");
         return;
       }
-      setNotice(`已更新状态为「${BRIDGE_STATUS_LABEL[nextStatus]}」`);
+      setNotice(`已更新状态为「${WORK_STATUS_LABEL[nextStatus]}」`);
       await loadDetail();
       await onUpdated?.();
     } finally {
@@ -978,12 +982,12 @@ export function WorkItemHomeView({
             >
               {BRIDGE_EDITABLE_STATUSES.map((st) => (
                 <option key={st} value={st}>
-                  {BRIDGE_STATUS_LABEL[st]}
+                  {WORK_STATUS_LABEL[st]}
                 </option>
               ))}
               {!BRIDGE_EDITABLE_STATUSES.includes(work.status) && (
                 <option value={work.status}>
-                  {BRIDGE_STATUS_LABEL[work.status]}
+                  {WORK_STATUS_LABEL[work.status]}
                 </option>
               )}
             </select>
@@ -1041,8 +1045,8 @@ export function WorkItemHomeView({
                 <div className="bridge-home-meta-row">
                   <div className="bridge-home-badges">
                     <span className={`bridge-pill-status status-${work.status}`}>
-                      <span className={`work-status-dot status-${work.status}`} />
-                      <span>{BRIDGE_STATUS_LABEL[work.status]}</span>
+                      <WorkStatusMark status={work.status} size={12} decorative />
+                      <span>{WORK_STATUS_LABEL[work.status]}</span>
                     </span>
                     {workspaces.length > 0 ? (
                       workspaces.map((ws) => (
@@ -1403,14 +1407,18 @@ export function WorkItemHomeView({
                         className="bridge-subitem-row"
                         onClick={() => onSelectWork(child.id)}
                       >
-                        <span
-                          className={`work-status-dot status-${child.status}`}
+                        <WorkStatusMark
+                          status={child.status}
+                          size={12}
+                          decorative
                         />
                         <span className="bridge-subitem-title">
                           {child.title}
                         </span>
-                        <span className="bridge-subitem-status">
-                          {BRIDGE_STATUS_LABEL[child.status]}
+                        <span
+                          className={`bridge-subitem-status status-${child.status}`}
+                        >
+                          {WORK_STATUS_LABEL[child.status]}
                         </span>
                         <ArrowRight size={12} aria-hidden="true" />
                       </button>
@@ -1487,40 +1495,64 @@ export function WorkItemHomeView({
                     {relations.upstream.length > 0 && (
                       <div className="bridge-deps-col">
                         <div className="bridge-deps-label">前置依赖</div>
-                        {relations.upstream.map((u) => (
-                          <button
-                            key={u.id}
-                            type="button"
-                            className="bridge-dep-card"
-                            onClick={() => onSelectWork(u.id)}
-                          >
-                            <span
-                              className={`work-status-dot status-${u.status ?? "active"}`}
-                            />
-                            <span className="bridge-dep-title">{u.title}</span>
-                            <ArrowRight size={12} aria-hidden="true" />
-                          </button>
-                        ))}
+                        {relations.upstream.map((u) => {
+                          const depLabel = u.status
+                            ? formatWorkAccessibleLabel(u.title, u.status)
+                            : u.title;
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              className="bridge-dep-card"
+                              onClick={() => onSelectWork(u.id)}
+                              title={depLabel}
+                              aria-label={depLabel}
+                            >
+                              {u.status && (
+                                <WorkStatusMark
+                                  status={u.status}
+                                  size={12}
+                                  pulse={false}
+                                  decorative
+                                />
+                              )}
+                              <span className="bridge-dep-title">{u.title}</span>
+                              <ArrowRight size={12} aria-hidden="true" />
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
 
                     {relations.downstream.length > 0 && (
                       <div className="bridge-deps-col">
                         <div className="bridge-deps-label">下游受影响事项</div>
-                        {relations.downstream.map((d) => (
-                          <button
-                            key={d.id}
-                            type="button"
-                            className="bridge-dep-card"
-                            onClick={() => onSelectWork(d.id)}
-                          >
-                            <span
-                              className={`work-status-dot status-${d.status ?? "active"}`}
-                            />
-                            <span className="bridge-dep-title">{d.title}</span>
-                            <ArrowRight size={12} aria-hidden="true" />
-                          </button>
-                        ))}
+                        {relations.downstream.map((d) => {
+                          const depLabel = d.status
+                            ? formatWorkAccessibleLabel(d.title, d.status)
+                            : d.title;
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              className="bridge-dep-card"
+                              onClick={() => onSelectWork(d.id)}
+                              title={depLabel}
+                              aria-label={depLabel}
+                            >
+                              {d.status && (
+                                <WorkStatusMark
+                                  status={d.status}
+                                  size={12}
+                                  pulse={false}
+                                  decorative
+                                />
+                              )}
+                              <span className="bridge-dep-title">{d.title}</span>
+                              <ArrowRight size={12} aria-hidden="true" />
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
 

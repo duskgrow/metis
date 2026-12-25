@@ -66,6 +66,8 @@ import {
   type SwitchableWorkspaceOption,
 } from "./WorktreePickerPopover";
 import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
+import { WorkStatusMark } from "./WorkStatusMark";
+import { WORK_STATUS_LABEL } from "./work-view-utils";
 
 interface ThreadHeaderProps {
   session: SessionItem;
@@ -118,17 +120,6 @@ interface ThreadHeaderProps {
 }
 
 type HeaderPopover = "worktree" | "branch" | "plain-ws" | "work-bind" | "menu" | null;
-
-const WORK_STATUS_PLAIN_LABEL: Readonly<Record<WorkStatus, string>> = {
-  shaping: "构想中",
-  ready: "就绪",
-  active: "进行中",
-  blocked: "已阻塞",
-  review: "待审阅",
-  done: "已完成",
-  superseded: "已替代",
-  composted: "已结束",
-};
 
 export function ThreadHeader({
   session,
@@ -1276,9 +1267,16 @@ export function ThreadHeader({
                 if (onOpenWorkHome) onOpenWorkHome(linkedWork.id);
                 else onOpenBridge?.();
               }}
-              title={`打开事项：${linkedWork.title}`}
+              title={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
+              aria-label={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
               data-testid="thread-work-home-btn"
             >
+              <WorkStatusMark
+                status={linkedWork.status}
+                size={11}
+                pulse={false}
+                decorative
+              />
               <span>{linkedWork.title}</span>
             </button>
             {onUnbindFromWork && (
@@ -1335,11 +1333,19 @@ export function ThreadHeader({
                       onClick={() => void handleSelectBindWork(w.id)}
                       data-testid={`thread-work-bind-option-${w.id}`}
                     >
+                      <WorkStatusMark
+                        status={w.status}
+                        size={12}
+                        pulse={false}
+                        decorative
+                      />
                       <span className="thread-work-bind-option-title">
                         {w.title}
                       </span>
-                      <span className="thread-work-bind-option-status">
-                        {WORK_STATUS_PLAIN_LABEL[w.status] ?? w.status}
+                      <span
+                        className={`thread-work-bind-option-status status-${w.status}`}
+                      >
+                        {WORK_STATUS_LABEL[w.status] ?? w.status}
                       </span>
                     </button>
                   ))}

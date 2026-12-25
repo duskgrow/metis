@@ -89,6 +89,7 @@ import type {
   SessionItem,
   SubagentStepPreview,
   ToolCallItem,
+  WorkStatus,
 } from "../bridge/types";
 import { parseAnsiText, stripAnsiText, type AnsiLine } from "./ansi-parser";
 import { CodeSurface, renderHighlightedLineTokens } from "./code-surface/CodeSurface";
@@ -96,6 +97,8 @@ import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
 import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import { MarkdownBody } from "./MarkdownBody";
 import { useLiveElapsedMs } from "./useLiveElapsedMs";
+import { WorkStatusMark } from "./WorkStatusMark";
+import { WORK_STATUS_LABEL, normalizeWorkStatus } from "./work-view-utils";
 
 export interface MatchedSubagentTarget {
   readonly id: string;
@@ -7293,29 +7296,28 @@ export function MetisConfigCard({
   );
 }
 
-const WORK_STATUS_LABEL_MAP = new Map<
-  string,
-  {
-    readonly label: string;
-    readonly tone: "running" | "done" | "waiting" | "error" | "muted";
-  }
->([
-  ["shaping", { label: "想法", tone: "muted" }],
-  ["ready", { label: "待开始", tone: "muted" }],
-  ["active", { label: "进行中", tone: "running" }],
-  ["blocked", { label: "待处理", tone: "waiting" }],
-  ["review", { label: "待确认", tone: "waiting" }],
-  ["done", { label: "已完成", tone: "done" }],
-  ["superseded", { label: "已替换", tone: "muted" }],
-  ["composted", { label: "已放弃", tone: "muted" }],
-]);
+type WorkToolStatusTone =
+  | "work-shaping"
+  | "work-ready"
+  | "work-active"
+  | "work-review"
+  | "work-blocked"
+  | "work-done"
+  | "work-superseded"
+  | "work-composted";
 
 function lookupWorkStatusLabel(status: string | undefined): {
+  readonly status: WorkStatus;
   readonly label: string;
-  readonly tone: "running" | "done" | "waiting" | "error" | "muted";
+  readonly tone: WorkToolStatusTone;
 } | undefined {
-  if (!status) return undefined;
-  return WORK_STATUS_LABEL_MAP.get(status.trim().toLowerCase());
+  const normalized = normalizeWorkStatus(status);
+  if (!normalized) return undefined;
+  return {
+    status: normalized,
+    label: WORK_STATUS_LABEL[normalized],
+    tone: `work-${normalized}`,
+  };
 }
 
 function extractWorkEventKind(ev: BuiltinMcpRec): string | undefined {
@@ -7645,10 +7647,19 @@ export function MetisWorkCard({
               return (
                 <div key={item.id} className="tool-metis-roster-row">
                   <span className="tool-metis-roster-main">
-                    <span
-                      className={`tool-micro-dot is-${st?.tone === "running" ? "running" : st?.tone === "error" ? "error" : "done"}`}
-                      aria-hidden="true"
-                    />
+                    {st ? (
+                      <WorkStatusMark
+                        status={st.status}
+                        size={12}
+                        pulse={false}
+                        decorative
+                      />
+                    ) : (
+                      <span
+                        className="tool-micro-dot is-done"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span
                       className="tool-metis-roster-title"
                       title={item.title}
@@ -7660,11 +7671,15 @@ export function MetisWorkCard({
                     </span>
                   </span>
                   <span className="tool-metis-roster-right mono">
-                    {st && (
+                    {st ? (
                       <span className={`tool-metis-status-text is-${st.tone}`}>
                         {st.label}
                       </span>
-                    )}
+                    ) : item.status ? (
+                      <span className="tool-metis-status-text is-muted">
+                        {item.status}
+                      </span>
+                    ) : null}
                   </span>
                 </div>
               );
@@ -7689,14 +7704,27 @@ export function MetisWorkCard({
                 {shortOpaqueId(asStr(singleWork.id), 16)}
               </span>
             )}
-            {asStr(singleWork.status) && (
-              <span
-                className={`tool-metis-status-text is-${lookupWorkStatusLabel(asStr(singleWork.status))?.tone ?? "muted"}`}
-              >
-                {lookupWorkStatusLabel(asStr(singleWork.status))?.label ??
-                  asStr(singleWork.status)}
-              </span>
-            )}
+            {asStr(singleWork.status) && (() => {
+              const rawStatus = asStr(singleWork.status)!;
+              const st = lookupWorkStatusLabel(rawStatus);
+              return (
+                <span className="tool-metis-status-inline">
+                  {st && (
+                    <WorkStatusMark
+                      status={st.status}
+                      size={12}
+                      pulse={false}
+                      decorative
+                    />
+                  )}
+                  <span
+                    className={`tool-metis-status-text is-${st?.tone ?? "muted"}`}
+                  >
+                    {st?.label ?? rawStatus}
+                  </span>
+                </span>
+              );
+            })()}
             {asStr(singleWork.priority) && (
               <span>
                 <span className="tool-metis-kv-k">优先级</span>{" "}

@@ -21,17 +21,11 @@ import type {
   WorkRecordDto,
   WorkStatus,
 } from "../bridge/types";
+import { WORK_STATUS_LABEL } from "./work-view-utils";
 
-export const BRIDGE_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
-  shaping: "想法",
-  ready: "待开始",
-  active: "进行中",
-  blocked: "待处理",
-  review: "待确认",
-  done: "已完成",
-  superseded: "已替换",
-  composted: "已放弃",
-};
+/** Alias to canonical WORK_STATUS_LABEL SSOT (work-view-utils.ts). */
+export const BRIDGE_STATUS_LABEL: Readonly<Record<WorkStatus, string>> =
+  WORK_STATUS_LABEL;
 
 export const BRIDGE_EDITABLE_STATUSES: readonly WorkStatus[] = [
   "shaping",

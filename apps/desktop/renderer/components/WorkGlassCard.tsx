@@ -10,10 +10,8 @@ import {
   FolderGit2,
   FolderMinus,
   GitMerge,
-  HelpCircle,
   Layers,
   MessageSquareText,
-  Play,
   RefreshCw,
   RotateCcw,
   SkipForward,
@@ -40,6 +38,7 @@ import type {
 import { DeliverablesCard } from "./DeliverablesCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { SelectionPopover } from "./SelectionPopover";
+import { WorkStatusMark } from "./WorkStatusMark";
 import { MAX_SNIPPET_CHARS, getSelectionRect } from "./selection-utils";
 import {
   WORK_ARTIFACT_KIND_LABEL,
@@ -266,7 +265,7 @@ export function WorkGlassCard({
     : work.status === "review"
       ? "批准完成"
       : work.status === "shaping"
-        ? "标记就绪"
+        ? "标记待开始"
         : work.status === "ready"
           ? "开始推进"
           : work.status === "active"
@@ -326,7 +325,7 @@ export function WorkGlassCard({
   const cardToneClass = isConflict
     ? "rail-danger"
     : isReview
-      ? "rail-approval"
+      ? "rail-review"
       : isStale
         ? "rail-degraded"
         : "";
@@ -359,7 +358,7 @@ export function WorkGlassCard({
           </span>
           <div className="work-card-l1-content">
             <div className="work-card-l1-top">
-              <span className={`work-status-dot status-${work.status}`} />
+              <WorkStatusMark status={work.status} size={12} decorative />
               <span className="work-card-l1-title">{work.title}</span>
               <div className="work-card-tags">
                 <span className={`work-micro-tag status-${work.status}`}>
@@ -699,18 +698,13 @@ export function WorkGlassCard({
             {!terminal && !isConflict && (
               <>
                 {(
-                  [
-                    { status: "ready" as WorkStatus, label: "就绪", icon: CheckCircle2 },
-                    { status: "active" as WorkStatus, label: "进行中", icon: Play },
-                    { status: "review" as WorkStatus, label: "待审", icon: HelpCircle },
-                    { status: "done" as WorkStatus, label: "完成", icon: CheckCircle2 },
-                  ] as const
+                  ["ready", "active", "review", "done"] as const satisfies readonly WorkStatus[]
                 )
-                  .filter((opt) => opt.status !== work.status)
+                  .filter((status) => status !== work.status)
                   .slice(0, 3)
-                  .map((opt) => (
+                  .map((status) => (
                     <button
-                      key={opt.status}
+                      key={status}
                       type="button"
                       className="work-btn work-btn-xs work-btn-secondary"
                       disabled={busy}
@@ -718,12 +712,17 @@ export function WorkGlassCard({
                         void onQuickAction({
                           workId: work.id,
                           action: "transition",
-                          toStatus: opt.status,
+                          toStatus: status,
                         })
                       }
                     >
-                      <opt.icon size={11} />
-                      <span>{opt.label}</span>
+                      <WorkStatusMark
+                        status={status}
+                        size={11}
+                        pulse={false}
+                        decorative
+                      />
+                      <span>{WORK_STATUS_LABEL[status]}</span>
                     </button>
                   ))}
 

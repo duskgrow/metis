@@ -2362,6 +2362,31 @@
 .tool-metis-status-text.is-muted {
   color: var(--metis-text-muted);
 }
+.tool-metis-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tool-metis-status-text.is-work-shaping,
+.tool-metis-status-text.is-work-superseded,
+.tool-metis-status-text.is-work-composted {
+  color: var(--metis-work-shaping);
+}
+.tool-metis-status-text.is-work-ready {
+  color: var(--metis-work-ready);
+}
+.tool-metis-status-text.is-work-active {
+  color: var(--metis-work-active);
+}
+.tool-metis-status-text.is-work-review {
+  color: var(--metis-work-review);
+}
+.tool-metis-status-text.is-work-blocked {
+  color: var(--metis-work-blocked);
+}
+.tool-metis-status-text.is-work-done {
+  color: var(--metis-work-done);
+}
 .tool-metis-error-row {
   display: flex;
   align-items: flex-start;

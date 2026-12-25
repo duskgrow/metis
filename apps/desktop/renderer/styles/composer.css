@@ -1148,7 +1148,7 @@
   color: var(--metis-text-primary);
   font-weight: 500;
 }
-.thread-work-crumb-title span {
+.thread-work-crumb-title > span:not(.work-status-mark) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1238,6 +1238,21 @@
   flex-shrink: 0;
   font-size: 10.5px;
   color: var(--metis-text-muted);
+}
+.thread-work-bind-option-status.status-ready {
+  color: var(--metis-work-ready);
+}
+.thread-work-bind-option-status.status-active {
+  color: var(--metis-work-active);
+}
+.thread-work-bind-option-status.status-review {
+  color: var(--metis-work-review);
+}
+.thread-work-bind-option-status.status-blocked {
+  color: var(--metis-work-blocked);
+}
+.thread-work-bind-option-status.status-done {
+  color: var(--metis-work-done);
 }
 
 /* Subagent live instrumentation bar */

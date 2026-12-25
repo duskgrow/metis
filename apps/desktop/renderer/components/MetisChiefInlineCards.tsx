@@ -34,20 +34,15 @@ import type {
   WorkStatus,
 } from "../bridge/types";
 import { MarkdownBody } from "./MarkdownBody";
+import { WorkStatusMark } from "./WorkStatusMark";
 import { formatElapsed } from "./turn-timer-utils";
 import { useLiveElapsedMs } from "./useLiveElapsedMs";
 import type { WorkFrictionPayload } from "./WorkFrictionConfirm";
+import { WORK_STATUS_LABEL, normalizeWorkStatus } from "./work-view-utils";
 
-export const CHIEF_WORK_STATUS_LABELS: Readonly<Record<string, string>> = {
-  shaping: "想法",
-  ready: "待开始",
-  active: "进行中",
-  blocked: "待处理",
-  review: "待确认",
-  done: "已完成",
-  superseded: "已替换",
-  composted: "已放弃",
-};
+/** Alias to canonical WORK_STATUS_LABEL SSOT (work-view-utils.ts). */
+export const CHIEF_WORK_STATUS_LABELS: Readonly<Record<string, string>> =
+  WORK_STATUS_LABEL;
 
 export const CHIEF_DELEGATION_STATUS_LABELS: Readonly<Record<string, string>> = {
   queued: "排队中",
@@ -92,14 +87,21 @@ export function isDelegationTerminalStatus(raw: string): boolean {
 }
 
 function isWorkTerminalStatus(raw: string): boolean {
-  const s = raw.toLowerCase();
+  const s = raw.trim().toLowerCase();
   return s === "done" || s === "superseded" || s === "composted";
 }
 
-export function statusToneForString(
-  raw: string,
-): "working" | "approval" | "online" | "danger" | "idle" {
-  const s = raw.toLowerCase();
+export type ChiefStatusTone =
+  | "working"
+  | "approval"
+  | "ready"
+  | "review"
+  | "online"
+  | "danger"
+  | "idle";
+
+export function statusToneForString(raw: string): ChiefStatusTone {
+  const s = raw.trim().toLowerCase();
   if (s === "running" || s === "active" || s === "queued" || s === "pending") {
     return "working";
   }
@@ -107,17 +109,21 @@ export function statusToneForString(
     s === "approval" ||
     s === "waiting_permission" ||
     s === "question" ||
-    s === "waiting_question" ||
-    s === "blocked" ||
-    s === "review"
+    s === "waiting_question"
   ) {
     return "approval";
   }
+  if (s === "review") {
+    return "review";
+  }
+  if (s === "ready") {
+    return "ready";
+  }
+  if (s === "blocked" || s === "failed" || s === "error") {
+    return "danger";
+  }
   if (s === "done" || s === "completed") {
     return "online";
-  }
-  if (s === "failed" || s === "error") {
-    return "danger";
   }
   if (s === "cancelled" || s === "canceled") {
     return "idle";
@@ -148,19 +154,7 @@ function buildFallbackWorkRecord(
   workspace: string,
   createdAt: string,
 ): WorkRecordDto {
-  const validStatuses: readonly WorkStatus[] = [
-    "shaping",
-    "ready",
-    "active",
-    "blocked",
-    "review",
-    "done",
-    "superseded",
-    "composted",
-  ];
-  const status: WorkStatus = validStatuses.includes(statusRaw as WorkStatus)
-    ? (statusRaw as WorkStatus)
-    : "review";
+  const status: WorkStatus = normalizeWorkStatus(statusRaw) ?? "review";
   return {
     id: workId,
     title,
@@ -336,7 +330,10 @@ export function ChiefWorkCard({
     localStatus ??
     liveWork?.status ??
     (typeof msg.meta.status === "string" ? msg.meta.status : "active");
-  const statusLabel = CHIEF_WORK_STATUS_LABELS[statusRaw] ?? statusRaw;
+  const normalizedStatus = normalizeWorkStatus(statusRaw);
+  const statusLabel = normalizedStatus
+    ? WORK_STATUS_LABEL[normalizedStatus]
+    : statusRaw;
   const tone = statusToneForString(statusRaw);
   const isTerminal = isWorkTerminalStatus(statusRaw);
   const isConflict =
@@ -485,7 +482,11 @@ export function ChiefWorkCard({
     >
       <div className="chief-card-main">
         <div className="chief-card-top">
-          <span className={`chief-card-dot tone-${tone}`} aria-hidden="true" />
+          {normalizedStatus ? (
+            <WorkStatusMark status={normalizedStatus} size={12} decorative />
+          ) : (
+            <span className={`chief-card-dot tone-${tone}`} aria-hidden="true" />
+          )}
           <span className="chief-card-title">{title}</span>
           <span className={`chief-card-state tone-${tone}`}>{statusLabel}</span>
           {workspace && (
