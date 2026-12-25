@@ -365,14 +365,15 @@ function setupDelegationEnv(
     readonly setTimeout?: (fn: () => void, ms: number) => unknown
     readonly clearTimeout?: (handle: unknown) => void
     readonly wakeupCoalesceMs?: number
-    readonly maxConsecutiveWakeups?: number
     readonly wakeupBusyRetryMs?: number
     readonly maxSoftWaitMs?: number
+    readonly listRegisteredWorkspacePaths?: () => readonly string[]
   },
 ) {
   const opts = typeof options === 'function' ? { now: options } : (options ?? {})
   const metisHome = join(root, 'metis-home')
   const workspace = join(root, 'workspace')
+  mkdirSync(metisHome, { recursive: true })
   mkdirSync(workspace, { recursive: true })
 
   const roleRegistry = new MetisRoleRegistry({
@@ -401,13 +402,14 @@ function setupDelegationEnv(
     ...(opts.homeDir ? { homeDir: opts.homeDir } : {}),
     ...(opts.maxTrackedChildren ? { maxTrackedChildren: opts.maxTrackedChildren } : {}),
     ...(opts.wakeupCoalesceMs !== undefined ? { wakeupCoalesceMs: opts.wakeupCoalesceMs } : {}),
-    ...(opts.maxConsecutiveWakeups !== undefined
-      ? { maxConsecutiveWakeups: opts.maxConsecutiveWakeups }
-      : {}),
     ...(opts.wakeupBusyRetryMs !== undefined
       ? { wakeupBusyRetryMs: opts.wakeupBusyRetryMs }
       : {}),
     ...(opts.maxSoftWaitMs !== undefined ? { maxSoftWaitMs: opts.maxSoftWaitMs } : {}),
+    ...(opts.listRegisteredWorkspacePaths
+      ? { listRegisteredWorkspacePaths: opts.listRegisteredWorkspacePaths }
+      : {}),
+    metisHome,
     pollWaitMs: 20,
   })
 
@@ -2039,14 +2041,13 @@ describe('MetisDelegationService', () => {
     }
   })
 
-  it('preserves unconsumed child outcomes across user-cancel and maxConsecutiveWakeups guardrails, emits passive notice, and delivers via human-turn piggyback with rollback safety', async () => {
+  it('preserves unconsumed child outcomes across user-cancel pause, emits passive notice, delivers via piggyback with rollback safety, and does not auto-pause after 5+ consecutive wakeups', async () => {
     const root = makeTempDir('metis-deleg-guardrails-')
     const eventBus = new SessionEventBus({ coalesceMs: 0 })
     try {
       const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
         eventBus,
         wakeupCoalesceMs: 25,
-        maxConsecutiveWakeups: 2,
       })
 
       sessionMetaStore.set({
@@ -2104,8 +2105,8 @@ describe('MetisDelegationService', () => {
       assert.deepEqual(secondDrain.childSessionIds, [id1])
       assert.equal(await service.drainPendingUpdatesForHumanTurn('parent-guard'), null)
 
-      // 2. Human turn resumed auto-wakeup & reset consecutive counter: 2 wakeups succeed, 3rd hits cap=2
-      for (let i = 1; i <= 3; i += 1) {
+      // 2. Human turn resumed auto-wakeup: 6 consecutive child completions all proactively wake with no auto-pause fuse
+      for (let i = 1; i <= 6; i += 1) {
         const res = await service.callTool(
           { sessionId: 'parent-guard', cwd: workspace },
           'agent_spawn',
@@ -2116,14 +2117,9 @@ describe('MetisDelegationService', () => {
         await new Promise((r) => setTimeout(r, 65))
       }
 
-      assert.equal(hostRuntime.wakeupNotifications.length, 2, 'cap=2 allows 2 auto-wakeups')
-      assert.equal(hostRuntime.systemNotices.length, 2, '3rd child triggers passive cap notice')
-      assert.match(hostRuntime.systemNotices[1]!.input.detail, /连续自动唤醒上限/)
-
-      // 3rd child's outcome is NOT lost: next human turn receives it via piggyback!
-      const capDrain = await service.drainPendingUpdatesForHumanTurn('parent-guard')
-      assert.ok(capDrain)
-      assert.match(capDrain.wirePrefixText, /Chain reply 3/)
+      assert.equal(hostRuntime.wakeupNotifications.length, 6, 'all 6 consecutive completions must auto-wake without fuse')
+      assert.equal(hostRuntime.systemNotices.length, 1, 'no consecutive-wakeup pause notice should be emitted')
+      assert.equal(await service.drainPendingUpdatesForHumanTurn('parent-guard'), null)
 
       service.dispose()
     } finally {
@@ -2484,6 +2480,153 @@ describe('MetisDelegationService', () => {
         'idle',
         'fast-completing async child must reconcile to idle instead of staying stuck in running',
       )
+
+      service.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('enforces server-side wait_ms = 0 guardrail for origin === chief across agent_spawn, agent_send, and agent_status', async () => {
+    const root = makeTempDir('metis-deleg-chief-wait0-')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    try {
+      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+        eventBus,
+        wakeupCoalesceMs: 15,
+        listRegisteredWorkspacePaths: () => [join(root, 'workspace')],
+      })
+
+      sessionMetaStore.set({
+        sessionId: 'chief-backing-1',
+        roleId: 'chief',
+        cwd: workspace,
+        engine: 'acp:agy',
+        delegationDepth: 0,
+        origin: 'chief',
+      })
+      hostRuntime.registerSession({
+        sessionId: 'chief-backing-1',
+        engineId: 'acp:agy',
+        provider: 'agy',
+        protocol: 'acp',
+        cwd: workspace,
+        state: 'idle',
+        archived: false,
+        roleId: 'chief',
+        lastSeq: 1,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      })
+
+      // 1. agent_spawn with wait: true and notify_on_complete: false must clamp immediately to non-blocking async
+      const t0 = Date.now()
+      const spawnRes = await service.callTool(
+        { sessionId: 'chief-backing-1', cwd: workspace },
+        'agent_spawn',
+        {
+          role: 'orchestrator',
+          mode: 'continuable',
+          cwd: workspace,
+          prompt: 'Long running delegated task',
+          wait: true,
+          notify_on_complete: false,
+        },
+      )
+      const spawnElapsed = Date.now() - t0
+      assert.ok(spawnElapsed < 1500, `chief agent_spawn must return immediately, took ${spawnElapsed}ms`)
+      const spawnPayload = spawnRes.result as Record<string, unknown>
+      assert.equal(spawnRes.isError, undefined, `unexpected chief spawn error: ${JSON.stringify(spawnPayload)}`)
+      const childId = spawnPayload.child_session_id as string
+      assert.ok(childId)
+      assert.equal(spawnPayload.status, 'running')
+      assert.equal(spawnPayload.wait_clamped_to_zero, true)
+      assert.match(String(spawnPayload.note ?? ''), /wait_ms=0/)
+
+      // 1b. agent_spawn with wait_ms: 30_000 also clamps immediately to non-blocking async
+      const t0b = Date.now()
+      const spawnWaitMsRes = await service.callTool(
+        { sessionId: 'chief-backing-1', cwd: workspace },
+        'agent_spawn',
+        {
+          role: 'explorer',
+          cwd: workspace,
+          prompt: 'Second long running delegated task',
+          wait_ms: 30_000,
+        },
+      )
+      assert.ok(Date.now() - t0b < 1500, 'chief agent_spawn(wait_ms) must return immediately')
+      const spawnWaitMsPayload = spawnWaitMsRes.result as Record<string, unknown>
+      assert.ok(spawnWaitMsPayload.child_session_id)
+      assert.equal(spawnWaitMsPayload.wait_clamped_to_zero, true)
+
+      // 2. agent_status with wait_ms: 30_000 (single child and list mode) must return snapshot immediately
+      const tStatus1 = Date.now()
+      const singleStatus = await service.callTool(
+        { sessionId: 'chief-backing-1', cwd: workspace },
+        'agent_status',
+        { child_session_id: childId, wait_ms: 30_000 },
+      )
+      assert.ok(Date.now() - tStatus1 < 1500, 'chief single agent_status must not block')
+      const singlePayload = singleStatus.result as Record<string, unknown>
+      assert.equal(singlePayload.status, 'running')
+      assert.equal(singlePayload.wait_clamped_to_zero, true)
+
+      const tStatus2 = Date.now()
+      const listStatus = await service.callTool(
+        { sessionId: 'chief-backing-1', cwd: workspace },
+        'agent_status',
+        { wait_ms: 30_000 },
+      )
+      assert.ok(Date.now() - tStatus2 < 1500, 'chief list agent_status must not block')
+      const listPayload = listStatus.result as Record<string, unknown>
+      assert.equal(listPayload.wait_clamped_to_zero, true)
+
+      // Complete turn 1 -> Chief receives async wakeup even though notify_on_complete: false was passed
+      hostRuntime.pushAssistantReply(childId, 'Turn 1 completed asynchronously')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(hostRuntime.wakeupNotifications.length, 1)
+      assert.match(hostRuntime.wakeupNotifications[0]!.input.text, /Turn 1 completed asynchronously/)
+
+      // 3. agent_send with wait_ms: 30_000 must also clamp immediately to non-blocking async
+      const tSend = Date.now()
+      const sendRes = await service.callTool(
+        { sessionId: 'chief-backing-1', cwd: workspace },
+        'agent_send',
+        {
+          child_session_id: childId,
+          prompt: 'Follow-up task',
+          wait_ms: 30_000,
+          notify_on_complete: false,
+        },
+      )
+      assert.ok(Date.now() - tSend < 1500, 'chief agent_send must not block')
+      const sendPayload = sendRes.result as Record<string, unknown>
+      assert.equal(sendPayload.status, 'running')
+      assert.equal(sendPayload.wait_clamped_to_zero, true)
+      assert.match(String(sendPayload.note ?? ''), /wait_ms=0/)
+
+      // Complete turn 2 -> Chief receives second async wakeup
+      hostRuntime.pushAssistantReply(childId, 'Turn 2 completed asynchronously')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(hostRuntime.wakeupNotifications.length, 2)
+      assert.match(hostRuntime.wakeupNotifications[1]!.input.text, /Turn 2 completed asynchronously/)
+
+      // 4. Verify non-chief session with wait_ms > 0 is NOT clamped
+      sessionMetaStore.set({
+        sessionId: 'regular-parent-1',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      const regularSpawn = await service.callTool(
+        { sessionId: 'regular-parent-1', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'Short bounded wait', wait_ms: 40 },
+      )
+      const regularPayload = regularSpawn.result as Record<string, unknown>
+      assert.equal(regularPayload.wait_clamped_to_zero, undefined)
 
       service.dispose()
     } finally {

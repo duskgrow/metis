@@ -8,6 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { MetisNodeHandle } from "@metis/dsh-adapter";
 import { METIS_CHIEF_ROUTES } from "@metis/protocol";
 import type {
+  HostSessionEventsResponse,
+  HostSessionSummary,
+} from "@metis/protocol/runtime";
+import type {
   ChiefEventDto,
   ChiefEventsResponse,
   ChiefMemorySnapshot,
@@ -2153,5 +2157,555 @@ test("Regression (Final Major): concurrent loadChiefState preserves timeline err
     assert.equal(state.chiefByNode?.["fail-with-thread"]?.hydration, "idle");
   } finally {
     controller.dispose();
+  }
+});
+
+test("Chief delegation discovery hydrates child sessions on delegation_card / delegation_updated, and selectSession proactively hydrates & continuously polls active unhydrated acp-agy-* children", async () => {
+  let streamListener: ((batch: unknown) => void) | undefined;
+  let resolveChiefPoll: ((value: { ok: true; data: ChiefEventsResponse }) => void) | undefined;
+  let chiefPollCount = 0;
+  let runtimeSessionsCalls = 0;
+
+  const makeAcpSummary = (
+    sessionId: string,
+    state: HostSessionSummary["state"],
+    title: string,
+  ): HostSessionSummary => ({
+    sessionId,
+    protocol: "acp",
+    engineId: "acp:agy",
+    engineDisplayName: "Agy",
+    cwd: "/home/dev/metis",
+    title,
+    state,
+    origin: "subagent",
+    parentSessionId: "ses-chief-1",
+    delegatedByChief: true,
+    subagentMode: "continuable",
+    roleId: "worker",
+    roleName: "执行子代理",
+    createdAtMs: 1_700_000_000_000,
+    lastActivityMs: 1_700_000_001_000,
+  });
+
+  const baseOtherSession: HostSessionSummary = {
+    sessionId: "ses-other-top",
+    protocol: "dsh",
+    engineId: "dsh",
+    cwd: "/home/dev/metis",
+    title: "其他会话",
+    state: "idle",
+    createdAtMs: 1_700_000_000_000,
+    lastActivityMs: 1_700_000_000_500,
+  };
+
+  let visibleSessions: HostSessionSummary[] = [baseOtherSession];
+  const eventPollCountsBySession = new Map<string, number>();
+
+  const api: ElectronDesktopApi = {
+    workbench: {
+      snapshot: async () => ({
+        ok: true,
+        data: {
+          deviceId: "dev-w3",
+          publicKeyPem: "pk-w3",
+          hubConnected: false,
+          nodes: [
+            {
+              id: "local",
+              name: "Local",
+              kind: "local-private",
+              status: "online",
+            },
+          ],
+        },
+      }),
+    },
+    config: { get: async () => ({ ok: true, data: {} }) },
+    view: { getZoom: async () => ({ ok: true, data: { zoomFactor: 1 } }) },
+    workspaces: {
+      list: async () => ({
+        ok: true,
+        data: {
+          workspaces: [{ id: "ws-1", title: "metis", path: "/home/dev/metis" }],
+        },
+      }),
+    },
+    runtime: {
+      sessions: async () => {
+        runtimeSessionsCalls += 1;
+        return {
+          ok: true,
+          data: { sessions: visibleSessions.map((s) => ({ ...s })) },
+        };
+      },
+      sessionEvents: async (req) => {
+        const sid = req.sessionId;
+        const count = (eventPollCountsBySession.get(sid) ?? 0) + 1;
+        eventPollCountsBySession.set(sid, count);
+
+        if (sid === "acp-agy-child-2") {
+          if (count === 1) {
+            return {
+              ok: true,
+              data: {
+                sessionId: sid,
+                protocol: "acp",
+                state: "running",
+                lastSeq: 1,
+                hasMore: false,
+                events: [
+                  {
+                    seq: 1,
+                    sessionId: sid,
+                    protocol: "acp",
+                    kind: "assistant_delta",
+                    timestampMs: 1_700_000_002_000,
+                    messageId: "m-c2-1",
+                    text: "步骤一：检查路由状态",
+                  },
+                ],
+                session: makeAcpSummary(sid, "running", "子任务二"),
+              } satisfies HostSessionEventsResponse,
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              sessionId: sid,
+              protocol: "acp",
+              state: "idle",
+              lastSeq: 2,
+              hasMore: false,
+              events: [
+                {
+                  seq: 2,
+                  sessionId: sid,
+                  protocol: "acp",
+                  kind: "assistant_delta",
+                  timestampMs: 1_700_000_003_000,
+                  messageId: "m-c2-1",
+                  text: "\n步骤二：验证完成",
+                },
+              ],
+              session: makeAcpSummary(sid, "idle", "子任务二"),
+            } satisfies HostSessionEventsResponse,
+          };
+        }
+
+        if (sid === "acp-agy-child-3") {
+          if (count === 1) {
+            return {
+              ok: true,
+              data: {
+                sessionId: sid,
+                protocol: "acp",
+                state: "running",
+                lastSeq: 1,
+                hasMore: false,
+                events: [
+                  {
+                    seq: 1,
+                    sessionId: sid,
+                    protocol: "acp",
+                    kind: "assistant_delta",
+                    timestampMs: 1_700_000_004_000,
+                    messageId: "m-c3-1",
+                    text: "通过 sessionEvents 发现并流式同步",
+                  },
+                ],
+                session: makeAcpSummary(sid, "running", "子任务三（仅事件流）"),
+              } satisfies HostSessionEventsResponse,
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              sessionId: sid,
+              protocol: "acp",
+              state: "idle",
+              lastSeq: 2,
+              hasMore: false,
+              events: [
+                {
+                  seq: 2,
+                  sessionId: sid,
+                  protocol: "acp",
+                  kind: "assistant_delta",
+                  timestampMs: 1_700_000_005_000,
+                  messageId: "m-c3-1",
+                  text: " · 已结束",
+                },
+              ],
+              session: makeAcpSummary(sid, "idle", "子任务三（仅事件流）"),
+            } satisfies HostSessionEventsResponse,
+          };
+        }
+
+        if (sid === "acp-agy-child-err") {
+          return {
+            ok: false,
+            code: "SESSION_NOT_FOUND",
+            error: "子会话不存在或已清理",
+          };
+        }
+
+        return {
+          ok: true,
+          data: {
+            sessionId: sid,
+            protocol: "acp",
+            state: "idle",
+            lastSeq: 0,
+            hasMore: false,
+            events: [],
+          } satisfies HostSessionEventsResponse,
+        };
+      },
+    },
+    models: {
+      list: async () => ({ ok: true, data: [] }),
+      listConfigurable: async () => ({ ok: true, data: [] }),
+      discover: async () => ({ ok: true, data: [] }),
+      select: async () => ({ ok: true, data: {} }),
+    },
+    settings: {
+      describe: async () => ({ ok: true, data: {} }),
+      update: async () => ({ ok: true, data: {} }),
+      mutate: async () => ({ ok: true, data: {} }),
+    },
+    mcp: { status: async () => ({ ok: true, data: [] }) },
+    chief: {
+      state: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          supported: true,
+          thread: makeThread(),
+          status: "idle",
+          activeDelegations: [],
+          pendingAttentionCount: 0,
+          latestSeq: 1,
+        },
+      }),
+      timeline: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          threadId: "chief-local",
+          messages: [makeMessage(1)],
+          hasMoreBefore: false,
+          latestSeq: 1,
+          liveTurn: null,
+          status: "idle",
+        },
+      }),
+      send: async () => ({ ok: false, error: "unused" }),
+      config: async () => ({ ok: false, error: "unused" }),
+      cancel: async () => ({ ok: false, error: "unused" }),
+      events: async () => {
+        chiefPollCount += 1;
+        return await new Promise((resolve) => {
+          resolveChiefPoll = resolve;
+        });
+      },
+      memoryGet: async () => ({ ok: false, error: "unused" }),
+      memoryUpdate: async () => ({ ok: false, error: "unused" }),
+      rollover: async () => ({ ok: false, error: "unused" }),
+    },
+    stream: {
+      onBatch: (listener) => {
+        streamListener = listener;
+        return () => {
+          streamListener = undefined;
+        };
+      },
+    },
+  };
+
+  let fakeNow = 1_700_000_000_000;
+  const bridge = createElectronBridge(api, {
+    now: () => fakeNow,
+    activePollIntervalMs: 5,
+    longPollWaitMs: 5,
+    errorBackoffScheduleMs: [5, 10],
+  });
+
+  try {
+    await waitForCondition(() => chiefPollCount >= 1 && runtimeSessionsCalls >= 1, 1_000);
+    const sessionsCallsBeforeCard = runtimeSessionsCalls;
+
+    // 1a. Chief event delivers ONLY delegation_card -> triggers automatic child discovery!
+    visibleSessions = [
+      baseOtherSession,
+      makeAcpSummary("acp-agy-child-1", "running", "子任务一"),
+    ];
+    fakeNow += 5_000;
+    const resolveFirst = resolveChiefPoll;
+    resolveChiefPoll = undefined;
+    resolveFirst?.({
+      ok: true,
+      data: {
+        ok: true,
+        events: [
+          {
+            eventSeq: 10,
+            kind: "message_appended",
+            timestamp: "2026-12-25T02:40:00.000Z",
+            message: makeMessage(2, {
+              kind: "delegation_card",
+              role: "system",
+              contentMd: "执行子任务一",
+              meta: {
+                childSessionId: "acp-agy-child-1",
+                roleName: "执行子代理",
+                title: "子任务一",
+                status: "running",
+              },
+            }),
+          },
+        ],
+        latestEventSeq: 10,
+        latestMessageSeq: 2,
+        status: "idle",
+      },
+    });
+
+    await waitForCondition(
+      () => runtimeSessionsCalls > sessionsCallsBeforeCard,
+      1_000,
+    );
+    await flushMicrotasks(12);
+    const snapAfterCard = await bridge.getSnapshot();
+    const discoveredChild1 = snapAfterCard.sessions.find(
+      (s) => s.id === "acp-agy-child-1",
+    );
+    assert.ok(
+      discoveredChild1,
+      "applyChiefEvent(delegation_card) must independently discover and hydrate child session",
+    );
+    assert.equal(discoveredChild1.origin, "subagent");
+    assert.equal(discoveredChild1.delegatedByChief, true);
+
+    // 1b. Separate Chief poll delivers ONLY delegation_updated for a new child -> independently triggers discovery!
+    await waitForCondition(() => Boolean(resolveChiefPoll), 1_000);
+    const sessionsCallsBeforeUpdated = runtimeSessionsCalls;
+    visibleSessions = [
+      baseOtherSession,
+      makeAcpSummary("acp-agy-child-1", "idle", "子任务一"),
+      makeAcpSummary("acp-agy-child-1b", "running", "子任务一 B"),
+    ];
+    fakeNow += 5_000;
+    const resolveSecond = resolveChiefPoll;
+    resolveChiefPoll = undefined;
+    resolveSecond?.({
+      ok: true,
+      data: {
+        ok: true,
+        events: [
+          {
+            eventSeq: 11,
+            kind: "delegation_updated",
+            timestamp: "2026-12-25T02:40:01.000Z",
+            activeDelegations: [
+              {
+                childSessionId: "acp-agy-child-1b",
+                roleId: "worker",
+                roleName: "执行子代理",
+                title: "子任务一 B",
+                status: "running",
+              },
+              {
+                childSessionId: "acp-agy-child-err",
+                roleId: "worker",
+                roleName: "执行子代理",
+                title: "已失效子任务",
+                status: "running",
+              },
+            ],
+          },
+        ],
+        latestEventSeq: 11,
+        latestMessageSeq: 2,
+        status: "idle",
+      },
+    });
+    await waitForCondition(
+      () => runtimeSessionsCalls > sessionsCallsBeforeUpdated,
+      1_000,
+    );
+    await flushMicrotasks(12);
+    const snapAfterUpdated = await bridge.getSnapshot();
+    assert.ok(
+      snapAfterUpdated.sessions.some((s) => s.id === "acp-agy-child-1b"),
+      "applyChiefEvent(delegation_updated) must independently discover and hydrate missing child",
+    );
+
+    // 2. selectSession on an unhydrated acp-agy-* child proactively hydrates via runtime:sessions AND continuously polls while running
+    visibleSessions = [
+      baseOtherSession,
+      makeAcpSummary("acp-agy-child-1", "idle", "子任务一"),
+      makeAcpSummary("acp-agy-child-1b", "idle", "子任务一 B"),
+      makeAcpSummary("acp-agy-child-2", "running", "子任务二"),
+    ];
+    await bridge.selectSession("acp-agy-child-2");
+    await waitForCondition(
+      () => (eventPollCountsBySession.get("acp-agy-child-2") ?? 0) >= 2,
+      1_000,
+    );
+    await flushMicrotasks(12);
+    const snapChild2 = await bridge.getSnapshot();
+    assert.equal(snapChild2.activeSessionId, "acp-agy-child-2");
+    assert.ok(
+      snapChild2.sessions.some((s) => s.id === "acp-agy-child-2"),
+      "selectSession must hydrate missing child into state.sessions",
+    );
+    const child2Msgs = snapChild2.messagesBySession["acp-agy-child-2"] ?? [];
+    assert.ok(
+      child2Msgs.some(
+        (m) =>
+          m.content.includes("步骤一：检查路由状态") &&
+          m.content.includes("步骤二：验证完成"),
+      ),
+      "continuous polling must stream both initial and follow-up turns for active child",
+    );
+
+    // 3. selectSession when runtime:sessions omits child yet runtime:sessionEvents returns response.session (state: running)
+    //    -> MUST NOT hijack activeSessionId, MUST upsert session summary, MUST survive subsequent hydrateAndSync, and MUST continue polling until idle!
+    await bridge.selectSession("acp-agy-child-3");
+    await waitForCondition(
+      () => (eventPollCountsBySession.get("acp-agy-child-3") ?? 0) >= 2,
+      1_000,
+    );
+    await flushMicrotasks(12);
+    await bridge.refreshLiveState();
+    await flushMicrotasks(8);
+    const snapChild3 = await bridge.getSnapshot();
+    assert.equal(snapChild3.activeSessionId, "acp-agy-child-3");
+    const child3Sess = snapChild3.sessions.find((s) => s.id === "acp-agy-child-3");
+    assert.ok(
+      child3Sess,
+      "missing child hydrated from response.session must survive subsequent hydrateAndSync while active",
+    );
+    assert.equal(child3Sess.origin, "subagent");
+    assert.ok(
+      (snapChild3.messagesBySession["acp-agy-child-3"] ?? []).some((m) =>
+        m.content.includes("已结束"),
+      ),
+      "active child hydrated via pollOnce must promote to continuous polling",
+    );
+
+    // 4. selectSession on missing child STILL listed in activeDelegations when runtime:sessionEvents returns SESSION_NOT_FOUND
+    //    -> keeps activeSessionId, surfaces error honestly, AND stops polling immediately (zero infinite 404 retry loop!)
+    await bridge.selectSession("acp-agy-child-err");
+    await flushMicrotasks(12);
+    const snapErr = await bridge.getSnapshot();
+    assert.equal(
+      snapErr.activeSessionId,
+      "acp-agy-child-err",
+      "failed child selectSession must NOT silently redirect to another session",
+    );
+    assert.equal(snapErr.historyStatusBySession?.["acp-agy-child-err"], "error");
+    assert.ok(
+      snapErr.sessionErrorsBySession?.["acp-agy-child-err"]?.includes(
+        "子会话不存在或已清理",
+      ),
+      "sessionErrorsBySession must surface the child load error",
+    );
+    assert.equal(
+      eventPollCountsBySession.get("acp-agy-child-err"),
+      1,
+      "permanent SESSION_NOT_FOUND must not spin in backoff retries",
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      eventPollCountsBySession.get("acp-agy-child-err"),
+      1,
+      "SESSION_NOT_FOUND must stay stopped with zero leaked retry polls",
+    );
+
+    // 5. Offline host selectSession on a session mapped to the offline host (enters followActive!)
+    //    must skip network sessionEvents IPC and must NOT leave historyStatus stuck in "loading"
+    streamListener?.({
+      seq: 50,
+      flushedAt: Date.now(),
+      events: [
+        {
+          type: "workbench:snapshot",
+          timestamp: Date.now(),
+          payload: {
+            deviceId: "dev-w3",
+            publicKeyPem: "pk-w3",
+            hubConnected: false,
+            nodes: [
+              {
+                id: "local",
+                name: "Local",
+                kind: "local-private",
+                status: "offline",
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await flushMicrotasks(6);
+    const errPollsBeforeOffline =
+      eventPollCountsBySession.get("acp-agy-child-err") ?? 0;
+    await bridge.selectSession("acp-agy-child-err");
+    await flushMicrotasks(8);
+    assert.equal(
+      eventPollCountsBySession.get("acp-agy-child-err") ?? 0,
+      errPollsBeforeOffline,
+      "offline host selectSession (with nid='local') must skip network sessionEvents IPC",
+    );
+    const snapOffline = await bridge.getSnapshot();
+    assert.equal(snapOffline.activeSessionId, "acp-agy-child-err");
+    assert.notEqual(
+      snapOffline.historyStatusBySession?.["acp-agy-child-err"],
+      "loading",
+      "offline host selectSession must not leave historyStatus stuck in loading",
+    );
+    assert.equal(
+      snapOffline.sessionErrorsBySession?.["acp-agy-child-err"],
+      undefined,
+      "offline host selectSession must not overwrite offline UI with NOT_CONNECTED error",
+    );
+  } finally {
+    // Stop all watchers and pollers cleanly by marking host offline
+    streamListener?.({
+      seq: 99,
+      flushedAt: Date.now(),
+      events: [
+        {
+          type: "workbench:snapshot",
+          timestamp: Date.now(),
+          payload: {
+            deviceId: "dev-w3",
+            publicKeyPem: "pk-w3",
+            hubConnected: false,
+            nodes: [
+              {
+                id: "local",
+                name: "Local",
+                kind: "local-private",
+                status: "offline",
+              },
+            ],
+          },
+        },
+      ],
+    });
+    resolveChiefPoll?.({
+      ok: true,
+      data: {
+        ok: true,
+        events: [],
+        latestEventSeq: 11,
+        latestMessageSeq: 2,
+        status: "idle",
+      },
+    });
+    await flushMicrotasks(6);
   }
 });

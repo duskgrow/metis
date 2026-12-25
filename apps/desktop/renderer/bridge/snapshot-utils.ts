@@ -151,6 +151,20 @@ export function reconcileActiveSession(
       nextActiveSession: null,
     };
   }
+  if (
+    affected &&
+    !isAffected &&
+    !stillExists &&
+    opts?.prevSessions &&
+    !opts.prevSessions.some((s) => s.id === prevActiveId)
+  ) {
+    return {
+      changed: false,
+      previousActiveId: prevActiveId,
+      previousActiveSession: null,
+      nextActiveSession: null,
+    };
+  }
   const prevSessions = opts?.prevSessions ?? state.sessions;
   const previousActiveSession =
     prevSessions.find((s) => s.id === prevActiveId) ??

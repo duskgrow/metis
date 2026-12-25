@@ -66,6 +66,7 @@ export interface ManagedAcpSession {
   readonly authMethods: readonly AcpAuthMethod[]
   readonly createdAtMs: number
   lastActivityMs: number
+  activeTurns: number
   running: boolean
   queuedTurns: number
   readonly client: AcpClient
@@ -1043,6 +1044,7 @@ export class AcpSupervisor {
       authMethods: connection.authMethods,
       createdAtMs: ts,
       lastActivityMs: ts,
+      activeTurns: 1,
       running: true,
       queuedTurns: 0,
       client: connection.client,
@@ -1071,7 +1073,9 @@ export class AcpSupervisor {
     if (childSession) {
       childSession.lastActivityMs = this.now()
       if (event.kind === 'state_update') {
-        childSession.running = event.state === 'running' || event.state === 'requires_action'
+        const isChildRunning = event.state === 'running' || event.state === 'requires_action'
+        childSession.running = isChildRunning
+        childSession.activeTurns = isChildRunning ? Math.max(1, childSession.activeTurns) : 0
       }
     }
 
@@ -1084,7 +1088,9 @@ export class AcpSupervisor {
       )
       const registeredChild = this.childSessions.get(childSessionKey)
       if (registeredChild && event.state) {
-        registeredChild.running = event.state === 'running' || event.state === 'requires_action'
+        const isChildRunning = event.state === 'running' || event.state === 'requires_action'
+        registeredChild.running = isChildRunning
+        registeredChild.activeTurns = isChildRunning ? Math.max(1, registeredChild.activeTurns) : 0
         registeredChild.lastActivityMs = this.now()
       }
       this.deliverSessionEvent(connection, sessionKey, event)
@@ -1176,6 +1182,7 @@ export class AcpSupervisor {
       authMethods: connection.authMethods,
       createdAtMs: ts,
       lastActivityMs: ts,
+      activeTurns: 0,
       running: false,
       queuedTurns: 0,
       client: connection.client,
@@ -1298,7 +1305,8 @@ export class AcpSupervisor {
         session.queuedTurns = Math.max(0, session.queuedTurns - 1)
       }
 
-      session.running = true
+      session.activeTurns += 1
+      session.running = session.activeTurns > 0
       session.lastActivityMs = this.now()
       try {
         const result = await session.client.sendPrompt(session.sessionId, prompt, {
@@ -1308,7 +1316,8 @@ export class AcpSupervisor {
         session.lastActivityMs = this.now()
         return result
       } finally {
-        session.running = false
+        session.activeTurns = Math.max(0, session.activeTurns - 1)
+        session.running = session.activeTurns > 0
         session.lastActivityMs = this.now()
         this.releaseTurnSlot(pool)
       }
@@ -1391,7 +1400,7 @@ export class AcpSupervisor {
     const cutoff = this.now() - this.idleTimeoutMs
     const candidates: string[] = []
     for (const [key, session] of this.sessions.entries()) {
-      if (!session.running && session.queuedTurns === 0 && session.lastActivityMs <= cutoff) {
+      if (session.activeTurns === 0 && !session.running && session.queuedTurns === 0 && session.lastActivityMs <= cutoff) {
         candidates.push(key)
       }
     }

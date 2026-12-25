@@ -3557,4 +3557,286 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       safeRemoveTree(dir)
     }
   })
+
+  it('implements explicit per-session host queueing across regular, continuable subagent, and hidden Chief ACP sessions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-queue-'))
+    const workDir = join(dir, 'project')
+    mkdirSync(workDir, { recursive: true })
+
+    const promptOrderByDriverSession = new Map<string, string[]>()
+    const finishPromptQueueByDriverSession = new Map<string, Array<() => void>>()
+
+    const createControlledChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let sidSeq = 0
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Controlled ACP Queue Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `drv-q-${++sidSeq}` } })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/cancel') {
+            const params = msg.params as { sessionId: string }
+            const finishers = finishPromptQueueByDriverSession.get(params.sessionId)
+            const next = finishers?.shift()
+            next?.()
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as {
+              sessionId: string
+              prompt: Array<{ text?: string }>
+            }
+            const text = params.prompt[0]?.text ?? ''
+            const seen = promptOrderByDriverSession.get(params.sessionId) ?? []
+            seen.push(text)
+            promptOrderByDriverSession.set(params.sessionId, seen)
+            const finishers = finishPromptQueueByDriverSession.get(params.sessionId) ?? []
+            finishers.push(() => {
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: `ack:${text}` },
+                  },
+                },
+              })
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+            })
+            finishPromptQueueByDriverSession.set(params.sessionId, finishers)
+          }
+        }
+      })
+
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: createControlledChild,
+    })
+
+    try {
+      // 1. Regular ACP session: enqueue while running, expose queuedMessages + metaVersion, remove item, reject steer, FIFO drain
+      const regular = await service.createSession({ driverId: 'agy', cwd: workDir })
+      const r1 = service.startPromptAsync({ sessionId: regular.sessionId, text: 'first' })
+      assert.equal(r1.accepted, true)
+      assert.equal(r1.queued, undefined)
+
+      await new Promise((r) => setTimeout(r, 30))
+      const metaBeforeQueue = service.getSessionEvents(regular.sessionId).metaVersion
+
+      const r2 = service.startPromptAsync({
+        sessionId: regular.sessionId,
+        text: 'second-remove-me',
+        mode: 'queue',
+      })
+      assert.equal(r2.accepted, true)
+      assert.equal(r2.queued, true)
+      assert.ok(r2.queueItemId)
+
+      const r3 = service.startPromptAsync({
+        sessionId: regular.sessionId,
+        text: 'third-drain-me',
+      })
+      assert.equal(r3.accepted, true)
+      assert.equal(r3.queued, true)
+      assert.ok(r3.queueItemId)
+
+      // mode: 'steer' is rejected explicitly
+      assert.throws(
+        () =>
+          service.startPromptAsync({
+            sessionId: regular.sessionId,
+            text: 'no-steer',
+            mode: 'steer',
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string; status?: number }).code === 'UNSUPPORTED_OPERATION' &&
+          (err as { status?: number }).status === 400,
+      )
+
+      // delegation_wakeup while busy still fails with 409 SESSION_BUSY (not queued)
+      assert.throws(
+        () =>
+          service.startPromptAsync(
+            {
+              sessionId: regular.sessionId,
+              text: 'wakeup',
+            },
+            { promptOrigin: 'delegation_wakeup' },
+          ),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string; status?: number }).code === 'SESSION_BUSY' &&
+          (err as { status?: number }).status === 409,
+      )
+
+      const evWithQueue = service.getSessionEvents(regular.sessionId)
+      assert.notEqual(evWithQueue.metaVersion, metaBeforeQueue)
+      assert.deepEqual(
+        evWithQueue.queuedMessages.map((q) => ({ id: q.id, text: q.text })),
+        [
+          { id: r2.queueItemId, text: 'second-remove-me' },
+          { id: r3.queueItemId, text: 'third-drain-me' },
+        ],
+      )
+      assert.equal(service.getSessionSummary(regular.sessionId)?.queuedCount, 2)
+
+      // updateSessionQueue rejects 'steer'
+      assert.throws(
+        () =>
+          service.updateSessionQueue({
+            sessionId: regular.sessionId,
+            action: { kind: 'steer' },
+            itemId: r2.queueItemId!,
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string; status?: number }).code === 'UNSUPPORTED_OPERATION' &&
+          (err as { status?: number }).status === 400,
+      )
+
+      // Remove r2 from queue -> r3 stays queued and metaVersion bumps again
+      const removeRes = service.updateSessionQueue({
+        sessionId: regular.sessionId,
+        action: { kind: 'remove' },
+        itemId: r2.queueItemId!,
+      })
+      assert.equal(removeRes.ok, true)
+      assert.deepEqual(
+        removeRes.queuedMessages.map((q) => q.text),
+        ['third-drain-me'],
+      )
+      assert.notEqual(service.getSessionEvents(regular.sessionId).metaVersion, evWithQueue.metaVersion)
+
+      // Finish turn 1 -> r3 drains automatically in FIFO order (r2 never dispatched!)
+      finishPromptQueueByDriverSession.get('drv-q-1')?.shift()?.()
+      await new Promise((r) => setTimeout(r, 40))
+      assert.deepEqual(promptOrderByDriverSession.get('drv-q-1'), ['first', 'third-drain-me'])
+      assert.equal(service.getSessionSummary(regular.sessionId)?.queuedCount, 0)
+
+      finishPromptQueueByDriverSession.get('drv-q-1')?.shift()?.()
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(service.getSessionSummary(regular.sessionId)?.state, 'idle')
+
+      // 2. Continuable subagent ACP session + hidden Chief ACP session both queue & cancel cleanly
+      const subId = makeAcpSubagentSessionId('agy', 'sub-queue-1')
+      const sub = await service.createSession({
+        driverId: 'agy',
+        cwd: workDir,
+        sessionId: subId,
+      })
+      const chiefBacking = await service.createSession({
+        driverId: 'agy',
+        cwd: workDir,
+        hidden: true,
+      })
+
+      service.startPromptAsync({ sessionId: sub.sessionId, text: 'sub-1' })
+      service.startPromptAsync({ sessionId: chiefBacking.sessionId, text: 'chief-1' })
+      await new Promise((r) => setTimeout(r, 30))
+
+      let rolledBack = 0
+      const subQ = service.startPromptAsync(
+        {
+          sessionId: sub.sessionId,
+          text: 'sub-2',
+        },
+        {
+          onAsyncFailure: () => {
+            rolledBack += 1
+          },
+        },
+      )
+      const chiefQ = service.startPromptAsync({
+        sessionId: chiefBacking.sessionId,
+        text: 'chief-2',
+      })
+      assert.equal(subQ.queued, true)
+      assert.equal(chiefQ.queued, true)
+      assert.equal(service.getSessionSummary(sub.sessionId)?.queuedCount, 1)
+      assert.equal(service.getSessionSummary(chiefBacking.sessionId)?.queuedCount, 1)
+
+      // Cancel subagent -> clears queue and invokes onAsyncFailure rollback hook
+      await service.cancelSession(sub.sessionId)
+      assert.equal(rolledBack, 1)
+      assert.equal(service.getSessionSummary(sub.sessionId)?.queuedCount, 0)
+
+      // Complete chief turn 1 -> chief-2 drains automatically
+      finishPromptQueueByDriverSession.get('drv-q-3')?.shift()?.()
+      await new Promise((r) => setTimeout(r, 40))
+      assert.deepEqual(promptOrderByDriverSession.get('drv-q-3'), ['chief-1', 'chief-2'])
+      finishPromptQueueByDriverSession.get('drv-q-3')?.shift()?.()
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(service.getSessionSummary(chiefBacking.sessionId)?.state, 'idle')
+
+      // 3. P1 #1 & P2 #3 regression: edit advances metaVersion, and force-archiving while busy + queued NEVER executes queued Turn 2
+      const archiveTarget = await service.createSession({ driverId: 'agy', cwd: workDir })
+      service.startPromptAsync({ sessionId: archiveTarget.sessionId, text: 'arch-1' })
+      await new Promise((r) => setTimeout(r, 30))
+      const archQ = service.startPromptAsync({ sessionId: archiveTarget.sessionId, text: 'arch-2-original' })
+      assert.equal(archQ.queued, true)
+      const metaBeforeEdit = service.getSessionEvents(archiveTarget.sessionId).metaVersion
+      const editRes = service.updateSessionQueue({
+        sessionId: archiveTarget.sessionId,
+        itemId: archQ.queueItemId!,
+        action: { kind: 'edit', text: 'arch-2-edited' },
+      })
+      assert.equal(editRes.ok, true)
+      assert.notEqual(
+        service.getSessionEvents(archiveTarget.sessionId).metaVersion,
+        metaBeforeEdit,
+        'editing queued message text must advance metaVersion',
+      )
+      await service.archiveSession(archiveTarget.sessionId, { force: true })
+      await new Promise((r) => setTimeout(r, 50))
+      assert.equal(service.getSessionSummary(archiveTarget.sessionId)?.archived, true)
+      assert.equal(service.getSessionSummary(archiveTarget.sessionId)?.state, 'idle')
+      assert.equal(service.getSessionSummary(archiveTarget.sessionId)?.queuedCount, 0)
+      assert.deepEqual(
+        promptOrderByDriverSession.get('drv-q-4'),
+        ['arch-1'],
+        'force-archived session must NEVER dispatch queued arch-2',
+      )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })

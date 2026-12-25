@@ -325,6 +325,9 @@ function cloneChiefNodeState(entry: ChiefNodeState): ChiefNodeState {
       ? { ...entry.liveTurn, blocks: [...entry.liveTurn.blocks] }
       : null,
     activeDelegations: entry.activeDelegations.map((d) => ({ ...d })),
+    ...(entry.queuedMessages
+      ? { queuedMessages: entry.queuedMessages.map((q) => ({ ...q })) }
+      : {}),
     ...(entry.recentRollovers
       ? { recentRollovers: entry.recentRollovers.map(cloneChiefRollover) }
       : {}),

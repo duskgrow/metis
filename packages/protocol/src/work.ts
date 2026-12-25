@@ -12,6 +12,7 @@
 import type {
   HostPromptDeliveryMode,
   HostQuestionItem,
+  HostQueuedMessageItem,
   MetisPromptAttachment,
   MetisPromptContentPart,
   MetisPromptResourceLink,
@@ -1751,6 +1752,7 @@ export interface ChiefStateResponse {
   readonly activeDelegations: readonly ChiefDelegationSummaryDto[]
   readonly pendingAttentionCount: number
   readonly latestSeq: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly recentRollovers?: readonly ChiefRolloverDto[]
 }
 
@@ -1786,6 +1788,7 @@ export interface ChiefSendResponse {
   readonly turnId: string
   readonly rolledOver?: boolean
   readonly queued?: boolean
+  readonly queueItemId?: string
 }
 
 export interface ChiefConfigRequest {
@@ -1838,6 +1841,7 @@ export interface ChiefEventDto {
   readonly status?: 'idle' | 'running' | 'rolling_over' | 'error'
   readonly pendingAttentionCount?: number
   readonly activeDelegations?: readonly ChiefDelegationSummaryDto[]
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
 }
 
 export interface ChiefEventsResponse {

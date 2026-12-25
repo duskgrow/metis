@@ -1003,6 +1003,7 @@ function DesktopWorkspace({
     [],
   );
   const openChiefStage = useCallback(() => {
+    setChiefJumpStack([]);
     setChiefDrawerOpen(false);
     setChiefOverrideHint(null);
     setOpenedArchivedFromView(false);
@@ -1177,6 +1178,7 @@ function DesktopWorkspace({
   }, []);
   const openArchivedSessionFromView = useCallback(
     (sessionId: string) => {
+      setChiefJumpStack([]);
       setCanvasMode("session");
       setOpenedArchivedFromView(true);
       void bridge.selectSession(sessionId);
@@ -1195,10 +1197,12 @@ function DesktopWorkspace({
   }, [activeSession, openedArchivedFromView]);
 
   // Support Ctrl-o returning from a Chief-delegated child session back to Metis
+  const effectiveActiveSessionId =
+    activeSession?.id ?? snapshot.activeSessionId ?? null;
   const hasReturnedFromChief = Boolean(
     canvasMode === "session" &&
-      activeSession &&
-      chiefJumpStack[chiefJumpStack.length - 1] === activeSession.id,
+      effectiveActiveSessionId &&
+      chiefJumpStack[chiefJumpStack.length - 1] === effectiveActiveSessionId,
   );
   useEffect(() => {
     if (!hasReturnedFromChief) return;
@@ -1309,6 +1313,7 @@ function DesktopWorkspace({
         targetSid !== activeSession?.id &&
         snapshot.sessions.some((s) => s.id === targetSid)
       ) {
+        setChiefJumpStack([]);
         selectPrimaryTab("sessions");
         void bridge.selectSession(targetSid);
       }
@@ -1403,6 +1408,7 @@ function DesktopWorkspace({
   }, [kb, setCmdOpen, setSettingsOpen]);
   const selectAttentionSession = useCallback(
     (id: string) => {
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       void bridge.selectSession(id);
       kb.focusRegion("stream");
@@ -1451,6 +1457,7 @@ function DesktopWorkspace({
   const selectSession = useCallback(
     (id: string) => {
       workSessionCreateSeqRef.current += 1;
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       void bridge.selectSession(id);
     },
@@ -1595,6 +1602,7 @@ function DesktopWorkspace({
   }, [kb]);
   const handleOpenWorkspaceInspector = useCallback(
     (ctx: ActiveWorkspaceContext, tab: InspectorTab) => {
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       void bridge.selectWorkspace(ctx, { selectRecentSession: true });
       setInspectorTab(tab);
@@ -1744,6 +1752,7 @@ function DesktopWorkspace({
   const handleSelectWorkspace = useCallback(
     (ctx: ActiveWorkspaceContext) => {
       workSessionCreateSeqRef.current += 1;
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       void bridge.selectWorkspace(ctx, { selectRecentSession: true });
       notifyWorkspaceSwitch(ctx.project);
@@ -1753,6 +1762,7 @@ function DesktopWorkspace({
   const createSession = useCallback(
     (hostId: string, project: string, initialDraftGit?: DraftGitConfig) => {
       workSessionCreateSeqRef.current += 1;
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       void bridge.createSession(hostId, project, initialDraftGit);
       focusComposer();
@@ -1790,6 +1800,7 @@ function DesktopWorkspace({
           : work.status === "review"
             ? "reviewer"
             : "orchestrator";
+      setChiefJumpStack([]);
       selectPrimaryTab("sessions");
       const created = await bridge.createSession(
         targetHostId,

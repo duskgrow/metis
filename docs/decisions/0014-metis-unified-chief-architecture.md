@@ -61,10 +61,10 @@
 `packages/agent-server/src/chief-loop.ts` 实现完全可注入时钟/定时器的主动协作闭环，默认自治策略为 **`observe`**（仅汇总与建议，绝不擅自自动派发）：
 
 - **L0（静默状态）**：委派子任务启动、中间进展与步骤变更仅 0-Token 原地刷新 `delegation_card`，零模型唤醒；
-- **L1（顺风车队列）**：轻量变化（包括被限流溢出的 L2 事件与周期整理摘要）写入 `piggyback` 队列，随人类下一轮对话附带送达；
-- **L2（合并窗唤醒）**：子任务完成/异常（默认合并窗 `2,500 ms`）以及来自 `WorkDispatcher` 的 `onRouterBatchItem`（`handback` / `inbound` 批处理，默认合并窗 `15,000 ms`）合并后唤醒中枢归纳建议；仅当目标 Work 显式标记 `autonomy === 'auto'` 且待审积压 `< 8`（`DEFAULT_CHIEF_REVIEW_BACKPRESSURE_LIMIT`）时才允许调用自动派发回调；
+- **L1（顺风车队列）**：轻量变化（如周期整理摘要及 `user_cancelled` 暂停期间暂存的事件）写入 `piggyback` 队列，随人类下一轮对话附带送达；
+- **L2（合并窗唤醒）**：子任务完成/异常（默认合并窗 `2,500 ms`）以及来自 `WorkDispatcher` 的 `onRouterBatchItem`（`handback` / `inbound` 批处理，默认合并窗 `15,000 ms`）合并后无阻塞主动唤醒中枢归纳建议；仅当目标 Work 显式标记 `autonomy === 'auto'` 且待审积压 `< 8`（`DEFAULT_CHIEF_REVIEW_BACKPRESSURE_LIMIT`）时才允许调用自动派发回调；
 - **L3（即时安灯，`<= 300 ms`）**：`approval_required`、`question`、`conflict` 与 `andon` 零合并延迟立即写入 `approval_card` / `work_card` 并推高统一待处理注意力计数；
-- **滑动窗限流与条件卫生巡检**：非 L3 主动唤醒受 `maxProactiveTurnsPer10m = 3` 滑动窗口限制，超额自动降级为 L1；每 `30 min` 的 0-Token 卫生检查仅在 Work SQLite 已打开时执行，保持冷启动零副作用。
+- **全异步无阻塞与条件卫生巡检**：`chief` 委派由提示词与服务端双重保障非阻塞全异步（服务端对 `origin === 'chief'` 钳制 `wait_ms = 0`），主动唤醒不再设 `3 次 / 10 分钟` 限流与 `consecutiveWakeups = 5` 自动暂停熔断（仅保留用户显式停止 `user_cancelled` 与会话归档/终结边界）；每 `30 min` 的 0-Token 卫生检查仅在 Work SQLite 已打开时执行，保持冷启动零副作用。
 
 ### 7. `origin: 'chief'` 支撑会话隔离与 `delegatedByChief` 谱系透传
 

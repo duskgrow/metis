@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import { parseSlashCommandLine } from "@metis/protocol/runtime";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import { resolveSessionRuntimeCapabilities } from "../bridge/session-runtime";
 import {
   composerDrafts,
   resolveComposerDraftHostId,
@@ -1470,10 +1471,29 @@ export function FloatingComposer({
       }
     })();
   };
+  const runtimeCapabilities = useMemo(
+    () =>
+      resolveSessionRuntimeCapabilities(
+        provider || activeProvider
+          ? {
+              ...session,
+              provider: session.provider ?? provider ?? activeProvider,
+            }
+          : session,
+      ),
+    [activeProvider, provider, session],
+  );
+  const canQueue = runtimeCapabilities.canQueue;
+  const canSteer = runtimeCapabilities.canSteer;
+  const canSubmitWhileRunning = canQueue || canSteer;
   const activeMode: "send" | "queue" | "steer" = isRunning
-    ? modHeld
+    ? canSteer && modHeld
       ? "steer"
-      : "queue"
+      : canQueue
+        ? "queue"
+        : canSteer
+          ? "steer"
+          : "send"
     : "send";
   const mod = isMacPlatform() ? "⌘" : "Ctrl+";
 
@@ -1676,6 +1696,18 @@ export function FloatingComposer({
     focusEditor();
   };
   const submit = (mode: "send" | "queue" | "steer") => {
+    let effectiveMode = mode;
+    if (isRunning) {
+      if (effectiveMode === "steer" && !canSteer) {
+        if (canQueue) effectiveMode = "queue";
+        else return;
+      } else if (effectiveMode === "queue" && !canQueue) {
+        if (canSteer) effectiveMode = "steer";
+        else return;
+      } else if (effectiveMode === "send" && !canSubmitWhileRunning) {
+        return;
+      }
+    }
     const prunedDoc = pruneOrphanInlineNodes(docRef.current);
     const ser = serializeComposerDocument(prunedDoc);
     const diffAttachment: ComposerAttachment[] =
@@ -1776,8 +1808,8 @@ export function FloatingComposer({
       outboundAttachments = trayMerged.length > 0 ? trayMerged : undefined;
     }
 
-    const result = onSend(cleanDisplay, mode, {
-      mode,
+    const result = onSend(cleanDisplay, effectiveMode, {
+      mode: effectiveMode,
       ...(outboundAttachments ? { attachments: outboundAttachments } : {}),
       ...(outboundContentParts ? { contentParts: outboundContentParts } : {}),
       ...(session.isDraft ? { roleId: draftRoleIdRef.current } : {}),
@@ -1928,7 +1960,17 @@ export function FloatingComposer({
     setActiveTrigger(sel.trigger);
   };
   const handleEditorSubmit = (meta: MarkdownComposerSubmitMeta) => {
-    submit(isRunning ? (meta.modKey ? "steer" : "queue") : "send");
+    if (isRunning) {
+      if (meta.modKey && canSteer) {
+        submit("steer");
+      } else if (canQueue) {
+        submit("queue");
+      } else if (canSteer) {
+        submit("steer");
+      }
+      return;
+    }
+    submit("send");
   };
   const handleAutoCollapsedPaste = (
     node: Extract<ComposerInlineNode, { kind: "pasted_text" }>,
@@ -2015,7 +2057,13 @@ export function FloatingComposer({
     : noModelConfigured
       ? "请先配置模型后再发送消息…"
       : isRunning
-        ? `继续输入… Enter 排队 · ${mod}Enter Steer`
+        ? canQueue && canSteer
+          ? `继续输入… Enter 排队 · ${mod}Enter Steer`
+          : canQueue
+            ? "继续输入… Enter 排队（本轮结束后自动发送）"
+            : canSteer
+              ? "继续输入… Enter Steer"
+              : "本轮执行中，请等待完成或点击停止…"
         : isContinuableSubagent
           ? "继续向此子代理发送指令…"
           : (placeholderProp ?? "输入消息，/ 命令，@ 文件…");
@@ -3303,7 +3351,8 @@ export function FloatingComposer({
                   disabled ||
                   !hasContent ||
                   noModelConfigured ||
-                  Boolean(draftBranchError)
+                  Boolean(draftBranchError) ||
+                  (isRunning && !canSubmitWhileRunning)
                 }
                 onClick={() => submit(activeMode)}
                 title={
@@ -3312,7 +3361,13 @@ export function FloatingComposer({
                     : draftBranchError
                       ? draftBranchError
                       : isRunning
-                        ? `Enter 排队 · ${mod}Enter Steer`
+                        ? canQueue && canSteer
+                          ? `Enter 排队 · ${mod}Enter Steer`
+                          : canQueue
+                            ? "加入排队，本轮结束后自动发送 (Enter)"
+                            : canSteer
+                              ? "Steer (Enter)"
+                              : "当前引擎执行中暂不支持排队或插话，请等待完成或先停止"
                         : "发送 (Enter)"
                 }
               >

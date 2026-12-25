@@ -53,10 +53,14 @@ import {
   type HostEngineMcpBudgetState,
   type HostEngineMcpDefaultsResponse,
   type HostMcpCatalogResponse,
+  type HostPromptDeliveryMode,
+  type HostQueuedMessageItem,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostSessionForkResponse,
   type HostSessionOrigin,
+  type HostSessionQueueAction,
+  type HostSessionQueueUpdateResponse,
   type HostSessionRewindResponse,
   type HostSessionState,
   type MetisCapabilityId,
@@ -253,6 +257,7 @@ export type AcpServiceErrorCode =
   | 'INVALID_SESSION_ID'
   | 'ARTIFACT_TOO_LARGE'
   | 'UNSUPPORTED_TYPE'
+  | 'UNSUPPORTED_OPERATION'
   | 'ARTIFACT_READ_FAILED'
 
 export type AcpTrackedSessionState =
@@ -549,6 +554,8 @@ export interface AcpSessionSummary {
   readonly pendingElicitations: readonly AcpPendingElicitationView[]
   readonly capabilities?: AcpAgentCapabilities
   readonly lastSeq: number
+  readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: AcpSubagentMode
@@ -752,6 +759,26 @@ interface TrackedTerminalOutputSnapshot {
   readonly exitStatus?: AcpTerminalExitStatus
 }
 
+interface QueuedAcpPromptEntry {
+  readonly id: string
+  readonly createdAtMs: number
+  previewText: string
+  params: {
+    readonly sessionId: string
+    readonly text?: string
+    readonly blocks?: readonly AcpPromptBlock[]
+    readonly contentParts?: readonly MetisPromptContentPart[]
+    readonly idempotencyKey?: string
+  }
+  readonly internalOpts?: {
+    readonly promptOrigin?: 'user' | 'delegation_wakeup'
+    readonly wakeupDisplayText?: string
+    readonly wakeupSenderSessionId?: string
+    readonly wirePrefixText?: string
+    readonly onAsyncFailure?: () => void
+  }
+}
+
 interface TrackedSession {
   readonly sessionId: string
   readonly driverId: string
@@ -821,6 +848,9 @@ interface TrackedSession {
   compactedUpToSeq: number
   historyRevision: number
   activePrompts: number
+  promptDispatchInFlight?: boolean
+  activeLaunchAbort?: AbortController
+  readonly promptQueue: QueuedAcpPromptEntry[]
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
   readonly pendingElicitations: Map<string, PendingElicitationEntry>
   readonly compactionSummaryBuffers: Map<string, string>
@@ -3883,6 +3913,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       subagentName: tracked.subagentName,
       subagentCanCancel: tracked.subagentCanCancel,
       pendingPermissionIds: Array.from(tracked.pendingPermissions.keys()),
+      queuedCount: tracked.promptQueue.length,
+      queuedMessageIds: tracked.promptQueue.map((entry) => `${entry.id}:${entry.previewText}`),
       latestCursorId: tracked.latestCursorId,
       historyRevision: tracked.historyRevision,
       artifacts: tracked.artifacts,
@@ -5526,6 +5558,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         compactedUpToSeq: 0,
         historyRevision: 0,
         activePrompts: 0,
+        promptQueue: [],
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
         compactionSummaryBuffers: new Map(),
@@ -5840,6 +5873,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly session: AcpSessionSummary
     readonly driverSessionId?: string
     readonly events: readonly AcpSessionEventEnvelope[]
+    readonly queuedMessages: readonly HostQueuedMessageItem[]
     readonly resetRequired?: boolean
     readonly hasPriorMessages?: boolean
     readonly engine?: AcpEngineSummary
@@ -5853,6 +5887,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const driver = this.getDriver(tracked.driverId)
     const engine = driver ? this.buildEngineSummary(driver) : undefined
     const metaVersion = this.computeTrackedMetaVersion(tracked, engine)
+    const queuedMessages = this.summarizePromptQueue(tracked)
     const cursorLaggingCompaction =
       sinceSeq > 0 && tracked.compactedUpToSeq > 0 && sinceSeq < tracked.compactedUpToSeq
     const cursorRegressed = sinceSeq > 0 && sinceSeq > lastSeq
@@ -5861,6 +5896,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         session: this.toSessionSummary(tracked),
         ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
         events: coalesceSessionEvents(tracked.events),
+        queuedMessages,
         resetRequired: true,
         ...(engine ? { engine } : {}),
         metaVersion,
@@ -5884,6 +5920,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       session: this.toSessionSummary(tracked),
       ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
       events,
+      queuedMessages,
       ...(hasPriorMessages !== undefined ? { hasPriorMessages } : {}),
       ...(engine ? { engine } : {}),
       metaVersion,
@@ -5908,6 +5945,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   ): Promise<{
     readonly session: AcpSessionSummary | Omit<AcpSessionSummary, 'availableCommands' | 'configOptions'>
     readonly events: readonly AcpSessionEventEnvelope[]
+    readonly queuedMessages?: readonly HostQueuedMessageItem[]
     readonly resetRequired?: boolean
     readonly hasPriorMessages?: boolean
     readonly engine?: AcpEngineSummary
@@ -5954,6 +5992,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       return {
         session: compactSession,
         events: data.events,
+        queuedMessages: data.queuedMessages,
         ...(data.hasPriorMessages !== undefined ? { hasPriorMessages: data.hasPriorMessages } : {}),
         metaVersion: data.metaVersion,
       }
@@ -5971,12 +6010,164 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     )
   }
 
+  private summarizePromptQueue(tracked: TrackedSession): HostQueuedMessageItem[] {
+    return tracked.promptQueue.map((entry) => ({
+      id: entry.id,
+      queue: 'next-turn',
+      text: entry.previewText,
+      createdAt: entry.createdAtMs,
+    }))
+  }
+
+  private clearPromptQueue(tracked: TrackedSession): boolean {
+    if (tracked.promptQueue.length === 0) return false
+    const dropped = tracked.promptQueue.splice(0, tracked.promptQueue.length)
+    for (const item of dropped) {
+      try {
+        item.internalOpts?.onAsyncFailure?.()
+      } catch {
+        // Best-effort rollback hook.
+      }
+    }
+    return true
+  }
+
+  private resolveQueuedPreviewText(
+    params: {
+      readonly text?: string
+      readonly blocks?: readonly AcpPromptBlock[]
+    },
+    resolvedBlocks: readonly AcpPromptBlock[],
+  ): string {
+    if (typeof params.text === 'string' && params.text.trim().length > 0) {
+      return params.text.trim()
+    }
+    for (const block of resolvedBlocks) {
+      if (block.type === 'text' && block.text.trim().length > 0) {
+        return block.text.trim()
+      }
+    }
+    return '[附件]'
+  }
+
+  private drainPromptQueueIfIdle(tracked: TrackedSession): boolean {
+    if (
+      this.disposed ||
+      tracked.archived ||
+      !this.trackedSessions.has(tracked.sessionId) ||
+      tracked.promptDispatchInFlight ||
+      tracked.activePrompts > 0 ||
+      tracked.pendingPermissions.size > 0 ||
+      tracked.pendingElicitations.size > 0 ||
+      tracked.promptQueue.length === 0
+    ) {
+      return false
+    }
+    const nextEntry = tracked.promptQueue.shift()!
+    this.launchPromptAsync(tracked, nextEntry.params, nextEntry.internalOpts, false)
+    return true
+  }
+
+  private launchPromptAsync(
+    tracked: TrackedSession,
+    params: {
+      readonly sessionId: string
+      readonly text?: string
+      readonly blocks?: readonly AcpPromptBlock[]
+      readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly idempotencyKey?: string
+    },
+    internalOpts:
+      | {
+          readonly promptOrigin?: 'user' | 'delegation_wakeup'
+          readonly wakeupDisplayText?: string
+          readonly wakeupSenderSessionId?: string
+          readonly wirePrefixText?: string
+          readonly onAsyncFailure?: () => void
+        }
+      | undefined,
+    allowInitialDelegatedPrompt: boolean,
+  ): void {
+    if (allowInitialDelegatedPrompt) {
+      tracked.delegatedInitialPromptConsumed = true
+    }
+    const startSeq = tracked.nextSeq
+    const promptStartTs = this.now()
+    const launchAbort = new AbortController()
+    tracked.activeLaunchAbort = launchAbort
+    tracked.promptDispatchInFlight = true
+    tracked.state = 'running'
+    tracked.lastActivityMs = promptStartTs
+    if (tracked.origin === 'subagent') {
+      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, 'running', promptStartTs)
+    }
+    this.eventBus.notify(params.sessionId)
+    const forwardInternalOpts =
+      allowInitialDelegatedPrompt || internalOpts
+        ? {
+            ...(allowInitialDelegatedPrompt ? { initialDelegatedPromptAuthorized: true } : {}),
+            ...(internalOpts ?? {}),
+          }
+        : undefined
+    void this.sendPrompt({ ...params, signal: launchAbort.signal }, forwardInternalOpts)
+      .catch((err) => {
+        try {
+          internalOpts?.onAsyncFailure?.()
+        } catch {
+          // Best-effort rollback hook.
+        }
+        const current = this.trackedSessions.get(params.sessionId)
+        if (!current) return
+        const alreadyEmittedIdle = current.events.some(
+          (e) => e.seq >= startSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
+        )
+        if (!alreadyEmittedIdle) {
+          const message = err instanceof Error ? err.message : String(err)
+          const isCancelled = err instanceof JsonRpcError && err.code === -32800
+          this.handleSessionEvent(params.sessionId, {
+            kind: 'state_update',
+            sessionId: params.sessionId,
+            state: 'idle',
+            stopReason: isCancelled ? 'cancelled' : 'error',
+            ...(isCancelled
+              ? {}
+              : { error: { code: err instanceof JsonRpcError ? err.code : -32603, message } }),
+          })
+        }
+      })
+      .finally(() => {
+        const current = this.trackedSessions.get(params.sessionId)
+        if (!current) return
+        if (current.activeLaunchAbort === launchAbort) {
+          current.activeLaunchAbort = undefined
+        }
+        current.promptDispatchInFlight = false
+        if (this.drainPromptQueueIfIdle(current)) {
+          return
+        }
+        if (
+          current.activePrompts === 0 &&
+          current.state === 'running' &&
+          current.pendingPermissions.size === 0 &&
+          current.pendingElicitations.size === 0
+        ) {
+          current.state = 'idle'
+          if (current.origin === 'subagent') {
+            current.subagentTiming = updateSubagentTiming(current.subagentTiming, 'idle', this.now())
+          }
+          this.eventBus.notify(params.sessionId)
+        }
+        this.flushSessionNow(current)
+      })
+  }
+
   startPromptAsync(
     params: {
       readonly sessionId: string
       readonly text?: string
       readonly blocks?: readonly AcpPromptBlock[]
       readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly mode?: HostPromptDeliveryMode
       readonly idempotencyKey?: string
     },
     internalOpts?: {
@@ -5986,7 +6177,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       readonly wirePrefixText?: string
       readonly onAsyncFailure?: () => void
     },
-  ): { readonly accepted: true } {
+  ): { readonly accepted: true; readonly queued?: boolean; readonly queueItemId?: string } {
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
@@ -6015,19 +6206,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话已归档，请先恢复后再发送消息',
       )
     }
-    if (
-      internalOpts?.promptOrigin === 'delegation_wakeup' &&
-      tracked.activePrompts > 0
-    ) {
+    if (params.mode === 'steer') {
       throw new AcpServiceError(
-        409,
-        'SESSION_BUSY',
-        '会话当前处于活跃状态，稍后重试后台子代理通知',
+        400,
+        'UNSUPPORTED_OPERATION',
+        '当前引擎不支持运行中插话（Steer），请排队等待本轮结束',
       )
     }
     if (
       internalOpts?.promptOrigin === 'delegation_wakeup' &&
-      this.isTrackedSessionBusy(tracked)
+      (tracked.activePrompts > 0 ||
+        this.isTrackedSessionBusy(tracked) ||
+        tracked.promptQueue.length > 0)
     ) {
       throw new AcpServiceError(
         409,
@@ -6046,65 +6236,114 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话所在目录或 Worktree 已不存在，无法继续对话',
       )
     }
-    if (allowInitialDelegatedPrompt) {
-      tracked.delegatedInitialPromptConsumed = true
-    }
-    const startSeq = tracked.nextSeq
-    const promptStartTs = this.now()
-    tracked.state = 'running'
-    tracked.lastActivityMs = promptStartTs
-    if (tracked.origin === 'subagent') {
-      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, 'running', promptStartTs)
-    }
-    this.eventBus.notify(params.sessionId)
-    const forwardInternalOpts =
-      allowInitialDelegatedPrompt || internalOpts
-        ? {
-            ...(allowInitialDelegatedPrompt ? { initialDelegatedPromptAuthorized: true } : {}),
-            ...(internalOpts ?? {}),
+
+    const isActivelyBusy = this.isTrackedSessionBusy(tracked)
+    const shouldEnqueue =
+      internalOpts?.promptOrigin !== 'delegation_wakeup' &&
+      (isActivelyBusy || tracked.promptQueue.length > 0)
+    if (shouldEnqueue) {
+      const normalizedKey = optStr(params.idempotencyKey)
+      if (normalizedKey) {
+        const existing = tracked.promptQueue.find(
+          (entry) => entry.params.idempotencyKey === normalizedKey,
+        )
+        if (existing) {
+          if (!isActivelyBusy) {
+            this.drainPromptQueueIfIdle(tracked)
           }
-        : undefined
-    void this.sendPrompt(params, forwardInternalOpts)
-      .catch((err) => {
+          return { accepted: true, queued: true, queueItemId: existing.id }
+        }
+      }
+      const createdAtMs = this.now()
+      const entryId = normalizedKey ? `acpq-${normalizedKey}` : `acpq-${randomUUID()}`
+      const queuedEntry: QueuedAcpPromptEntry = {
+        id: entryId,
+        createdAtMs,
+        previewText: this.resolveQueuedPreviewText(params, blocks),
+        params: {
+          sessionId: params.sessionId,
+          ...(params.text !== undefined ? { text: params.text } : {}),
+          ...(params.blocks !== undefined ? { blocks: params.blocks } : {}),
+          ...(params.contentParts !== undefined ? { contentParts: params.contentParts } : {}),
+          ...(normalizedKey ? { idempotencyKey: normalizedKey } : {}),
+        },
+        ...(internalOpts ? { internalOpts } : {}),
+      }
+      tracked.promptQueue.push(queuedEntry)
+      tracked.lastActivityMs = createdAtMs
+      if (!isActivelyBusy) {
+        // Recover any previously stranded queue head while preserving FIFO order.
+        this.drainPromptQueueIfIdle(tracked)
+      }
+      this.eventBus.notify(params.sessionId)
+      return { accepted: true, queued: true, queueItemId: entryId }
+    }
+
+    this.launchPromptAsync(tracked, params, internalOpts, allowInitialDelegatedPrompt)
+    return { accepted: true }
+  }
+
+  updateSessionQueue(params: {
+    readonly sessionId: string
+    readonly itemId: string
+    readonly action: HostSessionQueueAction
+  }): HostSessionQueueUpdateResponse {
+    const tracked = this.trackedSessions.get(params.sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${params.sessionId}`)
+    }
+    if (params.action.kind === 'steer') {
+      throw new AcpServiceError(
+        400,
+        'UNSUPPORTED_OPERATION',
+        '当前引擎不支持运行中插话（Steer）',
+      )
+    }
+    const idx = tracked.promptQueue.findIndex((entry) => entry.id === params.itemId)
+    if (params.action.kind === 'remove') {
+      if (idx !== -1) {
+        const [removed] = tracked.promptQueue.splice(idx, 1)
         try {
-          internalOpts?.onAsyncFailure?.()
+          removed?.internalOpts?.onAsyncFailure?.()
         } catch {
           // Best-effort rollback hook.
         }
-        const current = this.trackedSessions.get(params.sessionId)
-        if (!current) return
-        const alreadyEmittedIdle = current.events.some(
-          (e) => e.seq >= startSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
-        )
-        if (!alreadyEmittedIdle) {
-          const message = err instanceof Error ? err.message : String(err)
-          this.handleSessionEvent(params.sessionId, {
-            kind: 'state_update',
-            sessionId: params.sessionId,
-            state: 'idle',
-            stopReason: 'error',
-            error: { code: err instanceof JsonRpcError ? err.code : -32603, message },
-          })
+        this.eventBus.notify(params.sessionId)
+      }
+      const queuedMessages = this.summarizePromptQueue(tracked)
+      return {
+        ok: true,
+        sessionId: params.sessionId,
+        removed: idx !== -1,
+        queuedCount: queuedMessages.length,
+        queuedMessages,
+      }
+    }
+    if (params.action.kind === 'edit') {
+      const nextText = typeof params.action.text === 'string' ? params.action.text.trim() : ''
+      if (!nextText) {
+        throw new AcpServiceError(400, 'INVALID_REQUEST', '排队消息内容不能为空')
+      }
+      if (idx !== -1) {
+        const target = tracked.promptQueue[idx]!
+        target.previewText = nextText
+        target.params = {
+          ...target.params,
+          text: nextText,
+          blocks: [{ type: 'text', text: nextText }],
+          contentParts: undefined,
         }
-      })
-      .finally(() => {
-        const current = this.trackedSessions.get(params.sessionId)
-        if (!current) return
-        if (
-          current.activePrompts === 0 &&
-          current.state === 'running' &&
-          current.pendingPermissions.size === 0 &&
-          current.pendingElicitations.size === 0
-        ) {
-          current.state = 'idle'
-          if (current.origin === 'subagent') {
-            current.subagentTiming = updateSubagentTiming(current.subagentTiming, 'idle', this.now())
-          }
-          this.eventBus.notify(params.sessionId)
-        }
-        this.flushSessionNow(current)
-      })
-    return { accepted: true }
+        this.eventBus.notify(params.sessionId)
+      }
+      const queuedMessages = this.summarizePromptQueue(tracked)
+      return {
+        ok: true,
+        sessionId: params.sessionId,
+        queuedCount: queuedMessages.length,
+        queuedMessages,
+      }
+    }
+    throw new AcpServiceError(400, 'INVALID_REQUEST', 'Unsupported queue action')
   }
 
   async sendPrompt(
@@ -6189,6 +6428,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     if (!this.supervisor.getSession(params.sessionId)) {
       await this.ensureSessionLive(tracked)
+    }
+    if (!this.trackedSessions.has(params.sessionId) || tracked.archived) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_ARCHIVED',
+        '该会话已归档或已关闭，无法发送消息',
+      )
+    }
+    if (params.signal?.aborted) {
+      throw new JsonRpcError(-32800, 'Prompt cancelled before dispatch')
     }
 
     const {
@@ -6386,6 +6635,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
         if (this.trackedSessions.has(params.sessionId)) {
           this.flushSessionNow(tracked)
+          if (!tracked.promptDispatchInFlight) {
+            this.drainPromptQueueIfIdle(tracked)
+          }
         }
       }
     }
@@ -6619,6 +6871,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   cancelSession(sessionId: string): void {
     const tracked = this.trackedSessions.get(sessionId)
+    const clearedQueue = tracked ? this.clearPromptQueue(tracked) : false
+    if (clearedQueue) {
+      this.eventBus.notify(sessionId)
+    }
+    const hadInFlightLaunch = Boolean(tracked?.promptDispatchInFlight)
+    tracked?.activeLaunchAbort?.abort()
     if (tracked?.origin === 'subagent') {
       if (!tracked.subagentCanCancel) {
         throw new AcpServiceError(
@@ -6629,12 +6887,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       const cancelled = this.supervisor.cancelSession(sessionId)
       if (!cancelled) {
+        if (clearedQueue || hadInFlightLaunch) return
         throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
       }
       return
     }
     const managed = this.supervisor.getSession(sessionId)
     if (!managed) {
+      if (clearedQueue || hadInFlightLaunch) return
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
     }
     managed.client.cancelSession(managed.sessionId)
@@ -6887,6 +7147,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     for (const id of allIds) {
       const entry = this.trackedSessions.get(id)
       if (!entry) continue
+      entry.archived = true
+      entry.archivedAtMs = archivedAtMs
+      entry.promptDispatchInFlight = false
+      entry.activeLaunchAbort?.abort()
+      this.clearPromptQueue(entry)
       this.cancelPendingInteractions(entry, { emitEvents: true, note: 'session_archived' })
       try {
         await this.supervisor.closeSession(id)
@@ -6898,8 +7163,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         this.agyRoleCompiler?.cleanupSessionPolicy(entry.driverSessionId)
       }
       this.sessionPolicyRegistry?.clearGrants(id)
-      entry.archived = true
-      entry.archivedAtMs = archivedAtMs
       entry.state = entry.origin === 'subagent' && entry.state === 'error' ? 'error' : 'idle'
       entry.activePrompts = 0
       if (entry.origin === 'subagent' && entry.subagentTiming?.active) {
@@ -6994,6 +7257,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         item.latestTerminalOutputs.clear()
         item.state = 'idle'
         item.activePrompts = 0
+        item.promptDispatchInFlight = false
+        item.activeLaunchAbort?.abort()
+        this.clearPromptQueue(item)
       }
       this.sessionPolicyRegistry?.clearGrants(id)
       this.sessionPolicyRegistry?.unbindSession(id)
@@ -7349,6 +7615,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       compactedUpToSeq: 0,
       historyRevision: 0,
       activePrompts: 0,
+      promptQueue: [],
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),
@@ -7546,6 +7813,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const trackedIds = [...this.trackedSessions.keys()]
     for (const tracked of this.trackedSessions.values()) {
       this.cancelPendingInteractions(tracked, { emitEvents: false })
+      this.clearPromptQueue(tracked)
       tracked.compactionSummaryBuffers.clear()
       tracked.terminalToToolCallId.clear()
       tracked.latestTerminalOutputs.clear()
@@ -7878,6 +8146,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       entry.state === 'waiting_permission' ||
       entry.state === 'waiting_elicitation' ||
       entry.activePrompts > 0 ||
+      entry.promptDispatchInFlight === true ||
       entry.pendingPermissions.size > 0 ||
       entry.pendingElicitations.size > 0
     )
@@ -8048,6 +8317,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         compactedUpToSeq: 0,
         historyRevision: 0,
         activePrompts: 0,
+        promptQueue: [],
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
         compactionSummaryBuffers: new Map(),
@@ -8275,6 +8545,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             compactedUpToSeq: 0,
             historyRevision: 0,
             activePrompts: 0,
+            promptQueue: [],
             pendingPermissions: new Map(),
             pendingElicitations: new Map(),
             compactionSummaryBuffers: new Map(),
@@ -9916,6 +10187,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (tracked.origin === 'subagent') {
       tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
     }
+    if (tracked.state === 'idle') {
+      this.drainPromptQueueIfIdle(tracked)
+    }
   }
 
   private cancelPendingInteractions(
@@ -10208,6 +10482,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingElicitations: [...tracked.pendingElicitations.values()].map((p) => p.view),
       ...(capabilities ? { capabilities } : {}),
       lastSeq: tracked.nextSeq - 1,
+      queuedCount: tracked.promptQueue.length,
+      queuedMessages: this.summarizePromptQueue(tracked),
       ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(tracked.parentSessionId ? { parentSessionId: tracked.parentSessionId } : {}),
       ...(tracked.subagentMode ? { subagentMode: tracked.subagentMode } : {}),
@@ -10816,6 +11092,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       compactedUpToSeq: loadedCompactedUpToSeq,
       historyRevision,
       activePrompts: 0,
+      promptQueue: [],
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),

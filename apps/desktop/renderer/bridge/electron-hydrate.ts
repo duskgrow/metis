@@ -82,6 +82,11 @@ export interface HydrateNodeOptions {
   ) => void;
   readonly fetchStartedAtMs?: number;
   readonly allowApprovalPruning?: boolean;
+  readonly shouldPreserveSession?: (
+    session: SessionItem,
+    fetchStartedAtMs: number,
+  ) => boolean;
+  readonly onAuthoritativeSessionIds?: (sessionIds: ReadonlySet<string>) => void;
 }
 
 export interface HydrateTier1Result {
@@ -1494,6 +1499,17 @@ export async function hydrateNodeTier1(
           fetchStartedAtMs,
         )
       : normalizeSessions(legacySessRes!.data, liveHost, wsData);
+    const incomingIdSet = new Set(incoming.map((s) => s.id));
+    opts?.onAuthoritativeSessionIds?.(incomingIdSet);
+    if (opts?.shouldPreserveSession) {
+      for (const prev of state.sessions) {
+        if (prev.hostId !== nodeId || incomingIdSet.has(prev.id)) continue;
+        if (opts.shouldPreserveSession(prev, fetchStartedAtMs)) {
+          incoming.push(prev);
+          incomingIdSet.add(prev.id);
+        }
+      }
+    }
     state.sessions = mergeNodeSessions(
       state.sessions,
       nodeId,

@@ -69,6 +69,7 @@ import {
   type HostMcpServerSummary,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
+  type HostQueuedMessageItem,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostRespondPermissionRequest,
@@ -99,6 +100,8 @@ import {
   type HostSessionOrigin,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
+  type HostSessionQueueUpdateRequest,
+  type HostSessionQueueUpdateResponse,
   type HostSessionQuestionReplyRequest,
   type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
@@ -211,6 +214,7 @@ export interface MetisRuntimeClient {
   listSessions(): Promise<HostSessionsListResponse>
   createSession(req?: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
   sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse>
+  updateSessionQueue(req: HostSessionQueueUpdateRequest): Promise<HostSessionQueueUpdateResponse>
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   setPermissionMode(req: HostSetPermissionModeRequest): Promise<HostSetPermissionModeResponse>
@@ -344,6 +348,23 @@ function nonNegativeInt(value: unknown): number | undefined {
 function positiveInt(value: unknown): number | undefined {
   const n = nonNegativeInt(value)
   return n !== undefined && n > 0 ? n : undefined
+}
+
+function normalizeQueuedMessagesList(raw: unknown): HostQueuedMessageItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: HostQueuedMessageItem[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const id = nonEmptyString(item.id)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const queue = item.queue === 'next-step' ? 'next-step' : 'next-turn'
+    const text = typeof item.text === 'string' ? item.text : ''
+    const createdAt = finiteNumber(item.createdAt) ?? 0
+    out.push({ id, queue, text, createdAt })
+  }
+  return out
 }
 
 function normalizeUniqueStringList(raw: unknown): string[] | undefined {
@@ -1676,7 +1697,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const sessionGrants = normalizeSessionGrantsList(value.sessionGrants)
   const lastSeq = nonNegativeInt(value.lastSeq)
   const asOfSeq = nonNegativeInt(value.asOfSeq)
-  const queuedCount = nonNegativeInt(value.queuedCount)
+  const queuedMessages = normalizeQueuedMessagesList(value.queuedMessages)
+  const queuedCount = nonNegativeInt(value.queuedCount) ?? queuedMessages?.length
   const tier = nonEmptyString(value.tier)
   const configOptions = normalizeConfigOptionsList(value.configOptions)
   const availableCommands = Array.isArray(value.availableCommands)
@@ -1745,6 +1767,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(lastSeq !== undefined ? { lastSeq } : {}),
     ...(asOfSeq !== undefined ? { asOfSeq } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(queuedMessages !== undefined ? { queuedMessages } : {}),
     ...(tier !== undefined ? { tier } : {}),
     ...(configOptions !== undefined ? { configOptions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
@@ -2606,6 +2629,8 @@ function normalizeSessionEventsResponse(
     typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
   const artifacts = normalizeSessionArtifactsList(raw.artifacts, sessionId)
   const artifactCount = nonNegativeInt(raw.artifactCount)
+  const queuedMessages = normalizeQueuedMessagesList(raw.queuedMessages)
+  const queuedCount = nonNegativeInt(raw.queuedCount) ?? queuedMessages?.length
   const capabilities = isRecord(raw.capabilities)
     ? normalizeCapabilities(raw.capabilities)
     : undefined
@@ -2645,6 +2670,8 @@ function normalizeSessionEventsResponse(
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(artifactCount !== undefined ? { artifactCount } : {}),
     ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(queuedMessages !== undefined ? { queuedMessages } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(session !== undefined ? { session } : {}),
     ...(engine !== undefined ? { engine } : {}),
@@ -3373,12 +3400,49 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
       const accepted = isRecord(raw) && typeof raw.accepted === 'boolean' ? raw.accepted : true
       const turnId = isRecord(raw) ? nonEmptyString(raw.turnId) : undefined
+      const queued = isRecord(raw) && typeof raw.queued === 'boolean' ? raw.queued : undefined
+      const queueItemId = isRecord(raw) ? nonEmptyString(raw.queueItemId) : undefined
 
       return {
         ok: true,
         accepted,
         sessionId: resolvedSessionId,
         ...(turnId !== undefined ? { turnId } : {}),
+        ...(queued !== undefined ? { queued } : {}),
+        ...(queueItemId !== undefined ? { queueItemId } : {}),
+      }
+    },
+
+    async updateSessionQueue(
+      req: HostSessionQueueUpdateRequest,
+    ): Promise<HostSessionQueueUpdateResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'updateSessionQueue')
+      const itemId = nonEmptyString(req.itemId)
+      if (!itemId) {
+        throw new Error('metis-client: updateSessionQueue requires a non-empty itemId')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionQueue,
+        jsonPostInit({
+          sessionId,
+          itemId,
+          action: req.action,
+        }),
+      )
+      assertNotErrorResponse(raw, 'updateSessionQueue')
+      const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const removed = isRecord(raw) && typeof raw.removed === 'boolean' ? raw.removed : undefined
+      const queuedMessages = isRecord(raw)
+        ? normalizeQueuedMessagesList(raw.queuedMessages)
+        : undefined
+      const queuedCount =
+        (isRecord(raw) ? nonNegativeInt(raw.queuedCount) : undefined) ?? queuedMessages?.length
+      return {
+        ok: true,
+        sessionId: resolvedSessionId,
+        ...(removed !== undefined ? { removed } : {}),
+        ...(queuedCount !== undefined ? { queuedCount } : {}),
+        ...(queuedMessages !== undefined ? { queuedMessages } : {}),
       }
     },
 

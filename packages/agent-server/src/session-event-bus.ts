@@ -75,6 +75,7 @@ export interface SessionMetaVersionInput {
   readonly pendingPermissionIds?: readonly string[]
   readonly provider?: string
   readonly queuedCount?: number
+  readonly queuedMessageIds?: readonly string[]
   readonly latestCursorId?: string
   readonly historyRevision?: number
   readonly artifacts?: ReadonlyArray<{
@@ -172,6 +173,7 @@ export function computeSessionMetaVersion(input: SessionMetaVersionInput): strin
     input.pendingPermissionIds ? [...input.pendingPermissionIds].sort() : [],
     input.provider ?? '',
     input.queuedCount ?? 0,
+    input.queuedMessageIds ?? [],
     input.latestCursorId ?? '',
     input.historyRevision ?? 0,
     (input.artifacts ?? []).map((art) => `${art.id}@${art.revision}`).sort(),

@@ -155,7 +155,7 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 28)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 29)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -171,6 +171,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       commandExecute: '/api/metis/commands/execute',
       sessions: '/api/metis/sessions',
       sessionPrompt: '/api/metis/sessions/prompt',
+      sessionQueue: '/api/metis/sessions/queue',
       sessionCancel: '/api/metis/sessions/cancel',
       sessionConfig: '/api/metis/sessions/config',
       sessionPermissionMode: '/api/metis/sessions/permission-mode',

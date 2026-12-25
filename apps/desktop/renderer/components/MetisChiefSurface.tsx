@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,6 +12,7 @@ import {
 } from "react";
 import {
   AlertTriangle,
+  ChevronRight,
   Compass,
   Maximize2,
   RefreshCw,
@@ -40,7 +42,7 @@ import type {
   WorkId,
 } from "../bridge/types";
 import { useKeyboard } from "../keyboard/context";
-import { AssistantBlocks, ReasoningBlockView } from "./AssistantBlocks";
+import { AssistantBlocks } from "./AssistantBlocks";
 import {
   FloatingComposer,
   type ComposerDraftOverride,
@@ -359,6 +361,8 @@ export function MetisChiefSurface({
   const [draftOverride, setDraftOverride] =
     useState<ComposerDraftOverride | null>(null);
   const [isResizing, setIsResizing] = useState(false);
+  const [liveThinkingOpen, setLiveThinkingOpen] = useState(false);
+  const liveThinkingPanelId = useId();
   const [pendingConfigSelection, setPendingConfigSelection] = useState<{
     readonly provider: string;
     readonly model: string;
@@ -376,6 +380,8 @@ export function MetisChiefSurface({
   const thread = chiefState?.thread ?? null;
   const messages = chiefState?.messages ?? [];
   const liveTurn = chiefState?.liveTurn ?? null;
+  const liveTurnId = liveTurn?.turnId ?? null;
+  const liveThinkingText = liveTurn?.thinking?.trim() ? liveTurn.thinking : "";
   const activeDelegations = chiefState?.activeDelegations ?? [];
   const readingDensity: ReadingDensity = snapshot.defaultDensity ?? "standard";
 
@@ -394,6 +400,7 @@ export function MetisChiefSurface({
     setPendingConfigSelection(null);
     setLoadingOlder(false);
     setMemoryOpen(false);
+    setLiveThinkingOpen(false);
     setFrictionRequest(null);
     setFrictionBusy(false);
     setFrictionError(null);
@@ -403,6 +410,10 @@ export function MetisChiefSurface({
     setWorkStatusById({});
     autoLoadedNodeRef.current = null;
   }, [nodeId]);
+
+  useEffect(() => {
+    setLiveThinkingOpen(false);
+  }, [liveTurnId]);
 
   // Clear optimistic pending selection once server thread updates
   useEffect(() => {
@@ -734,6 +745,32 @@ export function MetisChiefSurface({
     if (!nodeId) return;
     void bridge.cancelChief?.(nodeId);
   }, [bridge, nodeId]);
+
+  const backingSessionId = thread?.activeSessionId ?? null;
+  const chiefQueuedMessages = useMemo(() => {
+    if (chiefState?.queuedMessages && chiefState.queuedMessages.length > 0) {
+      return chiefState.queuedMessages;
+    }
+    if (backingSessionId) {
+      const backingQueued = snapshot.queuedMessagesBySession?.[backingSessionId];
+      if (backingQueued && backingQueued.length > 0) return backingQueued;
+    }
+    return snapshot.queuedMessagesBySession?.[chiefSession.id] ?? [];
+  }, [
+    backingSessionId,
+    chiefSession.id,
+    chiefState?.queuedMessages,
+    snapshot.queuedMessagesBySession,
+  ]);
+
+  const handleRemoveQueued = useCallback(
+    (itemId: string) => {
+      if (!itemId) return;
+      const targetSid = backingSessionId ?? chiefSession.id;
+      void bridge.removeQueuedMessage(targetSid, itemId);
+    },
+    [backingSessionId, bridge, chiefSession.id],
+  );
 
   const handleSelectModel = useCallback(
     async (provider: string, model: string, effort?: string): Promise<boolean> => {
@@ -1147,9 +1184,9 @@ export function MetisChiefSurface({
               <span>{activeHost.name}</span>
             </span>
           )}
-          {isRunning && (
+          {chiefState?.status === "rolling_over" && !liveTurn && (
             <span className="chief-status-label" data-testid="chief-status-running">
-              {chiefState?.status === "rolling_over" ? "正在衔接上下文…" : "思考中…"}
+              正在衔接上下文…
             </span>
           )}
         </div>
@@ -1381,38 +1418,124 @@ export function MetisChiefSurface({
                 )}
               </div>
 
-              {liveTurn && (
+              {liveTurn ? (
                 <article
                   className="chief-msg chief-msg-assistant is-streaming"
                   data-testid="chief-live-turn"
                 >
-                  {liveTurn.thinking && (
-                    <ReasoningBlockView
-                      text={liveTurn.thinking}
-                      streaming={liveTurn.status === "running"}
-                      density={readingDensity}
-                      onOpenFile={onOpenFile}
-                    />
-                  )}
-                  {liveTurn.contentMd ? (
-                    <MarkdownBody
-                      content={liveTurn.contentMd}
-                      streaming={liveTurn.status === "running"}
-                      onOpenFile={onOpenFile}
-                    />
+                  {liveTurn.contentMd.trim().length > 0 ? (
+                    <>
+                      {liveThinkingText && liveThinkingOpen && (
+                        <div
+                          id={liveThinkingPanelId}
+                          className="chief-live-thinking-panel"
+                          data-testid="chief-live-thinking-content"
+                        >
+                          <div className="chief-live-thinking-head">
+                            <button
+                              type="button"
+                              className="chief-thinking-toggle is-open"
+                              aria-expanded={true}
+                              aria-controls={liveThinkingPanelId}
+                              title="收起思考内容"
+                              onClick={() => setLiveThinkingOpen(false)}
+                              data-testid="chief-live-thinking-toggle"
+                            >
+                              <span>收起思路</span>
+                              <ChevronRight
+                                size={11}
+                                className="chief-thinking-toggle-chevron"
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </div>
+                          <MarkdownBody
+                            content={liveThinkingText}
+                            compact
+                            streaming={liveTurn.status === "running"}
+                            onOpenFile={onOpenFile}
+                          />
+                        </div>
+                      )}
+                      <MarkdownBody
+                        content={liveTurn.contentMd}
+                        streaming={liveTurn.status === "running"}
+                        onOpenFile={onOpenFile}
+                      />
+                    </>
                   ) : (
-                    <div className="chief-live-status">
-                      <span className="chief-live-dot" aria-hidden="true" />
-                      <span>
-                        {liveTurn.status === "rolling_over"
-                          ? "正在平稳衔接上下文…"
-                          : liveTurn.status === "awaiting_approval"
-                            ? "等待你的确认…"
-                            : "正在整理思路…"}
-                      </span>
-                    </div>
+                    <>
+                      <div
+                        className="chief-live-status"
+                        data-testid="chief-live-status"
+                      >
+                        <span className="chief-live-dot" aria-hidden="true" />
+                        <span className="chief-live-status-text">
+                          {liveTurn.status === "rolling_over"
+                            ? "正在平稳衔接上下文…"
+                            : liveTurn.status === "awaiting_approval"
+                              ? "等待你的确认…"
+                              : "正在整理思路…"}
+                        </span>
+                        {liveThinkingText && (
+                          <button
+                            type="button"
+                            className={`chief-thinking-toggle${liveThinkingOpen ? " is-open" : ""}`}
+                            aria-expanded={liveThinkingOpen}
+                            aria-controls={
+                              liveThinkingOpen ? liveThinkingPanelId : undefined
+                            }
+                            title={
+                              liveThinkingOpen ? "收起思考内容" : "展开查看思考内容"
+                            }
+                            onClick={() => setLiveThinkingOpen((prev) => !prev)}
+                            data-testid="chief-live-thinking-toggle"
+                          >
+                            <span>
+                              {liveThinkingOpen ? "收起思路" : "查看思路"}
+                            </span>
+                            <ChevronRight
+                              size={11}
+                              className="chief-thinking-toggle-chevron"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )}
+                      </div>
+                      {liveThinkingText && liveThinkingOpen && (
+                        <div
+                          id={liveThinkingPanelId}
+                          className="chief-live-thinking-panel"
+                          data-testid="chief-live-thinking-content"
+                        >
+                          <MarkdownBody
+                            content={liveThinkingText}
+                            compact
+                            streaming={liveTurn.status === "running"}
+                            onOpenFile={onOpenFile}
+                          />
+                        </div>
+                      )}
+                    </>
                   )}
                 </article>
+              ) : (
+                chiefState?.status === "running" && (
+                  <article
+                    className="chief-msg chief-msg-assistant is-streaming"
+                    data-testid="chief-live-turn"
+                  >
+                    <div
+                      className="chief-live-status"
+                      data-testid="chief-live-status"
+                    >
+                      <span className="chief-live-dot" aria-hidden="true" />
+                      <span className="chief-live-status-text">
+                        正在整理思路…
+                      </span>
+                    </div>
+                  </article>
+                )
               )}
 
               {isStage && activeDelegations.length > 0 && (
@@ -1483,6 +1606,8 @@ export function MetisChiefSurface({
             hasGlobalError={Boolean(snapshot.lastError)}
             onSend={handleSend}
             onStop={handleStop}
+            queuedMessages={chiefQueuedMessages}
+            onRemoveQueued={handleRemoveQueued}
             draftOverride={draftOverride}
             onDraftConsumed={() => setDraftOverride(null)}
             onOpenFile={onOpenFile}

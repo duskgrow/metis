@@ -1,4 +1,7 @@
-import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
+import {
+  sanitizeExternalElicitationUrl,
+  type HostSessionSummary,
+} from "@metis/protocol/runtime";
 import {
   normalizeChatHistory,
   normalizeHostNodes,
@@ -23,6 +26,7 @@ import {
   hydrateNodeModelsAndSettings,
   hydrateNodeTier1,
   hydrateNodeTier2,
+  normalizeHostSessionSummaries,
 } from "./electron-hydrate";
 import {
   mapApprovalDecision,
@@ -188,6 +192,11 @@ export function createElectronBridge(
     string,
     ReturnType<typeof setTimeout>
   >();
+  const pendingFollowUpHydrateByNode = new Set<string>();
+  const eventUpsertedSessionById = new Map<
+    string,
+    { readonly item: SessionItem; readonly atMs: number }
+  >();
   const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
   const followSnapshotGraceMs =
     opts?.followSnapshotGraceMs ?? DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS;
@@ -203,6 +212,9 @@ export function createElectronBridge(
     typeof (api.stream?.onBatch ?? api.onStreamBatch) === "function";
   let followed: { nodeId: string; sessionId: string } | null = null;
   let followSeq = 0;
+  let selectSeq = 0;
+  let pendingMissingSelectId: string | null = null;
+  let activeSelectHydratingId: string | null = null;
 
   const prefetchScheduler = createSessionPrefetchScheduler({
     api,
@@ -261,6 +273,7 @@ export function createElectronBridge(
   const hydrateSessionFromCache = (
     sessionId: string,
     cached: SessionHistoryCacheEntry,
+    cacheOpts?: { readonly markReady?: boolean },
   ): boolean => {
     if (!sessionId || sessionId.startsWith("draft:")) return false;
     if (hasRealSessionMessages(sessionId)) return false;
@@ -274,8 +287,10 @@ export function createElectronBridge(
         ? mergeSnapshotMessages(existing, cloned)
         : cloned;
     markMessagesDirty(sessionId);
-    if (!state.historyStatusBySession) state.historyStatusBySession = {};
-    state.historyStatusBySession[sessionId] = "ready";
+    if (cacheOpts?.markReady !== false) {
+      if (!state.historyStatusBySession) state.historyStatusBySession = {};
+      state.historyStatusBySession[sessionId] = "ready";
+    }
     cachedHydratedBySession.set(sessionId, cached);
     return true;
   };
@@ -372,8 +387,94 @@ export function createElectronBridge(
       ? state.draftSession.hostId
       : undefined) ??
     state.sessions.find((s) => s.id === sessionId)?.hostId ??
+    (state.chiefByNode
+      ? Object.entries(state.chiefByNode).find(
+          ([chiefNodeId, entry]) =>
+            entry.thread?.activeSessionId === sessionId ||
+            `chief:${chiefNodeId}` === sessionId ||
+            entry.activeDelegations.some((d) => d.childSessionId === sessionId) ||
+            entry.messages.some(
+              (m) =>
+                m.kind === "delegation_card" &&
+                typeof m.meta.childSessionId === "string" &&
+                m.meta.childSessionId.trim() === sessionId,
+            ),
+        )?.[0]
+      : undefined) ??
     state.hosts.find((h) => h.status === "online" && h.lifecycle !== "hidden")
       ?.id;
+
+  const isActiveChiefDelegation = (
+    nodeId: string,
+    sessionId: string,
+  ): boolean => {
+    const entry = state.chiefByNode?.[nodeId];
+    if (!entry) return false;
+    return entry.activeDelegations.some((d) => {
+      if (d.childSessionId !== sessionId) return false;
+      const st = d.status.toLowerCase();
+      return (
+        st === "running" ||
+        st === "approval" ||
+        st === "question" ||
+        st === "queued" ||
+        st === "pending"
+      );
+    });
+  };
+
+  const upsertMissingSessionFromSummary = (
+    nodeId: string,
+    summary: HostSessionSummary,
+  ): boolean => {
+    if (
+      !summary.sessionId ||
+      state.sessions.some((s) => s.id === summary.sessionId)
+    ) {
+      return false;
+    }
+    const host = state.hosts.find((h) => h.id === nodeId);
+    if (!host) return false;
+    const wsData: NormalizedWorkspaceData = workspacesByNode.get(nodeId) ?? {
+      projects: [],
+      entries: [],
+      bySessionId: new Map(),
+      byPath: new Map(),
+      archivedIds: new Set(),
+      pinnedIds: new Set(),
+    };
+    const normalized = normalizeHostSessionSummaries(
+      [summary],
+      host,
+      wsData,
+      state,
+      now(),
+    );
+    const item = normalized[0];
+    if (!item) return false;
+    state.sessions = [...state.sessions, item];
+    eventUpsertedSessionById.set(item.id, { item, atMs: now() });
+    if (pendingMissingSelectId === item.id) {
+      pendingMissingSelectId = null;
+    }
+    if (state.activeSessionId === item.id) {
+      if (item.cwd) {
+        state.activeWorkspace = {
+          hostId: item.hostId,
+          project: item.project,
+          cwd: item.cwd,
+        };
+      }
+      void refreshCommandsForSession(item);
+      if (item.hostId && item.cwd) {
+        void extra.refreshWorkspaceGit(item.hostId, item.cwd, {
+          mode: "head",
+          sessionId: item.id,
+        });
+      }
+    }
+    return true;
+  };
 
   const refreshCommandsForSession = async (
     target: SessionItem | null | undefined,
@@ -492,6 +593,7 @@ export function createElectronBridge(
     onMissingSubagentChildren: (nodeId) => {
       scheduleHydrateForMissingSubagents(nodeId);
     },
+    onMissingSessionSummary: upsertMissingSessionFromSummary,
   });
 
   const isHostOnlineAndVisible = (nodeId: string): boolean => {
@@ -549,6 +651,7 @@ export function createElectronBridge(
 
   const clearDelegationDiscoveryTimer = (nodeId?: string): void => {
     if (nodeId !== undefined) {
+      pendingFollowUpHydrateByNode.delete(nodeId);
       const t = delegationDiscoveryTimers.get(nodeId);
       if (t) {
         clearTimeout(t);
@@ -561,6 +664,7 @@ export function createElectronBridge(
       }
       return;
     }
+    pendingFollowUpHydrateByNode.clear();
     for (const t of delegationDiscoveryTimers.values()) clearTimeout(t);
     delegationDiscoveryTimers.clear();
     for (const t of missingSubagentHydrateTimers.values()) clearTimeout(t);
@@ -569,6 +673,19 @@ export function createElectronBridge(
 
   const scheduleHydrateForMissingSubagents = (nodeId: string): void => {
     if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
+    const existingFlight = inFlightHydrateByNode.get(nodeId);
+    if (existingFlight) {
+      if (!pendingFollowUpHydrateByNode.has(nodeId)) {
+        pendingFollowUpHydrateByNode.add(nodeId);
+        void existingFlight.finally(() => {
+          pendingFollowUpHydrateByNode.delete(nodeId);
+          if (!isHostOnlineAndVisible(nodeId)) return;
+          lastMissingChildHydrateAtByNode.set(nodeId, now());
+          void hydrateAndSync(nodeId);
+        });
+      }
+      return;
+    }
     const nowMs = now();
     const last = lastMissingChildHydrateAtByNode.get(nodeId) ?? 0;
     const elapsed = nowMs - last;
@@ -823,6 +940,8 @@ export function createElectronBridge(
       void safeInvoke(() => api.sessions?.unfollow(prev));
     }
 
+    const hostOnline = isHostOnlineAndVisible(nodeId);
+    const hasSessionSummary = state.sessions.some((s) => s.id === sessionId);
     let cached: SessionHistoryCacheEntry | null =
       cachedHydratedBySession.get(sessionId) ??
       sessionHistoryCache.getSync(nodeId, sessionId);
@@ -832,19 +951,46 @@ export function createElectronBridge(
       !sessionId.startsWith("draft:") &&
       !hasRealSessionMessages(sessionId)
     ) {
-      if (markHistoryLoadingIfUnpopulated(sessionId)) {
+      if (hostOnline && markHistoryLoadingIfUnpopulated(sessionId)) {
         emit();
       }
       cached = await sessionHistoryCache.get(nodeId, sessionId);
       if (followSeq !== mySeq) return;
     }
 
+    const hostOnlineNow = isHostOnlineAndVisible(nodeId);
+    const hasSummaryNow = state.sessions.some((s) => s.id === sessionId);
     if (cached && cached.messages.length > 0 && !hasRealSessionMessages(sessionId)) {
-      if (hydrateSessionFromCache(sessionId, cached)) {
+      if (
+        hydrateSessionFromCache(sessionId, cached, {
+          markReady: hasSummaryNow,
+        })
+      ) {
+        if (!hostOnlineNow && state.historyStatusBySession?.[sessionId] === "loading") {
+          state.historyStatusBySession[sessionId] = "idle";
+        } else if (hostOnlineNow && !hasSummaryNow) {
+          if (!state.historyStatusBySession) state.historyStatusBySession = {};
+          state.historyStatusBySession[sessionId] = "loading";
+        }
+        emit();
+      }
+    } else if (!hostOnlineNow) {
+      if (state.historyStatusBySession?.[sessionId] === "loading") {
+        state.historyStatusBySession[sessionId] = "idle";
+        emit();
+      }
+    } else if (!hasSummaryNow && !sessionId.startsWith("draft:")) {
+      if (!state.historyStatusBySession) state.historyStatusBySession = {};
+      if (state.historyStatusBySession[sessionId] !== "loading") {
+        state.historyStatusBySession[sessionId] = "loading";
         emit();
       }
     } else if (markHistoryLoadingIfUnpopulated(sessionId)) {
       emit();
+    }
+
+    if (!hostOnlineNow) {
+      return;
     }
 
     if (isAcpSessionId(sessionId)) {
@@ -852,19 +998,38 @@ export function createElectronBridge(
         acpPoller.seedFromCache?.(sessionId, cached);
       }
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (
+      const isBusyTarget = Boolean(
         !target?.archived &&
-        (target?.status === "running" ||
-          target?.status === "approval" ||
-          target?.status === "question")
-      ) {
+          (target?.status === "running" ||
+            target?.status === "approval" ||
+            target?.status === "question" ||
+            (!target && isActiveChiefDelegation(nodeId, sessionId))),
+      );
+      const promoteToPollingIfActive = (): void => {
+        if (followSeq !== mySeq || state.activeSessionId !== sessionId) return;
+        const latestTarget = state.sessions.find((s) => s.id === sessionId);
+        if (
+          !latestTarget?.archived &&
+          (latestTarget?.status === "running" ||
+            latestTarget?.status === "approval" ||
+            latestTarget?.status === "question") &&
+          !acpPoller.isPolling?.(sessionId)
+        ) {
+          acpPoller.startPolling(nodeId, sessionId);
+        }
+      };
+      if (isBusyTarget) {
+        if (followSeq !== mySeq || state.activeSessionId !== sessionId) return;
         acpPoller.startPolling(nodeId, sessionId);
       } else if (cached && isCacheWatermarkFresh(cached, target)) {
         // Fresh idle ACP watermark: skip blocking wait while keeping cursor aligned.
-        void acpPoller.pollOnce(nodeId, sessionId);
+        void acpPoller.pollOnce(nodeId, sessionId).then(() => {
+          promoteToPollingIfActive();
+        });
         prefetchScheduler.scheduleHost(nodeId);
       } else {
         await acpPoller.pollOnce(nodeId, sessionId);
+        promoteToPollingIfActive();
         prefetchScheduler.scheduleHost(nodeId);
       }
       syncActiveSubagentPolling();
@@ -982,6 +1147,7 @@ export function createElectronBridge(
     result: ReconcileActiveSessionResult,
   ): void => {
     if (!result.changed) return;
+    pendingMissingSelectId = null;
     if (result.previousActiveId) {
       const prevNodeId =
         result.previousActiveSession?.hostId ??
@@ -1005,6 +1171,8 @@ export function createElectronBridge(
         });
       }
     } else {
+      selectSeq += 1;
+      followSeq += 1;
       syncActiveSubagentPolling();
     }
   };
@@ -1044,8 +1212,22 @@ export function createElectronBridge(
       const tier1 = await hydrateNodeTier1(api, state, nodeId, {
         abortingSessions,
         optimisticRunningUntil,
+        now,
+        onAuthoritativeSessionIds: (ids) => {
+          for (const id of ids) {
+            eventUpsertedSessionById.delete(id);
+          }
+        },
+        shouldPreserveSession: (session, fetchStartedAtMs) => {
+          const rec = eventUpsertedSessionById.get(session.id);
+          if (!rec) return false;
+          return (
+            rec.atMs >= fetchStartedAtMs || state.activeSessionId === session.id
+          );
+        },
         onSessionsRemoved: (removedHostId, removedIds) => {
           for (const id of removedIds) {
+            eventUpsertedSessionById.delete(id);
             acpPoller.stopPolling(id);
             autoPolledSubagentIds.delete(id);
             cachedHydratedBySession.delete(id);
@@ -1057,10 +1239,39 @@ export function createElectronBridge(
       if (!tier1) return;
       workspacesByNode.set(nodeId, tier1.wsData);
 
+      for (const [sid, rec] of [...eventUpsertedSessionById.entries()]) {
+        if (
+          rec.item.hostId === nodeId &&
+          state.activeSessionId !== sid &&
+          !state.sessions.some((s) => s.id === sid)
+        ) {
+          eventUpsertedSessionById.delete(sid);
+        }
+      }
+
       // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly;
       // if activeSessionId is empty and activeWorkspace is explicitly set, preserve workspace-only view;
       // only auto-select a fallback when both activeSessionId and activeWorkspace are empty (and no draft).
-      const transition = reconcileActiveSession(state, { prevSessions });
+      // Preserve an explicitly selected unhydrated session (e.g. Chief delegation jump) until hydrated or switched away.
+      if (
+        pendingMissingSelectId &&
+        state.sessions.some((s) => s.id === pendingMissingSelectId)
+      ) {
+        pendingMissingSelectId = null;
+      }
+      const preservePendingMissingActive = Boolean(
+        state.activeSessionId &&
+          state.activeSessionId === pendingMissingSelectId &&
+          !state.sessions.some((s) => s.id === state.activeSessionId),
+      );
+      const transition = preservePendingMissingActive
+        ? {
+            changed: false,
+            previousActiveId: state.activeSessionId,
+            previousActiveSession: null,
+            nextActiveSession: null,
+          }
+        : reconcileActiveSession(state, { prevSessions });
       if (transition.changed) {
         transitionActiveSession(transition);
       }
@@ -1070,6 +1281,31 @@ export function createElectronBridge(
       // Avoid duplicate commands:list when transitionActiveSession already triggered refreshCommandsForSession.
       if (!transition.changed) {
         refreshActiveCommands(nodeId);
+        const activeId = state.activeSessionId;
+        if (
+          activeId &&
+          !activeId.startsWith("draft:") &&
+          activeSelectHydratingId !== activeId
+        ) {
+          const activeTarget = state.sessions.find((s) => s.id === activeId);
+          const activeOnNode =
+            activeTarget?.hostId === nodeId ||
+            (!activeTarget && nodeIdFor(activeId) === nodeId);
+          const activeHistStatus = state.historyStatusBySession?.[activeId];
+          const alreadyFollowingActive = isAcpSessionId(activeId)
+            ? Boolean(acpPoller.isPolling?.(activeId))
+            : Boolean(
+                followed?.nodeId === nodeId && followed?.sessionId === activeId,
+              );
+          if (
+            activeOnNode &&
+            (activeHistStatus === undefined || activeHistStatus === "idle") &&
+            !alreadyFollowingActive &&
+            !hasRealSessionMessages(activeId)
+          ) {
+            void followActive(nodeId, activeId);
+          }
+        }
       }
 
       prefetchScheduler.scheduleHost(nodeId);
@@ -1286,6 +1522,15 @@ export function createElectronBridge(
     ...(opts?.errorBackoffScheduleMs !== undefined
       ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
       : {}),
+    onDelegationDiscovered: (nodeId, childSessionIds) => {
+      if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
+      const missingChildId = childSessionIds.find(
+        (id) => id && !state.sessions.some((s) => s.id === id),
+      );
+      if (missingChildId) {
+        scheduleDelegationChildDiscovery(nodeId, "result", missingChildId);
+      }
+    },
   });
   const chiefBridgeMethods = {
     loadChiefState: chiefActions.loadChiefState,
@@ -1348,6 +1593,9 @@ export function createElectronBridge(
       chiefActions.clearNode(hostId);
       clearDelegationDiscoveryTimer(hostId);
       lastMissingChildHydrateAtByNode.delete(hostId);
+      for (const [sid, rec] of [...eventUpsertedSessionById.entries()]) {
+        if (rec.item.hostId === hostId) eventUpsertedSessionById.delete(sid);
+      }
       prefetchScheduler.clearHost(hostId);
       void sessionHistoryCache.clearHost(hostId);
       syncActiveSubagentPolling();
@@ -1381,10 +1629,14 @@ export function createElectronBridge(
     },
     onActiveSessionTransition: transitionActiveSession,
     onActiveSessionChanged: () => {
+      pendingMissingSelectId = null;
+      selectSeq += 1;
+      followSeq += 1;
       syncActiveSubagentPolling();
     },
     onSessionsDeleted: (hostId, sessionIds) => {
       for (const id of sessionIds) {
+        eventUpsertedSessionById.delete(id);
         acpPoller.stopPolling(id);
         autoPolledSubagentIds.delete(id);
         cachedHydratedBySession.delete(id);
@@ -1429,6 +1681,7 @@ export function createElectronBridge(
         });
       },
       onSessionRemoved: (sessionId, nodeId) => {
+        eventUpsertedSessionById.delete(sessionId);
         unfollowSession(nodeId, sessionId);
         acpPoller.stopPolling(sessionId);
         autoPolledSubagentIds.delete(sessionId);
@@ -1531,6 +1784,7 @@ export function createElectronBridge(
     },
     async selectSession(sessionId) {
       prefetchScheduler.preempt("selectSession");
+      const mySelectSeq = ++selectSeq;
       const prevSessionId = state.activeSessionId ?? state.draftSession?.id;
       if (prevSessionId && prevSessionId !== sessionId) {
         errorStore.clearActionErrors(prevSessionId);
@@ -1543,7 +1797,9 @@ export function createElectronBridge(
       }
       state.activeSessionId = sessionId;
       syncActiveSubagentPolling();
-      const target = state.sessions.find((s) => s.id === sessionId);
+      let target = state.sessions.find((s) => s.id === sessionId);
+      pendingMissingSelectId =
+        !target && !sessionId.startsWith("draft:") ? sessionId : null;
       if (target) {
         clearSessionUnreadOnSelect(state.sessions, target);
         state.activeWorkspace = {
@@ -1553,14 +1809,65 @@ export function createElectronBridge(
         };
       }
       const nid = target?.hostId ?? nodeIdFor(sessionId);
+      const hostOnline = Boolean(nid && isHostOnlineAndVisible(nid));
+      errorStore.clearSessionErrors(sessionId);
       if (nid && !sessionId.startsWith("draft:")) {
         const cachedSync = sessionHistoryCache.getSync(nid, sessionId);
         if (cachedSync && cachedSync.messages.length > 0) {
-          hydrateSessionFromCache(sessionId, cachedSync);
+          hydrateSessionFromCache(sessionId, cachedSync, {
+            markReady: Boolean(target),
+          });
         }
       }
-      markHistoryLoadingIfUnpopulated(sessionId);
+      if (!hostOnline) {
+        if (state.historyStatusBySession?.[sessionId] === "loading") {
+          state.historyStatusBySession[sessionId] = "idle";
+        }
+      } else if (!target && !sessionId.startsWith("draft:")) {
+        if (!state.historyStatusBySession) state.historyStatusBySession = {};
+        state.historyStatusBySession[sessionId] = "loading";
+      } else {
+        markHistoryLoadingIfUnpopulated(sessionId);
+      }
       emit();
+      const canHydrateMissingTarget =
+        !target &&
+        Boolean(nid) &&
+        !sessionId.startsWith("draft:") &&
+        (!isAcpSessionId(sessionId) || typeof api.runtime?.sessions === "function");
+      if (canHydrateMissingTarget && nid && hostOnline) {
+        const hadInFlight = inFlightHydrateByNode.has(nid);
+        activeSelectHydratingId = sessionId;
+        try {
+          await hydrateAndSync(nid);
+          if (selectSeq !== mySelectSeq || state.activeSessionId !== sessionId) {
+            return;
+          }
+          target = state.sessions.find((s) => s.id === sessionId);
+          if (!target && hadInFlight && isHostOnlineAndVisible(nid)) {
+            await hydrateAndSync(nid);
+            if (selectSeq !== mySelectSeq || state.activeSessionId !== sessionId) {
+              return;
+            }
+            target = state.sessions.find((s) => s.id === sessionId);
+          }
+        } finally {
+          if (activeSelectHydratingId === sessionId) {
+            activeSelectHydratingId = null;
+          }
+        }
+        if (target) {
+          pendingMissingSelectId = null;
+          clearSessionUnreadOnSelect(state.sessions, target);
+          state.activeWorkspace = {
+            hostId: target.hostId,
+            project: target.project,
+            cwd: target.cwd,
+          };
+          syncActiveSubagentPolling();
+          emit();
+        }
+      }
       if (target) {
         void refreshCommandsForSession(target);
       }
@@ -1639,6 +1946,9 @@ export function createElectronBridge(
         state.draftSession = null;
       }
       state.activeSessionId = "";
+      pendingMissingSelectId = null;
+      selectSeq += 1;
+      followSeq += 1;
       state.activeWorkspace = nextWorkspace;
       syncActiveSubagentPolling();
       emit();

@@ -6463,3 +6463,63 @@ test("attention:respondQuestion handles multi-question batches, multi-select, JS
     await adapter.dispose();
   }
 });
+
+test("sessions:updateQueue routes ACP sessions to POST /api/metis/sessions/queue and keeps DSH RPC intact", async () => {
+  const fetched: Array<{ path: string; method?: string; body?: string }> = [];
+  const invoked: Array<{ service: string; method: string; args: unknown[] }> = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        fetched.push({
+          path,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return { ok: true, sessionId: "acp-agy-q1", queuedMessages: [] };
+      },
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        return { ok: true };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-queue-route",
+  });
+
+  try {
+    const acpRes = await adapter.call("local-private", "sessions:updateQueue", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-q1",
+      action: { kind: "remove" },
+      itemId: "acp-q-42",
+    });
+    assert.equal(acpRes.ok, true);
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0]?.path, "/api/metis/sessions/queue");
+    assert.equal(fetched[0]?.method, "POST");
+    assert.deepEqual(JSON.parse(fetched[0]?.body ?? "{}"), {
+      sessionId: "acp-agy-q1",
+      action: { kind: "remove" },
+      itemId: "acp-q-42",
+    });
+    assert.equal(invoked.length, 0, "ACP sessions:updateQueue must NOT call DSH session.updateQueue RPC");
+
+    const dshRes = await adapter.call("local-private", "sessions:updateQueue", {
+      nodeId: "local-private",
+      sessionId: "dsh-ses-9",
+      action: { kind: "remove" },
+      itemId: "dsh-q-7",
+    });
+    assert.equal(dshRes.ok, true);
+    assert.equal(invoked.length, 1);
+    assert.equal(invoked[0]?.service, "session");
+    assert.equal(invoked[0]?.method, "updateQueue");
+  } finally {
+    await adapter.dispose();
+  }
+});

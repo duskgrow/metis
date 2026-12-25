@@ -3303,4 +3303,143 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
       await supervisor.dispose()
     }
   })
+
+  it('AcpSupervisor tracks activeTurns counter so overlapping turns keep running=true and block reapIdleSessions until all turns finish', async () => {
+    let fakeNow = 10_000
+    const pendingResolvers = new Map<string, () => void>()
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      now: () => fakeNow,
+      idleTimeoutMs: 50,
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'overlap-v1-mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'drv-overlap-1' } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? String(msg.id)
+            pendingResolvers.set(label, () => {
+              p.send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('overlap-1', AGY_DRIVER, { cwd: '/repo/overlap' })
+      const p1 = supervisor.sendPrompt('overlap-1', [{ type: 'text', text: 'turn-1' }])
+      const p2 = supervisor.sendPrompt('overlap-1', [{ type: 'text', text: 'turn-2' }])
+      await new Promise((r) => setTimeout(r, 20))
+
+      assert.equal(supervisor.getSession('overlap-1')?.activeTurns, 2)
+      assert.equal(supervisor.getSession('overlap-1')?.running, true)
+
+      // Complete turn-1 while turn-2 is still active
+      pendingResolvers.get('turn-1')?.()
+      await p1
+
+      // Advance clock past idleTimeoutMs: session must remain running=true and NOT be reaped
+      fakeNow += 5_000
+      assert.equal(supervisor.getSession('overlap-1')?.activeTurns, 1)
+      assert.equal(supervisor.getSession('overlap-1')?.running, true)
+      const reapedMid = await supervisor.reapIdleSessions()
+      assert.deepEqual(reapedMid, [])
+      assert.ok(supervisor.getSession('overlap-1'))
+
+      // Complete turn-2 -> activeTurns drops to 0, running=false, and subsequent idle reap succeeds
+      pendingResolvers.get('turn-2')?.()
+      await p2
+      assert.equal(supervisor.getSession('overlap-1')?.activeTurns, 0)
+      assert.equal(supervisor.getSession('overlap-1')?.running, false)
+
+      fakeNow += 5_000
+      const reapedAfter = await supervisor.reapIdleSessions()
+      assert.deepEqual(reapedAfter, ['overlap-1'])
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('AcpClient keys activeTurns by turnId so Turn 1 cleanup does not clobber Turn 2 tracker on the same sessionId', async () => {
+    const finishV2Prompt = new Map<string, () => void>()
+    const peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: 'overlap-v2-mock', version: '2.0.0' },
+            capabilities: { session: { close: {} } },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-same-sid' } })
+      } else if (msg.method === 'session/prompt') {
+        const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+        const label = params.prompt[0]?.text ?? String(msg.id)
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+        finishV2Prompt.set(label, () => {
+          p.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `reply-${label}` },
+              },
+            },
+          })
+          p.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            },
+          })
+        })
+      }
+    })
+
+    const client = new AcpClient({ transport: peer.transport })
+    try {
+      await client.initialize()
+      const created = await client.createSession({ cwd: '/repo/v2-overlap' })
+
+      const turn1Promise = client.sendPrompt(created.sessionId, [{ type: 'text', text: 'alpha' }])
+      const turn2Promise = client.sendPrompt(created.sessionId, [{ type: 'text', text: 'beta' }])
+      await new Promise((r) => setTimeout(r, 20))
+
+      // Finish turn 1 first -> its finally deletes ONLY turn 1's turnId, leaving turn 2 intact
+      finishV2Prompt.get('alpha')?.()
+      const res1 = await turn1Promise
+      assert.equal(res1.stopReason, 'end_turn')
+      assert.equal(res1.telemetry.outputChars, 'reply-alpha'.length)
+
+      // Finish turn 2 -> its tracker still receives agent_message_chunk and settles via state_update:idle
+      finishV2Prompt.get('beta')?.()
+      const res2 = await turn2Promise
+      assert.equal(res2.stopReason, 'end_turn')
+      assert.equal(res2.telemetry.outputChars, 'reply-beta'.length)
+      assert.notEqual(res1.turnId, res2.turnId)
+    } finally {
+      client.close()
+    }
+  })
 })

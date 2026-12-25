@@ -772,7 +772,7 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
     }
   })
 
-  it('enforces L0-L3 attention firewall, coalesced handback batches, immediate L3 approval cards, and 3/10m rate limiting in MetisChiefLoop', async () => {
+  it('enforces L0-L3 attention firewall, coalesced handback batches, immediate L3 approval cards, and unthrottled proactive wakeups in MetisChiefLoop', async () => {
     const root = mkdtempSync(join(tmpdir(), 'metis-chief-loop-'))
     const metisHome = join(root, '.metis')
     const clock = createFakeClock()
@@ -813,7 +813,6 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
         childCoalesceMs: 2_500,
         batchCoalesceMs: 15_000,
         hygieneIntervalMs: 0,
-        maxProactiveTurnsPer10m: 3,
         now: clock.now,
         setTimeout: scheduler.setTimeout,
         clearTimeout: scheduler.clearTimeout,
@@ -927,7 +926,7 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
       await scheduler.advanceBy(2_500)
       assert.equal(stub.promptCalls.length, 3) // Proactive turn #3
 
-      // 4th non-L3 event inside 10m window MUST degrade to L1 piggyback!
+      // 4th non-L3 event inside 10m window MUST ALSO proactively wake Chief without throttling!
       emitDelegation({
         kind: 'completed',
         childSessionId: 'child-b',
@@ -940,17 +939,15 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
         updatedAtMs: clock.now(),
       })
       await scheduler.advanceBy(2_500)
-      assert.equal(stub.promptCalls.length, 3) // STILL 3 — throttled!
-      assert.ok(chiefService.getPendingPiggybackNotes().some((n) => n.includes('Draft plan')))
-
-      // Next human turn receives throttled item via L1 piggyback
-      await chiefService.send({ text: '继续看看进展' })
-      assert.equal(stub.promptCalls.length, 4)
+      assert.equal(stub.promptCalls.length, 4) // Unthrottled proactive turn #4
+      assert.equal(chiefService.getPendingPiggybackNotes().length, 0)
       assert.match(stub.promptCalls[3]!.internalOpts?.wirePrefixText ?? '', /Draft plan/)
 
-      // Advance past 10m sliding window -> proactive turns allowed again
-      clock.advance(10 * 60 * 1_000 + 1)
-      assert.equal(loop.getRateWindowCount(), 0)
+      // Explicit minor L1 note still piggybacks cleanly onto the next human turn
+      loop.enqueueMinorEvent('补充便签：保持观察')
+      await chiefService.send({ text: '继续看看进展' })
+      assert.equal(stub.promptCalls.length, 5)
+      assert.match(stub.promptCalls[4]!.internalOpts?.wirePrefixText ?? '', /保持观察/)
 
       loop.dispose()
       chiefService.dispose()
@@ -1261,7 +1258,6 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
         },
         workService,
         wakeOnChildCompletion: false,
-        maxProactiveTurnsPer10m: 0,
         hygieneIntervalMs: 0,
       })
 
@@ -2270,6 +2266,404 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
       assert.equal(acp2.getSessionSummary(childId)?.parentSessionId, newParentId)
     } finally {
       await acp2.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 1 integration: MetisChiefLoop (wakeOnChildCompletion: false) wired to real MetisDelegationService wakes Chief for >5 sequential and coalesced child completions with no throttling or auto-pause, while preserving user_cancelled pause', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'metis-chief-real-deleg-'))
+    const metisHome = join(root, '.metis')
+    const workspaceDir = join(root, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+
+    const wakeups: Array<{ readonly sessionId: string; readonly childSessionIds: readonly string[]; readonly text: string }> = []
+    const sessions = new Map<string, HostSessionSummary>()
+    const eventsBySession = new Map<string, MetisSessionEvent[]>()
+    let nextChildSeq = 0
+
+    const pushSessionEvent = (
+      sessionId: string,
+      ev: Omit<MetisSessionEvent, 'seq' | 'timestampMs' | 'sessionId' | 'protocol'>,
+    ): void => {
+      const list = eventsBySession.get(sessionId) ?? []
+      const seq = list.length + 1
+      list.push({
+        ...(ev as Record<string, unknown>),
+        seq,
+        timestampMs: Date.now(),
+        sessionId,
+        protocol: 'dsh',
+      } as MetisSessionEvent)
+      eventsBySession.set(sessionId, list)
+      const cur = sessions.get(sessionId)
+      if (cur) {
+        sessions.set(sessionId, { ...cur, lastSeq: seq, lastActivityMs: Date.now() })
+      }
+      eventBus.notify(sessionId)
+    }
+
+    const setSessionState = (sessionId: string, state: HostSessionSummary['state']): void => {
+      const cur = sessions.get(sessionId)
+      if (!cur) return
+      sessions.set(sessionId, { ...cur, state, lastActivityMs: Date.now() })
+      eventBus.notify(sessionId)
+    }
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+    const policyRegistry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+
+    const hostRuntimeAdapter = {
+      async createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse> {
+        const sid = req.sessionId ?? `sess-${++nextChildSeq}`
+        const summary: HostSessionSummary = {
+          sessionId: sid,
+          engineId: 'dsh',
+          provider: 'dsh',
+          protocol: 'dsh',
+          cwd: req.cwd ?? workspaceDir,
+          title: req.title,
+          state: 'idle',
+          archived: false,
+          roleId: req.roleId,
+          origin: req.origin ?? 'user',
+          parentSessionId: req.parentSessionId,
+          subagentMode: req.subagentMode,
+          delegationDepth: req.delegationDepth,
+          lastSeq: 0,
+          createdAtMs: Date.now(),
+          lastActivityMs: Date.now(),
+          capabilities: {
+            supportsQueue: true,
+            supportsSteer: true,
+            supportsFork: true,
+            supportsDelete: false,
+            supportsResume: true,
+            supportsQuestions: true,
+            supportsPermissionModes: true,
+            supportsTurnDiff: true,
+            supportsSubagentCancel: true,
+            supportsCompact: true,
+          },
+        }
+        sessions.set(sid, summary)
+        eventsBySession.set(sid, [])
+        if (req.roleId) {
+          policyRegistry.bindSessionRole(sid, {
+            roleId: req.roleId,
+            cwd: summary.cwd,
+            engine: 'dsh',
+            ...(req.origin ? { origin: req.origin } : {}),
+            ...(req.parentSessionId ? { parentSessionId: req.parentSessionId } : {}),
+            ...(req.subagentMode ? { subagentMode: req.subagentMode } : {}),
+            ...(req.delegationDepth !== undefined ? { delegationDepth: req.delegationDepth } : {}),
+          })
+        }
+        return { ok: true, sessionId: sid, session: summary }
+      },
+      async sendPrompt(sessionId: string, text: string): Promise<void> {
+        setSessionState(sessionId, 'running')
+        pushSessionEvent(sessionId, { kind: 'user_message', text })
+      },
+      async sendWakeupNotification(
+        sessionId: string,
+        input: { readonly text: string; readonly childSessionIds: readonly string[] },
+      ): Promise<void> {
+        wakeups.push({ sessionId, childSessionIds: input.childSessionIds, text: input.text })
+        // Chief handles wakeup and quickly settles back to idle
+        setSessionState(sessionId, 'running')
+        pushSessionEvent(sessionId, { kind: 'assistant_message', text: `已汇总 ${input.childSessionIds.join(',')}` })
+        pushSessionEvent(sessionId, { kind: 'turn_complete', stopReason: 'end_turn' })
+        setSessionState(sessionId, 'idle')
+      },
+      async cancelSession(sessionId: string): Promise<void> {
+        setSessionState(sessionId, 'idle')
+      },
+      async getSessionSummary(sessionId: string): Promise<HostSessionSummary | null> {
+        return sessions.get(sessionId) ?? null
+      },
+      async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+        const list = eventsBySession.get(query.sessionId) ?? []
+        const since = query.sinceSeq ?? 0
+        const filtered = since > 0 ? list.filter((e) => e.seq > since) : list
+        const lastSeq = list.length > 0 ? list[list.length - 1]!.seq : 0
+        const summary = sessions.get(query.sessionId)
+        return {
+          sessionId: query.sessionId,
+          protocol: 'dsh',
+          events: filtered,
+          lastSeq,
+          hasMore: false,
+          state: summary?.state ?? 'idle',
+          session: summary,
+        }
+      },
+      async listSessionArtifacts() {
+        return { sessionId: '', artifacts: [] }
+      },
+      async readSessionArtifact() {
+        return { content: null }
+      },
+    }
+
+    const chiefHostRuntime: ChiefHostRuntimeLike = {
+      createSession: (req) => hostRuntimeAdapter.createSession(req),
+      async sendPrompt(req) {
+        await delegationService.drainPendingUpdatesForHumanTurn(req.sessionId)
+        setSessionState(req.sessionId, 'running')
+        pushSessionEvent(req.sessionId, { kind: 'assistant_message', text: '收到。' })
+        pushSessionEvent(req.sessionId, { kind: 'turn_complete', stopReason: 'end_turn' })
+        setSessionState(req.sessionId, 'idle')
+        return { ok: true, accepted: true, sessionId: req.sessionId }
+      },
+      async cancelSession(req) {
+        setSessionState(req.sessionId, 'idle')
+        return { ok: true, sessionId: req.sessionId, cancelled: true }
+      },
+      async setSessionConfig(req) {
+        return { ok: true, sessionId: req.sessionId }
+      },
+      async archiveSession(req) {
+        return { ok: true, sessionId: req.sessionId }
+      },
+      getSessionSummary: (sid) => hostRuntimeAdapter.getSessionSummary(sid),
+      getSessionEvents: (query) => hostRuntimeAdapter.getSessionEvents(query),
+    }
+
+    const delegationService = new MetisDelegationService({
+      hostRuntime: hostRuntimeAdapter,
+      roleRegistry,
+      sessionMetaStore: policyRegistry,
+      fileArtifactStore,
+      eventBus,
+      wakeupCoalesceMs: 20,
+      wakeupBusyRetryMs: 25,
+      metisHome,
+      listRegisteredWorkspacePaths: () => [workspaceDir],
+    })
+    const workService = new MetisWorkService({ metisHome })
+    const chiefService = new MetisChiefService({
+      metisHome,
+      hostRuntime: chiefHostRuntime,
+      workService,
+      delegationService,
+      sessionPolicyRegistry: policyRegistry,
+      roleRegistry,
+      eventBus,
+      listRegisteredWorkspaces: () => [workspaceDir],
+    })
+    const chiefLoop = new MetisChiefLoop({
+      chiefService,
+      delegationService,
+      workService,
+      wakeOnChildCompletion: false,
+      hygieneIntervalMs: 0,
+    })
+
+    try {
+      // Boot owned Chief backing session
+      await chiefService.send({ text: '启动巡检' })
+      const chiefSessionId = (await chiefService.getState()).thread.activeSessionId!
+      assert.ok(chiefSessionId)
+
+      const finishChild = (childId: string, reply: string): void => {
+        pushSessionEvent(childId, { kind: 'assistant_message', text: reply })
+        pushSessionEvent(childId, { kind: 'turn_complete', stopReason: 'end_turn' })
+        setSessionState(childId, 'idle')
+      }
+
+      // 1. Fire 6 sequential child completions (> old 3/10m AND > old consecutiveWakeups=5!)
+      for (let i = 1; i <= 6; i += 1) {
+        const spawnRes = await delegationService.callTool(
+          { sessionId: chiefSessionId, cwd: chiefService.chiefRootDir },
+          'agent_spawn',
+          { role: 'explorer', cwd: workspaceDir, title: `Scout #${i}`, prompt: `Task ${i}` },
+        )
+        assert.notEqual(spawnRes.isError, true)
+        const cid = (spawnRes.result as { child_session_id: string }).child_session_id
+        finishChild(cid, `Result #${i}`)
+        await new Promise((r) => setTimeout(r, 55))
+      }
+      assert.equal(wakeups.length, 6, 'all 6 sequential completions must proactively wake Chief with no 3/10m or consecutiveWakeups cap')
+      assert.equal(chiefService.getPendingPiggybackNotes().length, 0, 'no throttled piggyback downgrade')
+
+      // 2. Coalesced burst of 2 simultaneous completions -> 7th wakeup carrying both children!
+      const [sA, sB] = await Promise.all([
+        delegationService.callTool(
+          { sessionId: chiefSessionId, cwd: chiefService.chiefRootDir },
+          'agent_spawn',
+          { role: 'explorer', cwd: workspaceDir, title: 'Batch A', prompt: 'Task A' },
+        ),
+        delegationService.callTool(
+          { sessionId: chiefSessionId, cwd: chiefService.chiefRootDir },
+          'agent_spawn',
+          { role: 'explorer', cwd: workspaceDir, title: 'Batch B', prompt: 'Task B' },
+        ),
+      ])
+      const cidA = (sA.result as { child_session_id: string }).child_session_id
+      const cidB = (sB.result as { child_session_id: string }).child_session_id
+      finishChild(cidA, 'Batch result A')
+      finishChild(cidB, 'Batch result B')
+      await new Promise((r) => setTimeout(r, 65))
+      assert.equal(wakeups.length, 7, 'coalesced burst must wake Chief as wakeup #7')
+      assert.equal(wakeups[6]!.childSessionIds.length, 2)
+      assert.ok(wakeups[6]!.childSessionIds.includes(cidA))
+      assert.ok(wakeups[6]!.childSessionIds.includes(cidB))
+
+      // 3. Explicit user cancel STILL pauses auto-wakeup until next human turn!
+      const sPaused = await delegationService.callTool(
+        { sessionId: chiefSessionId, cwd: chiefService.chiefRootDir },
+        'agent_spawn',
+        { role: 'explorer', cwd: workspaceDir, title: 'After cancel', prompt: 'Task after cancel' },
+      )
+      const cidPaused = (sPaused.result as { child_session_id: string }).child_session_id
+      await chiefService.cancel()
+      finishChild(cidPaused, 'Done while paused')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(wakeups.length, 7, 'user_cancelled must pause spontaneous auto-wakeup')
+
+      // Next human turn resumes auto-wakeup cleanly
+      await chiefService.send({ text: '继续' })
+      const sResumed = await delegationService.callTool(
+        { sessionId: chiefSessionId, cwd: chiefService.chiefRootDir },
+        'agent_spawn',
+        { role: 'explorer', cwd: workspaceDir, title: 'Resumed', prompt: 'Task after resume' },
+      )
+      const cidResumed = (sResumed.result as { child_session_id: string }).child_session_id
+      finishChild(cidResumed, 'Resumed result')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(wakeups.length, 8, 'human turn must resume auto-wakeup')
+    } finally {
+      chiefLoop.dispose()
+      chiefService.dispose()
+      delegationService.dispose()
+      await workService.dispose()
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 1: ChiefService.send while activeTurn is streaming preserves activeTurn/liveTurn, queues cleanly, and does not falsely flip status to error on concurrent send failure', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'metis-chief-concurrent-send-'))
+    const metisHome = join(root, '.metis')
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+
+    try {
+      let promptCount = 0
+      let failNext = false
+      let queuedOnBacking: Array<{ id: string; queue: 'next-turn' | 'next-step'; text: string; createdAt: number }> = []
+      const stub = createStubHostRuntime({
+        eventBus,
+        onSendPrompt: async (req, _internal, pushEvent, setState) => {
+          if (failNext) {
+            failNext = false
+            throw new Error('concurrent enqueue failed')
+          }
+          promptCount += 1
+          if (promptCount === 1) {
+            setState(req.sessionId, 'running')
+            pushEvent(req.sessionId, { kind: 'assistant_delta', text: '第一轮正在回答…' })
+          } else {
+            queuedOnBacking = [
+              ...queuedOnBacking,
+              { id: 'acpq-turn-2', queue: 'next-turn', text: req.text, createdAt: Date.now() },
+            ]
+          }
+        },
+      })
+      const origSendPrompt = stub.runtime.sendPrompt.bind(stub.runtime)
+      stub.runtime.sendPrompt = async (req, signal, internalOpts) => {
+        const res = await origSendPrompt(req, signal, internalOpts)
+        if (promptCount >= 2) {
+          return { ...res, queued: true, queueItemId: 'acpq-turn-2' }
+        }
+        return res
+      }
+      const origGetEvents = stub.runtime.getSessionEvents.bind(stub.runtime)
+      stub.runtime.getSessionEvents = async (query) => {
+        const res = await origGetEvents(query)
+        return {
+          ...res,
+          queuedCount: queuedOnBacking.length,
+          queuedMessages: [...queuedOnBacking],
+        }
+      }
+
+      const workService = new MetisWorkService({ metisHome })
+      const chiefService = new MetisChiefService({
+        metisHome,
+        hostRuntime: stub.runtime,
+        workService,
+        eventBus,
+      })
+
+      // Start Turn 1 (remains actively streaming)
+      const res1 = await chiefService.send({ text: '第一条指令' })
+      assert.equal(res1.ok, true)
+      const tl1 = await chiefService.getTimeline()
+      assert.equal(tl1.status, 'running')
+      assert.equal(tl1.liveTurn?.contentMd, '第一轮正在回答…')
+
+      // Concurrent send #2 fails -> MUST NOT wipe Turn 1 activeTurn/liveTurn or flip status to 'error'!
+      failNext = true
+      await assert.rejects(() => chiefService.send({ text: '失败的排队消息' }), /concurrent enqueue failed/)
+      const tlAfterFail = await chiefService.getTimeline()
+      assert.equal(tlAfterFail.status, 'running', 'status must remain running while Turn 1 is still active')
+      assert.equal(tlAfterFail.liveTurn?.contentMd, '第一轮正在回答…', 'Turn 1 liveTurn content must remain intact')
+
+      // Concurrent send #3 succeeds & queues -> preserves Turn 1 activeTurn/liveTurn, forwards mode='queue', exposes queuedMessages
+      const resQueued = await chiefService.send({ text: '第二条排队指令' })
+      assert.equal(resQueued.ok, true)
+      assert.equal(resQueued.queued, true)
+      assert.equal(resQueued.queueItemId, 'acpq-turn-2')
+      assert.equal(stub.promptCalls[stub.promptCalls.length - 1]!.req.mode, 'queue')
+      const stateQueued = await chiefService.getState()
+      assert.equal(stateQueued.status, 'running')
+      assert.equal(stateQueued.queuedMessages?.length, 1)
+      assert.equal(stateQueued.queuedMessages?.[0]?.id, 'acpq-turn-2')
+      assert.equal((await chiefService.getTimeline()).liveTurn?.contentMd, '第一轮正在回答…')
+
+      // Complete Turn 1 and run Turn 2 in the SAME event batch -> commits separately without merging text
+      const sid = stateQueued.thread.activeSessionId!
+      queuedOnBacking = []
+      stub.pushEvent(sid, { kind: 'assistant_delta', text: '完成第一轮。' })
+      stub.pushEvent(sid, { kind: 'turn_complete', stopReason: 'end_turn' })
+      stub.pushEvent(sid, { kind: 'assistant_delta', text: '第二轮独立回答。' })
+      stub.pushEvent(sid, { kind: 'turn_complete', stopReason: 'end_turn' })
+      stub.setState(sid, 'idle')
+      await new Promise((r) => setTimeout(r, 25))
+
+      const finalTl = await chiefService.getTimeline()
+      assert.equal(finalTl.status, 'idle')
+      const assistantMsgs = finalTl.messages.filter((m) => m.kind === 'assistant')
+      assert.equal(assistantMsgs.length, 2)
+      assert.equal(assistantMsgs[0]!.contentMd, '第一轮正在回答…完成第一轮。')
+      assert.equal(assistantMsgs[1]!.contentMd, '第二轮独立回答。')
+      assert.equal(assistantMsgs[1]!.meta.proactive, undefined, 'queued human Turn 2 must NOT be tagged proactive:true')
+
+      // P1 #3 regression: Turn 3 completes while queued item exists, then queued item is removed on next poll -> Chief MUST converge to idle
+      await chiefService.send({ text: '第三轮指令' })
+      await chiefService.send({ text: '将被取消的排队消息' })
+      stub.pushEvent(sid, { kind: 'turn_complete', stopReason: 'end_turn' })
+      stub.setState(sid, 'idle')
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal((await chiefService.getState()).status, 'running', 'still running while queue item remains')
+
+      queuedOnBacking = []
+      eventBus.notify(sid)
+      await new Promise((r) => setTimeout(r, 25))
+      const convergedState = await chiefService.getState()
+      assert.equal(convergedState.status, 'idle', 'Chief must converge to idle once queue empties and backing state is idle')
+      assert.deepEqual(convergedState.queuedMessages, [])
+
+      chiefService.dispose()
+      await workService.dispose()
+    } finally {
+      eventBus.dispose()
       safeRemoveTree(root)
     }
   })

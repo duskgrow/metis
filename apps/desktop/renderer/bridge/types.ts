@@ -574,6 +574,7 @@ export interface ChiefNodeState {
   readonly liveTurn: ChiefLiveTurnDto | null;
   readonly activeDelegations: ChiefDelegationSummaryDto[];
   readonly pendingAttentionCount: number;
+  readonly queuedMessages?: readonly QueuedMessageItem[];
   readonly recentRollovers?: ChiefRolloverDto[];
 }
 

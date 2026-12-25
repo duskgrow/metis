@@ -105,6 +105,7 @@ import type {
   MessageMediaAttachment,
   PendingApproval,
   PendingQuestion,
+  QueuedMessageItem,
   SessionItem,
   SessionStatus,
   SessionTelemetry,
@@ -5025,6 +5026,53 @@ export function applyMetisSessionEventsToDesktopState(
         ...(configOptions !== undefined ? { configOptions } : {}),
       })
     ) {
+      changed = true;
+    }
+  }
+
+  const nextQueuedMessages =
+    response.queuedMessages ?? respSession?.queuedMessages;
+  if (nextQueuedMessages !== undefined) {
+    const mutable = state as {
+      queuedMessagesBySession?: Record<string, readonly QueuedMessageItem[]>;
+    };
+    if (!mutable.queuedMessagesBySession) mutable.queuedMessagesBySession = {};
+    const prevQueued = mutable.queuedMessagesBySession[sessionId] ?? [];
+    const normalizedQueued: QueuedMessageItem[] = nextQueuedMessages.map(
+      (item) => ({
+        id: item.id,
+        queue: item.queue,
+        text: item.text,
+        createdAt: item.createdAt,
+      }),
+    );
+    const sameQueue =
+      prevQueued.length === normalizedQueued.length &&
+      prevQueued.every((item, idx) => {
+        const next = normalizedQueued[idx];
+        return (
+          next !== undefined &&
+          item.id === next.id &&
+          item.queue === next.queue &&
+          item.text === next.text
+        );
+      });
+    if (!sameQueue) {
+      mutable.queuedMessagesBySession[sessionId] = normalizedQueued;
+      changed = true;
+    }
+    if (session && session.queuedCount !== normalizedQueued.length) {
+      session.queuedCount = normalizedQueued.length;
+      changed = true;
+    }
+  } else {
+    const nextQueuedCount = response.queuedCount ?? respSession?.queuedCount;
+    if (
+      session &&
+      nextQueuedCount !== undefined &&
+      session.queuedCount !== nextQueuedCount
+    ) {
+      session.queuedCount = nextQueuedCount;
       changed = true;
     }
   }

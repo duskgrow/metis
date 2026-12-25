@@ -2387,6 +2387,30 @@ export function createElectronSessionActions(
       queuedMap[sessionId] = next;
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) target.queuedCount = next.length;
+      const matchedChiefNodeIds: Array<{
+        readonly chiefNodeId: string;
+        readonly prevQueued: readonly QueuedMessageItem[];
+      }> = [];
+      if (state.chiefByNode) {
+        for (const [chiefNodeId, entry] of Object.entries(state.chiefByNode)) {
+          if (
+            (entry.thread?.activeSessionId === sessionId ||
+              `chief:${chiefNodeId}` === sessionId) &&
+            entry.queuedMessages
+          ) {
+            matchedChiefNodeIds.push({
+              chiefNodeId,
+              prevQueued: entry.queuedMessages,
+            });
+            state.chiefByNode[chiefNodeId] = {
+              ...entry,
+              queuedMessages: entry.queuedMessages.filter(
+                (item) => item.id !== itemId,
+              ),
+            };
+          }
+        }
+      }
       emit();
 
       if (itemId.startsWith("opt-")) return;
@@ -2413,6 +2437,17 @@ export function createElectronSessionActions(
         }
         queuedMap[sessionId] = prev;
         if (target) target.queuedCount = prev.length;
+        if (state.chiefByNode) {
+          for (const { chiefNodeId, prevQueued } of matchedChiefNodeIds) {
+            const cur = state.chiefByNode[chiefNodeId];
+            if (cur) {
+              state.chiefByNode[chiefNodeId] = {
+                ...cur,
+                queuedMessages: prevQueued,
+              };
+            }
+          }
+        }
         recordError(res, "移除排队消息失败");
       }
     },
@@ -3690,6 +3725,17 @@ export function createElectronSessionActions(
       );
       const targetProvider = session?.provider;
       if (sessionAdapter.id === "acp") {
+        const sessionCaps = resolveSessionRuntimeCapabilities(
+          session,
+          state.externalEnginesByNode?.[nodeId],
+          state.runtimeEnginesByNode?.[nodeId],
+        );
+        if (mode === "steer" && !sessionCaps.canSteer) {
+          const error = "当前引擎不支持运行中插话（Steer），请排队等待本轮结束";
+          setSessionActionError(sessionId, nodeId, error);
+          emit();
+          return { ok: false, error };
+        }
         const acpPrepared = wireSourceContentParts
           ? prepareAcpContentParts(wireSourceContentParts, incomingResourceLinks)
           : buildAcpPromptAttachments(mediaComposerAttachments);
@@ -3698,42 +3744,79 @@ export function createElectronSessionActions(
           emit();
           return { ok: false, error: acpPrepared.error };
         }
-        // Optimistically append user message & enter running state immediately so the
-        // UI transitions into the conversation view with zero perceived freeze while
-        // the external ACP subprocess cold-starts in the background.
-        const initialList = state.messagesBySession[sessionId] ?? [];
+
+        const wasBusyBeforeSend = Boolean(
+          session &&
+            (session.status === "running" ||
+              session.status === "approval" ||
+              session.status === "question"),
+        );
+        const effectiveAcpMode: "send" | "queue" | "steer" =
+          mode === "steer"
+            ? "steer"
+            : wasBusyBeforeSend || mode === "queue"
+              ? "queue"
+              : "send";
+        const shouldQueueAcp =
+          isAcpSessionId(sessionId) &&
+          (wasBusyBeforeSend || effectiveAcpMode === "queue");
+        const acpDisplayText = content.trim() || serializedText.trim();
         const userMsgId = `u-${Date.now()}`;
-        initialList.push({
-          id: userMsgId,
-          seq: nextSeqFor(initialList),
-          role: "user",
-          content,
-          ...(contextAttachments.length > 0
-            ? { attachments: contextAttachments }
-            : {}),
-          ...(optimisticMediaAttachments.length > 0
-            ? { mediaAttachments: optimisticMediaAttachments }
-            : {}),
-          ...(optimisticContentParts && optimisticContentParts.length > 0
-            ? { contentParts: optimisticContentParts }
-            : {}),
-          timestamp: formatClockTime(Date.now()),
-          createdAt: Date.now(),
-          mode,
-        });
-        state.messagesBySession[sessionId] = initialList;
-        onMessagesMutated?.(sessionId);
-        if (session && !session.archived) session.status = "running";
-        emit();
+        let appendedOptimisticUserMsg = false;
+
+        const appendOptimisticAcpUserMsg = (targetSid: string): void => {
+          const list = state.messagesBySession[targetSid] ?? [];
+          list.push({
+            id: userMsgId,
+            seq: nextSeqFor(list),
+            role: "user",
+            content,
+            ...(contextAttachments.length > 0
+              ? { attachments: contextAttachments }
+              : {}),
+            ...(optimisticMediaAttachments.length > 0
+              ? { mediaAttachments: optimisticMediaAttachments }
+              : {}),
+            ...(optimisticContentParts && optimisticContentParts.length > 0
+              ? { contentParts: optimisticContentParts }
+              : {}),
+            timestamp: formatClockTime(Date.now()),
+            createdAt: Date.now(),
+            mode: effectiveAcpMode,
+          });
+          state.messagesBySession[targetSid] = list;
+          appendedOptimisticUserMsg = true;
+          onMessagesMutated?.(targetSid);
+          if (session && !session.archived) session.status = "running";
+          emit();
+        };
+
+        if (!shouldQueueAcp) {
+          // Optimistically append user message & enter running state immediately so the
+          // UI transitions into the conversation view with zero perceived freeze while
+          // the external ACP subprocess cold-starts in the background.
+          appendOptimisticAcpUserMsg(sessionId);
+        }
 
         const rollbackAcpOptimistic = (targetSid: string): void => {
-          const curMsgs = state.messagesBySession[targetSid];
-          if (curMsgs) {
-            state.messagesBySession[targetSid] = curMsgs.filter(
-              (m) => m.id !== userMsgId,
-            );
+          if (appendedOptimisticUserMsg) {
+            const curMsgs = state.messagesBySession[targetSid];
+            if (curMsgs) {
+              state.messagesBySession[targetSid] = curMsgs.filter(
+                (m) => m.id !== userMsgId,
+              );
+            }
+            if (session && session.status === "running") {
+              const hasOtherActiveActivity =
+                wasBusyBeforeSend ||
+                Boolean(state.pendingApprovalsBySession[targetSid]) ||
+                Boolean(state.pendingQuestionsBySession[targetSid]) ||
+                (state.queuedMessagesBySession?.[targetSid]?.length ?? 0) > 0;
+              if (!hasOtherActiveActivity) {
+                session.status = "idle";
+              }
+            }
           }
-          if (session) session.status = "idle";
         };
 
         let activeAcpId = sessionId;
@@ -3836,13 +3919,15 @@ export function createElectronSessionActions(
             ...(acpWireContentParts && acpWireContentParts.length > 0
               ? { contentParts: acpWireContentParts }
               : {}),
-            mode: "send",
+            mode: effectiveAcpMode,
             async: true,
           }),
         );
         if (!promptRes?.ok) {
           rollbackAcpOptimistic(activeAcpId);
-          onMessagesMutated?.(activeAcpId);
+          if (appendedOptimisticUserMsg) {
+            onMessagesMutated?.(activeAcpId);
+          }
           const error = promptRes?.error?.trim()
             ? formatUserError(promptRes.error)
             : "发送消息到外部引擎失败";
@@ -3855,6 +3940,58 @@ export function createElectronSessionActions(
           );
           emit();
           return { ok: false, error };
+        }
+        const promptData = promptRes.data as
+          | { readonly queued?: boolean; readonly queueItemId?: string }
+          | undefined;
+        const serverQueued = promptData?.queued === true;
+        const serverExplicitNotQueued = promptData?.queued === false;
+        if (
+          serverQueued ||
+          (!serverExplicitNotQueued &&
+            shouldQueueAcp &&
+            session?.status !== "idle")
+        ) {
+          if (appendedOptimisticUserMsg) {
+            const curMsgs = state.messagesBySession[activeAcpId];
+            if (curMsgs) {
+              state.messagesBySession[activeAcpId] = curMsgs.filter(
+                (m) => m.id !== userMsgId,
+              );
+              onMessagesMutated?.(activeAcpId);
+            }
+          }
+          const queuedMap =
+            state.queuedMessagesBySession ??
+            ((
+              state as {
+                queuedMessagesBySession?: Record<
+                  string,
+                  readonly QueuedMessageItem[]
+                >;
+              }
+            ).queuedMessagesBySession = {});
+          const curQueue = queuedMap[activeAcpId] ?? [];
+          const realQueueId = promptData?.queueItemId?.trim();
+          const alreadyPresent = realQueueId
+            ? curQueue.some((item) => item.id === realQueueId)
+            : false;
+          if (!alreadyPresent) {
+            const nextItem: QueuedMessageItem = {
+              id:
+                realQueueId ||
+                `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              queue: "next-turn",
+              text: acpDisplayText || "[附件]",
+              createdAt: Date.now(),
+            };
+            const nextQueue = [...curQueue, nextItem];
+            queuedMap[activeAcpId] = nextQueue;
+            if (session) session.queuedCount = nextQueue.length;
+          }
+          emit();
+        } else if (!appendedOptimisticUserMsg) {
+          appendOptimisticAcpUserMsg(activeAcpId);
         }
         abortingSessions?.delete(activeAcpId);
         optimisticRunningUntil?.set(activeAcpId, Date.now() + 8_000);

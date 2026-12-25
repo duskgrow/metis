@@ -3058,3 +3058,164 @@ test("electron-session-actions: New Session applies role default model and sends
   assert.equal(selectModelCalls[1]?.model, "gemini-4-neon");
   assert.equal(selectModelCalls[1]?.reasoningEffort, "xhigh");
 });
+
+test("ACP sendMessage forwards mode='queue', rejects unsupported 'steer', reconciles queuedMessagesBySession, and rollbackAcpOptimistic preserves active status", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [
+    {
+      id: "local",
+      name: "local-mac",
+      isLocal: true,
+      status: "online",
+      endpoint: "127.0.0.1",
+      projects: ["metis"],
+      pendingCount: 0,
+      runningCount: 1,
+    },
+  ];
+  state.sessions = [
+    makeSession("acp-agy-busy", {
+      provider: "acp:agy",
+      model: "gemini-4-hydrogen",
+      status: "running",
+      capabilities: {
+        supportsQueue: true,
+        supportsSteer: false,
+      },
+    }),
+  ];
+  state.messagesBySession["acp-agy-busy"] = [
+    {
+      id: "m-1",
+      role: "user",
+      content: "Turn 1",
+      timestamp: "刚刚",
+      blocks: [],
+    },
+  ];
+
+  const sentPayloads: Array<Record<string, unknown>> = [];
+  const queueUpdatePayloads: Array<Record<string, unknown>> = [];
+  let failNextSend = false;
+
+  const fakeApi = {
+    chat: {
+      send: async (req: Record<string, unknown>) => {
+        sentPayloads.push(req);
+        if (failNextSend) {
+          failNextSend = false;
+          return { ok: false, error: "network timeout" };
+        }
+        return {
+          ok: true,
+          data: {
+            accepted: true,
+            queued: true,
+            queueItemId: "srv-acp-q-1",
+          },
+        };
+      },
+    },
+    sessions: {
+      updateQueue: async (req: Record<string, unknown>) => {
+        queueUpdatePayloads.push(req);
+        return { ok: true, data: { ok: true, queuedMessages: [] } };
+      },
+    },
+  };
+
+  const actions = createElectronSessionActions({
+    api: fakeApi as never,
+    state,
+    emit: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => undefined,
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+    recordError: () => {},
+    acpPoller: {
+      startPolling: () => {},
+      stopPolling: () => {},
+      pollOnce: async () => {},
+      resolvePermissionOptionId: () => undefined,
+      dispose: () => {},
+    },
+  });
+
+  // 1. ACP rejects mode="steer" up front without dispatching to host
+  const steerRes = await actions.sendMessage("acp-agy-busy", "try steer", { mode: "steer" });
+  assert.equal(steerRes?.ok, false);
+  assert.equal(sentPayloads.length, 0);
+
+  // 2. Busy ACP session sends mode="queue" (NOT hardcoded "send"), enqueues visibly, and does NOT pollute messagesBySession
+  const qRes = await actions.sendMessage("acp-agy-busy", "follow-up queued", { mode: "queue" });
+  assert.equal(qRes?.ok, true);
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0]?.mode, "queue");
+  assert.equal(state.messagesBySession["acp-agy-busy"]?.length, 1, "queued send must not inject optimistic message into timeline");
+  assert.deepEqual(
+    state.queuedMessagesBySession["acp-agy-busy"]?.map((q) => ({ id: q.id, text: q.text })),
+    [{ id: "srv-acp-q-1", text: "follow-up queued" }],
+  );
+  assert.equal(state.sessions[0]?.status, "running");
+
+  // 3. Failed concurrent send on running ACP session rolls back ONLY its queued entry and MUST NOT force status="idle"
+  failNextSend = true;
+  const failedRes = await actions.sendMessage("acp-agy-busy", "will fail", { mode: "queue" });
+  assert.equal(failedRes?.ok, false);
+  assert.equal(
+    state.sessions[0]?.status,
+    "running",
+    "rollbackAcpOptimistic must NOT clobber active running session to idle",
+  );
+  assert.deepEqual(
+    state.queuedMessagesBySession["acp-agy-busy"]?.map((q) => q.id),
+    ["srv-acp-q-1"],
+  );
+
+  // 4. Removing queued item calls sessions.updateQueue and clears local state
+  await actions.removeQueuedMessage("acp-agy-busy", "srv-acp-q-1");
+  assert.equal(queueUpdatePayloads.length, 1);
+  assert.equal(queueUpdatePayloads[0]?.sessionId, "acp-agy-busy");
+  assert.deepEqual(queueUpdatePayloads[0]?.action, { kind: "remove" });
+  assert.equal(queueUpdatePayloads[0]?.itemId, "srv-acp-q-1");
+  assert.deepEqual(state.queuedMessagesBySession["acp-agy-busy"], []);
+
+  // 5. P1 #5 regression (a): queued send fails AFTER Turn 1 settled to idle -> rollback MUST NOT overwrite idle back to running
+  state.sessions[0]!.status = "running";
+  let onSendInvoke: (() => void) | null = null;
+  const origSend = fakeApi.chat.send;
+  fakeApi.chat.send = async (req: Record<string, unknown>) => {
+    onSendInvoke?.();
+    return origSend(req);
+  };
+  failNextSend = true;
+  onSendInvoke = () => {
+    state.sessions[0]!.status = "idle";
+  };
+  const settledBeforeFailRes = await actions.sendMessage("acp-agy-busy", "late fail", {
+    mode: "queue",
+  });
+  assert.equal(settledBeforeFailRes?.ok, false);
+  assert.equal(
+    state.sessions[0]?.status,
+    "idle",
+    "rollbackAcpOptimistic must NOT overwrite settled idle back to stale running",
+  );
+
+  // 6. P1 #5 regression (b): idle send fails AFTER approval arrives mid-flight -> rollback MUST NOT overwrite approval back to idle
+  failNextSend = true;
+  onSendInvoke = () => {
+    state.sessions[0]!.status = "approval";
+  };
+  const approvalMidFlightRes = await actions.sendMessage("acp-agy-busy", "idle send", {
+    mode: "send",
+  });
+  assert.equal(approvalMidFlightRes?.ok, false);
+  assert.equal(
+    state.sessions[0]?.status,
+    "approval",
+    "rollbackAcpOptimistic must NOT overwrite live approval state back to idle",
+  );
+  onSendInvoke = null;
+});

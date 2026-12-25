@@ -42,6 +42,7 @@ import {
   type ChiefViewportHint,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
+  type HostSessionQueueAction,
   type HostSessionSummary,
   type MetisGlobalPermissionBaseline,
   type MetisOnAskPolicy,
@@ -2774,6 +2775,30 @@ export async function dispatchNodeRpc(
           (kind !== "remove" && kind !== "steer" && kind !== "edit")
         ) {
           return invalid("missing_update_queue_fields");
+        }
+        const queueAction: HostSessionQueueAction =
+          kind === "edit"
+            ? {
+                kind: "edit",
+                text: typeof action.text === "string" ? action.text : "",
+              }
+            : { kind };
+        if (isAcpSessionIdHint(sessionId)) {
+          try {
+            const runtimeClient = createHandleRuntimeClient(handle);
+            return ok(
+              await runtimeClient.updateSessionQueue({
+                sessionId,
+                itemId,
+                action: queueAction,
+              }),
+            );
+          } catch (error) {
+            if (!isRuntimeRouteNotFound(error)) {
+              return toAcpHttpError(error);
+            }
+            return invalid("unsupported_queue_operation");
+          }
         }
         return ok(
           await handle.invoke("session", "updateQueue", [

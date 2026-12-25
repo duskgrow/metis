@@ -156,7 +156,7 @@ export const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
   canRewind: false,
   rewindsFiles: false,
   canDelete: true,
-  canQueue: false,
+  canQueue: true,
   canSteer: false,
   canRename: false,
   canPin: false,
@@ -217,8 +217,14 @@ export function resolveSessionRuntimeCapabilities(
       canRewind: sessCaps?.supportsRewind ?? DSH_CAPABILITIES.canRewind,
       rewindsFiles: sessCaps?.rewindsFiles ?? DSH_CAPABILITIES.rewindsFiles,
       canDelete: sessCaps?.supportsDelete ?? DSH_CAPABILITIES.canDelete,
-      canQueue: sessCaps?.supportsQueue ?? DSH_CAPABILITIES.canQueue,
-      canSteer: sessCaps?.supportsSteer ?? DSH_CAPABILITIES.canSteer,
+      canQueue:
+        sessCaps?.supportsQueue ??
+        dshRtCaps?.supportsQueue ??
+        DSH_CAPABILITIES.canQueue,
+      canSteer:
+        sessCaps?.supportsSteer ??
+        dshRtCaps?.supportsSteer ??
+        DSH_CAPABILITIES.canSteer,
       canRename: DSH_CAPABILITIES.canRename,
       canPin: DSH_CAPABILITIES.canPin,
       supportsTurnDiff:

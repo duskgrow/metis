@@ -37,6 +37,7 @@ export const METIS_RUNTIME_ROUTES = {
   commandExecute: '/api/metis/commands/execute',
   sessions: '/api/metis/sessions',
   sessionPrompt: '/api/metis/sessions/prompt',
+  sessionQueue: '/api/metis/sessions/queue',
   sessionCancel: '/api/metis/sessions/cancel',
   sessionConfig: '/api/metis/sessions/config',
   sessionPermissionMode: '/api/metis/sessions/permission-mode',
@@ -400,6 +401,13 @@ export interface HostSubagentChildSummary {
   readonly onAsk?: MetisOnAskPolicy
 }
 
+export interface HostQueuedMessageItem {
+  readonly id: string
+  readonly queue: 'next-turn' | 'next-step'
+  readonly text: string
+  readonly createdAt: number
+}
+
 export interface HostSessionSummary {
   readonly sessionId: string
   readonly engineId: string
@@ -432,6 +440,7 @@ export interface HostSessionSummary {
   readonly lastSeq?: number
   readonly asOfSeq?: number
   readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly tier?: string
   readonly configOptions?: readonly HostSessionConfigOption[]
   readonly availableCommands?: readonly HostSlashCommandDescriptor[]
@@ -956,6 +965,27 @@ export interface HostSessionPromptResponse {
   readonly accepted: boolean
   readonly sessionId: string
   readonly turnId?: string
+  readonly queued?: boolean
+  readonly queueItemId?: string
+}
+
+export type HostSessionQueueAction =
+  | { readonly kind: 'remove' }
+  | { readonly kind: 'steer' }
+  | { readonly kind: 'edit'; readonly text: string }
+
+export interface HostSessionQueueUpdateRequest {
+  readonly sessionId: string
+  readonly itemId: string
+  readonly action: HostSessionQueueAction
+}
+
+export interface HostSessionQueueUpdateResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly removed?: boolean
+  readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
 }
 
 export interface HostSessionCancelRequest {
@@ -4037,6 +4067,8 @@ export interface HostSessionEventsResponse {
   readonly subagentCanCancel?: boolean
   readonly artifactCount?: number
   readonly artifacts?: readonly MetisSessionArtifact[]
+  readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly capabilities?: HostRuntimeCapabilities
   readonly session?: HostSessionSummary
   readonly engine?: HostSessionEventsEngineSummary

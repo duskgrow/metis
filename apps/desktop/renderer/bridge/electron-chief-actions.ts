@@ -13,6 +13,7 @@ import type {
   ChiefSendRequest,
   ChiefTimelineQuery,
   DesktopSnapshot,
+  QueuedMessageItem,
   RendererBridge,
 } from "./types";
 
@@ -47,6 +48,10 @@ export interface ElectronChiefActionsOptions {
   readonly eventsWaitMs?: number;
   readonly pollIntervalMs?: number;
   readonly errorBackoffScheduleMs?: readonly number[];
+  readonly onDelegationDiscovered?: (
+    nodeId: string,
+    childSessionIds: readonly string[],
+  ) => void;
 }
 
 const DEFAULT_EVENTS_WAIT_MS = 25_000;
@@ -77,6 +82,7 @@ export function createInitialChiefNodeState(): ChiefNodeState {
     liveTurn: null,
     activeDelegations: [],
     pendingAttentionCount: 0,
+    queuedMessages: [],
   };
 }
 
@@ -360,7 +366,11 @@ export function createElectronChiefActions(
     }
   };
 
-  const applyChiefEvent = (nodeId: string, event: ChiefEventDto): boolean => {
+  const applyChiefEvent = (
+    nodeId: string,
+    event: ChiefEventDto,
+    discoveredChildIds?: Set<string>,
+  ): boolean => {
     const cur = getChiefState(nodeId);
     if (
       typeof event.eventSeq !== "number" ||
@@ -369,6 +379,12 @@ export function createElectronChiefActions(
     ) {
       return false;
     }
+
+    const collectDelegationId = (raw: unknown): void => {
+      if (!discoveredChildIds || typeof raw !== "string") return;
+      const trimmed = raw.trim();
+      if (trimmed) discoveredChildIds.add(trimmed);
+    };
 
     const patch: {
       latestEventSeq: number;
@@ -379,6 +395,7 @@ export function createElectronChiefActions(
       status?: ChiefNodeState["status"];
       pendingAttentionCount?: number;
       activeDelegations?: ChiefNodeState["activeDelegations"];
+      queuedMessages?: readonly QueuedMessageItem[];
       recentRollovers?: ChiefRolloverDto[];
     } = {
       latestEventSeq: event.eventSeq,
@@ -391,6 +408,9 @@ export function createElectronChiefActions(
           const merged = mergeChiefMessages(cur.messages, [event.message]);
           patch.messages = merged.messages;
           patch.latestSeq = Math.max(cur.latestSeq, merged.maxRealSeq);
+          if (event.message.kind === "delegation_card") {
+            collectDelegationId(event.message.meta.childSessionId);
+          }
         }
         break;
       }
@@ -415,6 +435,27 @@ export function createElectronChiefActions(
         }
         if (event.activeDelegations !== undefined) {
           patch.activeDelegations = [...event.activeDelegations];
+          for (const d of event.activeDelegations) {
+            collectDelegationId(d.childSessionId);
+          }
+        }
+        if (event.queuedMessages !== undefined) {
+          const nextQueued = event.queuedMessages.map((q) => ({ ...q }));
+          patch.queuedMessages = nextQueued;
+          const backingSid =
+            (event.thread ?? cur.thread)?.activeSessionId ?? null;
+          if (backingSid) {
+            const mutable = state as {
+              queuedMessagesBySession?: Record<
+                string,
+                readonly QueuedMessageItem[]
+              >;
+            };
+            if (!mutable.queuedMessagesBySession) {
+              mutable.queuedMessagesBySession = {};
+            }
+            mutable.queuedMessagesBySession[backingSid] = nextQueued;
+          }
         }
         break;
       }
@@ -438,6 +479,12 @@ export function createElectronChiefActions(
       case "delegation_updated": {
         if (event.activeDelegations !== undefined) {
           patch.activeDelegations = [...event.activeDelegations];
+          for (const d of event.activeDelegations) {
+            collectDelegationId(d.childSessionId);
+          }
+          for (const prev of cur.activeDelegations) {
+            collectDelegationId(prev.childSessionId);
+          }
         }
         break;
       }
@@ -521,9 +568,10 @@ export function createElectronChiefActions(
     const before = getChiefState(nodeId);
     const prevEventSeq = before.latestEventSeq;
     const prevLoadedMaxSeq = getMaxRealSeq(before.messages);
+    const discoveredChildIds = new Set<string>();
     let changed = false;
     for (const ev of sortedEvents) {
-      if (applyChiefEvent(nodeId, ev)) changed = true;
+      if (applyChiefEvent(nodeId, ev, discoveredChildIds)) changed = true;
     }
 
     const after = getChiefState(nodeId);
@@ -563,6 +611,9 @@ export function createElectronChiefActions(
     }
 
     if (changed) emit();
+    if (discoveredChildIds.size > 0) {
+      opts?.onDelegationDiscovered?.(nodeId, [...discoveredChildIds]);
+    }
     if (cursorReset) {
       void controller.loadChiefState(nodeId);
       triggerCatchUp(nodeId, loadedMaxSeq);
@@ -700,11 +751,38 @@ export function createElectronChiefActions(
           ? latest.pendingAttentionCount
           : res.data.pendingAttentionCount,
         latestSeq: Math.max(latest.latestSeq, res.data.latestSeq),
+        ...(res.data.queuedMessages !== undefined &&
+        (!eventsArrived || latest.queuedMessages === undefined)
+          ? { queuedMessages: res.data.queuedMessages.map((q) => ({ ...q })) }
+          : {}),
         ...(res.data.recentRollovers && (!eventsArrived || !latest.recentRollovers)
           ? { recentRollovers: [...res.data.recentRollovers] }
           : {}),
       });
+      if (
+        res.data.queuedMessages !== undefined &&
+        res.data.thread.activeSessionId &&
+        (!eventsArrived || latest.queuedMessages === undefined)
+      ) {
+        const mutable = state as {
+          queuedMessagesBySession?: Record<
+            string,
+            readonly QueuedMessageItem[]
+          >;
+        };
+        if (!mutable.queuedMessagesBySession) {
+          mutable.queuedMessagesBySession = {};
+        }
+        mutable.queuedMessagesBySession[res.data.thread.activeSessionId] =
+          res.data.queuedMessages.map((q) => ({ ...q }));
+      }
       emit();
+      const activeIds = getChiefState(nodeId)
+        .activeDelegations.map((d) => d.childSessionId?.trim() ?? "")
+        .filter(Boolean);
+      if (activeIds.length > 0) {
+        opts?.onDelegationDiscovered?.(nodeId, [...new Set(activeIds)]);
+      }
     },
 
     async loadChiefTimeline(
@@ -945,11 +1023,47 @@ export function createElectronChiefActions(
         latest.latestEventSeq === eventSeqAtStart &&
         latest.latestSeq <= res.data.message.seq;
 
+      let nextQueuedMessages: readonly QueuedMessageItem[] | undefined;
+      if (res.data.queued && latest.latestEventSeq === eventSeqAtStart) {
+        const curQueued = latest.queuedMessages ?? [];
+        const queueItemId =
+          res.data.queueItemId?.trim() ||
+          `opt-${now()}-${++optimisticCounter}`;
+        if (!curQueued.some((item) => item.id === queueItemId)) {
+          const addedItem: QueuedMessageItem = {
+            id: queueItemId,
+            queue: req.mode === "steer" ? "next-step" : "next-turn",
+            text: req.text.trim() || "[附件]",
+            createdAt: now(),
+          };
+          nextQueuedMessages = [...curQueued, addedItem];
+          const backingSid =
+            res.data.message.backingSessionId ??
+            latest.thread?.activeSessionId ??
+            null;
+          if (backingSid) {
+            const mutable = state as {
+              queuedMessagesBySession?: Record<
+                string,
+                readonly QueuedMessageItem[]
+              >;
+            };
+            if (!mutable.queuedMessagesBySession) {
+              mutable.queuedMessagesBySession = {};
+            }
+            mutable.queuedMessagesBySession[backingSid] = nextQueuedMessages;
+          }
+        }
+      }
+
       setChiefState(nodeId, {
         supported: true,
         messages: merged.messages,
         latestSeq: nextLatestSeq,
         error: null,
+        ...(nextQueuedMessages !== undefined
+          ? { queuedMessages: nextQueuedMessages }
+          : {}),
         ...(shouldSetRunning ? { status: "running" as const } : {}),
       });
       emit();
@@ -1002,6 +1116,22 @@ export function createElectronChiefActions(
           return { ok: false, error: "当前节点暂不支持 Metis Chief" };
         }
         return { ok: false, error: formatChiefFailure(res, "停止执行失败") };
+      }
+      if (!req?.childSessionId) {
+        const latest = getChiefState(nodeId);
+        const backingSid = latest.thread?.activeSessionId ?? null;
+        if (backingSid && state.queuedMessagesBySession) {
+          (
+            state as {
+              queuedMessagesBySession: Record<
+                string,
+                readonly QueuedMessageItem[]
+              >;
+            }
+          ).queuedMessagesBySession[backingSid] = [];
+        }
+        setChiefState(nodeId, { queuedMessages: [] });
+        emit();
       }
       return { ok: true };
     },

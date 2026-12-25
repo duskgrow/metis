@@ -13,6 +13,7 @@ import {
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type HostSessionState,
+  type HostSessionSummary,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
 } from "@metis/protocol/runtime";
@@ -89,6 +90,21 @@ const DEFAULT_LONG_POLL_WAIT_MS = 20_000;
 const DEFAULT_ERROR_BACKOFF_SCHEDULE_MS: readonly number[] = [
   500, 1_000, 2_000, 4_000, 8_000, 15_000,
 ];
+const PERMANENT_SESSION_ERROR_CODES = new Set([
+  "SESSION_NOT_FOUND",
+  "NOT_FOUND",
+  "ERR_NOT_FOUND",
+  "UNSUPPORTED_METHOD",
+  "INVALID_SESSION",
+]);
+
+function isPermanentSessionError(
+  res: { readonly ok?: boolean; readonly code?: string } | undefined,
+): boolean {
+  if (!res || res.ok) return false;
+  if (typeof res.code !== "string") return false;
+  return PERMANENT_SESSION_ERROR_CODES.has(res.code.trim().toUpperCase());
+}
 
 function normalizeAcpSubagentMode(
   raw: unknown,
@@ -842,6 +858,13 @@ export function normalizeAcpSessionSummary(
     updatedLabel: formatRelativeTime(updatedAtMs ?? Date.now()),
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
     ...(lastSeq !== undefined ? { lastSeq } : {}),
+    ...(typeof raw.queuedCount === "number" &&
+    Number.isFinite(raw.queuedCount) &&
+    raw.queuedCount >= 0
+      ? { queuedCount: Math.floor(raw.queuedCount) }
+      : Array.isArray(raw.queuedMessages)
+        ? { queuedCount: raw.queuedMessages.length }
+        : {}),
     ...(archived && archivedAtMs !== undefined ? { archivedAtMs } : {}),
     ...(cwdExists !== undefined ? { cwdExists } : {}),
     engineLabel,
@@ -879,6 +902,10 @@ export interface AcpPollerDeps {
     sessionId: string,
     missingChildIds: readonly string[],
   ) => void;
+  readonly onMissingSessionSummary?: (
+    nodeId: string,
+    summary: HostSessionSummary,
+  ) => boolean;
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
   readonly longPollWaitMs?: number;
@@ -928,6 +955,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     onMessagesMutated,
     onEventsApplied,
     onMissingSubagentChildren,
+    onMissingSessionSummary,
   } = deps;
   const now = deps.now ?? (() => Date.now());
   const isSessionAborting = (sessionId: string): boolean => {
@@ -1158,6 +1186,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
       void pollOnceWithMode(nodeId, sessionId, true);
     }, Math.max(0, delayMs));
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
     timers.set(sessionId, timer);
   };
 
@@ -1181,7 +1212,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
     const gen = pollGeneration.get(sessionId) ?? 0;
     const sinceSeq = forceFullReplay ? 0 : (lastSeqBySession.get(sessionId) ?? 0);
-    const isIncremental = !forceFullReplay && hydratedSessions.has(sessionId);
+    const hasSessionSummary = state.sessions.some((s) => s.id === sessionId);
+    const isIncremental =
+      !forceFullReplay && hydratedSessions.has(sessionId) && hasSessionSummary;
     const waitMs = isActiveLoop && isIncremental ? longPollWaitMs : 0;
     const lastMetaVersion = isIncremental
       ? metaVersionBySession.get(sessionId)
@@ -1211,7 +1244,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         state.messagesBySession[sessionId] &&
           state.messagesBySession[sessionId]!.length > 0,
       );
-      if (!hydratedSessions.has(sessionId) && !hasCachedMessages) {
+      const isMissingSession = !state.sessions.some((s) => s.id === sessionId);
+      if (
+        (!hydratedSessions.has(sessionId) && !hasCachedMessages) ||
+        isMissingSession
+      ) {
         if (!state.historyStatusBySession) state.historyStatusBySession = {};
         state.historyStatusBySession[sessionId] = "error";
         const errRaw = res?.error?.trim() || res?.code?.trim();
@@ -1227,7 +1264,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
 
       if (pollingSessions.has(sessionId)) {
-        if (isHostUnavailableForPolling(nodeId)) {
+        if (
+          isPermanentSessionError(res) ||
+          (isMissingSession && state.activeSessionId !== sessionId)
+        ) {
+          stopPolling(sessionId);
+        } else if (isHostUnavailableForPolling(nodeId)) {
           pauseSession(nodeId, sessionId);
         } else {
           const backoffIdx = Math.min(
@@ -1327,6 +1369,16 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       forceFullReplay || hasOnlyOptimisticBeforeInitialHydrate;
     const aborting = isSessionAborting(sessionId);
 
+    let hydratedMissingSummary = false;
+    if (
+      !state.sessions.some((s) => s.id === sessionId) &&
+      response.session &&
+      response.session.sessionId === sessionId &&
+      onMissingSessionSummary
+    ) {
+      hydratedMissingSummary = onMissingSessionSummary(nodeId, response.session);
+    }
+
     const clearedError = clearSessionErrorsOnState(state, sessionId);
     const applied = applyMetisSessionEventsToDesktopState(
       state,
@@ -1402,9 +1454,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const effectiveState = response.state ?? response.session?.state;
     const activeChildren =
       !isArchivedNow && hasActiveSubagentChildren(sessionId);
+    const hasQueuedItems =
+      !isArchivedNow &&
+      ((state.queuedMessagesBySession?.[sessionId]?.length ?? 0) > 0 ||
+        (response.queuedMessages?.length ?? 0) > 0 ||
+        (response.queuedCount ?? response.session?.queuedCount ?? 0) > 0);
     const selfActive =
       !isArchivedNow &&
-      ((aborting && effectiveState === "running") ||
+      (hasQueuedItems ||
+        (aborting && effectiveState === "running") ||
         (currentSess
           ? currentSess.status === "running" ||
             currentSess.status === "approval" ||
@@ -1491,6 +1549,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
     if (
       applied.changed ||
+      hydratedMissingSummary ||
       historyStatusChanged ||
       clearedError ||
       cacheInvalidated ||

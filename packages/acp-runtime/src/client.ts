@@ -285,6 +285,7 @@ export class AcpClient {
   private capabilitiesValue?: AcpAgentCapabilities
   private authMethodsValue: readonly AcpAuthMethod[] = []
   private readonly activeTurns = new Map<string, ActiveTurnTracker>()
+  private readonly activeTurnIdsBySession = new Map<string, string[]>()
 
   constructor(options: AcpClientOptions) {
     this.transport = options.transport
@@ -351,6 +352,7 @@ export class AcpClient {
           tracker.v2Resolve = undefined
         }
         this.activeTurns.clear()
+        this.activeTurnIdsBySession.clear()
         options.onClose?.(err)
       },
     })
@@ -743,7 +745,13 @@ export class AcpClient {
       toolCallCount: 0,
       idleEmitted: false,
     }
-    this.activeTurns.set(sessionId, tracker)
+    this.activeTurns.set(turnId, tracker)
+    let sessionTurnIds = this.activeTurnIdsBySession.get(sessionId)
+    if (!sessionTurnIds) {
+      sessionTurnIds = []
+      this.activeTurnIdsBySession.set(sessionId, sessionTurnIds)
+    }
+    sessionTurnIds.push(turnId)
 
     if (!isV2) {
       this.emit({ kind: 'state_update', sessionId, state: 'running' })
@@ -837,7 +845,15 @@ export class AcpClient {
       throw err
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
-      this.activeTurns.delete(sessionId)
+      this.activeTurns.delete(turnId)
+      const sessionTurnIds = this.activeTurnIdsBySession.get(sessionId)
+      if (sessionTurnIds) {
+        const idx = sessionTurnIds.indexOf(turnId)
+        if (idx !== -1) sessionTurnIds.splice(idx, 1)
+        if (sessionTurnIds.length === 0) {
+          this.activeTurnIdsBySession.delete(sessionId)
+        }
+      }
     }
   }
 
@@ -939,7 +955,7 @@ export class AcpClient {
     const sessionId = str(params.sessionId)
     if (!sessionId) return
     const events = normalizeSessionUpdate(sessionId, params.update)
-    const tracker = this.activeTurns.get(sessionId)
+    const tracker = this.getCurrentTurnTracker(sessionId)
 
     for (const event of events) {
       if (tracker) {
@@ -952,6 +968,16 @@ export class AcpClient {
         tracker.v2Resolve = undefined
       }
     }
+  }
+
+  private getCurrentTurnTracker(sessionId: string): ActiveTurnTracker | undefined {
+    const turnIds = this.activeTurnIdsBySession.get(sessionId)
+    if (!turnIds || turnIds.length === 0) return undefined
+    for (const id of turnIds) {
+      const candidate = this.activeTurns.get(id)
+      if (candidate && !candidate.idleEmitted) return candidate
+    }
+    return this.activeTurns.get(turnIds[0]!)
   }
 
   private recordTelemetryEvent(tracker: ActiveTurnTracker, event: NormalizedSessionEvent): void {

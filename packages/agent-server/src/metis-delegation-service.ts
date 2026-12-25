@@ -39,7 +39,6 @@ export const DEFAULT_WAIT_TIMEOUT_MS = 120_000
 export const MAX_WAIT_TIMEOUT_MS = 300_000
 export const MAX_SOFT_WAIT_MS = 120_000
 export const DEFAULT_WAKEUP_COALESCE_MS = 1_500
-export const DEFAULT_MAX_CONSECUTIVE_WAKEUPS = 5
 export const DEFAULT_WAKEUP_BUSY_RETRY_MS = 2_000
 export const MAX_TRACKED_CHILDREN = 512
 const DEFAULT_POLL_WAIT_MS = 5_000
@@ -221,7 +220,6 @@ export interface MetisDelegationServiceOptions {
   readonly maxSoftWaitMs?: number
   readonly pollWaitMs?: number
   readonly wakeupCoalesceMs?: number
-  readonly maxConsecutiveWakeups?: number
   readonly wakeupBusyRetryMs?: number
   readonly maxTrackedChildren?: number
   readonly homeDir?: string
@@ -275,9 +273,8 @@ interface ParentWakeupState {
   coalesceTimer?: unknown
   retryTimer?: unknown
   flushInFlight: boolean
-  consecutiveWakeups: number
   autoWakeupPaused: boolean
-  pauseReason?: 'user_cancelled' | 'max_consecutive_wakeups'
+  pauseReason?: 'user_cancelled'
   readonly passiveNoticeKeys: Set<string>
 }
 
@@ -618,7 +615,6 @@ export class MetisDelegationService {
   private readonly maxSoftWaitMs: number
   private readonly pollWaitMs: number
   private readonly wakeupCoalesceMs: number
-  private readonly maxConsecutiveWakeups: number
   private readonly wakeupBusyRetryMs: number
   private readonly maxTrackedChildren: number
   private readonly homeDir?: string
@@ -695,12 +691,6 @@ export class MetisDelegationService {
       options.wakeupCoalesceMs >= 0
         ? Math.floor(options.wakeupCoalesceMs)
         : DEFAULT_WAKEUP_COALESCE_MS
-    this.maxConsecutiveWakeups =
-      typeof options.maxConsecutiveWakeups === 'number' &&
-      Number.isInteger(options.maxConsecutiveWakeups) &&
-      options.maxConsecutiveWakeups >= 0
-        ? options.maxConsecutiveWakeups
-        : DEFAULT_MAX_CONSECUTIVE_WAKEUPS
     this.wakeupBusyRetryMs =
       typeof options.wakeupBusyRetryMs === 'number' &&
       Number.isFinite(options.wakeupBusyRetryMs) &&
@@ -872,10 +862,6 @@ export class MetisDelegationService {
         toState.autoWakeupPaused = true
         toState.pauseReason = fromState.pauseReason
       }
-      toState.consecutiveWakeups = Math.max(
-        toState.consecutiveWakeups,
-        fromState.consecutiveWakeups,
-      )
       for (const noticeKey of fromState.passiveNoticeKeys) {
         toState.passiveNoticeKeys.add(noticeKey)
       }
@@ -958,7 +944,7 @@ export class MetisDelegationService {
    */
   pauseParentAutoWakeup(
     parentSessionId: string,
-    reason: 'user_cancelled' | 'max_consecutive_wakeups' = 'user_cancelled',
+    reason: 'user_cancelled' = 'user_cancelled',
   ): void {
     if (this.disposed) return
     const trimmed = optTrimmedStr(parentSessionId)
@@ -980,9 +966,9 @@ export class MetisDelegationService {
 
   /**
    * Called at the start of a human-authored prompt on `parentSessionId`:
-   * resumes auto-wakeup eligibility, resets consecutive auto-wakeup counter, and
-   * drains any unconsumed background child outcomes into a compact piggyback block
-   * so no paused/throttled child results are ever lost.
+   * resumes auto-wakeup eligibility after a user cancel and drains any
+   * unconsumed background child outcomes into a compact piggyback block
+   * so no paused child results are ever lost.
    */
   async drainPendingUpdatesForHumanTurn(
     parentSessionId: string,
@@ -994,11 +980,9 @@ export class MetisDelegationService {
     const existingState = this.parentWakeupStates.get(trimmed)
     const prevAutoWakeupPaused = existingState?.autoWakeupPaused ?? false
     const prevPauseReason = existingState?.pauseReason
-    const prevConsecutiveWakeups = existingState?.consecutiveWakeups ?? 0
     if (existingState) {
       existingState.autoWakeupPaused = false
       existingState.pauseReason = undefined
-      existingState.consecutiveWakeups = 0
       existingState.passiveNoticeKeys.clear()
       this.clearParentWakeupTimers(existingState)
     }
@@ -1062,7 +1046,6 @@ export class MetisDelegationService {
       const stateAfter = this.getOrCreateParentWakeupState(trimmed)
       stateAfter.autoWakeupPaused = prevAutoWakeupPaused
       stateAfter.pauseReason = prevPauseReason
-      stateAfter.consecutiveWakeups = prevConsecutiveWakeups
       for (const entry of entries) {
         const prev = previousState.get(entry.childSessionId)
         const rec = this.trackedChildren.get(entry.childSessionId)
@@ -1090,7 +1073,6 @@ export class MetisDelegationService {
       state = {
         pending: new Map(),
         flushInFlight: false,
-        consecutiveWakeups: 0,
         autoWakeupPaused: false,
         passiveNoticeKeys: new Set(),
       }
@@ -1677,10 +1659,7 @@ export class MetisDelegationService {
       state.passiveNoticeKeys.add(key)
     }
 
-    const reasonText =
-      state.pauseReason === 'max_consecutive_wakeups'
-        ? `已达连续自动唤醒上限（${this.maxConsecutiveWakeups} 次）`
-        : '会话已由用户停止'
+    const reasonText = '会话已由用户停止'
     const summaryLines = entries.map(
       (entry, idx) => `${idx + 1}. [${entry.role}] ${entry.childSessionId} -> ${entry.status}`,
     )
@@ -1836,14 +1815,6 @@ export class MetisDelegationService {
         return
       }
 
-      if (state.consecutiveWakeups >= this.maxConsecutiveWakeups) {
-        state.autoWakeupPaused = true
-        state.pauseReason = 'max_consecutive_wakeups'
-        this.clearParentWakeupTimers(state)
-        await this.emitPassivePausedNotice(parentSessionId, state)
-        return
-      }
-
       const payload = await this.buildWakeupNotificationPayload(parentSessionId, entries, 'wakeup')
 
       // Re-verify exact pending snapshot (including status upgrades and prunes) after async reads.
@@ -1877,13 +1848,11 @@ export class MetisDelegationService {
       }
 
       this.markWakeupEntriesDelivered(parentSessionId, state, stillValid)
-      state.consecutiveWakeups += 1
 
       let rolledBack = false
       const rollbackDelivery = (): void => {
         if (rolledBack || this.disposed) return
         rolledBack = true
-        state.consecutiveWakeups = Math.max(0, state.consecutiveWakeups - 1)
         const parentsToRetry = new Set<string>()
         for (const entry of stillValid) {
           const prev = previousConsumed.get(entry.childSessionId)
@@ -1991,6 +1960,23 @@ export class MetisDelegationService {
       this.sessionMetaStore.getSessionMeta(sessionId) ??
       this.trackedChildren.get(sessionId)?.meta
     )
+  }
+
+  private async isChiefCaller(
+    ctx: MetisDelegationNativeToolCallContext,
+    resolvedMeta?: DelegationSessionMeta,
+  ): Promise<boolean> {
+    const meta = resolvedMeta ?? this.getSessionMeta(ctx.sessionId)
+    if (meta?.origin === 'chief') return true
+    if (meta?.roleId && resolveCanonicalRoleId(meta.roleId) === CHIEF_METIS_ROLE_ID) {
+      return true
+    }
+    if (meta?.origin !== undefined) return false
+    const summary = await this.hostRuntime.getSessionSummary(ctx.sessionId).catch(() => null)
+    if (!summary) return false
+    if (summary.origin === 'chief') return true
+    const roleId = optTrimmedStr(summary.roleId)
+    return roleId !== undefined && resolveCanonicalRoleId(roleId) === CHIEF_METIS_ROLE_ID
   }
 
   private async resolveCallerMeta(
@@ -3059,6 +3045,7 @@ export class MetisDelegationService {
     let callerCwd: string | undefined
     let allowOutsideWorkspace = false
     let resolvedTargetRoleId = targetRoleId
+    let callerIsChief = false
 
     try {
       // Resolve caller identity strictly from server-owned metadata (never trust args).
@@ -3070,6 +3057,7 @@ export class MetisDelegationService {
         }
       }
       const callerMeta = callerMetaRes.meta
+      callerIsChief = await this.isChiefCaller(ctx, callerMeta)
 
       const callerRole = this.roleRegistry.getRole(callerMeta.roleId)
       if (!callerRole) {
@@ -3420,8 +3408,14 @@ export class MetisDelegationService {
       this.releaseInFlightSpawn(ctx.sessionId)
     }
 
+    const chiefWaitClamped = callerIsChief && (wait || softWaitCheck.waitMs > 0)
+    const effectiveWait = callerIsChief ? false : wait
+    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
     const spawnedRecord = this.trackedChildren.get(childSessionId)
-    if (!wait && softWaitCheck.waitMs === 0) {
+    if (chiefWaitClamped && spawnedRecord) {
+      spawnedRecord.notifyOnComplete = true
+    }
+    if (!effectiveWait && effectiveWaitMs === 0) {
       void this.inspectChildForWakeup(childSessionId)
       void this.syncChildLifecycleFromSummary(childSessionId)
       return {
@@ -3431,15 +3425,21 @@ export class MetisDelegationService {
           engine: childEngine,
           status: 'running',
           mode,
+          ...(chiefWaitClamped
+            ? {
+                wait_clamped_to_zero: true,
+                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); Metis Host will automatically notify you when the child finishes or needs attention.',
+              }
+            : {}),
         },
       }
     }
 
-    if (softWaitCheck.waitMs > 0) {
+    if (effectiveWaitMs > 0) {
       const outcome = await this.waitForChildTurnCompletion(
         childSessionId,
         0,
-        softWaitCheck.waitMs,
+        effectiveWaitMs,
         ctx.signal,
         'soft_wait',
       )
@@ -3734,7 +3734,16 @@ export class MetisDelegationService {
       record,
     )
 
-    if (!wait && softWaitCheck.waitMs === 0) {
+    const callerIsChief =
+      wait || softWaitCheck.waitMs > 0 ? await this.isChiefCaller(ctx) : false
+    const chiefWaitClamped = callerIsChief && (wait || softWaitCheck.waitMs > 0)
+    const effectiveWait = callerIsChief ? false : wait
+    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
+    if (chiefWaitClamped) {
+      record.notifyOnComplete = true
+    }
+
+    if (!effectiveWait && effectiveWaitMs === 0) {
       void this.inspectChildForWakeup(childSessionId)
       void this.syncChildLifecycleFromSummary(childSessionId)
       return {
@@ -3744,15 +3753,21 @@ export class MetisDelegationService {
           engine: childEngine,
           status: 'running',
           mode: 'continuable',
+          ...(chiefWaitClamped
+            ? {
+                wait_clamped_to_zero: true,
+                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); Metis Host will automatically notify you when the child finishes or needs attention.',
+              }
+            : {}),
         },
       }
     }
 
-    if (softWaitCheck.waitMs > 0) {
+    if (effectiveWaitMs > 0) {
       const outcome = await this.waitForChildTurnCompletion(
         childSessionId,
         sinceSeq,
-        softWaitCheck.waitMs,
+        effectiveWaitMs,
         ctx.signal,
         'soft_wait',
       )
@@ -3967,6 +3982,9 @@ export class MetisDelegationService {
       }
     }
 
+    const callerIsChief = softWaitCheck.waitMs > 0 ? await this.isChiefCaller(ctx) : false
+    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
+
     if (childSessionId !== undefined) {
       const childMeta = this.getSessionMeta(childSessionId)
       if (!childMeta || childMeta.parentSessionId !== ctx.sessionId) {
@@ -3978,8 +3996,8 @@ export class MetisDelegationService {
         }
       }
 
-      if (softWaitCheck.waitMs > 0) {
-        await this.waitForSingleChildStateChange(childSessionId, softWaitCheck.waitMs, ctx.signal)
+      if (effectiveWaitMs > 0) {
+        await this.waitForSingleChildStateChange(childSessionId, effectiveWaitMs, ctx.signal)
       }
 
       const summary = await this.hostRuntime.getSessionSummary(childSessionId)
@@ -4043,6 +4061,12 @@ export class MetisDelegationService {
           state,
           ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
           ...(summary?.title !== undefined ? { title: summary.title } : {}),
+          ...(callerIsChief && softWaitCheck.waitMs > 0
+            ? {
+                wait_clamped_to_zero: true,
+                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); returned immediate snapshot.',
+              }
+            : {}),
         },
       })
 
@@ -4063,8 +4087,8 @@ export class MetisDelegationService {
 
     let summaries = await fetchOwnedSummaries()
 
-    if (softWaitCheck.waitMs > 0) {
-      const deadlineMs = this.now() + softWaitCheck.waitMs
+    if (effectiveWaitMs > 0) {
+      const deadlineMs = this.now() + effectiveWaitMs
       const isChildUnconsumedNonRunning = (
         childId: string,
         summary: HostSessionSummary | null,
@@ -4193,6 +4217,13 @@ export class MetisDelegationService {
         }
       })
 
+    const chiefClampExtra =
+      callerIsChief && softWaitCheck.waitMs > 0
+        ? {
+            wait_clamped_to_zero: true,
+            note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); returned immediate snapshot.',
+          }
+        : undefined
     const included: typeof items = []
     let truncated = false
     for (const item of items) {
@@ -4201,6 +4232,7 @@ export class MetisDelegationService {
         children: included,
         total: items.length,
         truncated: truncated || included.length < items.length,
+        ...(chiefClampExtra ?? {}),
       }
       if (jsonBytes(candidate) > this.maxJsonBytes) {
         included.pop()
@@ -4217,6 +4249,7 @@ export class MetisDelegationService {
         children: included,
         total: items.length,
         truncated,
+        ...(chiefClampExtra ?? {}),
       },
     }
   }

@@ -35,6 +35,7 @@ import {
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
   type HostEnginesListResponse,
+  type HostQueuedMessageItem,
   type HostSessionCancelRequest,
   type HostSessionCancelResponse,
   type HostSessionConfigRequest,
@@ -134,7 +135,7 @@ export interface ChiefDelegationServiceLike {
   cancelChild?(parentSessionId: string, childSessionId: string): Promise<boolean>
   pauseParentAutoWakeup?(
     parentSessionId: string,
-    reason?: 'user_cancelled' | 'max_consecutive_wakeups',
+    reason?: 'user_cancelled',
   ): void
 }
 
@@ -391,6 +392,12 @@ export class MetisChiefService {
   private readonly eventRing: ChiefEventDto[] = []
   private readonly eventWaiters = new Set<EventWaiter>()
   private readonly piggybackQueue: string[] = []
+  private queuedMessages: readonly HostQueuedMessageItem[] = []
+  private pendingQueuedHumanTurns: Array<{
+    readonly turnId: string
+    readonly backingSessionId: string
+    readonly queueItemId?: string
+  }> = []
   private readonly idempotencyCache = new Map<string, { readonly message: ChiefMessageDto; readonly turnId: string }>()
   private readonly delegationCardMessageIds = new Map<string, ChiefMessageId>()
   private readonly cardDedupeMessageIds = new Map<string, ChiefMessageId>()
@@ -644,6 +651,7 @@ export class MetisChiefService {
     this.emitEvent('state_changed', {
       status: this.status,
       pendingAttentionCount: this.pendingAttentionCount,
+      queuedMessages: [...this.queuedMessages],
       ...(thread ? { thread: toThreadDto(thread) } : {}),
     })
   }
@@ -1146,6 +1154,7 @@ export class MetisChiefService {
       activeDelegations: this.getActiveDelegations(),
       pendingAttentionCount: this.pendingAttentionCount,
       latestSeq: msgMeta.latestSeq,
+      queuedMessages: [...this.queuedMessages],
       recentRollovers: rollovers.map(toRolloverDto),
     }
   }
@@ -1274,17 +1283,21 @@ export class MetisChiefService {
     }
 
     let prefix = buildPrefix(thread)
-    const sendToSession = async (sessionId: string, wirePrefixText: string | null): Promise<void> => {
+    const sendToSession = async (
+      sessionId: string,
+      wirePrefixText: string | null,
+      effectiveMode: ChiefSendRequest['mode'],
+    ): Promise<HostSessionPromptResponse> => {
       const promptReq: HostSessionPromptRequest = {
         sessionId,
         text,
         ...(req.contentParts ? { contentParts: req.contentParts } : {}),
         ...(req.attachments ? { attachments: req.attachments } : {}),
         ...(req.resourceLinks ? { resourceLinks: req.resourceLinks } : {}),
-        ...(req.mode ? { mode: req.mode } : {}),
+        ...(effectiveMode ? { mode: effectiveMode } : {}),
         requestId: turnId,
       }
-      await this.hostRuntime.sendPrompt(
+      return this.hostRuntime.sendPrompt(
         promptReq,
         undefined,
         wirePrefixText ? { wirePrefixText, promptOrigin: 'user' } : undefined,
@@ -1292,7 +1305,9 @@ export class MetisChiefService {
     }
 
     const startedAt = this.nowIso()
+    let startedActiveTurn = false
     const beginActiveTurn = (sessionId: string): void => {
+      startedActiveTurn = true
       this.activeTurn = {
         turnId,
         backingSessionId: sessionId,
@@ -1316,15 +1331,27 @@ export class MetisChiefService {
     }
 
     const clearFailedActiveTurn = (targetThread: ChiefThreadRecord): void => {
+      // Only clear live state and mark status='error' when this send created the active turn;
+      // never clobber an already-running turn on a concurrent/queued send failure.
+      if (!startedActiveTurn || this.activeTurn?.turnId !== turnId) {
+        return
+      }
       this.activeTurn = null
       this.liveTurn = null
       this.emitEvent('live_turn_cleared', { liveTurn: null })
       this.setStatus('error', targetThread)
     }
 
-    beginActiveTurn(backingSessionId)
+    const hadActiveTurn =
+      this.activeTurn !== null && this.activeTurn.backingSessionId === backingSessionId
+    const effectiveMode = req.mode ?? (hadActiveTurn ? 'queue' : undefined)
+    if (!hadActiveTurn) {
+      beginActiveTurn(backingSessionId)
+    }
+
+    let promptRes: HostSessionPromptResponse
     try {
-      await sendToSession(backingSessionId, prefix.wirePrefixText)
+      promptRes = await sendToSession(backingSessionId, prefix.wirePrefixText, effectiveMode)
     } catch (err) {
       if (isSessionNotFoundError(err)) {
         // Crash/eviction self-healing: rollover once to a fresh backing session and retry.
@@ -1335,7 +1362,7 @@ export class MetisChiefService {
         prefix = buildPrefix(thread)
         beginActiveTurn(backingSessionId)
         try {
-          await sendToSession(backingSessionId, prefix.wirePrefixText)
+          promptRes = await sendToSession(backingSessionId, prefix.wirePrefixText, req.mode)
         } catch (retryErr) {
           this.restorePiggybackNotes(drainedPiggyback)
           clearFailedActiveTurn(thread)
@@ -1359,6 +1386,7 @@ export class MetisChiefService {
     const committedMeta: Record<string, unknown> = {
       ...userMsgMetaBase,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(promptRes.queueItemId ? { queueItemId: promptRes.queueItemId } : {}),
     }
     const committedUserMsg = kernel.updateChiefMessage(userMsgRecord.id, {
       backingSessionId,
@@ -1374,6 +1402,20 @@ export class MetisChiefService {
       lastWsCatalogHash: prefix.currentWsCatalogHash,
     })
 
+    const wasQueued =
+      !rolledOver &&
+      (promptRes.queued === true ||
+        (promptRes.queued === undefined && hadActiveTurn && effectiveMode !== 'steer'))
+    if (wasQueued) {
+      this.pendingQueuedHumanTurns.push({
+        turnId,
+        backingSessionId,
+        ...(promptRes.queueItemId ? { queueItemId: promptRes.queueItemId } : {}),
+      })
+    } else if (!startedActiveTurn && this.activeTurn === null) {
+      beginActiveTurn(backingSessionId)
+    }
+
     await this.syncBackingEvents()
 
     return {
@@ -1381,6 +1423,8 @@ export class MetisChiefService {
       message: committedUserDto,
       turnId,
       ...(rolledOver ? { rolledOver: true } : {}),
+      ...(wasQueued ? { queued: true } : {}),
+      ...(promptRes.queueItemId ? { queueItemId: promptRes.queueItemId } : {}),
     }
   }
 
@@ -1557,8 +1601,16 @@ export class MetisChiefService {
       this.activeTurn = null
     }
     this.liveTurn = null
+    this.queuedMessages = []
+    this.pendingQueuedHumanTurns = []
     this.emitEvent('live_turn_cleared', { liveTurn: null })
-    this.setStatus('idle', thread)
+    this.status = 'idle'
+    this.emitEvent('state_changed', {
+      thread: toThreadDto(thread),
+      status: 'idle',
+      pendingAttentionCount: this.pendingAttentionCount,
+      queuedMessages: [],
+    })
     return {
       ok: true,
       cancelled: true,
@@ -1716,6 +1768,8 @@ export class MetisChiefService {
       this.pendingRolloverTarget = undefined
       this.activeTurn = null
       this.liveTurn = null
+      this.queuedMessages = []
+      this.pendingQueuedHumanTurns = []
       this.emitEvent('live_turn_cleared', { liveTurn: null })
       this.emitEvent('message_appended', { message: toMessageDto(markerRecord) })
 
@@ -1732,6 +1786,7 @@ export class MetisChiefService {
         status: 'idle',
         pendingAttentionCount: this.pendingAttentionCount,
         activeDelegations: this.getActiveDelegations(),
+        queuedMessages: [],
       })
 
       // Archive the old backing session asynchronously after reparenting & persistence succeed.
@@ -1978,10 +2033,53 @@ export class MetisChiefService {
           watermarkChanged = true
         }
 
+        const incomingQueued = res.queuedMessages ?? res.session?.queuedMessages
+        if (incomingQueued !== undefined && this.updateQueuedMessages(incomingQueued)) {
+          this.emitEvent('state_changed', {
+            status: this.status,
+            pendingAttentionCount: this.pendingAttentionCount,
+            queuedMessages: [...this.queuedMessages],
+          })
+        }
+
         let liveDirty = false
-        let settledThisBatch = false
-        let settledEventSeq: number | null = null
-        let settledError: string | undefined
+        let settledAnyTurn = false
+        let lastSettledError: string | undefined
+
+        const commitTurn = (
+          turn: ActiveTurnState | null,
+          eventSeq: number | null,
+          turnError: string | undefined,
+        ): void => {
+          if (turn && turn.backingSessionId === sessionId) {
+            if (turn.contentMd.trim().length > 0 || turnError) {
+              const committed = kernel.appendChiefMessage({
+                threadId: this.threadId,
+                kind: turnError && !turn.contentMd.trim() ? 'system_notice' : 'assistant',
+                role: turnError && !turn.contentMd.trim() ? 'system' : 'assistant',
+                backingSessionId: sessionId,
+                backingEventSeq: eventSeq ?? turn.lastEventSeq,
+                turnId: turn.turnId,
+                contentMd:
+                  turn.contentMd.trim().length > 0 ? turn.contentMd : `执行出现异常：${turnError}`,
+                meta: {
+                  ...(turn.thinking ? { thinking: turn.thinking } : {}),
+                  ...(turn.isProactive ? { proactive: true } : {}),
+                  ...(turnError ? { error: turnError } : {}),
+                },
+                dedupeByTurn: true,
+                createdAt: this.nowIso(),
+              })
+              this.emitEvent('message_appended', { message: toMessageDto(committed) })
+            }
+          }
+          this.activeTurn = null
+          this.liveTurn = null
+          this.emitEvent('live_turn_cleared', { liveTurn: null })
+          liveDirty = false
+          settledAnyTurn = true
+          lastSettledError = turnError
+        }
 
         for (const evt of res.events) {
           if (evt.seq <= sinceSeq) continue
@@ -2015,16 +2113,13 @@ export class MetisChiefService {
             }
             turn.lastEventSeq = Math.max(turn.lastEventSeq, evt.seq)
             liveDirty = true
-            settledEventSeq = evt.seq
           } else if (evt.kind === 'turn_complete') {
             const turn = this.activeTurn
             if (turn && turn.backingSessionId === sessionId) {
               turn.lastEventSeq = Math.max(turn.lastEventSeq, evt.seq)
               turn.completed = true
             }
-            settledThisBatch = true
-            settledEventSeq = evt.seq
-            settledError = evt.error
+            commitTurn(turn, evt.seq, evt.error)
           } else if (evt.kind === 'permission_request') {
             const dedupeKey = `perm:${sessionId}:${evt.requestId}`
             const { inserted } = this.appendCardMessageInternal({
@@ -2105,36 +2200,37 @@ export class MetisChiefService {
           })
         }
 
-        if (settledThisBatch || (res.state === 'idle' && this.activeTurn?.contentMd)) {
-          const turn = this.activeTurn
-          if (turn && turn.backingSessionId === sessionId) {
-            if (turn.contentMd.trim().length > 0 || settledError) {
-              const committed = kernel.appendChiefMessage({
-                threadId: this.threadId,
-                kind: settledError && !turn.contentMd.trim() ? 'system_notice' : 'assistant',
-                role: settledError && !turn.contentMd.trim() ? 'system' : 'assistant',
-                backingSessionId: sessionId,
-                backingEventSeq: settledEventSeq ?? turn.lastEventSeq,
-                turnId: turn.turnId,
-                contentMd: turn.contentMd.trim().length > 0 ? turn.contentMd : `执行出现异常：${settledError}`,
-                meta: {
-                  ...(turn.thinking ? { thinking: turn.thinking } : {}),
-                  ...(turn.isProactive ? { proactive: true } : {}),
-                  ...(settledError ? { error: settledError } : {}),
-                },
-                dedupeByTurn: true,
-                createdAt: this.nowIso(),
-              })
-              this.emitEvent('message_appended', { message: toMessageDto(committed) })
-            }
+        if (res.state === 'idle' && this.activeTurn?.backingSessionId === sessionId) {
+          if (this.activeTurn.contentMd) {
+            commitTurn(this.activeTurn, this.activeTurn.lastEventSeq, undefined)
+          } else if (this.queuedMessages.length === 0) {
+            this.activeTurn = null
+            this.liveTurn = null
+            settledAnyTurn = true
+            this.emitEvent('live_turn_cleared', { liveTurn: null })
           }
-          this.activeTurn = null
-          this.liveTurn = null
-          this.emitEvent('live_turn_cleared', { liveTurn: null })
-          this.setStatus(settledError ? 'error' : 'idle', latestThread)
+        }
+
+        const stillActiveOnBacking =
+          this.activeTurn !== null ||
+          res.state === 'running' ||
+          this.queuedMessages.length > 0
+
+        const shouldConvergeIdle =
+          !stillActiveOnBacking &&
+          (settledAnyTurn ||
+            (this.status === 'running' &&
+              res.state === 'idle' &&
+              this.rolloverInFlight === null))
+
+        if (shouldConvergeIdle) {
+          if (this.queuedMessages.length === 0) {
+            this.pendingQueuedHumanTurns = []
+          }
+          this.setStatus(lastSettledError ? 'error' : 'idle', latestThread)
 
           // Soft rollover trigger after turn settles cleanly.
-          if (!settledError) {
+          if (!lastSettledError) {
             if (this.pendingRolloverReason) {
               const reason = this.pendingRolloverReason
               const target = this.pendingRolloverTarget
@@ -2164,11 +2260,38 @@ export class MetisChiefService {
     }
   }
 
+  private updateQueuedMessages(next: readonly HostQueuedMessageItem[]): boolean {
+    if (
+      next.length === this.queuedMessages.length &&
+      next.every((item, idx) => {
+        const cur = this.queuedMessages[idx]
+        return (
+          cur !== undefined &&
+          cur.id === item.id &&
+          cur.queue === item.queue &&
+          cur.text === item.text
+        )
+      })
+    ) {
+      return false
+    }
+    this.queuedMessages = next.map((item) => ({ ...item }))
+    return true
+  }
+
   private ensureActiveTurnForStream(sessionId: string, seq: number): ActiveTurnState {
     if (this.activeTurn && this.activeTurn.backingSessionId === sessionId) {
       return this.activeTurn
     }
-    const turnId = this.idGen()
+    const pendingIdx = this.pendingQueuedHumanTurns.findIndex(
+      (entry) =>
+        entry.backingSessionId === sessionId &&
+        (!entry.queueItemId ||
+          !this.queuedMessages.some((queued) => queued.id === entry.queueItemId)),
+    )
+    const matchedQueuedHuman =
+      pendingIdx !== -1 ? this.pendingQueuedHumanTurns.splice(pendingIdx, 1)[0] : undefined
+    const turnId = matchedQueuedHuman?.turnId ?? this.idGen()
     const startedAt = this.nowIso()
     this.activeTurn = {
       turnId,
@@ -2177,7 +2300,7 @@ export class MetisChiefService {
       contentMd: '',
       thinking: '',
       lastEventSeq: seq,
-      isProactive: true,
+      isProactive: matchedQueuedHuman === undefined,
       completed: false,
     }
     this.liveTurn = {

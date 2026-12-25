@@ -7,6 +7,11 @@ import React, { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type {
+  HostSessionEventsResponse,
+  HostSessionSummary,
+} from "@metis/protocol/runtime";
+import type { ElectronDesktopApi } from "../renderer/bridge/electron-ipc-types.ts";
+import type {
   ChiefMessageDto,
   ChiefNodeState,
   DesktopSnapshot,
@@ -699,11 +704,17 @@ function installChiefMiniDom() {
 const { createRoot } = await import("react-dom/client");
 const { App } = await import("../renderer/App.tsx");
 const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
+const { createElectronBridge } = await import(
+  "../renderer/bridge/electron-bridge.ts"
+);
 const { buildFixtureSnapshot } = await import("../renderer/bridge/mock-fixtures.ts");
 const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
 const { KeyboardProvider } = await import("../renderer/keyboard/context.tsx");
 const { MetisChiefSurface, resolveChiefSurfaceViewState } = await import(
   "../renderer/components/MetisChiefSurface.tsx"
+);
+const { FloatingComposer } = await import(
+  "../renderer/components/FloatingComposer.tsx"
 );
 const {
   ChiefApprovalCard,
@@ -3080,6 +3091,953 @@ test("Regression (Major #3, Major #4, Minor #2): timeline error exits loading, C
       container.querySelector('[data-testid="chief-question-prompt"]')!.textContent.includes("请补充目标分支名称"),
     );
   } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("MetisChiefSurface renders queuedMessages in composer-queue-bar and invokes bridge.removeQueuedMessage on click", async () => {
+  const { win, restore } = installChiefMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const snap = buildFixtureSnapshot("normal");
+  const baseChief = snap.chiefByNode!.local!;
+  const backingSid = baseChief.thread?.activeSessionId ?? "acp-agy-chief-backing";
+  const queuedSnap: DesktopSnapshot = {
+    ...snap,
+    chiefByNode: {
+      ...snap.chiefByNode,
+      local: {
+        ...baseChief,
+        status: "running",
+        thread: baseChief.thread
+          ? { ...baseChief.thread, activeSessionId: backingSid, activeProvider: "acp:agy" }
+          : null,
+        queuedMessages: [
+          {
+            id: "chief-q-1",
+            text: "请在本轮结束后整理总结",
+            queue: "queue",
+            createdAtMs: 1_700_000_000_000,
+          },
+        ],
+      },
+    },
+  };
+
+  const removedCalls: Array<{ sessionId: string; itemId: string }> = [];
+  const trackedBridge: RendererBridge = {
+    ...baseBridge,
+    async removeQueuedMessage(sessionId, itemId) {
+      removedCalls.push({ sessionId, itemId });
+      return true;
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: trackedBridge, snapshot: queuedSnap, theme: "dark", setTheme: () => {} } },
+            React.createElement(MetisChiefSurface, {
+              snapshot: queuedSnap,
+              nodeId: "local",
+              presentation: "stage",
+              viewportHint: null,
+              viewportContextEnabled: false,
+              onToggleViewportContext: () => {},
+              drawerWidth: 400,
+              onChangeDrawerWidth: () => {},
+              onExpandToStage: () => {},
+              onCloseDrawer: () => {},
+              onOpenWork: () => {},
+              onOpenSession: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+
+    const queueBar = container.querySelector('[data-testid="composer-queue-bar"]');
+    assert.ok(queueBar, "MetisChiefSurface must render composer-queue-bar when queuedMessages exist");
+    assert.ok(queueBar.textContent.includes("已排队 1 条"));
+    assert.ok(queueBar.textContent.includes("请在本轮结束后整理总结"));
+
+    const removeBtn = queueBar.querySelector(".composer-queue-remove") as unknown as {
+      click(): void;
+    } | null;
+    assert.ok(removeBtn, "expected queue remove button");
+    await act(async () => {
+      removeBtn.click();
+    });
+    assert.deepEqual(removedCalls, [{ sessionId: backingSid, itemId: "chief-q-1" }]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("FloatingComposer gates queue/steer labels and disabled state on engine canQueue/canSteer (no fake Steer on ACP)", async () => {
+  const { win, restore } = installChiefMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseSnap = buildFixtureSnapshot("normal");
+  const baseSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    status: "running",
+    isDraft: false,
+  };
+  const activeModels = baseSnap.modelCatalogByNode.local ?? [];
+  const sentCalls: Array<{ text: string; mode: string }> = [];
+
+  const renderComposer = async (session: SessionItem, nonce: number) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(FloatingComposer, {
+            key: `${session.id}-${nonce}`,
+            session,
+            disabled: false,
+            isLiveMode: true,
+            modelsLoaded: true,
+            hostOnline: true,
+            onSend: (text, mode) => {
+              sentCalls.push({ text, mode });
+              return { ok: true };
+            },
+            onStop: () => {},
+            activeModels,
+            activeProvider: session.provider,
+            draftOverride: { text: "pending follow-up", nonce },
+          }),
+        ),
+      );
+    });
+    const buttons = [...container.querySelectorAll("button.composer-action-btn")];
+    const submitBtn = buttons.find((b) => !b.className.includes("btn-danger")) ?? null;
+    return {
+      submitBtn,
+      title: submitBtn?.getAttribute("title") ?? "",
+      label: submitBtn?.textContent?.trim() ?? "",
+      disabled: submitBtn ? Boolean((submitBtn as unknown as { disabled?: boolean }).disabled) : false,
+    };
+  };
+
+  try {
+    // 1. ACP running session (canQueue=true, canSteer=false) -> truthful queue only, zero fake Steer
+    const acp = await renderComposer(
+      {
+        ...baseSession,
+        id: "acp-agy-live-1",
+        provider: "acp:agy",
+        model: "gemini-4-hydrogen",
+        capabilities: {
+          supportsQueue: true,
+          supportsSteer: false,
+        },
+      },
+      1,
+    );
+    assert.ok(acp.submitBtn, "ACP running composer with draft text should render submit button");
+    assert.equal(acp.label, "排队");
+    assert.equal(acp.disabled, false);
+    assert.ok(acp.title.includes("加入排队"), `expected queue title, got: ${acp.title}`);
+    assert.equal(acp.title.includes("Steer"), false, "ACP must NOT advertise fake Steer UI");
+    await act(async () => {
+      (acp.submitBtn as unknown as { click(): void }).click();
+    });
+    assert.deepEqual(sentCalls, [{ text: "pending follow-up", mode: "queue" }]);
+
+    // 2. DSH running session (canQueue=true, canSteer=true) -> advertises both queue and Steer
+    const dsh = await renderComposer(
+      {
+        ...baseSession,
+        id: "dsh-live-1",
+        provider: "openai",
+        model: "gpt-5.4-codex",
+        capabilities: {
+          supportsQueue: true,
+          supportsSteer: true,
+        },
+      },
+      2,
+    );
+    assert.ok(dsh.submitBtn);
+    assert.equal(dsh.label, "排队");
+    assert.equal(dsh.disabled, false);
+    assert.ok(dsh.title.includes("Enter 排队"));
+    assert.ok(dsh.title.includes("Steer"));
+
+    // 3. Unsupported engine (canQueue=false, canSteer=false) -> disabled submit button, zero fake queue/Steer copy
+    const unsupported = await renderComposer(
+      {
+        ...baseSession,
+        id: "acp-legacy-1",
+        provider: "acp:agy",
+        model: "gemini-4-hydrogen",
+        capabilities: {
+          supportsQueue: false,
+          supportsSteer: false,
+        },
+      },
+      3,
+    );
+    assert.ok(unsupported.submitBtn);
+    assert.equal(unsupported.disabled, true, "unsupported engine must disable submit while running");
+    assert.equal(unsupported.label, "发送");
+    assert.equal(unsupported.title.includes("Steer"), false);
+    assert.ok(unsupported.title.includes("暂不支持排队或插话"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("MetisChiefSurface streaming thinking UI: single clean 正在整理思路… line with inline non-line-taking toggle (default collapsed), zero duplicate 思考中…", async () => {
+  const { win, restore } = installChiefMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = buildFixtureSnapshot("normal");
+
+  const makeLiveSnap = (opts: {
+    readonly turnId: string;
+    readonly contentMd: string;
+    readonly thinking?: string;
+    readonly status?: "running" | "rolling_over";
+  }): DesktopSnapshot => ({
+    ...baseSnap,
+    chiefByNode: {
+      ...baseSnap.chiefByNode,
+      local: makeChiefNode({
+        status: opts.status ?? "running",
+        liveTurn: {
+          turnId: opts.turnId,
+          status: opts.status ?? "running",
+          contentMd: opts.contentMd,
+          ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
+          blocks: [],
+          startedAt: "2026-12-25T02:50:00.000Z",
+          updatedAt: "2026-12-25T02:50:02.000Z",
+        },
+      }),
+    },
+  });
+
+  const renderSurface = async (snap: DesktopSnapshot) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: baseBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(MetisChiefSurface, {
+              snapshot: snap,
+              nodeId: "local",
+              presentation: "stage",
+              viewportHint: null,
+              viewportContextEnabled: false,
+              onToggleViewportContext: () => {},
+              drawerWidth: 400,
+              onChangeDrawerWidth: () => {},
+              onExpandToStage: () => {},
+              onCloseDrawer: () => {},
+              onOpenWork: () => {},
+              onOpenSession: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+  };
+
+  try {
+    // 1. Streaming with thinking present & empty contentMd:
+    //    - NO header "思考中…" badge
+    //    - NO stacked ReasoningBlockView (data-testid="reasoning-block")
+    //    - ONE single chief-live-status row with "正在整理思路…" and inline toggle button (default collapsed)
+    const thinkingSnap = makeLiveSnap({
+      turnId: "turn-think-1",
+      contentMd: "",
+      thinking: "先核对子代理会话列表，再检查轮询链路。",
+    });
+    await renderSurface(thinkingSnap);
+
+    assert.equal(
+      container.querySelector('[data-testid="chief-status-running"]'),
+      null,
+      "header must not render duplicate 思考中… badge while streaming",
+    );
+    assert.equal(
+      container.textContent.includes("思考中…"),
+      false,
+      "must not render duplicate 思考中… text anywhere in Chief surface during live turn",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="reasoning-block"]'),
+      null,
+      "must not render stacked ReasoningBlockView above 正在整理思路…",
+    );
+
+    const statusRow = container.querySelector('[data-testid="chief-live-status"]');
+    assert.ok(statusRow, "expected single chief-live-status row");
+    assert.ok(statusRow.textContent.includes("正在整理思路…"));
+
+    const toggleBtn = statusRow.querySelector(
+      '[data-testid="chief-live-thinking-toggle"]',
+    );
+    assert.ok(
+      toggleBtn,
+      "thinking toggle must sit inline inside chief-live-status without taking an extra row",
+    );
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(
+      toggleBtn.getAttribute("aria-controls"),
+      null,
+      "collapsed toggle must not emit a dangling aria-controls reference",
+    );
+    assert.ok(toggleBtn.textContent.includes("查看思路"));
+    assert.equal(
+      container.querySelector('[data-testid="chief-live-thinking-content"]'),
+      null,
+      "thinking content must be collapsed by default",
+    );
+    assert.equal(
+      container.textContent.includes("先核对子代理会话列表"),
+      false,
+    );
+
+    // 2. Clicking the inline toggle reveals the thinking content cleanly
+    await act(async () => {
+      toggleBtn.click();
+    });
+    const toggleBtnOpen = container.querySelector(
+      '[data-testid="chief-live-thinking-toggle"]',
+    )!;
+    assert.equal(toggleBtnOpen.getAttribute("aria-expanded"), "true");
+    assert.ok(toggleBtnOpen.textContent.includes("收起思路"));
+    const thinkingPanel = container.querySelector(
+      '[data-testid="chief-live-thinking-content"]',
+    );
+    assert.ok(thinkingPanel, "clicking toggle must reveal thinking content panel");
+    assert.equal(
+      toggleBtnOpen.getAttribute("aria-controls"),
+      thinkingPanel.getAttribute("id"),
+      "expanded toggle aria-controls must match mounted thinking panel id",
+    );
+    assert.ok(
+      thinkingPanel.textContent.includes("先核对子代理会话列表，再检查轮询链路。"),
+    );
+
+    // 2b. When contentMd arrives while thinking is open, panel remains readable and collapsible via head toggle
+    await renderSurface(
+      makeLiveSnap({
+        turnId: "turn-think-1",
+        contentMd: "已完成链路排查，结论如下。",
+        thinking: "先核对子代理会话列表，再检查轮询链路。",
+      }),
+    );
+    assert.ok(
+      container.querySelector('[data-testid="chief-live-thinking-content"]'),
+      "already-opened thinking panel must stay visible when contentMd starts streaming",
+    );
+    assert.ok(container.textContent.includes("已完成链路排查，结论如下。"));
+    await act(async () => {
+      container
+        .querySelector('[data-testid="chief-live-thinking-toggle"]')!
+        .click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="chief-live-thinking-content"]'),
+      null,
+      "clicking head toggle collapses thinking panel during contentMd streaming",
+    );
+
+    // 3. Whitespace-only contentMd still displays clean 正在整理思路… + inline toggle (never blank MarkdownBody)
+    await renderSurface(
+      makeLiveSnap({
+        turnId: "turn-ws-1",
+        contentMd: "  \n\n  ",
+        thinking: "跳过前导空行继续整理思路",
+      }),
+    );
+    const wsStatusRow = container.querySelector('[data-testid="chief-live-status"]');
+    assert.ok(wsStatusRow && wsStatusRow.textContent.includes("正在整理思路…"));
+    assert.ok(
+      wsStatusRow.querySelector('[data-testid="chief-live-thinking-toggle"]'),
+    );
+
+    // 4. status==="running" with liveTurn===null still renders clean 正在整理思路… (no header 思考中…)
+    await renderSurface({
+      ...baseSnap,
+      chiefByNode: {
+        ...baseSnap.chiefByNode,
+        local: makeChiefNode({
+          status: "running",
+          liveTurn: null,
+        }),
+      },
+    });
+    assert.equal(
+      container.querySelector('[data-testid="chief-status-running"]'),
+      null,
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="chief-live-status"]')!
+        .textContent.includes("正在整理思路…"),
+    );
+
+    // 5. Empty thinking renders clean 正在整理思路… with no dead toggle button
+    await renderSurface(
+      makeLiveSnap({
+        turnId: "turn-no-think",
+        contentMd: "",
+        thinking: "   ",
+      }),
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="chief-live-status"]')!
+        .textContent.includes("正在整理思路…"),
+    );
+    assert.equal(
+      container.querySelector('[data-testid="chief-live-thinking-toggle"]'),
+      null,
+    );
+
+    // 6. Expanding turn A then switching to new turn B resets thinking to collapsed by default
+    await renderSurface(
+      makeLiveSnap({
+        turnId: "turn-reset-a",
+        contentMd: "",
+        thinking: "轮次 A 的思考",
+      }),
+    );
+    await act(async () => {
+      container
+        .querySelector('[data-testid="chief-live-thinking-toggle"]')!
+        .click();
+    });
+    assert.ok(container.querySelector('[data-testid="chief-live-thinking-content"]'));
+
+    await renderSurface(
+      makeLiveSnap({
+        turnId: "turn-reset-b",
+        contentMd: "",
+        thinking: "轮次 B 的思考",
+      }),
+    );
+    assert.equal(
+      container.querySelector('[data-testid="chief-live-thinking-content"]'),
+      null,
+      "new live turn must reset thinking panel to collapsed by default",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Integration: ChiefDelegationCard & active chip -> selectSession -> ConversationPane hydrates unhydrated acp-agy-* child, streams live, handles error & returns to Metis", async () => {
+  const { win, restore } = installChiefMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  let streamListener: ((batch: unknown) => void) | undefined;
+  let resolveSessionsDeferred:
+    | ((res: { ok: true; data: { sessions: HostSessionSummary[] } }) => void)
+    | null = null;
+  let deferNextSessionsCall = false;
+  let eventPollsForChild1 = 0;
+  let eventPollsForChildErr = 0;
+
+  const child1Id = "acp-agy-delegated-live-1";
+  const childErrId = "acp-agy-delegated-missing-err";
+  const otherSession: HostSessionSummary = {
+    sessionId: "ses-unrelated-1",
+    protocol: "dsh",
+    engineId: "dsh",
+    cwd: "/home/dev/metis",
+    title: "其他日常会话",
+    state: "idle",
+    createdAtMs: 1_700_000_000_000,
+    lastActivityMs: 1_700_000_000_500,
+  };
+  const child1Summary = (
+    state: HostSessionSummary["state"],
+  ): HostSessionSummary => ({
+    sessionId: child1Id,
+    protocol: "acp",
+    engineId: "acp:agy",
+    engineDisplayName: "Agy",
+    cwd: "/home/dev/metis",
+    title: "排查 Chief 委派过程可见性",
+    state,
+    origin: "subagent",
+    parentSessionId: "ses-chief-hidden",
+    delegatedByChief: true,
+    subagentMode: "continuable",
+    roleId: "worker",
+    roleName: "执行子代理",
+    createdAtMs: 1_700_000_001_000,
+    lastActivityMs: 1_700_000_002_000,
+  });
+
+  const api: ElectronDesktopApi = {
+    workbench: {
+      snapshot: async () => ({
+        ok: true,
+        data: {
+          deviceId: "dev-int-1",
+          publicKeyPem: "pk-int-1",
+          hubConnected: false,
+          nodes: [
+            {
+              id: "local",
+              name: "Local",
+              kind: "local-private",
+              status: "online",
+            },
+          ],
+        },
+      }),
+    },
+    config: { get: async () => ({ ok: true, data: {} }) },
+    view: { getZoom: async () => ({ ok: true, data: { zoomFactor: 1 } }) },
+    workspaces: {
+      list: async () => ({
+        ok: true,
+        data: {
+          workspaces: [{ id: "ws-1", title: "metis", path: "/home/dev/metis" }],
+        },
+      }),
+    },
+    runtime: {
+      sessions: async () => {
+        if (deferNextSessionsCall) {
+          deferNextSessionsCall = false;
+          return await new Promise((resolve) => {
+            resolveSessionsDeferred = resolve;
+          });
+        }
+        return {
+          ok: true,
+          data: { sessions: [otherSession] },
+        };
+      },
+      sessionEvents: async (req) => {
+        if (req.sessionId === child1Id) {
+          eventPollsForChild1 += 1;
+          if (eventPollsForChild1 === 1) {
+            return {
+              ok: true,
+              data: {
+                sessionId: child1Id,
+                protocol: "acp",
+                state: "running",
+                lastSeq: 1,
+                hasMore: false,
+                events: [
+                  {
+                    seq: 1,
+                    sessionId: child1Id,
+                    protocol: "acp",
+                    kind: "assistant_delta",
+                    timestampMs: 1_700_000_003_000,
+                    messageId: "m-del-1",
+                    text: "正在实时追踪子代理输出…",
+                  },
+                ],
+                session: child1Summary("running"),
+              } satisfies HostSessionEventsResponse,
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              sessionId: child1Id,
+              protocol: "acp",
+              state: "idle",
+              lastSeq: 2,
+              hasMore: false,
+              events: [
+                {
+                  seq: 2,
+                  sessionId: child1Id,
+                  protocol: "acp",
+                  kind: "assistant_delta",
+                  timestampMs: 1_700_000_004_000,
+                  messageId: "m-del-1",
+                  text: "\n已收口验证结论。",
+                },
+              ],
+              session: child1Summary("idle"),
+            } satisfies HostSessionEventsResponse,
+          };
+        }
+        if (req.sessionId === childErrId) {
+          eventPollsForChildErr += 1;
+          return {
+            ok: false,
+            code: "SESSION_NOT_FOUND",
+            error: "子代理会话记录已失效",
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            sessionId: req.sessionId,
+            protocol: "acp",
+            state: "idle",
+            lastSeq: 0,
+            hasMore: false,
+            events: [],
+          } satisfies HostSessionEventsResponse,
+        };
+      },
+    },
+    models: {
+      list: async () => ({ ok: true, data: [] }),
+      listConfigurable: async () => ({ ok: true, data: [] }),
+      discover: async () => ({ ok: true, data: [] }),
+      select: async () => ({ ok: true, data: {} }),
+    },
+    settings: {
+      describe: async () => ({ ok: true, data: {} }),
+      update: async () => ({ ok: true, data: {} }),
+      mutate: async () => ({ ok: true, data: {} }),
+    },
+    mcp: { status: async () => ({ ok: true, data: [] }) },
+    chief: {
+      state: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          supported: true,
+          thread: {
+            id: "chief-local",
+            activeSessionId: "ses-chief-hidden",
+            activeEngine: "acp",
+            activeProvider: "acp:agy",
+            activeModel: "gemini-4-hydrogen",
+            activeEffort: "high",
+            memorySnapshot: {
+              schemaVersion: 1,
+              userPreferences: [],
+              activeDecisions: [],
+              openThreads: [],
+              recentRolloverDigest: "",
+            },
+            memoryUpdatedAt: "2026-12-25T02:00:00.000Z",
+            memoryCoveredSeq: 1,
+            contextWatermark: 0.1,
+            rolloverCount: 0,
+            lastWorkEventSeq: 1,
+            lastWsCatalogHash: "ws-1",
+            revision: 1,
+            createdAt: "2026-12-25T02:00:00.000Z",
+            updatedAt: "2026-12-25T02:00:00.000Z",
+          },
+          status: "idle",
+          activeDelegations: [
+            {
+              childSessionId: child1Id,
+              roleId: "worker",
+              roleName: "执行子代理",
+              title: "排查 Chief 委派过程可见性",
+              workspace: "metis",
+              status: "running",
+            },
+            {
+              childSessionId: childErrId,
+              roleId: "worker",
+              roleName: "执行子代理",
+              title: "失效子代理测试",
+              workspace: "metis",
+              status: "running",
+            },
+          ],
+          pendingAttentionCount: 0,
+          latestSeq: 2,
+        },
+      }),
+      timeline: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          threadId: "chief-local",
+          messages: [
+            {
+              seq: 1,
+              id: "cm-del-1",
+              threadId: "chief-local",
+              kind: "delegation_card",
+              role: "system",
+              backingSessionId: "ses-chief-hidden",
+              backingEventSeq: 1,
+              turnId: null,
+              contentMd: "排查 Chief 委派过程可见性",
+              blocks: [],
+              meta: {
+                childSessionId: child1Id,
+                roleName: "执行子代理",
+                title: "排查 Chief 委派过程可见性",
+                workspace: "metis",
+                status: "running",
+              },
+              createdAt: "2026-12-25T02:50:00.000Z",
+            },
+          ],
+          hasMoreBefore: false,
+          latestSeq: 1,
+          liveTurn: null,
+          status: "idle",
+        },
+      }),
+      send: async () => ({ ok: false, error: "unused" }),
+      config: async () => ({ ok: false, error: "unused" }),
+      cancel: async () => ({ ok: false, error: "unused" }),
+      events: async () => await new Promise(() => {}),
+      memoryGet: async () => ({ ok: false, error: "unused" }),
+      memoryUpdate: async () => ({ ok: false, error: "unused" }),
+      rollover: async () => ({ ok: false, error: "unused" }),
+    },
+    stream: {
+      onBatch: (listener) => {
+        streamListener = listener;
+        return () => {
+          streamListener = undefined;
+        };
+      },
+    },
+  };
+
+  const bridge = createElectronBridge(api, {
+    activePollIntervalMs: 10,
+    longPollWaitMs: 10,
+    errorBackoffScheduleMs: [5, 10],
+  });
+
+  function LiveBridgeHarness() {
+    const [snap, setSnap] = React.useState<DesktopSnapshot | null>(null);
+    React.useEffect(() => {
+      let alive = true;
+      void bridge.getSnapshot().then((s) => {
+        if (alive) setSnap(s);
+      });
+      const unsub = bridge.subscribe((next) => {
+        if (alive) setSnap(next);
+      });
+      return () => {
+        alive = false;
+        unsub();
+      };
+    }, []);
+    if (!snap) return null;
+    return React.createElement(
+      MetisBridgeContext.Provider,
+      { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+      React.createElement(App),
+    );
+  }
+
+  const waitUntil = async (fn: () => boolean, timeoutMs = 1_500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!fn()) {
+      if (Date.now() > deadline) {
+        throw new Error("timed out waiting for UI condition");
+      }
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+      });
+    }
+  };
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(LiveBridgeHarness));
+    });
+
+    // Wait for Chief stage & delegation card to render (child1Id is NOT in snapshot.sessions yet!)
+    await waitUntil(() =>
+      Boolean(container.querySelector('[data-testid="chief-delegation-open"]')),
+    );
+    const snapBeforeClick = await bridge.getSnapshot();
+    assert.equal(
+      snapBeforeClick.sessions.some((s) => s.id === child1Id),
+      false,
+      "precondition: child1Id must start unhydrated in state.sessions",
+    );
+
+    // 1. Click "查看过程 >" while runtime:sessions is deferred -> MUST show loading state (NEVER workspace-landing!)
+    deferNextSessionsCall = true;
+    await act(async () => {
+      container.querySelector('[data-testid="chief-delegation-open"]')!.click();
+    });
+    await waitUntil(() =>
+      Boolean(container.querySelector('[data-testid="session-loading-canvas"]')),
+    );
+    assert.equal(
+      container.querySelector('[data-testid="workspace-landing"]'),
+      null,
+      "clicking 查看过程 > on unhydrated child must NEVER fall through to workspace-landing",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="session-loading-canvas"]')!
+        .textContent.includes("排查 Chief 委派过程可见性"),
+    );
+    assert.ok(
+      container.querySelector('[data-testid="subagent-instrument-back-btn"]'),
+      "loading view for Chief-delegated child must still offer 返回 Metis",
+    );
+
+    // 2. Resolve deferred runtime:sessions -> hydrates child1Id into state.sessions and streams live across multiple polls!
+    const resolveSess = resolveSessionsDeferred;
+    assert.ok(resolveSess, "expected selectSession to trigger runtime:sessions hydration");
+    resolveSessionsDeferred = null;
+    await act(async () => {
+      resolveSess({
+        ok: true,
+        data: { sessions: [otherSession, child1Summary("running")] },
+      });
+    });
+
+    await waitUntil(
+      () =>
+        eventPollsForChild1 >= 2 &&
+        container.textContent.includes("正在实时追踪子代理输出") &&
+        container.textContent.includes("已收口验证结论"),
+    );
+    assert.equal(container.querySelector('[data-testid="workspace-landing"]'), null);
+    assert.ok(
+      container.querySelector('[data-testid="subagent-instrument-bar"]'),
+      "hydrated delegated child must render SubagentInstrumentBar",
+    );
+    const backBtn = container.querySelector(
+      '[data-testid="subagent-instrument-back-btn"]',
+    );
+    assert.ok(backBtn && backBtn.textContent.includes("返回 Metis"));
+
+    // 3. Return back to Metis Chief stage smoothly via chiefJumpStack
+    await act(async () => {
+      backBtn!.click();
+    });
+    await waitUntil(
+      () =>
+        container
+          .querySelector('[data-chief-surface="true"]')
+          ?.getAttribute("data-presentation") === "stage",
+    );
+
+    // 4. Click bottom "进行中" chip for childErrId (fails hydration & sessionEvents) -> shows truthful error + 返回 Metis (NEVER workspace-landing!)
+    const chips = [
+      ...container.querySelectorAll(
+        '[data-testid="chief-active-delegations"] .chief-delegation-chip',
+      ),
+    ];
+    const errChip = chips.find((el) => el.textContent.includes("失效子代理测试"));
+    assert.ok(errChip, "expected bottom 进行中 chip for childErrId");
+    await act(async () => {
+      errChip!.click();
+    });
+    await waitUntil(() =>
+      Boolean(container.querySelector('[data-testid="session-error-banner"]')),
+    );
+    assert.equal(container.querySelector('[data-testid="workspace-landing"]'), null);
+    assert.ok(
+      container
+        .querySelector('[data-testid="session-error-banner"]')!
+        .textContent.includes("子代理会话记录已失效"),
+    );
+    assert.ok(
+      container.querySelector('[data-testid="session-error-retry-btn"]'),
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="subagent-instrument-back-btn"]')!
+        .textContent.includes("返回 Metis"),
+    );
+    // Verify permanent SESSION_NOT_FOUND stops polling cleanly (no 404 retry leak!)
+    assert.equal(eventPollsForChildErr, 1);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    assert.equal(
+      eventPollsForChildErr,
+      1,
+      "SESSION_NOT_FOUND must not spin in background retry polling",
+    );
+
+    // Clicking retry clears stale error immediately into loading skeleton, then surfaces honest result
+    deferNextSessionsCall = true;
+    await act(async () => {
+      container.querySelector('[data-testid="session-error-retry-btn"]')!.click();
+    });
+    await waitUntil(() =>
+      Boolean(container.querySelector('[data-testid="session-loading-canvas"]')),
+    );
+    assert.equal(
+      container.querySelector('[data-testid="session-error-banner"]'),
+      null,
+      "clicking Retry must clear previous error and display loading feedback",
+    );
+    const resolveRetrySess = resolveSessionsDeferred;
+    assert.ok(resolveRetrySess);
+    resolveSessionsDeferred = null;
+    await act(async () => {
+      resolveRetrySess({ ok: true, data: { sessions: [otherSession] } });
+    });
+    await waitUntil(() =>
+      Boolean(container.querySelector('[data-testid="session-error-banner"]')),
+    );
+    assert.equal(eventPollsForChildErr, 2);
+  } finally {
+    streamListener?.({
+      seq: 99,
+      flushedAt: Date.now(),
+      events: [
+        {
+          type: "workbench:snapshot",
+          timestamp: Date.now(),
+          payload: {
+            deviceId: "dev-int-1",
+            publicKeyPem: "pk-int-1",
+            hubConnected: false,
+            nodes: [
+              {
+                id: "local",
+                name: "Local",
+                kind: "local-private",
+                status: "offline",
+              },
+            ],
+          },
+        },
+      ],
+    });
     await act(async () => {
       root.unmount();
     });

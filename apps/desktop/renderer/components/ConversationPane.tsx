@@ -2416,6 +2416,194 @@ export function ConversationPane({
   );
 
   if (!session) {
+    const pendingSessionId =
+      !snapshot.draftSession &&
+      typeof snapshot.activeSessionId === "string" &&
+      snapshot.activeSessionId.trim() &&
+      !snapshot.activeSessionId.startsWith("draft:")
+        ? snapshot.activeSessionId.trim()
+        : null;
+    if (pendingSessionId) {
+      const pendingError =
+        snapshot.sessionErrorsBySession?.[pendingSessionId] ?? null;
+      const pendingHistoryStatus =
+        snapshot.historyStatusBySession?.[pendingSessionId];
+      let pendingTitle: string | null = null;
+      let pendingNodeId: string | null = null;
+      if (snapshot.chiefByNode) {
+        for (const [cid, entry] of Object.entries(snapshot.chiefByNode)) {
+          const del = entry.activeDelegations.find(
+            (d) => d.childSessionId === pendingSessionId,
+          );
+          if (del) {
+            pendingNodeId = cid;
+            if (del.title?.trim()) pendingTitle = del.title.trim();
+            break;
+          }
+          for (let i = entry.messages.length - 1; i >= 0; i -= 1) {
+            const msg = entry.messages[i];
+            if (
+              msg?.kind === "delegation_card" &&
+              typeof msg.meta.childSessionId === "string" &&
+              msg.meta.childSessionId.trim() === pendingSessionId
+            ) {
+              pendingNodeId = cid;
+              const metaTitle =
+                typeof msg.meta.title === "string" ? msg.meta.title.trim() : "";
+              if (metaTitle) pendingTitle = metaTitle;
+              break;
+            }
+          }
+          if (pendingNodeId) break;
+        }
+      }
+      const fallbackPendingNodeId =
+        pendingNodeId ??
+        activeWorkspace?.hostId ??
+        snapshot.activeWorkspace?.hostId ??
+        null;
+      const pendingHost = fallbackPendingNodeId
+        ? snapshot.hosts.find((h) => h.id === fallbackPendingNodeId) ?? null
+        : null;
+      const isPendingHostOffline = Boolean(
+        pendingHost && pendingHost.status === "offline",
+      );
+      const isPendingError =
+        Boolean(pendingError) || pendingHistoryStatus === "error";
+      const isPendingMissing =
+        !isPendingError && pendingHistoryStatus === "ready";
+
+      if (isPendingHostOffline || isPendingError || isPendingMissing) {
+        return (
+          <section
+            className="main-pane"
+            data-testid="main-pane"
+            data-region-active={isRegionActive ? "true" : undefined}
+          >
+            <div
+              className="session-empty-canvas session-error-canvas"
+              role="alert"
+              data-testid="session-error-banner"
+            >
+              <div className="session-error-icon-wrap" aria-hidden="true">
+                {isPendingHostOffline ? (
+                  <WifiOff size={18} />
+                ) : (
+                  <AlertCircle size={18} />
+                )}
+              </div>
+              <div className="session-empty-title">
+                {isPendingHostOffline
+                  ? "节点暂不可达"
+                  : pendingTitle
+                    ? `未能载入「${pendingTitle}」`
+                    : "加载会话内容失败"}
+              </div>
+              <div className="session-empty-sub session-error-detail">
+                {isPendingHostOffline
+                  ? `节点「${pendingHost?.name ?? fallbackPendingNodeId}」已离线，恢复连接后可查看此会话。`
+                  : (pendingError ??
+                    "未能获取该会话详情，可能尚未就绪或已被清理。")}
+              </div>
+              <div className="session-error-actions">
+                {isPendingHostOffline && pendingHost ? (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => onReconnectHost(pendingHost.id)}
+                    data-testid="session-error-retry-btn"
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>重试连接</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void bridge.selectSession(pendingSessionId)}
+                    data-testid="session-error-retry-btn"
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                )}
+                {returnedFromChief && onReturnToMetis && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={onReturnToMetis}
+                    data-testid="subagent-instrument-back-btn"
+                  >
+                    <ArrowLeft size={13} aria-hidden="true" />
+                    <span>返回 Metis</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        );
+      }
+
+      return (
+        <section
+          className="main-pane"
+          data-testid="main-pane"
+          data-region-active={isRegionActive ? "true" : undefined}
+        >
+          <div
+            className="session-loading-canvas"
+            role="status"
+            aria-live="polite"
+            data-testid="session-loading-canvas"
+          >
+            <div className="loading-state-head">
+              <span className="status-dot dot-working" aria-hidden="true" />
+              <span className="loading-state-title">
+                {pendingTitle
+                  ? `正在载入「${pendingTitle}」的执行过程…`
+                  : "正在加载对话内容…"}
+              </span>
+            </div>
+            <div className="session-loading-skeletons" aria-hidden="true">
+              <div className="session-skeleton-row is-user">
+                <span
+                  className="metis-skeleton-bar"
+                  style={{ width: "42%" }}
+                />
+              </div>
+              <div className="session-skeleton-row">
+                <span
+                  className="metis-skeleton-bar"
+                  style={{ width: "78%" }}
+                />
+                <span
+                  className="metis-skeleton-bar"
+                  style={{ width: "62%" }}
+                />
+                <span
+                  className="metis-skeleton-bar"
+                  style={{ width: "48%" }}
+                />
+              </div>
+            </div>
+            {returnedFromChief && onReturnToMetis && (
+              <div className="session-error-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={onReturnToMetis}
+                  data-testid="subagent-instrument-back-btn"
+                >
+                  <ArrowLeft size={13} aria-hidden="true" />
+                  <span>返回 Metis</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      );
+    }
+
     const landingWs = activeWorkspace ?? snapshot.activeWorkspace ?? null;
     if (landingWs) {
       const wsCwd = (landingWs.worktreePath ?? landingWs.cwd).trim();
@@ -2880,6 +3068,7 @@ export function ConversationPane({
   const sessionHostHydration = snapshot.hostHydrationByNode?.[session.hostId];
   const sessionHistoryStatus = snapshot.historyStatusBySession?.[session.id];
   const isHistoryLoading =
+    !hostOffline &&
     !session.isDraft &&
     !session.id.startsWith("draft:") &&
     (sessionHistoryStatus === "loading" ||
@@ -2958,6 +3147,13 @@ export function ConversationPane({
     }
     return null;
   })();
+  const shouldReturnToMetis = Boolean(
+    onReturnToMetis &&
+      (returnedFromChief ||
+        (session.delegatedByChief &&
+          (!session.parentSessionId ||
+            !snapshot.sessions.some((s) => s.id === session.parentSessionId)))),
+  );
   const hasQuotaSlot = Boolean(
     resolveSessionQuotaSnapshot(session, snapshot.quotaByNodeSource),
   );
@@ -3174,25 +3370,51 @@ export function ConversationPane({
             : undefined
         }
       />
-      {(isSubagent || (returnedFromChief && onReturnToMetis)) && (
+      {isSubagent || Boolean(session.delegatedByChief) ? (
         <SubagentInstrumentBar
           session={session}
           parentSessionTitle={
-            session.parentSessionId
-              ? snapshot.sessions.find((s) => s.id === session.parentSessionId)
-                  ?.title
-              : undefined
+            shouldReturnToMetis
+              ? undefined
+              : session.parentSessionId
+                ? snapshot.sessions.find(
+                    (s) => s.id === session.parentSessionId,
+                  )?.title
+                : undefined
           }
-          returnLabel={returnedFromChief && onReturnToMetis ? "返回 Metis" : undefined}
+          returnLabel={shouldReturnToMetis ? "返回 Metis" : undefined}
+          returnTitle={shouldReturnToMetis ? "返回 Metis (Ctrl+O)" : undefined}
           onStopSubagent={(id) => onStopRun(id)}
           onReturnToParent={(parentId) => {
-            if (returnedFromChief && onReturnToMetis) {
+            if (shouldReturnToMetis && onReturnToMetis) {
               onReturnToMetis();
             } else {
               navigateToSession(parentId);
             }
           }}
         />
+      ) : (
+        returnedFromChief &&
+        onReturnToMetis && (
+          <div
+            className="chief-return-strip"
+            role="region"
+            aria-label="返回 Metis"
+            data-testid="chief-return-bar"
+          >
+            <button
+              type="button"
+              className="subagent-instrument-back-btn"
+              onClick={onReturnToMetis}
+              title="返回 Metis (Ctrl+O)"
+              data-testid="subagent-instrument-back-btn"
+            >
+              <ArrowLeft size={11} aria-hidden="true" />
+              <span>返回 Metis</span>
+              <kbd className="subagent-instrument-kbd mono">⌃O</kbd>
+            </button>
+          </div>
+        )
       )}
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
@@ -3441,20 +3663,32 @@ export function ConversationPane({
                     <RefreshCw size={13} aria-hidden="true" />
                     <span>重试</span>
                   </button>
-                  {isSubagent && session.parentSessionId && (
+                  {shouldReturnToMetis && onReturnToMetis ? (
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() => {
-                        const parentId = session.parentSessionId;
-                        if (!parentId) return;
-                        if (onSelectSession) onSelectSession(parentId);
-                        else void bridge.selectSession(parentId);
-                      }}
+                      onClick={onReturnToMetis}
                     >
                       <ArrowLeft size={13} aria-hidden="true" />
-                      <span>返回父会话</span>
+                      <span>返回 Metis</span>
                     </button>
+                  ) : (
+                    isSubagent &&
+                    session.parentSessionId && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          const parentId = session.parentSessionId;
+                          if (!parentId) return;
+                          if (onSelectSession) onSelectSession(parentId);
+                          else void bridge.selectSession(parentId);
+                        }}
+                      >
+                        <ArrowLeft size={13} aria-hidden="true" />
+                        <span>返回父会话</span>
+                      </button>
+                    )
                   )}
                 </div>
               </div>
@@ -4185,22 +4419,35 @@ export function ConversationPane({
                     <span>中断子代理</span>
                   </button>
                 )}
-                {session.parentSessionId && (
+                {shouldReturnToMetis && onReturnToMetis ? (
                   <button
                     type="button"
                     className="btn-primary subagent-parent-btn"
-                    onClick={() => {
-                      const parentId = session.parentSessionId;
-                      if (!parentId) return;
-                      if (onSelectSession) onSelectSession(parentId);
-                      else void bridge.selectSession(parentId);
-                    }}
-                    title="返回父会话 (g p)"
+                    onClick={onReturnToMetis}
+                    title="返回 Metis (Ctrl+O)"
                     data-testid="subagent-back-parent-btn"
                   >
                     <ArrowLeft size={12} aria-hidden="true" />
-                    <span>返回父会话</span>
+                    <span>返回 Metis</span>
                   </button>
+                ) : (
+                  session.parentSessionId && (
+                    <button
+                      type="button"
+                      className="btn-primary subagent-parent-btn"
+                      onClick={() => {
+                        const parentId = session.parentSessionId;
+                        if (!parentId) return;
+                        if (onSelectSession) onSelectSession(parentId);
+                        else void bridge.selectSession(parentId);
+                      }}
+                      title="返回父会话 (g p)"
+                      data-testid="subagent-back-parent-btn"
+                    >
+                      <ArrowLeft size={12} aria-hidden="true" />
+                      <span>返回父会话</span>
+                    </button>
+                  )
                 )}
               </span>
             </div>

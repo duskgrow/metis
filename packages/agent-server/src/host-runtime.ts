@@ -47,8 +47,10 @@ import {
   type HostPendingQuestion,
   type HostPermissionDecision,
   type HostPermissionMode,
+  type HostPromptDeliveryMode,
   type HostQuestionItem,
   type HostQuestionOption,
+  type HostQueuedMessageItem,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostRespondPermissionRequest,
@@ -75,6 +77,9 @@ import {
   type HostSessionOrigin,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
+  type HostSessionQueueAction,
+  type HostSessionQueueUpdateRequest,
+  type HostSessionQueueUpdateResponse,
   type HostSessionQuestionReplyRequest,
   type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
@@ -215,7 +220,7 @@ export const DSH_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
 }
 
 export const ACP_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
-  supportsQueue: false,
+  supportsQueue: true,
   supportsSteer: false,
   supportsFork: false,
   supportsDelete: true,
@@ -275,6 +280,7 @@ export interface HostEngineRuntime {
     signal?: AbortSignal,
     internalOpts?: HostPromptInternalOptions,
   ): Promise<HostSessionPromptResponse>
+  updateSessionQueue?(req: HostSessionQueueUpdateRequest): Promise<HostSessionQueueUpdateResponse>
   sendWakeupNotification?(
     sessionId: string,
     input: DelegationWakeupNotificationInput,
@@ -557,6 +563,13 @@ export interface DshSessionControllerLike {
   cancel?(
     request: { readonly sessionId: string },
   ): { readonly accepted?: boolean } | Promise<{ readonly accepted?: boolean } | void> | void
+  updateQueue?(
+    request: {
+      readonly sessionId: string
+      readonly itemId: string
+      readonly action: HostSessionQueueAction
+    },
+  ): Promise<unknown> | unknown
   events?(
     request: DshSessionEventsRequestLike,
     signal: AbortSignal,
@@ -906,6 +919,8 @@ export interface AcpSessionViewLike {
   readonly availableCommands: readonly AcpSlashCommandLike[]
   readonly capabilities?: AcpCapabilitiesLike
   readonly lastSeq?: number
+  readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly forkedFromSessionId?: string
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
@@ -1084,10 +1099,18 @@ export interface AcpEngineServiceLike {
       readonly text: string
       readonly blocks?: readonly AcpPromptBlockLike[]
       readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly mode?: HostPromptDeliveryMode
       readonly idempotencyKey?: string
     },
     internalOpts?: HostPromptInternalOptions,
-  ): { readonly accepted: true } | Promise<{ readonly accepted: true }>
+  ):
+    | { readonly accepted: true; readonly queued?: boolean; readonly queueItemId?: string }
+    | Promise<{ readonly accepted: true; readonly queued?: boolean; readonly queueItemId?: string }>
+  updateSessionQueue?(params: {
+    readonly sessionId: string
+    readonly itemId: string
+    readonly action: HostSessionQueueAction
+  }): HostSessionQueueUpdateResponse | Promise<HostSessionQueueUpdateResponse>
   appendSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
   cancelSession?(sessionId: string): void | Promise<void>
   reparentChildren?(fromParentSessionId: string, toParentSessionId: string): number | Promise<number>
@@ -1530,6 +1553,38 @@ function parsePromptResourceLinks(raw: unknown): MetisPromptResourceLink[] | und
   return out.length > 0 ? out : undefined
 }
 
+function extractDshQueuedMessages(
+  values: Readonly<Record<string, unknown>>,
+): HostQueuedMessageItem[] | undefined {
+  const inbox = isRecord(values.inbox) ? values.inbox : undefined
+  if (!inbox) return undefined
+  const parseList = (
+    raw: unknown,
+    queue: 'next-turn' | 'next-step',
+  ): HostQueuedMessageItem[] => {
+    if (!Array.isArray(raw)) return []
+    const items: HostQueuedMessageItem[] = []
+    for (const entry of raw) {
+      if (!isRecord(entry)) continue
+      const id = optStr(entry.id) ?? optStr(entry.itemId)
+      if (!id) continue
+      let text = optStr(entry.text) ?? ''
+      if (!text && Array.isArray(entry.content)) {
+        text = entry.content
+          .map((part) => (isRecord(part) && typeof part.text === 'string' ? part.text : ''))
+          .join('')
+          .trim()
+      }
+      const createdAt = finiteNum(entry.createdAt) ?? finiteNum(entry.timestampMs) ?? 0
+      items.push({ id, queue, text: text || '[附件]', createdAt })
+    }
+    return items
+  }
+  const nextTurn = parseList(inbox['next-turn'] ?? inbox.nextTurn, 'next-turn')
+  const nextStep = parseList(inbox['next-step'] ?? inbox.nextStep, 'next-step')
+  return [...nextTurn, ...nextStep]
+}
+
 function extractDshQueuedCount(values: Readonly<Record<string, unknown>>): number | undefined {
   const direct = nonNegInt(values.queuedCount)
   if (direct !== undefined) return direct
@@ -1935,6 +1990,7 @@ function extractDshProjectionMetadata(
   readonly blank?: boolean
   readonly archivedAtMs?: number
   readonly queuedCount?: number
+  readonly queuedMessages?: readonly HostQueuedMessageItem[]
   readonly agentPreset?: string
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
@@ -1967,7 +2023,8 @@ function extractDshProjectionMetadata(
         ? values.blank
         : undefined
   const archivedAtMs = finiteNum(values.archivedAtMs) ?? finiteNum(listMeta?.archivedAtMs)
-  const queuedCount = extractDshQueuedCount(values)
+  const queuedMessages = extractDshQueuedMessages(values)
+  const queuedCount = extractDshQueuedCount(values) ?? queuedMessages?.length
   const agentPreset = optStr(values.agentPreset)
   const isWorktree =
     values.isWorktree === true ? true : values.isWorktree === false ? false : undefined
@@ -2041,6 +2098,7 @@ function extractDshProjectionMetadata(
     ...(blank !== undefined ? { blank } : {}),
     ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(queuedMessages !== undefined ? { queuedMessages } : {}),
     ...(agentPreset ? { agentPreset } : {}),
     ...(isWorktree !== undefined ? { isWorktree } : {}),
     ...(mainRepoRoot ? { mainRepoRoot } : {}),
@@ -2506,7 +2564,10 @@ function computeHostResponseMetaVersion(
     subagentCanCancel: response.subagentCanCancel,
     pendingPermissionIds: response.pendingPermissions?.map((p) => p.requestId),
     provider: response.session?.provider,
-    queuedCount: response.session?.queuedCount,
+    queuedCount: response.queuedCount ?? response.session?.queuedCount,
+    queuedMessageIds: (response.queuedMessages ?? response.session?.queuedMessages)?.map(
+      (item) => `${item.id}:${item.text}`,
+    ),
     latestCursorId: response.session?.latestCursorId,
     artifacts: response.artifacts ?? response.session?.artifacts,
   })
@@ -2939,6 +3000,7 @@ export function createDshEngineRuntime(
           ...(lastSeq !== undefined ? { lastSeq } : {}),
           ...(asOfSeq !== undefined ? { asOfSeq } : {}),
           ...(queuedCount !== undefined ? { queuedCount } : {}),
+          ...(proj.queuedMessages !== undefined ? { queuedMessages: proj.queuedMessages } : {}),
           ...(proj.pendingPermissions ? { pendingPermissions: proj.pendingPermissions } : {}),
           ...(proj.pendingQuestions ? { pendingQuestions: proj.pendingQuestions } : {}),
           ...(proj.usage ? { usage: proj.usage } : {}),
@@ -3707,6 +3769,34 @@ export function createDshEngineRuntime(
         }
       } catch (err) {
         rethrowDshError(err, `发送 DSH 会话消息失败`)
+      }
+    },
+
+    async updateSessionQueue(
+      req: HostSessionQueueUpdateRequest,
+    ): Promise<HostSessionQueueUpdateResponse> {
+      const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+      if (typeof controller?.updateQueue !== 'function') {
+        throw new HostRuntimeError(
+          501,
+          'UNSUPPORTED_OPERATION',
+          '当前 DSH 运行时未通过统一队列接口暴露队列修改能力',
+        )
+      }
+      try {
+        await controller.updateQueue({
+          sessionId: req.sessionId,
+          itemId: req.itemId,
+          action: req.action,
+        })
+        eventBus?.notify(req.sessionId)
+        return {
+          ok: true,
+          sessionId: req.sessionId,
+          ...(req.action.kind === 'remove' ? { removed: true } : {}),
+        }
+      } catch (err) {
+        rethrowDshError(err, `更新 DSH 会话 ${req.sessionId} 队列失败`)
       }
     },
 
@@ -4500,6 +4590,12 @@ export function createDshEngineRuntime(
         ...(mergedDshArtifacts !== undefined
           ? { artifactCount: mergedDshArtifacts.length, artifacts: mergedDshArtifacts }
           : {}),
+        ...(mergedSummary?.queuedCount !== undefined
+          ? { queuedCount: mergedSummary.queuedCount }
+          : {}),
+        ...(mergedSummary?.queuedMessages !== undefined
+          ? { queuedMessages: mergedSummary.queuedMessages }
+          : {}),
         ...(mergedSummary ? { session: mergedSummary } : {}),
       }
       return {
@@ -5199,6 +5295,14 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
     ...(typeof session.lastSeq === 'number' && Number.isFinite(session.lastSeq)
       ? { lastSeq: session.lastSeq }
       : {}),
+    ...(typeof session.queuedCount === 'number' && Number.isFinite(session.queuedCount)
+      ? { queuedCount: session.queuedCount }
+      : session.queuedMessages !== undefined
+        ? { queuedCount: session.queuedMessages.length }
+        : {}),
+    ...(session.queuedMessages !== undefined
+      ? { queuedMessages: [...session.queuedMessages] }
+      : {}),
     ...(tier ? { tier } : {}),
     ...(configOptions.length > 0 ? { configOptions } : {}),
     ...(availableCommands ? { availableCommands } : {}),
@@ -5784,13 +5888,21 @@ export function createAcpEngineRuntime(
         pendingDelegatedInitialPrompts.delete(req.sessionId)
       }
 
+      if (req.mode === 'steer') {
+        throw new HostRuntimeError(
+          400,
+          'UNSUPPORTED_OPERATION',
+          '当前引擎不支持运行中插话（Steer），请排队等待本轮结束',
+        )
+      }
+
       const blocks = buildAcpPromptBlocks(
         req.text,
         req.attachments,
         req.resourceLinks,
         req.contentParts,
       )
-      await acpService.startPromptAsync(
+      const promptResult = await acpService.startPromptAsync(
         {
           sessionId: req.sessionId,
           text: req.text,
@@ -5798,6 +5910,7 @@ export function createAcpEngineRuntime(
           ...(req.contentParts && req.contentParts.length > 0
             ? { contentParts: req.contentParts }
             : {}),
+          ...(req.mode ? { mode: req.mode } : {}),
           ...(req.requestId ? { idempotencyKey: req.requestId } : {}),
         },
         internalOpts,
@@ -5806,7 +5919,23 @@ export function createAcpEngineRuntime(
         ok: true,
         accepted: true,
         sessionId: req.sessionId,
+        queued: promptResult?.queued === true,
+        ...(promptResult?.queueItemId ? { queueItemId: promptResult.queueItemId } : {}),
       }
+    },
+
+    async updateSessionQueue(
+      req: HostSessionQueueUpdateRequest,
+    ): Promise<HostSessionQueueUpdateResponse> {
+      await ensureLoaded()
+      if (typeof acpService.updateSessionQueue !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 队列服务不可用')
+      }
+      return acpService.updateSessionQueue({
+        sessionId: req.sessionId,
+        itemId: req.itemId,
+        action: req.action,
+      })
     },
 
     async sendWakeupNotification(
@@ -6167,6 +6296,8 @@ export function createAcpEngineRuntime(
           : {}),
         ...(summary.artifactCount !== undefined ? { artifactCount: summary.artifactCount } : {}),
         ...(summary.artifacts ? { artifacts: summary.artifacts } : {}),
+        queuedCount: summary.queuedCount ?? summary.queuedMessages?.length ?? 0,
+        queuedMessages: summary.queuedMessages ?? [],
         capabilities: summary.capabilities,
         session: summary,
         ...(engine ? { engine } : {}),
@@ -6608,7 +6739,7 @@ export interface HostDelegationServiceLike {
   forgetSession?(sessionId: string): void
   pauseParentAutoWakeup?(
     parentSessionId: string,
-    reason?: 'user_cancelled' | 'max_consecutive_wakeups',
+    reason?: 'user_cancelled',
   ): void
   drainPendingUpdatesForHumanTurn?(
     parentSessionId: string,
@@ -7679,6 +7810,20 @@ export class MetisHostRuntime {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     this.delegationService?.pauseParentAutoWakeup?.(req.sessionId, 'user_cancelled')
     return runtime.cancelSession(req)
+  }
+
+  async updateSessionQueue(
+    req: HostSessionQueueUpdateRequest,
+  ): Promise<HostSessionQueueUpdateResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.updateSessionQueue !== 'function') {
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        `当前引擎不支持会话队列修改（${req.sessionId}）`,
+      )
+    }
+    return runtime.updateSessionQueue(req)
   }
 
   /**
@@ -9344,6 +9489,39 @@ export function createHostRuntimeFetchHandler(
           },
           request.signal,
         )
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionQueue && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        const itemId = optStr(body.itemId)
+        const rawAction = isRecord(body.action) ? body.action : undefined
+        const actionKind = rawAction ? optStr(rawAction.kind) : undefined
+        if (
+          !sessionId ||
+          !itemId ||
+          !rawAction ||
+          (actionKind !== 'remove' && actionKind !== 'steer' && actionKind !== 'edit')
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required fields: sessionId, itemId, and action (remove | steer | edit)',
+            },
+            400,
+          )
+        }
+        const action: HostSessionQueueAction =
+          actionKind === 'edit'
+            ? { kind: 'edit', text: typeof rawAction.text === 'string' ? rawAction.text : '' }
+            : { kind: actionKind }
+        const result = await hostRuntime.updateSessionQueue({
+          sessionId,
+          itemId,
+          action,
+        })
         return jsonResponse(result)
       }
 

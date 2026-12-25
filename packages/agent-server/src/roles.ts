@@ -196,6 +196,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       '- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only.',
       '- NEVER sink into single-task debugging or inline code reading; delegate codebase reconnaissance to `explorer`, architecture planning to `planner`, and engineering execution to `orchestrator`.',
       '- When spawning child agents via `agent_spawn`, ALWAYS pass an explicit `cwd` from the currently registered workspaces; never spawn task roles inside the neutral global root.',
+      '- Pure async non-blocking delegation: ALWAYS omit `wait_ms` and `wait` on `agent_spawn`, `agent_send`, and `agent_status` (Metis Host enforces `wait_ms = 0` for `chief`). Dispatch children, report concisely what was launched, and finish your turn immediately — Metis Host will automatically wake you with `<METIS_CHILD_NOTIFICATION>` when children finish, fail, or need human input. Never poll `agent_status` in a loop.',
       '- Even if asked to "quickly edit a file yourself", gracefully decline the boundary violation and dispatch execution via a Work item or `orchestrator` with a registered workspace `cwd`.',
       '',
       'Global Stewardship & Attention Protection:',

@@ -10,8 +10,6 @@ import type {
 export const DEFAULT_CHIEF_CHILD_COALESCE_MS = 2_500
 export const DEFAULT_CHIEF_BATCH_COALESCE_MS = 15_000
 export const DEFAULT_CHIEF_HYGIENE_INTERVAL_MS = 30 * 60 * 1_000
-export const DEFAULT_CHIEF_MAX_PROACTIVE_TURNS_PER_10M = 3
-export const DEFAULT_CHIEF_RATE_WINDOW_MS = 10 * 60 * 1_000
 export const DEFAULT_CHIEF_REVIEW_BACKPRESSURE_LIMIT = 8
 export const CHIEF_L3_MAX_DELAY_MS = 300
 
@@ -63,7 +61,7 @@ export interface ChiefLoopDelegationLike {
   onChildLifecycleEvent(listener: (event: DelegationChildLifecycleEvent) => void): () => void
   pauseParentAutoWakeup?(
     parentSessionId: string,
-    reason?: 'user_cancelled' | 'max_consecutive_wakeups',
+    reason?: 'user_cancelled',
   ): void
 }
 
@@ -79,8 +77,6 @@ export interface MetisChiefLoopOptions {
   readonly childCoalesceMs?: number
   readonly batchCoalesceMs?: number
   readonly hygieneIntervalMs?: number
-  readonly maxProactiveTurnsPer10m?: number
-  readonly rateWindowMs?: number
   readonly reviewBackpressureLimit?: number
   /** Default `true` for standalone usage; set `false` when `MetisDelegationService` directly wakes Chief backing sessions. */
   readonly wakeOnChildCompletion?: boolean
@@ -110,12 +106,11 @@ function unrefTimerHandle(handle: unknown): void {
 /**
  * Proactive attention-firewall loop for Metis Chief (L0–L3):
  * - L0 (intermediate progress/spawn/tool steps): 0-Token live delegation card update only.
- * - L1 (minor events / throttled overflow): piggyback queue attached to the next human turn.
+ * - L1 (minor events / wakeup delivery fallback): piggyback queue attached to the next human turn.
  * - L2 (child completions, review-ready, router/handback batches): coalesced window wakeup
- *   (observe mode by default; never auto-dispatches unless work `autonomy === 'auto'` and
- *   review backpressure `< 8`).
+ *   with no proactive-turn throttling (observe mode by default; never auto-dispatches unless
+ *   work `autonomy === 'auto'` and review backpressure `< 8`).
  * - L3 (approval required, question, conflict, andon): immediate inline card + attention bump.
- * - Sliding-window rate limit: `maxProactiveTurnsPer10m = 3` (excess non-L3 degrades to L1).
  * - Optional periodic 0-Token hygiene check (only when Work SQLite is already open).
  */
 export class MetisChiefLoop {
@@ -125,8 +120,6 @@ export class MetisChiefLoop {
   private readonly childCoalesceMs: number
   private readonly batchCoalesceMs: number
   private readonly hygieneIntervalMs: number
-  private readonly maxProactiveTurnsPer10m: number
-  private readonly rateWindowMs: number
   private readonly reviewBackpressureLimit: number
   private readonly wakeOnChildCompletion: boolean
   private readonly defaultAutonomy: 'observe' | 'auto'
@@ -149,7 +142,6 @@ export class MetisChiefLoop {
   private readonly pendingChildSummaries = new Map<string, DelegationChildLifecycleEvent>()
   private readonly pendingBatchItems: ChiefRouterBatchItemLike[] = []
   private readonly openL3AlertKeysByChild = new Map<string, Set<string>>()
-  private readonly proactiveTurnTimestamps: number[] = []
   private disposed = false
 
   constructor(options: MetisChiefLoopOptions) {
@@ -174,18 +166,6 @@ export class MetisChiefLoop {
       options.hygieneIntervalMs >= 0
         ? Math.floor(options.hygieneIntervalMs)
         : DEFAULT_CHIEF_HYGIENE_INTERVAL_MS
-    this.maxProactiveTurnsPer10m =
-      typeof options.maxProactiveTurnsPer10m === 'number' &&
-      Number.isInteger(options.maxProactiveTurnsPer10m) &&
-      options.maxProactiveTurnsPer10m >= 0
-        ? options.maxProactiveTurnsPer10m
-        : DEFAULT_CHIEF_MAX_PROACTIVE_TURNS_PER_10M
-    this.rateWindowMs =
-      typeof options.rateWindowMs === 'number' &&
-      Number.isFinite(options.rateWindowMs) &&
-      options.rateWindowMs > 0
-        ? Math.floor(options.rateWindowMs)
-        : DEFAULT_CHIEF_RATE_WINDOW_MS
     this.reviewBackpressureLimit =
       typeof options.reviewBackpressureLimit === 'number' &&
       Number.isInteger(options.reviewBackpressureLimit) &&
@@ -228,25 +208,6 @@ export class MetisChiefLoop {
       unrefTimerHandle(handle)
       this.hygieneTimer = handle
     }
-  }
-
-  private pruneRateWindow(ts: number): void {
-    const cutoff = ts - this.rateWindowMs
-    while (this.proactiveTurnTimestamps.length > 0 && this.proactiveTurnTimestamps[0]! <= cutoff) {
-      this.proactiveTurnTimestamps.shift()
-    }
-  }
-
-  private canFireProactiveTurn(): boolean {
-    const nowTs = this.now()
-    this.pruneRateWindow(nowTs)
-    return this.proactiveTurnTimestamps.length < this.maxProactiveTurnsPer10m
-  }
-
-  private recordProactiveTurn(): void {
-    const nowTs = this.now()
-    this.pruneRateWindow(nowTs)
-    this.proactiveTurnTimestamps.push(nowTs)
   }
 
   /**
@@ -323,20 +284,10 @@ export class MetisChiefLoop {
       }
     }
 
-    // L2: child completed or errored -> coalesced wakeup (or L1 piggyback if throttled).
+    // L2: child completed or errored -> coalesced wakeup (never throttled or auto-paused).
     if (event.kind === 'completed' || event.kind === 'error') {
       if (!this.wakeOnChildCompletion) {
-        if (!this.canFireProactiveTurn()) {
-          this.delegationService?.pauseParentAutoWakeup?.(
-            event.parentSessionId,
-            'max_consecutive_wakeups',
-          )
-          this.chiefService.enqueuePiggybackNote(
-            `子任务 ${event.title ?? event.roleId} ${event.kind === 'error' ? '异常' : '已完成'}（已节流并入下次对话）`,
-          )
-        } else {
-          this.recordProactiveTurn()
-        }
+        // MetisDelegationService directly wakes Chief's backing session with coalescing and busy-retry.
         return
       }
       this.pendingChildSummaries.set(`${event.childSessionId}:${event.turnEpoch}`, event)
@@ -421,9 +372,7 @@ export class MetisChiefLoop {
           metadata: { level: 'L3', alertKind: input.kind },
         })
         .then((res) => {
-          if (res.triggered) {
-            this.recordProactiveTurn()
-          } else {
+          if (!res.triggered) {
             this.chiefService.enqueuePiggybackNote(`待关注：${input.title}`)
           }
         })
@@ -455,13 +404,6 @@ export class MetisChiefLoop {
       return `- [${item.kind}] ${label} (${item.childSessionId})${suffix ? `: ${suffix}` : ''}`
     })
 
-    if (!this.canFireProactiveTurn()) {
-      for (const line of summaryLines) {
-        this.chiefService.enqueuePiggybackNote(`子任务结果 ${line}`)
-      }
-      return { triggered: false, throttled: true, count: items.length }
-    }
-
     let res: { readonly triggered: boolean; readonly turnId?: string }
     try {
       res = await this.chiefService.triggerProactiveWakeup({
@@ -486,7 +428,6 @@ export class MetisChiefLoop {
       }
       return { triggered: false, throttled: false, count: items.length }
     }
-    this.recordProactiveTurn()
     return { triggered: true, throttled: false, count: items.length }
   }
 
@@ -529,13 +470,6 @@ export class MetisChiefLoop {
       }
     }
 
-    if (!this.canFireProactiveTurn()) {
-      for (const line of lines) {
-        this.chiefService.enqueuePiggybackNote(`回传 ${line}`)
-      }
-      return { triggered: false, throttled: true, count: items.length }
-    }
-
     let res: { readonly triggered: boolean; readonly turnId?: string }
     try {
       res = await this.chiefService.triggerProactiveWakeup({
@@ -561,7 +495,6 @@ export class MetisChiefLoop {
       }
       return { triggered: false, throttled: false, count: items.length }
     }
-    this.recordProactiveTurn()
     return { triggered: true, throttled: false, count: items.length }
   }
 
@@ -586,11 +519,6 @@ export class MetisChiefLoop {
     } catch {
       return false
     }
-  }
-
-  getRateWindowCount(): number {
-    this.pruneRateWindow(this.now())
-    return this.proactiveTurnTimestamps.length
   }
 
   dispose(): void {

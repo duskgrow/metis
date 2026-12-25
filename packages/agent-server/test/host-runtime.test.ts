@@ -3248,3 +3248,171 @@ test('createSession resolves role preset provider/model and effort in a single c
     safeRemoveTree(rootDir)
   }
 })
+
+test('ACP runtime advertises supportsQueue=true/supportsSteer=false, forwards prompt mode, rejects steer, and routes POST /api/metis/sessions/queue', async () => {
+  assert.equal(ACP_RUNTIME_CAPABILITIES.supportsQueue, true)
+  assert.equal(ACP_RUNTIME_CAPABILITIES.supportsSteer, false)
+
+  const promptCalls: Array<Record<string, unknown>> = []
+  let queuedItems: Array<{ id: string; text: string; createdAtMs?: number }> = []
+
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (sid) => sid === 'acp-q-1',
+    getSessionSummary: (sid) =>
+      sid === 'acp-q-1'
+        ? {
+            sessionId: sid,
+            driverId: 'agy',
+            driverName: 'Antigravity',
+            cwd: '/repo',
+            state: 'running',
+            lastActivityMs: 5000,
+            archived: false,
+            permissionMode: 'default',
+            queuedCount: queuedItems.length,
+            queuedMessages: queuedItems,
+          }
+        : undefined,
+    listSessions: () => [
+      {
+        sessionId: 'acp-q-1',
+        driverId: 'agy',
+        driverName: 'Antigravity',
+        cwd: '/repo',
+        state: 'running',
+        lastActivityMs: 5000,
+        archived: false,
+        permissionMode: 'default',
+        queuedCount: queuedItems.length,
+        queuedMessages: queuedItems,
+      },
+    ],
+    getSessionEvents: (sid) => ({
+      sessionId: sid,
+      session: {
+        sessionId: sid,
+        driverId: 'agy',
+        driverName: 'Antigravity',
+        cwd: '/repo',
+        state: 'running',
+        lastActivityMs: 5000,
+        archived: false,
+        permissionMode: 'default',
+        queuedCount: queuedItems.length,
+        queuedMessages: queuedItems,
+      },
+      state: 'running',
+      lastSeq: 1,
+      events: [],
+      queuedMessages: queuedItems,
+    }),
+    startPromptAsync: (params) => {
+      promptCalls.push(params as unknown as Record<string, unknown>)
+      if (params.mode === 'steer') {
+        throw new HostRuntimeError(
+          400,
+          'UNSUPPORTED_OPERATION',
+          'ACP engine does not support mid-turn steer',
+        )
+      }
+      const item = { id: 'acp-q-item-1', text: params.text ?? '', createdAtMs: 5001 }
+      queuedItems = [...queuedItems, item]
+      return { accepted: true, queued: true, queueItemId: item.id }
+    },
+    updateSessionQueue: (params) => {
+      if (params.action.kind === 'steer') {
+        throw new HostRuntimeError(
+          400,
+          'UNSUPPORTED_OPERATION',
+          'ACP engine does not support mid-turn steer',
+        )
+      }
+      if (params.action.kind === 'remove') {
+        queuedItems = queuedItems.filter((q) => q.id !== params.itemId)
+      }
+      return {
+        ok: true,
+        sessionId: params.sessionId,
+        queuedMessages: queuedItems,
+      }
+    },
+  }
+
+  const dsh = createFakeDshHarness()
+  const runtime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dsh.ctx),
+  ])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // 1. POST /api/metis/sessions/prompt forwards mode: 'queue' and returns queued + queueItemId
+  const queuePromptRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-q-1',
+        text: 'Follow-up queued message',
+        mode: 'queue',
+      }),
+    }),
+  )
+  assert.equal(queuePromptRes.status, 200)
+  const queuePromptJson = (await queuePromptRes.json()) as HostSessionPromptResponse
+  assert.equal(queuePromptJson.accepted, true)
+  assert.equal(queuePromptJson.queued, true)
+  assert.equal(queuePromptJson.queueItemId, 'acp-q-item-1')
+  assert.equal(promptCalls[0]?.mode, 'queue')
+
+  // 2. POST /api/metis/sessions/prompt with mode: 'steer' fails with 400 UNSUPPORTED_OPERATION
+  const steerPromptRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-q-1',
+        text: 'Cannot steer ACP',
+        mode: 'steer',
+      }),
+    }),
+  )
+  assert.equal(steerPromptRes.status, 400)
+  const steerErr = (await steerPromptRes.json()) as { code?: string }
+  assert.equal(steerErr.code, 'UNSUPPORTED_OPERATION')
+
+  // 3. GET /api/metis/sessions/events includes queuedMessages
+  const eventsRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=acp-q-1&afterSeq=0`,
+      { method: 'GET' },
+    ),
+  )
+  assert.equal(eventsRes.status, 200)
+  const eventsJson = (await eventsRes.json()) as {
+    queuedMessages?: Array<{ id: string; text: string }>
+    session?: { queuedCount?: number }
+  }
+  assert.equal(eventsJson.queuedMessages?.length, 1)
+  assert.equal(eventsJson.queuedMessages?.[0]?.id, 'acp-q-item-1')
+  assert.equal(eventsJson.session?.queuedCount, 1)
+
+  // 4. POST /api/metis/sessions/queue removes queued item cleanly
+  const removeRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionQueue}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-q-1',
+        action: { kind: 'remove' },
+        itemId: 'acp-q-item-1',
+      }),
+    }),
+  )
+  assert.equal(removeRes.status, 200)
+  const removeJson = (await removeRes.json()) as {
+    ok: boolean
+    queuedMessages?: Array<{ id: string }>
+  }
+  assert.equal(removeJson.ok, true)
+  assert.deepEqual(removeJson.queuedMessages, [])
+})
