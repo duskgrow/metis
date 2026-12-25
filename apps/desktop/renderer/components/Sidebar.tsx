@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import {
+  isInternalMetisControlCwd,
   isLikelyManagedWorktreePath,
   normalizeWorkspacePath,
   openLocalDirectory,
@@ -75,9 +76,11 @@ import {
 } from "../keyboard/registry";
 import type { CommandDefinition } from "../keyboard/types";
 import {
+  buildWorkBindingsByHostMap,
   filterTopLevelArchivedSessions,
   hasArchivedAncestor,
   isAttachedSubagent,
+  isSidebarSessionVisible,
   isSubtreeBusy,
 } from "../bridge/session-tree";
 import { ArchiveConfirmModal } from "./ArchiveConfirmModal";
@@ -939,7 +942,8 @@ function filterMainWorkspaceEntries(
   worktreesByRepo: Readonly<Record<string, WorkspaceGitWorktreesResult>>,
 ): WorkspaceEntry[] {
   const raw = (host.workspaceEntries ?? []).filter(
-    (entry) => entry.isManagedWorktree !== true,
+    (entry) =>
+      entry.isManagedWorktree !== true && !isInternalMetisControlCwd(entry.cwd),
   );
   if (raw.length === 0) return [];
   const primaryCwds = new Set<string>();
@@ -1053,7 +1057,7 @@ function buildProjectTree(
 
   const findOrCreateAccForSession = (
     s: SessionItem,
-  ): WorkspaceAccumulator => {
+  ): WorkspaceAccumulator | null => {
     const hostAccs = accsByHost.get(s.hostId) ?? [];
     if (s.workspaceId) {
       const byId = hostAccs.find((a) => a.workspaceId === s.workspaceId);
@@ -1090,6 +1094,10 @@ function buildProjectTree(
       if (byProj) return byProj;
     }
 
+    if (s.origin === "chief" || isInternalMetisControlCwd(s.cwd)) {
+      return null;
+    }
+
     const host = hostById.get(s.hostId);
     const cwd = s.isWorktree
       ? (s.mainRepoRoot ?? s.repoRoot ?? s.cwd)
@@ -1117,12 +1125,12 @@ function buildProjectTree(
 
   for (const s of items) {
     const acc = findOrCreateAccForSession(s);
-    acc.sessions.push(s);
+    if (acc) acc.sessions.push(s);
   }
 
   if (draftSession) {
     const acc = findOrCreateAccForSession(draftSession);
-    acc.draft = draftSession;
+    if (acc) acc.draft = draftSession;
   }
 
   const q = searchQuery.trim().toLowerCase();
@@ -1712,6 +1720,23 @@ export function Sidebar({
       ),
     [snapshot.hosts],
   );
+  const allSessionsById = useMemo(
+    () => new Map(snapshot.sessions.map((s) => [s.id, s])),
+    [snapshot.sessions],
+  );
+  const workBindingsByHost = useMemo(
+    () => buildWorkBindingsByHostMap(snapshot.workByNode),
+    [snapshot.workByNode],
+  );
+  const allVisibleSessions = useMemo(
+    () =>
+      snapshot.sessions.filter(
+        (s) =>
+          !hiddenHostSet.has(s.hostId) &&
+          isSidebarSessionVisible(s, allSessionsById, workBindingsByHost),
+      ),
+    [snapshot.sessions, hiddenHostSet, allSessionsById, workBindingsByHost],
+  );
   const scopedSessions = useMemo(
     () =>
       snapshot.sessions.filter((s) =>
@@ -1721,16 +1746,20 @@ export function Sidebar({
       ),
     [snapshot.sessions, effectiveScope, hiddenHostSet],
   );
+  const scopedVisibleSessions = useMemo(
+    () =>
+      scopedSessions.filter((s) =>
+        isSidebarSessionVisible(s, allSessionsById, workBindingsByHost),
+      ),
+    [scopedSessions, allSessionsById, workBindingsByHost],
+  );
 
   const scopedActiveSessions = useMemo(
     () =>
-      scopedSessions.filter(
-        (s) =>
-          (s as { origin?: string }).origin !== "chief" &&
-          !s.archived &&
-          !hasArchivedAncestor(scopedSessions, s.id),
+      scopedVisibleSessions.filter(
+        (s) => !s.archived && !hasArchivedAncestor(scopedSessions, s.id),
       ),
-    [scopedSessions],
+    [scopedVisibleSessions, scopedSessions],
   );
 
   const fullActiveForest = useMemo(
@@ -1751,10 +1780,10 @@ export function Sidebar({
 
   const archivedSessions = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    return filterTopLevelArchivedSessions(scopedSessions).entries.filter((s) =>
-      matchesSessionQuery(s, q),
+    return filterTopLevelArchivedSessions(scopedVisibleSessions).entries.filter(
+      (s) => matchesSessionQuery(s, q),
     );
-  }, [scopedSessions, filterText]);
+  }, [scopedVisibleSessions, filterText]);
 
   const subagentExpandOpts = useMemo<SubagentExpandOptions>(
     () => ({
@@ -1799,22 +1828,16 @@ export function Sidebar({
     [],
   );
   const totalArchivedCount = useMemo(
-    () =>
-      filterTopLevelArchivedSessions(
-        snapshot.sessions.filter((s) => !hiddenHostSet.has(s.hostId)),
-      ).entries.length,
-    [snapshot.sessions, hiddenHostSet],
+    () => filterTopLevelArchivedSessions(allVisibleSessions).entries.length,
+    [allVisibleSessions],
   );
   const visibleNonArchivedCount = useMemo(
-    () =>
-      snapshot.sessions.filter(
-        (s) => !s.archived && !hiddenHostSet.has(s.hostId),
-      ).length,
-    [snapshot.sessions, hiddenHostSet],
+    () => allVisibleSessions.filter((s) => !s.archived).length,
+    [allVisibleSessions],
   );
   const visibleTotalCount = useMemo(
-    () => snapshot.sessions.filter((s) => !hiddenHostSet.has(s.hostId)).length,
-    [snapshot.sessions, hiddenHostSet],
+    () => allVisibleSessions.length,
+    [allVisibleSessions],
   );
   const hasFilterOrScope =
     filterText.trim().length > 0 || effectiveScope !== "all";
@@ -3792,6 +3815,7 @@ export function Sidebar({
   const workTreeIndex = useMemo(() => {
     const hasBridgeByHost = new Map<string, boolean>();
     const bindingsByHost = new Map<string, Readonly<Record<string, WorkId>>>();
+    const allBoundSessionIdsByHost = new Map<string, ReadonlySet<string>>();
     const worksByHostAndWs = new Map<
       string,
       Array<{
@@ -3826,6 +3850,10 @@ export function Sidebar({
         return b.work.updatedAt.localeCompare(a.work.updatedAt);
       });
 
+    const renderedWsKeys = new Set(
+      projectTree.map((ws) => `${ws.hostId}::${ws.project.toLowerCase()}`),
+    );
+
     for (const host of scopedHosts) {
       const hostState = snapshot.workByNode?.[host.id];
       if (!hostState || hostState.status !== "ready") continue;
@@ -3835,6 +3863,7 @@ export function Sidebar({
       hasBridgeByHost.set(host.id, true);
       const bindings = hostState.bridge?.sessionBindings ?? {};
       bindingsByHost.set(host.id, bindings);
+      const renderedWorkIds = new Set<WorkId>();
 
       const mountByWorkId = new Map<WorkId, string | null>();
       if (hostState.bridge) {
@@ -3867,6 +3896,7 @@ export function Sidebar({
           if (!workHay.includes(needle) && !boundMatch) continue;
         }
         if (workspaces.length === 0) {
+          renderedWorkIds.add(work.id);
           const boundSessions = hostSessions.filter(
             (s) => bindings[s.id] === work.id,
           );
@@ -3880,6 +3910,9 @@ export function Sidebar({
           continue;
         }
         const primaryWsKey = `${host.id}::${workspaces[0]!.toLowerCase()}`;
+        if (renderedWsKeys.has(primaryWsKey)) {
+          renderedWorkIds.add(work.id);
+        }
         const bucket = worksByHostAndWs.get(primaryWsKey) ?? [];
         bucket.push({
           work,
@@ -3888,6 +3921,13 @@ export function Sidebar({
         });
         worksByHostAndWs.set(primaryWsKey, bucket);
       }
+      const hostBoundSessionIds = new Set<string>();
+      for (const [sid, wid] of Object.entries(bindings)) {
+        if (renderedWorkIds.has(wid)) {
+          hostBoundSessionIds.add(sid);
+        }
+      }
+      allBoundSessionIdsByHost.set(host.id, hostBoundSessionIds);
     }
 
     for (const bucket of worksByHostAndWs.values()) {
@@ -3898,6 +3938,7 @@ export function Sidebar({
     return {
       hasBridgeByHost,
       bindingsByHost,
+      allBoundSessionIdsByHost,
       worksByHostAndWs,
       unmountedWorks,
     };
@@ -3905,6 +3946,7 @@ export function Sidebar({
     activeForest.rootSessions,
     filterText,
     offlineHosts,
+    projectTree,
     scopedHosts,
     snapshot.workByNode,
   ]);
@@ -4359,7 +4401,9 @@ export function Sidebar({
               const hostRootSessions = activeForest.rootSessions.filter(
                 (s) => !s.archived && s.hostId === ws.hostId,
               );
-              const claimedBoundSessionIds = new Set<string>();
+              const claimedBoundSessionIds = new Set<string>(
+                workTreeIndex.allBoundSessionIdsByHost.get(ws.hostId),
+              );
               const wsWorkRows = wsWorkEntries.map((entry) => {
                 const bound = hostRootSessions.filter(
                   (s) => hostBindings[s.id] === entry.work.id,
@@ -4370,6 +4414,16 @@ export function Sidebar({
               const unboundFlatSessions = ws.flatSessions.filter(
                 (s) => !claimedBoundSessionIds.has(s.id),
               );
+              const unboundNonDraftSessionCount = ws.isThreeLevel
+                ? ws.worktrees.reduce(
+                    (acc, wt) =>
+                      acc +
+                      wt.sessions.filter(
+                        (s) => !claimedBoundSessionIds.has(s.id),
+                      ).length,
+                    0,
+                  )
+                : unboundFlatSessions.length;
               const unboundWorktreeSessionsCount = ws.isThreeLevel
                 ? ws.worktrees.reduce(
                     (acc, wt) =>
@@ -4383,16 +4437,21 @@ export function Sidebar({
                 : unboundFlatSessions.length +
                   (ws.flatDraft ? 1 : 0) +
                   (ws.pendingWorktreeDraft ? 1 : 0);
+              const wsVisibleSessionCount =
+                wsWorkRows.reduce((acc, row) => acc + row.boundSessions.length, 0) +
+                unboundNonDraftSessionCount;
               const unboundNodeKey = `unbound::${ws.key}`;
               const isUnboundCollapsed = collapsedNodes.has(unboundNodeKey);
               const isEmptyFlat =
                 !ws.isThreeLevel &&
                 wsWorkRows.length === 0 &&
-                allWsRootSessions.length === 0 &&
-                !ws.flatDraft &&
-                !ws.pendingWorktreeDraft;
+                unboundWorktreeSessionsCount === 0;
               const siblingWtIds = ws.worktrees
-                .filter((w) => w.sessions.length > 0 || Boolean(w.draft))
+                .filter(
+                  (w) =>
+                    w.sessions.some((s) => !claimedBoundSessionIds.has(s.id)) ||
+                    Boolean(w.draft),
+                )
                 .map((w) => w.nodeId);
               const pendingBranchLabel =
                 ws.pendingWorktreeDraft?.draftGit?.branchName?.trim() ||
@@ -4403,7 +4462,7 @@ export function Sidebar({
                   key={ws.key}
                   className={`session-group ws-tree-group${isEmptyFlat ? " is-empty" : ""}${ws.hostOffline ? " is-offline" : ""}`}
                   data-empty-workspace={
-                    ws.totalSessionCount === 0 && wsWorkRows.length === 0
+                    wsVisibleSessionCount === 0 && wsWorkRows.length === 0
                       ? "true"
                       : undefined
                   }
@@ -4495,9 +4554,9 @@ export function Sidebar({
                           aria-hidden="true"
                         />
                       )}
-                      {ws.totalSessionCount > 0 && (
+                      {wsVisibleSessionCount > 0 && (
                         <span className="ws-tree-count tnum">
-                          {ws.totalSessionCount}
+                          {wsVisibleSessionCount}
                         </span>
                       )}
                     </span>
@@ -4728,8 +4787,11 @@ export function Sidebar({
                       ) : ws.isThreeLevel ? (
                         <div className="tree-children" role="group">
                           {ws.worktrees.map((wt) => {
+                            const wtUnboundSessions = wt.sessions.filter(
+                              (s) => !claimedBoundSessionIds.has(s.id),
+                            );
                             const wtHasChildren =
-                              wt.sessions.length > 0 || Boolean(wt.draft);
+                              wtUnboundSessions.length > 0 || Boolean(wt.draft);
                             const wtCollapsed =
                               wtHasChildren && collapsedNodes.has(wt.nodeId);
                             const isWtMenuOpen =
@@ -4872,9 +4934,9 @@ export function Sidebar({
                                         aria-hidden="true"
                                       />
                                     )}
-                                    {wt.sessions.length > 0 && (
+                                    {wtUnboundSessions.length > 0 && (
                                       <span className="wt-tree-count tnum">
-                                        {wt.sessions.length}
+                                        {wtUnboundSessions.length}
                                       </span>
                                     )}
                                   </span>
@@ -4966,7 +5028,7 @@ export function Sidebar({
                                 {wtHasChildren && !wtCollapsed && (
                                   <div className="tree-wt-sessions">
                                     {wt.draft && renderRow(wt.draft, false, true)}
-                                    {wt.sessions.map((s) =>
+                                    {wtUnboundSessions.map((s) =>
                                       renderSessionWithSubagents(s, true, true),
                                     )}
                                   </div>
@@ -5057,7 +5119,7 @@ export function Sidebar({
                             </div>
                           )}
                           {ws.flatDraft && renderRow(ws.flatDraft, false, false)}
-                          {ws.flatSessions.map((s) =>
+                          {unboundFlatSessions.map((s) =>
                             renderSessionWithSubagents(s, true, false),
                           )}
                         </div>

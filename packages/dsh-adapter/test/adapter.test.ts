@@ -8,6 +8,8 @@ import {
   buildIsolatedRuntimeEnv,
   extractProcessLaunchToken,
   initializeMetisDefaultWorkspace,
+  isMetisChiefRootPath,
+  isMetisInternalControlPath,
   isTransientRemoteStreamError,
   METIS_PROFILE_BUNDLES,
   resolveMetisAcpCwdDir,
@@ -15,6 +17,7 @@ import {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisArtifactsDir,
+  resolveMetisChiefRootDir,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
   resolveMetisHome,
@@ -23,6 +26,8 @@ import {
   resolveMetisRolesDir,
   resolveMetisTempDir,
   resolveMetisTerminalTmpDir,
+  resolveMetisWorkScratchDir,
+  resolveMetisWorktreesDir,
 } from "../dist/index.js";
 
 test("extractProcessLaunchToken reads token from authenticatedUrl", () => {
@@ -439,4 +444,60 @@ test("initializeMetisDefaultWorkspace returns unavailable when workspaceRegistry
   assert.equal(result.status, "unavailable");
   assert.equal(result.defaultDir, resolveMetisDefaultWorkspaceDir(metisHome));
   assert.equal(result.workspace, undefined);
+});
+
+test("isMetisChiefRootPath and isMetisInternalControlPath isolate internal roots while allowing worktrees", () => {
+  const metisHome = resolve("/tmp/metis-internal-paths-test");
+  const chiefDir = resolveMetisChiefRootDir(metisHome);
+  const scratchDir = resolveMetisWorkScratchDir(metisHome);
+  const acpCwdDir = resolveMetisAcpCwdDir(metisHome);
+  const acpOverlayDir = resolveMetisAcpOverlayDir(metisHome);
+  const worktreeDir = join(resolveMetisWorktreesDir(metisHome), "metis", "feat-x");
+  const userRepo = resolve("/tmp/user-projects/metis");
+
+  // Chief root checks
+  assert.equal(isMetisChiefRootPath(chiefDir, metisHome), true);
+  assert.equal(isMetisChiefRootPath(join(chiefDir, "nested"), metisHome), true);
+  assert.equal(isMetisChiefRootPath("/home/remote/.metis/work/chief", metisHome), true);
+  assert.equal(isMetisChiefRootPath(scratchDir, metisHome), false);
+  assert.equal(isMetisChiefRootPath(acpCwdDir, metisHome), false);
+  assert.equal(isMetisChiefRootPath(worktreeDir, metisHome), false);
+  assert.equal(isMetisChiefRootPath(userRepo, metisHome), false);
+
+  // Internal control path checks (chief, scratch, acp-cwd, acp-overlay)
+  assert.equal(isMetisInternalControlPath(chiefDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath(scratchDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(scratchDir, "run-1"), metisHome), true);
+  assert.equal(isMetisInternalControlPath(acpCwdDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath(acpOverlayDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/scratch", metisHome), true);
+  assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\work\\chief", metisHome), true);
+  assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\acp-overlay\\role", metisHome), true);
+
+  // Dot-segment traversal must NOT bypass worktrees allowlist into internal control roots
+  assert.equal(
+    isMetisChiefRootPath("/home/remote/.metis/worktrees/x/../../work/chief", metisHome),
+    true,
+  );
+  assert.equal(
+    isMetisInternalControlPath("/home/remote/.metis/worktrees/x/../../work/chief", metisHome),
+    true,
+  );
+  assert.equal(
+    isMetisChiefRootPath("C:\\Users\\alice\\.metis\\worktrees\\x\\..\\..\\work\\chief", metisHome),
+    true,
+  );
+  assert.equal(
+    isMetisInternalControlPath(
+      "C:\\Users\\alice\\.metis\\worktrees\\x\\..\\..\\work\\scratch",
+      metisHome,
+    ),
+    true,
+  );
+
+  // Explicit allowances: managed Git worktrees and user repos
+  assert.equal(isMetisInternalControlPath(worktreeDir, metisHome), false);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/worktrees/metis/main", metisHome), false);
+  assert.equal(isMetisInternalControlPath(userRepo, metisHome), false);
+  assert.equal(isMetisInternalControlPath("", metisHome), false);
 });

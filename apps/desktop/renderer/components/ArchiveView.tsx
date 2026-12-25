@@ -28,7 +28,11 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "../bridge/path-utils";
-import { filterTopLevelArchivedSessions } from "../bridge/session-tree";
+import {
+  buildWorkBindingsByHostMap,
+  filterTopLevelArchivedSessions,
+  isSidebarSessionVisible,
+} from "../bridge/session-tree";
 import type {
   DesktopSnapshot,
   SessionItem,
@@ -386,8 +390,12 @@ export function ArchiveView({
   );
 
   const allEntries = useMemo<readonly ArchiveEntry[]>(() => {
+    const allSessionsById = new Map(snapshot.sessions.map((s) => [s.id, s]));
+    const workBindingsByHost = buildWorkBindingsByHostMap(snapshot.workByNode);
     const visibleSessions = snapshot.sessions.filter(
-      (s) => !hiddenHostSet.has(s.hostId),
+      (s) =>
+        !hiddenHostSet.has(s.hostId) &&
+        isSidebarSessionVisible(s, allSessionsById, workBindingsByHost),
     );
     const { entries: topLevelArchived, subagentCountByRootId } =
       filterTopLevelArchivedSessions(visibleSessions);

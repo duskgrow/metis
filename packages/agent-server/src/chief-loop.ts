@@ -44,6 +44,7 @@ export interface ChiefLoopServiceLike {
     readonly roleName?: string
     readonly title?: string
     readonly cwd?: string
+    readonly workId?: string
     readonly status: string
     readonly turnEpoch?: number
     readonly summary?: string
@@ -230,6 +231,7 @@ export class MetisChiefLoop {
       roleName: event.roleName,
       title: event.title,
       cwd: event.cwd,
+      ...(event.workId ? { workId: event.workId } : {}),
       status: event.status,
       turnEpoch: event.turnEpoch,
       summary: event.summary,
@@ -247,6 +249,7 @@ export class MetisChiefLoop {
           ? `等待权限确认：${label}`
           : `等待你的回复：${label}`,
         detail: event.error ?? event.summary,
+        ...(event.workId ? { workId: event.workId } : {}),
         childSessionId: event.childSessionId,
         dedupeKey,
         metadata: {
@@ -272,9 +275,11 @@ export class MetisChiefLoop {
       event.status === 'running' ||
       event.status === 'completed' ||
       event.status === 'error' ||
+      event.status === 'cancelled' ||
       event.status === 'idle' ||
       event.kind === 'completed' ||
-      event.kind === 'error'
+      event.kind === 'error' ||
+      event.kind === 'cancelled'
     ) {
       const openKeys = this.openL3AlertKeysByChild.get(event.childSessionId)
       if (openKeys && openKeys.size > 0) {

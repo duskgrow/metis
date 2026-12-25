@@ -166,7 +166,7 @@ $METIS_HOME/work/
 - **单实例 Metis 统一中枢（`MetisChiefSurface`：`stage | drawer | hidden`）**：每主机收敛为单一连续的 **Metis**（角色 `chief`，工作区中性根 `$METIS_HOME/work/chief`，详见 [ADR 0013](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md)、[ADR 0014](./decisions/0014-metis-unified-chief-architecture.md)）。Desktop 以单一挂载实例在 **主舞台（`g m`）** 与 **随叫随到抽屉（`Mod+J`，支持在输入框与终端内直呼）** 间切换：时间线经 `MetisChiefInlineCards`（`ChiefWorkCard` / `ChiefDelegationCard` / `ChiefApprovalCard`）直接承载实时内联卡片与 `rollover_marker`，配合 `Mod+Shift+C` 可切换的被动前台视野提示（`当前视野：...`）以及可控的**记忆玻璃箱弹层（`MetisChiefMemoryPopover`）**（查看、增删偏好/决定/未完线程与清理 digest）。
 - **按需事项账本（`WorkLedgerView`，`g w`）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，提供 **`总览`、`关系图`、`透镜`** 三页签，集中呈现运行态统计、统一待处理交互、跨空间依赖事项簇、独立推进事项与稀疏 SVG 因果图；顶部与事项内建「问 Metis」快捷入口，将深度追问统一回流至 `MetisChiefSurface`，彻底收敛不再维护多套割裂的追问抽屉或分立作用域侧栏。
 - **四层零黑箱下钻（空间 → 事项主页 → 真实对话 → 透明子代理）**：
-  1. **空间层**：侧栏「按项目」视图按空间聚合事项与未绑定目录事项，未关联事项的普通会话收纳在可折叠「独立对话」分组中；`origin: 'chief'` 内部支撑会话自动隐藏不污染列表，由 Metis 委派的子会话携带 `delegatedByChief` 溯源标记；
+  1. **空间层**：侧栏「按项目」视图按空间聚合事项与未绑定目录事项，绑定事项的委派执行会话（含由 Metis 中枢携带 `work_id` 派发及子代理继承的会话树）直接归入对应事项节点下并自动记录 `Run`，未绑定事项的 Metis 临时调研委派留驻中枢时间线卡片而不混入「独立对话」，仅人类主动发起的未关联事项对话收纳于「独立对话」；`origin: 'chief'` 内部支撑会话与内部控制目录自动隐藏不污染列表；
   2. **事项主页（`WorkItemHomeView`）**：点击任意事项固定进入事项主页（绝不跳过主页直跳首条对话），集中呈现可原地编辑并支持「保存并锁定」的方案说明（锁定后助手无法覆盖，随时可解除）、延迟关联本地目录、子项清单、关联对话与产出文档；
   3. **真实对话（`ConversationPane`）**：在事项主页或侧栏发起绑定对话（按事项状态自动预选推荐角色：`shaping` → `planner`、`review` → `reviewer`、其余 → `orchestrator`，草稿对话在首次发送物化后自动完成 `sessionId ↔ workId` 绑定），顶部线程栏展示可点击事项面包屑或一键「关联到事项」；
   4. **透明子代理（`SubagentInstrumentBar`）**：从侧栏 Active Peek、中枢 `delegation_card`、账本卡片或工具调用时间线点击任意子代理，均直接复用完整对话流呈现思考与工具轨迹，顶部仪表条实时展示子代理角色、模型、运行计时、Token/费用与中断/返回主对话操作。

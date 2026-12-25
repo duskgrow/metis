@@ -1,6 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
  * Environment variables that could leak host DSH state/sessions or runtime binaries
@@ -105,6 +105,146 @@ export function resolveMetisArtifactsDir(metisHome?: string): string {
 /** Resolve Metis workspace-neutral chief root directory under `METIS_HOME/work/chief`. */
 export function resolveMetisChiefRootDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "work", "chief");
+}
+
+/** Resolve Metis fallback scratch directory for zero-workspace Work items under `METIS_HOME/work/scratch`. */
+export function resolveMetisWorkScratchDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "work", "scratch");
+}
+
+function canonicalizePathForCompare(target: string): string {
+  const resolved = resolve(target);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function normalizePathCaseForCompare(target: string): string {
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
+function isPathEqualOrInside(rootPath: string, candidatePath: string): boolean {
+  const rootCmp = normalizePathCaseForCompare(canonicalizePathForCompare(rootPath));
+  const candCmp = normalizePathCaseForCompare(canonicalizePathForCompare(candidatePath));
+  if (rootCmp === candCmp) return true;
+  const rel = relative(rootCmp, candCmp);
+  return (
+    rel.length > 0 &&
+    rel !== ".." &&
+    !rel.startsWith(`..${sep}`) &&
+    !rel.startsWith("../") &&
+    !rel.startsWith("..\\") &&
+    !isAbsolute(rel)
+  );
+}
+
+function normalizePortableSlashes(candidatePath: string): string {
+  const raw = candidatePath.trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  let prefix = "";
+  let rest = raw;
+  const driveMatch = /^([a-zA-Z]:)(\/|$)/.exec(raw);
+  if (driveMatch) {
+    prefix = `${driveMatch[1]}${driveMatch[2] ? "/" : ""}`;
+    rest = raw.slice(prefix.length);
+  } else if (raw.startsWith("//")) {
+    const uncMatch = /^(\/\/[^/]+\/[^/]+)(\/|$)/.exec(raw);
+    if (uncMatch) {
+      prefix = `${uncMatch[1]}${uncMatch[2] ? "/" : ""}`;
+      rest = raw.slice(prefix.length);
+    } else {
+      prefix = "//";
+      rest = raw.slice(2);
+    }
+  } else if (raw.startsWith("/")) {
+    prefix = "/";
+    rest = raw.slice(1);
+  }
+
+  const resolved: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
+        resolved.pop();
+      } else if (!prefix) {
+        resolved.push("..");
+      }
+      continue;
+    }
+    resolved.push(seg);
+  }
+  const joined = `${prefix}${resolved.join("/")}`;
+  if (joined === "/" || /^[a-zA-Z]:\/$/.test(joined)) return joined;
+  return joined.replace(/\/+$/, "");
+}
+
+const PORTABLE_WORKTREES_SEGMENT_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
+const PORTABLE_CHIEF_ROOT_RE = /(?:^|\/)\.metis\/work\/chief(?:\/|$)/i;
+const PORTABLE_INTERNAL_CONTROL_RE =
+  /(?:^|\/)\.metis\/(?:work\/(?:chief|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+
+/**
+ * Returns true if `candidatePath` is equal to or inside `<METIS_HOME>/work/chief`
+ * (or a standard remote `.../.metis/work/chief` path). Explicitly excludes
+ * `<METIS_HOME>/worktrees/**`.
+ */
+export function isMetisChiefRootPath(
+  candidatePath: string,
+  metisHome?: string,
+): boolean {
+  const trimmed = candidatePath?.trim();
+  if (!trimmed) return false;
+  const root = resolveMetisRoot(metisHome);
+  const portable = normalizePortableSlashes(trimmed);
+  if (
+    isPathEqualOrInside(resolveMetisWorktreesDir(root), trimmed) ||
+    PORTABLE_WORKTREES_SEGMENT_RE.test(portable)
+  ) {
+    return false;
+  }
+  if (isPathEqualOrInside(resolveMetisChiefRootDir(root), trimmed)) {
+    return true;
+  }
+  return PORTABLE_CHIEF_ROOT_RE.test(portable);
+}
+
+/**
+ * Returns true if `candidatePath` points to or inside a Metis internal control
+ * directory (`work/chief`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must
+ * never be surfaced as a user workspace.
+ *
+ * Explicitly allows `<METIS_HOME>/worktrees/**`, which are user-managed Git
+ * worktrees merged under their main repository workspace.
+ */
+export function isMetisInternalControlPath(
+  candidatePath: string,
+  metisHome?: string,
+): boolean {
+  const trimmed = candidatePath?.trim();
+  if (!trimmed) return false;
+  const root = resolveMetisRoot(metisHome);
+  const portable = normalizePortableSlashes(trimmed);
+  if (
+    isPathEqualOrInside(resolveMetisWorktreesDir(root), trimmed) ||
+    PORTABLE_WORKTREES_SEGMENT_RE.test(portable)
+  ) {
+    return false;
+  }
+  const internalRoots = [
+    resolveMetisChiefRootDir(root),
+    resolveMetisWorkScratchDir(root),
+    resolveMetisAcpCwdDir(root),
+    resolveMetisAcpOverlayDir(root),
+  ];
+  for (const internalRoot of internalRoots) {
+    if (isPathEqualOrInside(internalRoot, trimmed)) {
+      return true;
+    }
+  }
+  return PORTABLE_INTERNAL_CONTROL_RE.test(portable);
 }
 
 export interface IsolatedRuntimeEnvOptions {

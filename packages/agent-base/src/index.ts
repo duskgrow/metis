@@ -923,6 +923,11 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
             type: 'string',
             description: 'Optional model override for the child session.',
           },
+          work_id: {
+            type: 'string',
+            description:
+              'Optional Work item ID (wrk_...) to bind the child session and record its execution Run (automatically inherited when caller is already bound to a Work item).',
+          },
         },
         required: ['role', 'prompt'],
       },

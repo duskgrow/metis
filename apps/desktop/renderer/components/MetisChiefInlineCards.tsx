@@ -54,7 +54,9 @@ export const CHIEF_DELEGATION_STATUS_LABELS: Readonly<Record<string, string>> = 
   pending: "准备中",
   running: "执行中",
   approval: "待审批",
+  waiting_permission: "待审批",
   question: "待回复",
+  waiting_question: "待回复",
   completed: "已完成",
   done: "已完成",
   idle: "已就绪",
@@ -64,14 +66,28 @@ export const CHIEF_DELEGATION_STATUS_LABELS: Readonly<Record<string, string>> = 
   canceled: "已停止",
 };
 
-function isDelegationActiveStatus(raw: string): boolean {
+export function isDelegationActiveStatus(raw: string): boolean {
   const s = raw.toLowerCase();
   return (
     s === "queued" ||
     s === "pending" ||
     s === "running" ||
     s === "approval" ||
-    s === "question"
+    s === "waiting_permission" ||
+    s === "question" ||
+    s === "waiting_question"
+  );
+}
+
+export function isDelegationTerminalStatus(raw: string): boolean {
+  const s = raw.toLowerCase();
+  return (
+    s === "completed" ||
+    s === "done" ||
+    s === "failed" ||
+    s === "error" ||
+    s === "cancelled" ||
+    s === "canceled"
   );
 }
 
@@ -80,14 +96,21 @@ function isWorkTerminalStatus(raw: string): boolean {
   return s === "done" || s === "superseded" || s === "composted";
 }
 
-function statusToneForString(
+export function statusToneForString(
   raw: string,
 ): "working" | "approval" | "online" | "danger" | "idle" {
   const s = raw.toLowerCase();
   if (s === "running" || s === "active" || s === "queued" || s === "pending") {
     return "working";
   }
-  if (s === "approval" || s === "question" || s === "blocked" || s === "review") {
+  if (
+    s === "approval" ||
+    s === "waiting_permission" ||
+    s === "question" ||
+    s === "waiting_question" ||
+    s === "blocked" ||
+    s === "review"
+  ) {
     return "approval";
   }
   if (s === "done" || s === "completed") {
@@ -95,6 +118,9 @@ function statusToneForString(
   }
   if (s === "failed" || s === "error") {
     return "danger";
+  }
+  if (s === "cancelled" || s === "canceled") {
+    return "idle";
   }
   return "idle";
 }
@@ -631,10 +657,20 @@ export function ChiefDelegationCard({
     liveSession?.branch ||
     "";
 
+  const persistedStatus =
+    typeof msg.meta.status === "string" && msg.meta.status.trim()
+      ? msg.meta.status.trim()
+      : "running";
+  const liveActiveStatus =
+    liveDelegation && isDelegationActiveStatus(liveDelegation.status)
+      ? liveDelegation.status
+      : undefined;
   const statusRaw = localCancelled
     ? "cancelled"
-    : liveDelegation?.status ??
-      (typeof msg.meta.status === "string" ? msg.meta.status : "running");
+    : liveActiveStatus ??
+      (isDelegationTerminalStatus(persistedStatus)
+        ? persistedStatus
+        : liveDelegation?.status ?? persistedStatus);
   const statusLabel = CHIEF_DELEGATION_STATUS_LABELS[statusRaw] ?? statusRaw;
   const tone = statusToneForString(statusRaw);
   const isRunning = isDelegationActiveStatus(statusRaw);

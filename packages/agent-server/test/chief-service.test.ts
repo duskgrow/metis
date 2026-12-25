@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   statSync,
   writeFileSync,
@@ -59,7 +60,9 @@ import {
   MetisHostRuntime,
   createAcpEngineRuntime,
   createDelegationHostRuntimeAdapter,
+  createDshEngineRuntime,
   createHostRuntimeFetchHandler,
+  isChiefBackingSummary,
   type HostEngineRuntime,
   type HostPromptInternalOptions,
 } from '../src/host-runtime.ts'
@@ -2662,6 +2665,437 @@ describe('Phase 2A Metis Chief Control-Plane Brain', () => {
 
       chiefService.dispose()
       await workService.dispose()
+    } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 5 (Stream A): 4-way Chief isolation, corrupt sessions-meta.json backup + single-entry salvage, rollover ledger check, and DSH internal workspace cleanup', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'metis-chief-isolation-'))
+    const metisHome = join(root, 'metis-home')
+    const chiefDir = resolveMetisChiefRootDir(metisHome)
+    const workspaceDir = join(root, 'user-repo')
+    mkdirSync(chiefDir, { recursive: true })
+    mkdirSync(workspaceDir, { recursive: true })
+
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: resolveMetisRolesDir(metisHome),
+        hostConfigDir: resolveMetisHostConfigDir(metisHome),
+      })
+
+      // 1. Corrupt top-level sessions-meta.json -> forensic .corrupt-<ts>.bak created without throwing
+      const metaPath = join(metisHome, 'sessions-meta.json')
+      writeFileSync(metaPath, '{ broken json !!!', 'utf8')
+      const corruptRegistry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+        now: () => 1700000123456,
+      })
+      assert.equal(corruptRegistry.getSessionBinding('any-session'), undefined)
+      const bakFiles = readdirSync(metisHome).filter((f) => f.startsWith('sessions-meta.json.corrupt-'))
+      assert.equal(bakFiles.length, 1, 'expected forensic backup of corrupt sessions-meta.json')
+      assert.equal(readFileSync(join(metisHome, bakFiles[0]!), 'utf8'), '{ broken json !!!')
+
+      // 2. Partially valid sessions-meta.json with missing origin on Chief entry + valid user entry
+      writeFileSync(
+        metaPath,
+        JSON.stringify({
+          version: 1,
+          sessions: {
+            'chief-by-cwd-only': { cwd: chiefDir, engine: 'dsh' },
+            'chief-by-role-only': { roleId: 'chief', cwd: workspaceDir, engine: 'acp:agy' },
+            'user-valid': { roleId: 'orchestrator', cwd: workspaceDir, engine: 'dsh' },
+            'bad-entry': null,
+          },
+        }),
+        'utf8',
+      )
+      const salvagedRegistry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      assert.equal(salvagedRegistry.getSessionBinding('chief-by-cwd-only')?.origin, 'chief')
+      assert.equal(salvagedRegistry.getSessionBinding('chief-by-role-only')?.origin, 'chief')
+      assert.equal(salvagedRegistry.getSessionBinding('user-valid')?.roleId, 'orchestrator')
+
+      // 3. MetisHostRuntime 4-way isolation (missing origin, roleId=chief, work/chief cwd, rolled-over ledger ID)
+      const workService = new MetisWorkService({ metisHome })
+      const kernel = workService.getKernel()
+      kernel.getOrCreateChiefThread('main')
+      kernel.recordChiefRollover({
+        threadId: 'main',
+        fromSessionId: 'chief-old-rollover-1',
+        toSessionId: 'chief-active-rollover-2',
+        reason: 'manual',
+      })
+
+      const deletedWorkspaceIds: string[] = []
+      const fakeDshCtx = {
+        commands: {
+          execute: async () => ({ result: { kind: 'success' as const } }),
+        },
+        agents: {
+          get: (sid: string) =>
+            sid === 'dsh-new-chief-1'
+              ? {
+                  id: sid,
+                  status: 'idle',
+                  session: { id: sid, header: { cwd: chiefDir } },
+                  setPermissionPreset: async () => {},
+                }
+              : undefined,
+        },
+        sessionController: {
+          list: async () => ({
+            items: [
+              // 1) Missing origin in DSH & missing from sessions-meta, detected by chief cwd
+              { sessionId: 'chief-dsh-cwd-leak', cwd: chiefDir, running: false },
+              // 2) Detected via roleId==='chief' in sessions-meta
+              { sessionId: 'chief-by-role-only', cwd: workspaceDir, running: false },
+              // 3) Detected via chief_rollovers.from_session_id even with unrelated cwd
+              { sessionId: 'chief-old-rollover-1', cwd: workspaceDir, running: false },
+              // 4) Normal user session -> MUST remain visible
+              { sessionId: 'user-valid', cwd: workspaceDir, running: false },
+              // 5) Zero-workspace Work scratch session -> MUST remain visible in listSessions!
+              { sessionId: 'work-scratch-1', cwd: join(metisHome, 'work', 'scratch'), running: false },
+            ],
+          }),
+          create: async (req: { cwd?: string; workspaceId?: string }) => {
+            assert.equal(req.workspaceId, undefined, 'chief createSession must not pass workspaceId')
+            return { sessionId: 'dsh-new-chief-1' }
+          },
+          setPermissionPreset: async () => {},
+        },
+        workspaceRegistry: {
+          list: () => [
+            { id: 'ws-ghost-chief', path: chiefDir, title: 'chief' },
+            { id: 'ws-user-repo', path: workspaceDir, title: 'user-repo' },
+          ],
+          delete: (id: string) => {
+            deletedWorkspaceIds.push(id)
+          },
+        },
+      }
+      const dshRuntime = createDshEngineRuntime(fakeDshCtx, {
+        roleRegistry,
+        sessionPolicyRegistry: salvagedRegistry,
+        metisHome,
+      })
+      const hostRuntime = new MetisHostRuntime([dshRuntime], {
+        roleRegistry,
+        sessionPolicyRegistry: salvagedRegistry,
+        metisHome,
+        isKnownChiefBackingSessionId: (sid) => {
+          const k = workService.getKernelIfOpen()
+          if (!k) return false
+          if (k.getChiefThread('main')?.activeSessionId === sid) return true
+          return k
+            .listChiefRollovers({ threadId: 'main', limit: 100 })
+            .some((r) => r.fromSessionId === sid || r.toSessionId === sid)
+        },
+      })
+
+      const listed = await hostRuntime.listSessions()
+      assert.deepEqual(
+        listed.sessions.map((s) => s.sessionId).sort(),
+        ['user-valid', 'work-scratch-1'],
+        'all 4 Chief detection paths must be excluded while keeping user and work/scratch sessions',
+      )
+
+      // Single-item getSessionSummary must stamp origin='chief' via 4-way overlay
+      const rolloverSummary = await hostRuntime.getSessionSummary('chief-old-rollover-1')
+      assert.equal(rolloverSummary?.origin, 'chief')
+      assert.equal(
+        isChiefBackingSummary(
+          {
+            sessionId: 'sub-1',
+            engineId: 'dsh',
+            protocol: 'dsh',
+            cwd: workspaceDir,
+            state: 'idle',
+            archived: false,
+            origin: 'subagent',
+            parentSessionId: 'chief-old-rollover-1',
+            capabilities: {
+              supportsQueue: true,
+              supportsSteer: false,
+              supportsFork: false,
+              supportsDelete: false,
+              supportsResume: true,
+              supportsQuestions: true,
+              supportsPermissionModes: true,
+              supportsTurnDiff: false,
+              supportsSubagentCancel: true,
+              supportsCompact: true,
+              imageInput: true,
+              fileUpload: false,
+            },
+          },
+          { metisHome },
+        ),
+        false,
+        'subagents must never be misclassified as Layer 1 Chief backing sessions',
+      )
+
+      // DSH createSession for Chief cleans up ghost internal workspace entry best-effort
+      await hostRuntime.createSession({
+        origin: 'chief',
+        roleId: CHIEF_METIS_ROLE_ID,
+        cwd: chiefDir,
+      })
+      assert.deepEqual(deletedWorkspaceIds, ['ws-ghost-chief'])
+
+      await workService.dispose()
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 5 (Stream C): startup crash-recovery settles stale running delegation_card & zombie delegation:* Runs, and upsertDelegationCard guards terminal downgrade', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'metis-chief-crash-reconcile-'))
+    const metisHome = join(root, 'metis-home')
+    const workspaceDir = join(root, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+    mkdirSync(metisHome, { recursive: true })
+
+    const eventBus = new SessionEventBus({ coalesceMs: 1 })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+
+    try {
+      // Seed pre-restart SQLite + sessions-meta.json with stale running cards & zombie runs
+      const preWorkService = new MetisWorkService({ metisHome })
+      const preKernel = preWorkService.getKernel()
+      const preWork = (
+        await preWorkService.createItem({
+          title: '重启对账测试事项',
+          projectKey: 'workspace',
+        })
+      ).body.work
+      const backingSessionId = 'chief-backing-crash-1'
+      preKernel.getOrCreateChiefThread('main')
+      preKernel.updateChiefThread('main', {
+        activeSessionId: backingSessionId,
+        activeEngine: 'acp:agy',
+      })
+      const staleCardDone = preKernel.appendChiefMessage({
+        threadId: 'main',
+        kind: 'delegation_card',
+        role: 'system',
+        backingSessionId,
+        contentMd: '已完成探路 · workspace — 执行中',
+        meta: {
+          childSessionId: 'child-idle-done',
+          roleId: 'explorer',
+          title: '已完成探路',
+          cwd: workspaceDir,
+          status: 'running',
+          turnEpoch: 1,
+          workId: preWork.id,
+        },
+      })
+      const staleCardDead = preKernel.appendChiefMessage({
+        threadId: 'main',
+        kind: 'delegation_card',
+        role: 'system',
+        backingSessionId,
+        contentMd: '崩溃中断任务 · workspace — 执行中',
+        meta: {
+          childSessionId: 'child-crashed-gone',
+          roleId: 'orchestrator',
+          title: '崩溃中断任务',
+          cwd: workspaceDir,
+          status: 'running',
+          turnEpoch: 1,
+          workId: preWork.id,
+        },
+      })
+      const zombieRun = preKernel.startRun({
+        workId: preWork.id,
+        kind: 'execute',
+        executorId: 'delegation:orchestrator:child-crashed-gone',
+        status: 'running',
+        summary: '崩溃中断任务',
+      })
+      const completedBeforeRestartRun = preKernel.startRun({
+        workId: preWork.id,
+        kind: 'ask',
+        executorId: 'delegation:explorer:child-idle-done',
+        status: 'running',
+        summary: '已完成探路',
+      })
+
+      const prePolicy = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      prePolicy.bindSessionRole(backingSessionId, {
+        roleId: 'chief',
+        origin: 'chief',
+        cwd: resolveMetisChiefRootDir(metisHome),
+        engine: 'acp:agy',
+      })
+      prePolicy.recordDelegatedChildMeta({
+        sessionId: 'child-idle-done',
+        roleId: 'explorer',
+        cwd: workspaceDir,
+        engine: 'acp:agy',
+        origin: 'subagent',
+        delegatedByChief: true,
+        parentSessionId: backingSessionId,
+        subagentMode: 'one-shot',
+        subagentLabel: '已完成探路',
+        workId: preWork.id,
+      })
+      prePolicy.recordDelegatedChildMeta({
+        sessionId: 'child-crashed-gone',
+        roleId: 'orchestrator',
+        cwd: workspaceDir,
+        engine: 'acp:agy',
+        origin: 'subagent',
+        delegatedByChief: true,
+        parentSessionId: backingSessionId,
+        subagentMode: 'continuable',
+        subagentLabel: '崩溃中断任务',
+        workId: preWork.id,
+      })
+      await preWorkService.dispose()
+
+      // Simulate restart with fresh instances
+      const workService = new MetisWorkService({ metisHome })
+      const policyRegistry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      const stub = createStubHostRuntime()
+      const origGetSummary = stub.runtime.getSessionSummary.bind(stub.runtime)
+      stub.runtime.getSessionSummary = async (sid) => {
+        if (sid === backingSessionId) {
+          return {
+            sessionId: backingSessionId,
+            engineId: 'acp:agy',
+            protocol: 'acp',
+            cwd: resolveMetisChiefRootDir(metisHome),
+            state: 'idle',
+            archived: false,
+            lastSeq: 5,
+            capabilities: (await origGetSummary(sid))?.capabilities ?? {
+              supportsQueue: true,
+              supportsSteer: false,
+              supportsFork: false,
+              supportsDelete: true,
+              supportsResume: true,
+              supportsQuestions: true,
+              supportsPermissionModes: true,
+              supportsTurnDiff: false,
+              supportsSubagentCancel: true,
+              supportsCompact: true,
+              imageInput: true,
+              fileUpload: false,
+            },
+          }
+        }
+        if (sid === 'child-idle-done') {
+          return {
+            sessionId: 'child-idle-done',
+            engineId: 'acp:agy',
+            protocol: 'acp',
+            cwd: workspaceDir,
+            state: 'idle',
+            archived: false,
+            lastSeq: 10,
+            capabilities: {
+              supportsQueue: true,
+              supportsSteer: false,
+              supportsFork: false,
+              supportsDelete: true,
+              supportsResume: true,
+              supportsQuestions: true,
+              supportsPermissionModes: true,
+              supportsTurnDiff: false,
+              supportsSubagentCancel: true,
+              supportsCompact: true,
+              imageInput: true,
+              fileUpload: false,
+            },
+          }
+        }
+        return null
+      }
+      const delegationService = new MetisDelegationService({
+        hostRuntime: {
+          createSession: async (req) => stub.runtime.createSession(req),
+          sendPrompt: async (sid, text) => {
+            await stub.runtime.sendPrompt({ sessionId: sid, text })
+          },
+          cancelSession: async (sid) => {
+            await stub.runtime.cancelSession({ sessionId: sid })
+          },
+          getSessionSummary: (sid) => stub.runtime.getSessionSummary(sid),
+          getSessionEvents: (input) => stub.runtime.getSessionEvents(input),
+        },
+        roleRegistry,
+        sessionMetaStore: policyRegistry,
+        fileArtifactStore: new MetisFileArtifactStore({ metisHome }),
+        eventBus,
+        metisHome,
+      })
+      const chiefService = new MetisChiefService({
+        metisHome,
+        hostRuntime: stub.runtime,
+        workService,
+        delegationService,
+        sessionPolicyRegistry: policyRegistry,
+        roleRegistry,
+        eventBus,
+      })
+
+      try {
+        const state = await chiefService.getState()
+        assert.deepEqual(state.activeDelegations, [], 'restart must have 0 stale activeDelegations')
+
+        const timeline = await chiefService.getTimeline({ limit: 50 })
+        const doneCard = timeline.messages.find((m) => m.id === staleCardDone.id)
+        const deadCard = timeline.messages.find((m) => m.id === staleCardDead.id)
+        assert.equal(doneCard?.meta.status, 'completed')
+        assert.match(doneCard?.contentMd ?? '', /已完成/)
+        assert.equal(deadCard?.meta.status, 'cancelled')
+        assert.match(deadCard?.contentMd ?? '', /已停止/)
+
+        const reconciledRun = workService.getKernel().getRun(zombieRun.id)
+        assert.equal(reconciledRun?.status, 'cancelled')
+        assert.equal(reconciledRun?.summary, 'Interrupted by host restart')
+        const reconciledDoneRun = workService.getKernel().getRun(completedBeforeRestartRun.id)
+        assert.equal(
+          reconciledDoneRun?.status,
+          'completed',
+          'reconciled Run for idle+lastSeq>0 child must align with card status=completed',
+        )
+
+        // Out-of-order idle downgrade on an already-completed card must be ignored
+        const afterIdleDowngrade = chiefService.upsertDelegationCard({
+          childSessionId: 'child-idle-done',
+          roleId: 'explorer',
+          title: '已完成探路',
+          cwd: workspaceDir,
+          status: 'idle',
+          turnEpoch: 1,
+        })
+        assert.equal(afterIdleDowngrade.meta.status, 'completed')
+
+        // Cancelled status maps cleanly to 已停止 and carries workId
+        const cancelledCard = chiefService.upsertDelegationCard({
+          childSessionId: 'child-cancelled-new',
+          roleId: 'worker',
+          title: '手动停止任务',
+          cwd: workspaceDir,
+          workId: preWork.id,
+          status: 'cancelled',
+          turnEpoch: 1,
+        })
+        assert.equal(cancelledCard.meta.status, 'cancelled')
+        assert.equal(cancelledCard.meta.workId, preWork.id)
+        assert.match(cancelledCard.contentMd, /已停止/)
+      } finally {
+        chiefService.dispose()
+        delegationService.dispose()
+        await workService.dispose()
+      }
     } finally {
       eventBus.dispose()
       safeRemoveTree(root)

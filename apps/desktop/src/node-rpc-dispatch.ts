@@ -8,7 +8,13 @@ import {
   writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
-import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
+import {
+  isMetisChiefRootPath,
+  isMetisInternalControlPath,
+  type MetisNodeHandle,
+  type MetisRemoteStream,
+} from "@metis/dsh-adapter";
+import { resolveMetisHome } from "./config-store.js";
 import {
   CHIEF_ROLLOVER_REASONS,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
@@ -553,6 +559,13 @@ async function listSessionsLegacyFallback(
 
   const sessions: HostSessionSummary[] = [];
   const seen = new Set<string>();
+  const metisHome = resolveMetisHome();
+  const isChiefLegacySummary = (summary: HostSessionSummary): boolean =>
+    summary.origin === "chief" ||
+    (summary.origin !== "subagent" &&
+      !summary.parentSessionId &&
+      (summary.roleId === "chief" ||
+        Boolean(summary.cwd && isMetisChiefRootPath(summary.cwd, metisHome))));
   let anySourceSucceeded = false;
 
   if (dshListRes.status === "fulfilled") {
@@ -573,7 +586,9 @@ async function listSessionsLegacyFallback(
         workspaceIdBySessionId,
         workspaceIdByPath,
       );
-      if (!summary || seen.has(summary.sessionId)) continue;
+      if (!summary || seen.has(summary.sessionId) || isChiefLegacySummary(summary)) {
+        continue;
+      }
       seen.add(summary.sessionId);
       sessions.push(summary);
     }
@@ -591,7 +606,9 @@ async function listSessionsLegacyFallback(
           : [];
     for (const row of rows) {
       const summary = convertLegacyAcpSessionSummary(row);
-      if (!summary || seen.has(summary.sessionId)) continue;
+      if (!summary || seen.has(summary.sessionId) || isChiefLegacySummary(summary)) {
+        continue;
+      }
       seen.add(summary.sessionId);
       sessions.push(summary);
     }
@@ -2407,8 +2424,15 @@ export async function dispatchNodeRpc(
             : isRecord(frame)
               ? frame
               : {};
+        const metisHome = resolveMetisHome();
+        const rawItems = Array.isArray(base.items) ? base.items : [];
+        const items = rawItems.filter((item) => {
+          if (!isRecord(item)) return true;
+          const wsPath = strTrim(item, "path") ?? strTrim(item, "cwd");
+          return !wsPath || !isMetisInternalControlPath(wsPath, metisHome);
+        });
         return ok({
-          items: Array.isArray(base.items) ? base.items : [],
+          items,
           archivedSessionIds: Array.isArray(base.archivedSessionIds)
             ? base.archivedSessionIds
             : [],
@@ -2458,9 +2482,26 @@ export async function dispatchNodeRpc(
         );
       case "sessions:list": {
         const cursor = strTrim(p, "cursor");
-        return ok(
-          await handle.invoke("session", "list", [cursor ? { cursor } : {}]),
-        );
+        const rawList = await handle.invoke("session", "list", [
+          cursor ? { cursor } : {},
+        ]);
+        if (isRecord(rawList) && Array.isArray(rawList.items)) {
+          const metisHome = resolveMetisHome();
+          const filteredItems = rawList.items.filter((item) => {
+            if (!isRecord(item)) return true;
+            if (strTrim(item, "origin") === "chief") return false;
+            const roleId = strTrim(item, "roleId");
+            const origin = strTrim(item, "origin");
+            if (roleId === "chief" && origin !== "subagent") return false;
+            const itemCwd = strTrim(item, "cwd");
+            if (itemCwd && isMetisChiefRootPath(itemCwd, metisHome)) {
+              return false;
+            }
+            return true;
+          });
+          return ok({ ...rawList, items: filteredItems });
+        }
+        return ok(rawList);
       }
       case "sessions:create": {
         const rawProvider = strTrim(p, "provider");

@@ -1133,23 +1133,50 @@ test("MetisChiefSurface stays persistently mounted across chief -> session -> dr
   }
 });
 
-test("Sidebar pinned Metis + 事项账本, delegatedByChief tag, origin==='chief' filter, TopBar orb, and CommandRegistry Mod+J/g m/g w", () => {
+test("Sidebar pinned Metis + 事项账本, Layer 1-4 delegatedByChief routing, origin==='chief' filter, TopBar orb, and CommandRegistry Mod+J/g m/g w", () => {
   const baseSnap = buildFixtureSnapshot("normal");
-  const delegatedSession: SessionItem = {
+  const boundDelegatedSession: SessionItem = {
     ...baseSnap.sessions[0]!,
-    id: "s-delegated-by-chief",
-    title: "由 Metis 委派的子任务",
+    id: "s-delegated-by-chief-bound",
+    title: "由 Metis 委派的事项执行会话",
     delegatedByChief: true,
   };
-  const hiddenChiefSession = {
+  const unboundDelegatedSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    id: "s-delegated-by-chief-ephemeral",
+    title: "LAYER3_EPHEMERAL_EXPLORER_HIDDEN",
+    delegatedByChief: true,
+  };
+  const hiddenChiefSession: SessionItem = {
     ...baseSnap.sessions[0]!,
     id: "s-hidden-chief",
     title: "SHOULD_BE_FILTERED_OUT",
     origin: "chief",
-  } as unknown as SessionItem;
+  };
+  const localWork = baseSnap.workByNode?.local;
   const snap: DesktopSnapshot = {
     ...baseSnap,
-    sessions: [delegatedSession, hiddenChiefSession, ...baseSnap.sessions],
+    sessions: [
+      boundDelegatedSession,
+      unboundDelegatedSession,
+      hiddenChiefSession,
+      ...baseSnap.sessions,
+    ],
+    workByNode: localWork?.bridge
+      ? {
+          ...baseSnap.workByNode,
+          local: {
+            ...localWork,
+            bridge: {
+              ...localWork.bridge,
+              sessionBindings: {
+                ...localWork.bridge.sessionBindings,
+                [boundDelegatedSession.id]: "wrk_review_ipc",
+              },
+            },
+          },
+        }
+      : baseSnap.workByNode,
     chiefByNode: {
       local: makeChiefNode({ status: "running", pendingAttentionCount: 0 }),
     },
@@ -1181,6 +1208,8 @@ test("Sidebar pinned Metis + 事项账本, delegatedByChief tag, origin==='chief
   assert.ok(sidebarHtml.includes("事项账本"));
   assert.ok(sidebarHtml.includes('data-testid="sidebar-row-delegated-tag"'));
   assert.ok(sidebarHtml.includes("Metis 委派"));
+  assert.ok(sidebarHtml.includes("由 Metis 委派的事项执行会话"));
+  assert.equal(sidebarHtml.includes("LAYER3_EPHEMERAL_EXPLORER_HIDDEN"), false);
   assert.equal(sidebarHtml.includes("SHOULD_BE_FILTERED_OUT"), false);
   assert.equal(sidebarHtml.includes("sidebar-ws-plan-"), false);
   if (attention.totalCount > 0) {

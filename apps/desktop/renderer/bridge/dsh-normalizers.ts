@@ -4,6 +4,8 @@ import {
   type HostSessionState,
 } from "@metis/protocol/runtime";
 import {
+  isInternalMetisChiefCwd,
+  isInternalMetisControlCwd,
   isLikelyManagedWorktreePath,
   normalizeWorkspacePath,
   pathBaseName,
@@ -174,6 +176,7 @@ export function normalizeWorkspaces(raw: unknown): NormalizedWorkspaceData {
     if (!isRec(item)) continue;
     const id = str(item.workspaceId) ?? str(item.id);
     const wsPath = str(item.path) ?? str(item.cwd) ?? "";
+    if (wsPath && isInternalMetisControlCwd(wsPath)) continue;
     const title =
       str(item.title) ??
       str(item.name) ??
@@ -492,7 +495,17 @@ export function normalizeSessions(
       isRec(row.projections) && isRec(row.projections.values)
         ? row.projections.values
         : {};
-    const origin = row.origin === "subagent" ? ("subagent" as const) : undefined;
+    const rawCwdForOrigin = str(row.cwd) ?? str(proj.cwd);
+    const rawParentForOrigin = str(row.parentSessionId);
+    const origin: SessionItem["origin"] =
+      row.origin === "subagent"
+        ? "subagent"
+        : row.origin === "chief" ||
+            (!rawParentForOrigin &&
+              (str(row.roleId) === "chief" ||
+                isInternalMetisChiefCwd(rawCwdForOrigin)))
+          ? "chief"
+          : undefined;
     const projSub = isRec(proj.subagent) ? proj.subagent : null;
     const subagentMode = normalizeSessionSubagentMode(
       projSub?.mode ?? row.subagentMode,

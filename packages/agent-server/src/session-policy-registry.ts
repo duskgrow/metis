@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { isMetisChiefRootPath } from '@metis/dsh-adapter'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   CHIEF_METIS_ROLE_ID,
@@ -50,6 +51,7 @@ export interface PersistedSessionMetaEntry {
   readonly delegationDepth?: number
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
+  readonly workId?: string
   readonly workAllowedMcpVerbs?: readonly string[]
   readonly allowWorkspaceWrite?: boolean
   readonly updatedAtMs?: number
@@ -75,6 +77,7 @@ export interface SessionPolicyBinding {
   readonly delegationDepth?: number
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
+  readonly workId?: string
   /** In-memory only: optional Work OS context appended to prompt stack; NEVER persisted. */
   readonly workContext?: string
   /** In-memory only: optional delegated turn prompt append; NEVER persisted. */
@@ -96,6 +99,7 @@ export interface BindSessionRoleInput {
   readonly delegationDepth?: number
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
+  readonly workId?: string | null
   readonly workContext?: string | null
   readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy | null
@@ -599,6 +603,7 @@ function synthesizeWorkFallbackRole(
  * Zero secrets: never persists MCP credentials, `DIRENV_DIFF`, or ephemeral grants (ADR 0011).
  */
 export class MetisSessionPolicyRegistry {
+  readonly metisHome: string
   readonly metaFilePath: string
   private readonly roleRegistry: MetisRoleRegistry
   private readonly brandName?: string
@@ -613,7 +618,8 @@ export class MetisSessionPolicyRegistry {
   private readonly policyChangeListeners = new Set<(sessionId: string) => void>()
 
   constructor(options: MetisSessionPolicyRegistryOptions) {
-    this.metaFilePath = join(resolve(options.metisHome), 'sessions-meta.json')
+    this.metisHome = resolve(options.metisHome)
+    this.metaFilePath = join(this.metisHome, 'sessions-meta.json')
     this.roleRegistry = options.roleRegistry
     this.brandName = options.brandName
     this.now = options.now ?? (() => Date.now())
@@ -644,6 +650,14 @@ export class MetisSessionPolicyRegistry {
     }
   }
 
+  private backupCorruptMetaFile(rawText: string): void {
+    try {
+      writeFileSync(`${this.metaFilePath}.corrupt-${this.now()}.bak`, rawText, { mode: 0o600 })
+    } catch {
+      // Best-effort forensic backup; never block startup.
+    }
+  }
+
   private ensureLoaded(): void {
     if (this.loadedFromDisk) return
     this.loadedFromDisk = true
@@ -655,10 +669,21 @@ export class MetisSessionPolicyRegistry {
       console.warn(`[metis-session-policy] failed to read ${this.metaFilePath}:`, err)
       return
     }
+    let parsed: unknown
     try {
-      const parsed: unknown = JSON.parse(rawText)
-      if (!isPlainRecord(parsed) || !isPlainRecord(parsed.sessions)) return
-      for (const [sessionId, rawEntry] of Object.entries(parsed.sessions)) {
+      parsed = JSON.parse(rawText)
+    } catch (err) {
+      this.backupCorruptMetaFile(rawText)
+      console.warn(`[metis-session-policy] ignoring corrupt ${this.metaFilePath}:`, err)
+      return
+    }
+    if (!isPlainRecord(parsed) || !isPlainRecord(parsed.sessions)) {
+      this.backupCorruptMetaFile(rawText)
+      console.warn(`[metis-session-policy] ignoring malformed ${this.metaFilePath}`)
+      return
+    }
+    for (const [sessionId, rawEntry] of Object.entries(parsed.sessions)) {
+      try {
         if (!sessionId || !isPlainRecord(rawEntry)) continue
         if (this.bindings.has(sessionId)) continue
         const rawRoleId = optStr(rawEntry.roleId)
@@ -666,12 +691,19 @@ export class MetisSessionPolicyRegistry {
         const onAsk = parseMetisOnAskPolicy(rawEntry.onAsk)
         const cwd = optStr(rawEntry.cwd)
         const engine = optStr(rawEntry.engine)
-        const origin: HostSessionOrigin | undefined =
-          rawEntry.origin === 'subagent' || rawEntry.origin === 'chief'
-            ? rawEntry.origin
-            : undefined
-        const delegatedByChief = rawEntry.delegatedByChief === true ? true : undefined
         const parentSessionId = optStr(rawEntry.parentSessionId)
+        const inferredChief =
+          (roleId === CHIEF_METIS_ROLE_ID ||
+            (cwd !== undefined && isMetisChiefRootPath(cwd, this.metisHome))) &&
+          !parentSessionId &&
+          rawEntry.origin !== 'subagent'
+        const origin: HostSessionOrigin | undefined =
+          rawEntry.origin === 'subagent'
+            ? 'subagent'
+            : rawEntry.origin === 'chief' || inferredChief
+              ? 'chief'
+              : undefined
+        const delegatedByChief = rawEntry.delegatedByChief === true ? true : undefined
         const subagentMode = parseSubagentModeField(rawEntry.subagentMode)
         const subagentLabel = optStr(rawEntry.subagentLabel)
         const subagentName = optStr(rawEntry.subagentName)
@@ -681,6 +713,7 @@ export class MetisSessionPolicyRegistry {
           ? resolveCanonicalRoleId(rawDelegatedRoleId)
           : undefined
         const delegatedFromEngine = optStr(rawEntry.delegatedFromEngine)
+        const workId = optStr(rawEntry.workId)
         const verbs = Array.isArray(rawEntry.workAllowedMcpVerbs)
           ? rawEntry.workAllowedMcpVerbs.filter(
               (v): v is 'work_query' | 'work_recall' | 'work_signal' | 'work_mutate' =>
@@ -701,7 +734,17 @@ export class MetisSessionPolicyRegistry {
                 allowWorkspaceWrite: allowWorkspaceWrite === true,
               }
             : undefined
-        if (!roleId && !onAsk && !dshWorkPolicy && !origin && !parentSessionId && !delegatedByChief) continue
+        if (
+          !roleId &&
+          !onAsk &&
+          !dshWorkPolicy &&
+          !origin &&
+          !parentSessionId &&
+          !delegatedByChief &&
+          !workId
+        ) {
+          continue
+        }
         this.bindings.set(sessionId, {
           sessionId,
           ...(roleId ? { roleId } : {}),
@@ -717,11 +760,15 @@ export class MetisSessionPolicyRegistry {
           ...(delegationDepth !== undefined ? { delegationDepth } : {}),
           ...(delegatedRoleId ? { delegatedRoleId } : {}),
           ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
+          ...(workId ? { workId } : {}),
           ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
         })
+      } catch (entryErr) {
+        console.warn(
+          `[metis-session-policy] ignoring corrupt entry "${sessionId}" in ${this.metaFilePath}:`,
+          entryErr,
+        )
       }
-    } catch (err) {
-      console.warn(`[metis-session-policy] ignoring corrupt ${this.metaFilePath}:`, err)
     }
   }
 
@@ -747,6 +794,7 @@ export class MetisSessionPolicyRegistry {
         ...(binding.delegatedFromEngine
           ? { delegatedFromEngine: binding.delegatedFromEngine }
           : {}),
+        ...(binding.workId ? { workId: binding.workId } : {}),
         ...(binding.dshWorkPolicy
           ? {
               workAllowedMcpVerbs: [...binding.dshWorkPolicy.allowedMcpVerbs],
@@ -806,6 +854,12 @@ export class MetisSessionPolicyRegistry {
       input.delegatedFromEngine !== undefined
         ? optStr(input.delegatedFromEngine)
         : existing?.delegatedFromEngine
+    const workId =
+      input.workId === null
+        ? undefined
+        : input.workId !== undefined
+          ? optStr(input.workId)
+          : existing?.workId
     const workContext =
       input.workContext === null
         ? undefined
@@ -841,6 +895,7 @@ export class MetisSessionPolicyRegistry {
       ...(delegationDepth !== undefined ? { delegationDepth } : {}),
       ...(delegatedRoleId ? { delegatedRoleId } : {}),
       ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
+      ...(workId ? { workId } : {}),
       ...(workContext !== undefined ? { workContext } : {}),
       ...(systemPromptAppend !== undefined ? { systemPromptAppend } : {}),
       ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
@@ -862,7 +917,8 @@ export class MetisSessionPolicyRegistry {
         !existing.workContext &&
         !existing.systemPromptAppend &&
         !existing.origin &&
-        !existing.parentSessionId
+        !existing.parentSessionId &&
+        !existing.workId
       ) {
         this.bindings.delete(sessionId)
       } else {
@@ -896,6 +952,7 @@ export class MetisSessionPolicyRegistry {
       ...(binding.delegationDepth !== undefined
         ? { delegationDepth: binding.delegationDepth }
         : {}),
+      ...(binding.workId ? { workId: binding.workId } : {}),
     }
   }
 
@@ -1047,6 +1104,7 @@ export class MetisSessionPolicyRegistry {
       ...(meta.subagentName !== undefined ? { subagentName: meta.subagentName } : {}),
       ...(meta.delegationDepth !== undefined ? { delegationDepth: meta.delegationDepth } : {}),
       ...(delegatedFromEngine !== undefined ? { delegatedFromEngine } : {}),
+      ...(meta.workId !== undefined ? { workId: meta.workId } : {}),
     })
   }
 

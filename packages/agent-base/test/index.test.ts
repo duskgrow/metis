@@ -1493,6 +1493,7 @@ test('agent/created registers role-gated native delegation and config tools and 
     'title',
     'wait',
     'wait_ms',
+    'work_id',
   ])
   assert.deepEqual(spawnProps.mode?.enum, ['one_shot', 'continuable'])
   assert.deepEqual((sendTool.parameters as { required: string[] }).required, [

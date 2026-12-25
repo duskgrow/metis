@@ -375,6 +375,13 @@ export function WorkItemHomeView({
 
     for (const sid of boundIds) {
       const live = sessionById.get(sid);
+      if (
+        live?.origin === "subagent" &&
+        live.parentSessionId &&
+        boundIds.has(live.parentSessionId)
+      ) {
+        continue;
+      }
       const summary = bridgeNode?.boundSessions.find((b) => b.sessionId === sid);
       const subMap = new Map<
         string,
@@ -415,6 +422,8 @@ export function WorkItemHomeView({
         !s.archived &&
         !s.isDraft &&
         s.origin !== "subagent" &&
+        s.origin !== "chief" &&
+        !s.delegatedByChief &&
         s.hostId === nodeId &&
         !boundSet.has(s.id),
     );

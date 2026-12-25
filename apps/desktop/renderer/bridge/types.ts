@@ -829,7 +829,7 @@ export interface SessionItem {
   forkedAtSeq?: number;
   forkedAtCursorId?: string;
   latestCursorId?: string;
-  origin?: "subagent";
+  origin?: "subagent" | "chief";
   readonly delegatedByChief?: boolean;
   subagentMode?: "one-shot" | "continuable" | "unknown";
   subagentLabel?: string;

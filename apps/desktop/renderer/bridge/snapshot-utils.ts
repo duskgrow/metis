@@ -3,6 +3,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import { isChiefBackingSessionItem } from "./session-tree";
 import type {
   DesktopSnapshot,
   DraftGitConfig,
@@ -515,7 +516,7 @@ export function recomputeHostCounts(state: DesktopSnapshot): void {
     host.pendingCount = 0;
   }
   for (const s of state.sessions) {
-    if (s.archived) continue;
+    if (s.archived || isChiefBackingSessionItem(s)) continue;
     const host = state.hosts.find((h) => h.id === s.hostId);
     if (!host || host.lifecycle === "hidden") continue;
     if (s.status === "running") host.runningCount += 1;

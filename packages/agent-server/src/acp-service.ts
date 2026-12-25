@@ -11297,7 +11297,12 @@ export function createAcpFetchHandler(
       if (pathname === ACP_ROUTES.sessions && method === 'GET') {
         await service.ensurePersistedSessionsLoaded()
         await service.refreshAgySubagents()
-        return jsonResponse({ sessions: service.listSessions() })
+        const includeChief = url.searchParams.get('includeChief') === '1'
+        const rawSessions = service.listSessions()
+        const sessions = includeChief
+          ? rawSessions
+          : rawSessions.filter((s) => s.origin !== 'chief')
+        return jsonResponse({ sessions })
       }
 
       if (pathname === ACP_ROUTES.sessions && method === 'POST') {

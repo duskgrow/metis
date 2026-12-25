@@ -52,6 +52,8 @@ import {
   ChiefApprovalCard,
   ChiefDelegationCard,
   ChiefWorkCard,
+  isDelegationActiveStatus,
+  statusToneForString,
 } from "./MetisChiefInlineCards";
 import { MetisChiefMemoryPopover } from "./MetisChiefMemoryPopover";
 import { buildRolePresetSaveInput } from "./RunProfileCapsule";
@@ -383,6 +385,10 @@ export function MetisChiefSurface({
   const liveTurnId = liveTurn?.turnId ?? null;
   const liveThinkingText = liveTurn?.thinking?.trim() ? liveTurn.thinking : "";
   const activeDelegations = chiefState?.activeDelegations ?? [];
+  const visibleActiveDelegations = useMemo(
+    () => activeDelegations.filter((d) => isDelegationActiveStatus(d.status)),
+    [activeDelegations],
+  );
   const readingDensity: ReadingDensity = snapshot.defaultDensity ?? "standard";
 
   const viewState = resolveChiefSurfaceViewState({
@@ -1538,7 +1544,7 @@ export function MetisChiefSurface({
                 )
               )}
 
-              {isStage && activeDelegations.length > 0 && (
+              {isStage && visibleActiveDelegations.length > 0 && (
                 <div
                   className="chief-delegations-strip"
                   aria-label="进行中的委派"
@@ -1546,22 +1552,29 @@ export function MetisChiefSurface({
                 >
                   <span className="chief-delegations-label">进行中</span>
                   <div className="chief-delegations-list">
-                    {activeDelegations.map((d) => (
-                      <button
-                        key={d.childSessionId}
-                        type="button"
-                        className="chief-delegation-chip"
-                        onClick={() => onOpenSession(d.childSessionId)}
-                      >
-                        <span className="chief-card-dot tone-working" aria-hidden="true" />
-                        <span>{d.title || d.roleName || d.childSessionId}</span>
-                        {d.workspace && (
-                          <span className="chief-delegation-ws mono">
-                            {d.workspace}
-                          </span>
-                        )}
-                      </button>
-                    ))}
+                    {visibleActiveDelegations.map((d) => {
+                      const chipTone = statusToneForString(d.status);
+                      const chipPulsing = chipTone === "working";
+                      return (
+                        <button
+                          key={d.childSessionId}
+                          type="button"
+                          className="chief-delegation-chip"
+                          onClick={() => onOpenSession(d.childSessionId)}
+                        >
+                          <span
+                            className={`chief-card-dot tone-${chipTone}${chipPulsing ? " is-pulsing" : ""}`}
+                            aria-hidden="true"
+                          />
+                          <span>{d.title || d.roleName || d.childSessionId}</span>
+                          {d.workspace && (
+                            <span className="chief-delegation-ws mono">
+                              {d.workspace}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}

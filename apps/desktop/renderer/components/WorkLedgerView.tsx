@@ -511,6 +511,8 @@ export function WorkLedgerView({
         .filter(
           (s) =>
             s.origin !== "subagent" &&
+            s.origin !== "chief" &&
+            !s.delegatedByChief &&
             !s.isDraft &&
             !s.id.startsWith("draft:") &&
             !bridgeData.sessionBindings[s.id],

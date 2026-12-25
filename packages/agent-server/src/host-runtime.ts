@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isMetisChiefRootPath, isMetisInternalControlPath } from '@metis/dsh-adapter'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   CHIEF_METIS_ROLE_ID,
@@ -138,6 +139,7 @@ import type { MetisRoleRegistry } from './roles.ts'
 import type {
   AddSessionGrantInput,
   MetisSessionPolicyRegistry,
+  SessionPolicyBinding,
 } from './session-policy-registry.ts'
 import {
   resolveHostConfigOptionId,
@@ -588,6 +590,9 @@ export interface DshWorkspaceControllerLike {
   unarchiveSession?(request: {
     readonly sessionId: string
   }): Promise<{ readonly archivedSessionIds?: readonly string[] } | void>
+  delete?(request: { readonly workspaceId?: string; readonly id?: string }): Promise<unknown> | unknown
+  removeWorkspace?(request: { readonly workspaceId?: string; readonly id?: string } | string): Promise<unknown> | unknown
+  deleteWorkspace?(request: { readonly workspaceId?: string; readonly id?: string } | string): Promise<unknown> | unknown
 }
 
 export interface DshWorkspaceItemLike {
@@ -615,6 +620,10 @@ export interface DshWorkspaceRegistryLike {
     options?: { readonly stopActivity?: boolean },
   ): Promise<void>
   unarchiveSession?(sessionId: string): Promise<void>
+  delete?(workspaceId: string): Promise<unknown> | unknown
+  remove?(workspaceId: string): Promise<unknown> | unknown
+  removeWorkspace?(workspaceId: string): Promise<unknown> | unknown
+  deleteWorkspace?(workspaceId: string): Promise<unknown> | unknown
 }
 
 export interface DshSubagentPromptRequestLike {
@@ -690,6 +699,8 @@ export interface CreateDshEngineRuntimeOptions {
   readonly roleRegistry?: MetisRoleRegistry
   /** Optional session policy registry for passive metadata overlay & DSH policy enforcement. */
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  /** Optional Metis state root (`METIS_HOME`) used for internal control-path & chief root isolation. */
+  readonly metisHome?: string
 }
 
 export interface CreateAcpEngineRuntimeOptions {
@@ -2617,6 +2628,10 @@ export function createDshEngineRuntime(
   const eventBus = options.eventBus
   const dshMcpCatalogProvider =
     options.mcpCatalogProvider ?? createHostMcpCatalogProvider(ctx as HostMcpContextLike)
+  const effectiveMetisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
+  const dshChiefOverlayOpts: ChiefIsolationOverlayOptions = {
+    ...(effectiveMetisHome ? { metisHome: effectiveMetisHome } : {}),
+  }
   const syntheticArtifactUpdates = new Map<
     string,
     {
@@ -2847,7 +2862,11 @@ export function createDshEngineRuntime(
         : undefined
     const permissionMode = mapDshPresetToHostPermissionMode(preset)
     const origin: HostSessionOrigin =
-      header?.origin === 'subagent' || header?.origin === 'chief' ? header.origin : 'user'
+      header?.origin === 'subagent' || header?.origin === 'chief'
+        ? header.origin
+        : !header?.parentSession && cwd && isMetisChiefRootPath(cwd, effectiveMetisHome)
+          ? 'chief'
+          : 'user'
     const lastSeq =
       typeof session?.seq === 'number' && Number.isFinite(session.seq)
         ? Math.max(0, Math.floor(session.seq) - 1)
@@ -2892,6 +2911,7 @@ export function createDshEngineRuntime(
         const live = agents?.get?.(item.sessionId)
         const liveSession = readLiveAgentSession(live)
         const liveModel = live?.model?.current?.()
+        const cwd = item.cwd ?? liveSession?.header?.cwd ?? ''
         const origin: HostSessionOrigin =
           item.origin === 'chief' || liveSession?.header?.origin === 'chief'
             ? 'chief'
@@ -2899,7 +2919,12 @@ export function createDshEngineRuntime(
                 liveSession?.header?.origin === 'subagent' ||
                 isRecord(item.projections?.values?.subagent)
               ? 'subagent'
-              : 'user'
+              : !item.parentSessionId &&
+                  !liveSession?.header?.parentSession &&
+                  cwd &&
+                  isMetisChiefRootPath(cwd, effectiveMetisHome)
+                ? 'chief'
+                : 'user'
         const rawSubMode = parseSubagentMode(item.subagentMode)
         const proj = extractDshProjectionMetadata(item.projections?.values, {
           preferLastUsed: origin === 'subagent' && rawSubMode !== 'continuable',
@@ -2927,7 +2952,6 @@ export function createDshEngineRuntime(
                 ? 'running'
                 : 'idle'
 
-        const cwd = item.cwd ?? liveSession?.header?.cwd ?? ''
         const workspaceId =
           optStr(item.workspaceId) ??
           proj.workspaceId ??
@@ -3323,6 +3347,8 @@ export function createDshEngineRuntime(
             rawUpdatedSummary,
             options.sessionPolicyRegistry,
             options.roleRegistry,
+            undefined,
+            dshChiefOverlayOpts,
           )
         : undefined
       eventBus?.notify(req.sessionId)
@@ -3405,14 +3431,26 @@ export function createDshEngineRuntime(
     async listSessions(): Promise<readonly HostSessionSummary[]> {
       const summaries = await listDshSessionsPassive()
       return summaries.map((summary) =>
-        overlaySessionPolicySummary(summary, options.sessionPolicyRegistry, options.roleRegistry),
+        overlaySessionPolicySummary(
+          summary,
+          options.sessionPolicyRegistry,
+          options.roleRegistry,
+          undefined,
+          dshChiefOverlayOpts,
+        ),
       )
     },
 
     async getSessionSummary(sessionId: string): Promise<HostSessionSummary | undefined> {
       const summary = await getDshSessionSummaryPassive(sessionId)
       return summary
-        ? overlaySessionPolicySummary(summary, options.sessionPolicyRegistry, options.roleRegistry)
+        ? overlaySessionPolicySummary(
+            summary,
+            options.sessionPolicyRegistry,
+            options.roleRegistry,
+            undefined,
+            dshChiefOverlayOpts,
+          )
         : undefined
     },
 
@@ -3422,8 +3460,8 @@ export function createDshEngineRuntime(
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 会话创建服务不可用')
       }
 
-      const workspaceId = optStr(req.workspaceId)
-      const cwd = workspaceId ? undefined : optStr(req.cwd)
+      const rawWorkspaceId = optStr(req.workspaceId)
+      const rawCwd = optStr(req.cwd)
       const requestedSessionId = optStr(req.sessionId)
       const agentPreset = optStr(req.agentPreset)
       const rawRoleId = optStr(req.roleId)
@@ -3450,6 +3488,26 @@ export function createDshEngineRuntime(
         }
       }
 
+      const reqParentSessionId = optStr(req.parentSessionId)
+      const reqSubagentLabel = optStr(req.subagentLabel)
+      const reqSubagentName = optStr(req.subagentName)
+      const reqSystemPromptAppend = optStr(req.systemPromptAppend)
+      const reqWorkContext = optStr(req.workContext)
+      const isDelegatedChild = req.origin === 'subagent' || reqParentSessionId !== undefined
+      const isChief =
+        req.origin === 'chief' ||
+        (!isDelegatedChild &&
+          (requestedRoleId === CHIEF_METIS_ROLE_ID ||
+            Boolean(rawCwd && isMetisChiefRootPath(rawCwd, effectiveMetisHome))))
+      if (isChief && reqParentSessionId !== undefined) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', 'chief 会话不能指定 parentSessionId')
+      }
+      const isInternalControlCwd = Boolean(
+        rawCwd && isMetisInternalControlPath(rawCwd, effectiveMetisHome),
+      )
+      const workspaceId = isChief || isInternalControlCwd ? undefined : rawWorkspaceId
+      const cwd = workspaceId ? undefined : rawCwd
+
       let created: DshSessionCreateValueLike
       try {
         created = await controller.create({
@@ -3466,15 +3524,52 @@ export function createDshEngineRuntime(
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
       const liveCwd = optStr(readLiveAgentSession(liveAgent)?.header?.cwd)
       let boundCwd = liveCwd ?? cwd
-      const reqParentSessionId = optStr(req.parentSessionId)
-      const reqSubagentLabel = optStr(req.subagentLabel)
-      const reqSubagentName = optStr(req.subagentName)
-      const reqSystemPromptAppend = optStr(req.systemPromptAppend)
-      const reqWorkContext = optStr(req.workContext)
-      const isChief = req.origin === 'chief'
-      const isDelegatedChild = req.origin === 'subagent' || reqParentSessionId !== undefined
-      if (isChief && reqParentSessionId !== undefined) {
-        throw new HostRuntimeError(400, 'BAD_REQUEST', 'chief 会话不能指定 parentSessionId')
+
+      // Best-effort cleanup if DSH auto-registered an internal control path (e.g. work/chief or
+      // work/scratch) into its workspaceRegistry when creating this session.
+      if (
+        isChief ||
+        isInternalControlCwd ||
+        (boundCwd && isMetisInternalControlPath(boundCwd, effectiveMetisHome))
+      ) {
+        try {
+          const wsRegistry = readCtxService<DshWorkspaceRegistryLike>(ctx, 'workspaceRegistry')
+          const wsController = readCtxService<DshWorkspaceControllerLike>(ctx, 'workspaceController')
+          const wsSnap = typeof wsRegistry?.snapshot === 'function' ? wsRegistry.snapshot() : undefined
+          const wsItems: readonly DshWorkspaceItemLike[] =
+            typeof wsRegistry?.list === 'function'
+              ? (wsRegistry.list() ?? [])
+              : Array.isArray(wsRegistry?.items)
+                ? wsRegistry.items
+                : Array.isArray(wsRegistry?.workspaces)
+                  ? wsRegistry.workspaces
+                  : Array.isArray(wsSnap?.items)
+                    ? wsSnap.items
+                    : []
+          for (const item of wsItems) {
+            const entryPath = optStr(item.path) ?? optStr(item.cwd)
+            const entryId = optStr(item.id) ?? optStr(item.workspaceId)
+            if (!entryId || !entryPath) continue
+            if (!isMetisInternalControlPath(entryPath, effectiveMetisHome)) continue
+            if (typeof wsController?.delete === 'function') {
+              await Promise.resolve(wsController.delete({ workspaceId: entryId, id: entryId })).catch(() => {})
+            } else if (typeof wsController?.removeWorkspace === 'function') {
+              await Promise.resolve(wsController.removeWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
+            } else if (typeof wsController?.deleteWorkspace === 'function') {
+              await Promise.resolve(wsController.deleteWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
+            } else if (typeof wsRegistry?.delete === 'function') {
+              await Promise.resolve(wsRegistry.delete(entryId)).catch(() => {})
+            } else if (typeof wsRegistry?.removeWorkspace === 'function') {
+              await Promise.resolve(wsRegistry.removeWorkspace(entryId)).catch(() => {})
+            } else if (typeof wsRegistry?.deleteWorkspace === 'function') {
+              await Promise.resolve(wsRegistry.deleteWorkspace(entryId)).catch(() => {})
+            } else if (typeof wsRegistry?.remove === 'function') {
+              await Promise.resolve(wsRegistry.remove(entryId)).catch(() => {})
+            }
+          }
+        } catch {
+          // Best-effort cleanup only; RPC gateway and client normalizers also strip internal workspaces.
+        }
       }
 
       if (
@@ -3676,7 +3771,13 @@ export function createDshEngineRuntime(
         boundCwd = effectiveCwd
       }
       const session = rawSession
-        ? overlaySessionPolicySummary(rawSession, options.sessionPolicyRegistry, options.roleRegistry)
+        ? overlaySessionPolicySummary(
+            rawSession,
+            options.sessionPolicyRegistry,
+            options.roleRegistry,
+            undefined,
+            dshChiefOverlayOpts,
+          )
         : undefined
       return {
         ok: true,
@@ -4023,6 +4124,8 @@ export function createDshEngineRuntime(
                 rawSummary,
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
+                undefined,
+                dshChiefOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4054,6 +4157,8 @@ export function createDshEngineRuntime(
                 rawSummary,
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
+                undefined,
+                dshChiefOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4084,6 +4189,8 @@ export function createDshEngineRuntime(
                 rawSummary,
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
+                undefined,
+                dshChiefOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4107,6 +4214,8 @@ export function createDshEngineRuntime(
                 rawSummary,
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
+                undefined,
+                dshChiefOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4191,6 +4300,8 @@ export function createDshEngineRuntime(
             rawSummary,
             options.sessionPolicyRegistry,
             options.roleRegistry,
+            undefined,
+            dshChiefOverlayOpts,
           )
         : undefined
       const enrichedSummary: HostSessionSummary | undefined = summary
@@ -4349,6 +4460,8 @@ export function createDshEngineRuntime(
             rawSummary,
             options.sessionPolicyRegistry,
             options.roleRegistry,
+            undefined,
+            dshChiefOverlayOpts,
           )
         : undefined
       const address = resolveDshEventsAddress(query.sessionId, summary, liveSession)
@@ -6767,6 +6880,12 @@ export interface MetisHostRuntimeOptions {
   readonly fileArtifactStore?: MetisFileArtifactStore
   /** Optional Phase 2C delegation service notified to forget deleted sessions. */
   readonly delegationService?: HostDelegationServiceLike
+  /** Optional Metis state root (`METIS_HOME`) used for Chief root path isolation. */
+  readonly metisHome?: string
+  /** Optional zero-side-effect ledger check (uses getKernelIfOpen; NEVER cold-opens SQLite). */
+  readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
+  /** Optional single-query snapshot of known Chief backing session IDs (eliminates N+1 queries in listSessions). */
+  readonly getKnownChiefBackingSessionIds?: () => ReadonlySet<string>
 }
 
 function mapRoleSandboxToDshPermissionMode(role: MetisRoleSpec): HostPermissionMode {
@@ -6989,11 +7108,54 @@ function mergeSubagentChildrenLists(
   return [...byId.values()]
 }
 
+export interface ChiefIsolationOverlayOptions {
+  readonly metisHome?: string
+  readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
+}
+
+/**
+ * Four-layer defense-in-depth predicate determining whether a session is a Layer 1
+ * Metis Chief backing session that must never leak into user session lists.
+ */
+export function isChiefBackingSummary(
+  summary: HostSessionSummary,
+  opts?: {
+    readonly binding?: SessionPolicyBinding
+    readonly metisHome?: string
+    readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
+  },
+): boolean {
+  const binding = opts?.binding
+  if (summary.origin === 'chief' || binding?.origin === 'chief') {
+    return true
+  }
+  const isSubagent =
+    summary.origin === 'subagent' ||
+    binding?.origin === 'subagent' ||
+    Boolean(optStr(summary.parentSessionId)) ||
+    Boolean(optStr(binding?.parentSessionId))
+  if (isSubagent) {
+    return false
+  }
+  if (summary.roleId === CHIEF_METIS_ROLE_ID || binding?.roleId === CHIEF_METIS_ROLE_ID) {
+    return true
+  }
+  const candidateCwd = optStr(summary.cwd) ?? optStr(binding?.cwd)
+  if (candidateCwd && isMetisChiefRootPath(candidateCwd, opts?.metisHome)) {
+    return true
+  }
+  if (opts?.isKnownChiefBackingSessionId?.(summary.sessionId) === true) {
+    return true
+  }
+  return false
+}
+
 function overlaySessionPolicySummary(
   summary: HostSessionSummary,
   sessionPolicyRegistry?: MetisSessionPolicyRegistry,
   roleRegistry?: MetisRoleRegistry,
   extraArtifacts?: readonly MetisSessionArtifact[],
+  chiefIsolationOpts?: ChiefIsolationOverlayOptions,
 ): HostSessionSummary {
   const binding = sessionPolicyRegistry?.getSessionBinding(summary.sessionId)
   const grants = sessionPolicyRegistry?.listGrants(summary.sessionId) ?? []
@@ -7007,10 +7169,15 @@ function overlaySessionPolicySummary(
       : grants.length > 0
         ? grants
         : undefined
+  const isChiefBacking = isChiefBackingSummary(summary, {
+    binding,
+    metisHome: chiefIsolationOpts?.metisHome ?? sessionPolicyRegistry?.metisHome,
+    isKnownChiefBackingSessionId: chiefIsolationOpts?.isKnownChiefBackingSessionId,
+  })
   const origin: HostSessionOrigin | undefined =
     summary.origin === 'subagent' || binding?.origin === 'subagent'
       ? 'subagent'
-      : summary.origin === 'chief' || binding?.origin === 'chief'
+      : isChiefBacking
         ? 'chief'
         : summary.origin
   const delegatedByChief =
@@ -7083,6 +7250,9 @@ export class MetisHostRuntime {
   private readonly projectEnvResolver?: ProjectEnvResolver
   private readonly internalCapabilityBridge?: InternalCapabilityBridge
   private readonly fileArtifactStore?: MetisFileArtifactStore
+  private readonly metisHome?: string
+  private readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
+  private readonly getKnownChiefBackingSessionIds?: () => ReadonlySet<string>
   private delegationService?: HostDelegationServiceLike
 
   constructor(
@@ -7104,7 +7274,21 @@ export class MetisHostRuntime {
     this.projectEnvResolver = options.projectEnvResolver
     this.internalCapabilityBridge = options.internalCapabilityBridge
     this.fileArtifactStore = options.fileArtifactStore
+    this.metisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
+    this.isKnownChiefBackingSessionId = options.isKnownChiefBackingSessionId
+    this.getKnownChiefBackingSessionIds = options.getKnownChiefBackingSessionIds
     this.delegationService = options.delegationService
+  }
+
+  private getChiefIsolationOverlayOptions(): ChiefIsolationOverlayOptions {
+    const knownIds = this.getKnownChiefBackingSessionIds?.()
+    const check = knownIds
+      ? (sessionId: string) => knownIds.has(sessionId)
+      : this.isKnownChiefBackingSessionId
+    return {
+      ...(this.metisHome ? { metisHome: this.metisHome } : {}),
+      ...(check ? { isKnownChiefBackingSessionId: check } : {}),
+    }
   }
 
   setDelegationService(delegationService: HostDelegationServiceLike | undefined): void {
@@ -7540,6 +7724,7 @@ export class MetisHostRuntime {
     for (const chunk of chunks) {
       rawSummaries.push(...chunk)
     }
+    const chiefOverlayOpts = this.getChiefIsolationOverlayOptions()
     const overlaid = await Promise.all(
       rawSummaries.map(async (summary) => {
         const extraArtifacts = this.fileArtifactStore
@@ -7550,9 +7735,12 @@ export class MetisHostRuntime {
           this.sessionPolicyRegistry,
           this.roleRegistry,
           extraArtifacts,
+          chiefOverlayOpts,
         )
       }),
     )
+    // `overlaySessionPolicySummary` already evaluated `isChiefBackingSummary` with
+    // the per-call snapshot and normalized Chief backing sessions to `origin: 'chief'`.
     const sessions = includeChief
       ? overlaid
       : overlaid.filter((summary) => summary.origin !== 'chief')
@@ -7579,6 +7767,7 @@ export class MetisHostRuntime {
       this.sessionPolicyRegistry,
       this.roleRegistry,
       extraArtifacts,
+      this.getChiefIsolationOverlayOptions(),
     )
   }
 
@@ -7697,6 +7886,8 @@ export class MetisHostRuntime {
           created.session,
           this.sessionPolicyRegistry,
           this.roleRegistry,
+          undefined,
+          this.getChiefIsolationOverlayOptions(),
         ),
       }
     }
@@ -7953,6 +8144,7 @@ export class MetisHostRuntime {
             this.sessionPolicyRegistry,
             this.roleRegistry,
             extraArtifacts,
+            this.getChiefIsolationOverlayOptions(),
           )
         : undefined
       const overlaid =
@@ -9983,6 +10175,14 @@ export function createDelegationHostRuntimeAdapter(
     },
     cancelSession: async (sessionId) => {
       await hostRuntime.cancelDelegatedSession(sessionId)
+    },
+    deleteSession: async (sessionId) => {
+      try {
+        await hostRuntime.deleteSession({ sessionId, force: true })
+      } catch {
+        // Built-in DSH runtime rejects hard delete; archive so a failed spawn does not leak active.
+        await hostRuntime.archiveSession({ sessionId }).catch(() => {})
+      }
     },
     getSessionSummary: (sessionId) => hostRuntime.getSessionSummary(sessionId),
     getSessionEvents: (input) =>

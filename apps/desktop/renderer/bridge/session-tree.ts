@@ -1,4 +1,78 @@
-import type { SessionItem } from "./types";
+import { isInternalMetisChiefCwd } from "./path-utils";
+import type { SessionItem, WorkHostSnapshotState } from "./types";
+
+export function isChiefBackingSessionItem(
+  session:
+    | Pick<SessionItem, "origin" | "roleId" | "cwd" | "parentSessionId">
+    | null
+    | undefined,
+): boolean {
+  if (!session) return false;
+  if (session.origin === "chief") return true;
+  if (session.origin === "subagent" || Boolean(session.parentSessionId?.trim())) {
+    return false;
+  }
+  return session.roleId === "chief" || isInternalMetisChiefCwd(session.cwd);
+}
+
+export function buildWorkBindingsByHostMap(
+  workByNode?: Readonly<Record<string, WorkHostSnapshotState>>,
+): Map<string, Readonly<Record<string, string>>> {
+  const map = new Map<string, Readonly<Record<string, string>>>();
+  if (!workByNode) return map;
+  for (const [hostId, hostState] of Object.entries(workByNode)) {
+    const bindings = hostState?.bridge?.sessionBindings;
+    if (bindings) {
+      map.set(hostId, bindings);
+    }
+  }
+  return map;
+}
+
+/**
+ * Four-layer session visibility predicate for Workspace Sidebar & ArchiveView:
+ * - Layer 1 (Chief backing session): strictly hidden.
+ * - Layer 2 (Work-bound delegation / execution): visible under Work tree.
+ * - Layer 3 (Unbound Chief delegation, Option A): strictly contained in MetisChiefSurface.
+ * - Layer 4 (Human workspace conversation + local subagents): visible.
+ */
+export function isSidebarSessionVisible(
+  session: SessionItem,
+  allSessionsById: ReadonlyMap<string, SessionItem>,
+  bindingsByHost?: ReadonlyMap<string, Readonly<Record<string, string>>>,
+): boolean {
+  if (isChiefBackingSessionItem(session)) {
+    return false;
+  }
+
+  let root = session;
+  const visited = new Set<string>([session.id]);
+  let hops = 0;
+  while (hops < 32 && root.parentSessionId?.trim()) {
+    const parentId = root.parentSessionId.trim();
+    if (visited.has(parentId)) break;
+    visited.add(parentId);
+    const parent = allSessionsById.get(parentId);
+    if (!parent || parent.hostId !== root.hostId || isChiefBackingSessionItem(parent)) {
+      break;
+    }
+    root = parent;
+    hops += 1;
+  }
+
+  if (root.delegatedByChief === true || session.delegatedByChief === true) {
+    const hostBindings = bindingsByHost?.get(root.hostId);
+    if (
+      hostBindings &&
+      (Boolean(hostBindings[root.id]) || Boolean(hostBindings[session.id]))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return true;
+}
 
 export function isSubagentSessionItem(
   session: Pick<SessionItem, "origin"> | null | undefined,
@@ -219,7 +293,9 @@ export function filterTopLevelArchivedSessions(
   hostFilter?: string,
 ): TopLevelArchivedResult {
   const scoped = sessions.filter(
-    (s) => !hostFilter || hostFilter === "all" || s.hostId === hostFilter,
+    (s) =>
+      !isChiefBackingSessionItem(s) &&
+      (!hostFilter || hostFilter === "all" || s.hostId === hostFilter),
   );
   const archivedScoped = scoped.filter((s) => s.archived);
   const entries: SessionItem[] = [];
@@ -257,7 +333,9 @@ export function computeRootWorkspaceSessionStats(
   allSessions: readonly SessionItem[],
   matchesTarget: (session: SessionItem) => boolean,
 ): RootWorkspaceSessionStats {
-  const matched = allSessions.filter((s) => !s.isDraft && matchesTarget(s));
+  const matched = allSessions.filter(
+    (s) => !s.isDraft && !isChiefBackingSessionItem(s) && matchesTarget(s),
+  );
   const matchedIds = new Set(matched.map((s) => s.id));
   const activeIdleSessions: SessionItem[] = [];
   const busySessions: SessionItem[] = [];

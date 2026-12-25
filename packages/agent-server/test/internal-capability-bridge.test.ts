@@ -1170,14 +1170,18 @@ test('Phase 2C: schema byte budgets for all 4 capability MCP servers and real st
 
   assert.ok(termBytes <= MAX_TERMINAL_TOOLS_SCHEMA_BYTES, `metis-terminal ${termBytes}B > ${MAX_TERMINAL_TOOLS_SCHEMA_BYTES}B`)
   assert.ok(searchBytes <= MAX_SEARCH_TOOLS_SCHEMA_BYTES, `metis-search ${searchBytes}B > ${MAX_SEARCH_TOOLS_SCHEMA_BYTES}B`)
+  assert.equal(agentsBytes, 1_905, `expected metis-agents schema with work_id to be exactly 1905 B, got ${agentsBytes}B`)
   assert.ok(agentsBytes <= MAX_AGENTS_TOOLS_SCHEMA_BYTES, `metis-agents ${agentsBytes}B > ${MAX_AGENTS_TOOLS_SCHEMA_BYTES}B`)
   assert.ok(configBytes <= MAX_CONFIG_TOOLS_SCHEMA_BYTES, `metis-config ${configBytes}B > ${MAX_CONFIG_TOOLS_SCHEMA_BYTES}B`)
   // All 4 capability servers + metis-work (~2,200 B) stay far under AGY's 12,288 B cap
   assert.ok(termBytes + searchBytes + agentsBytes + configBytes + 2_200 < 12_288)
+  const agentsTools = getCapabilityMcpTools('metis-agents')
   assert.deepEqual(
-    getCapabilityMcpTools('metis-agents').map((tool) => tool.name),
+    agentsTools.map((tool) => tool.name),
     ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
   )
+  const spawnProps = (agentsTools[0]!.inputSchema as { properties?: Record<string, unknown> }).properties
+  assert.ok(spawnProps && 'work_id' in spawnProps, 'agent_spawn MCP schema must expose optional work_id')
   assert.deepEqual(
     getCapabilityMcpTools('metis-config').map((tool) => tool.name),
     ['config_read', 'config_propose'],

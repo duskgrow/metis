@@ -195,6 +195,7 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
         mode: { type: 'string', enum: ['one_shot', 'continuable'] },
         output_path: { type: 'string' },
         model: { type: 'string' },
+        work_id: { type: 'string', description: 'Work ID.' },
       },
       required: ['role', 'prompt'],
       additionalProperties: false,

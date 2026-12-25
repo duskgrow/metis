@@ -8,6 +8,7 @@ import { formatUserError } from "./error-messages";
 import type {
   DesktopSnapshot,
   RendererBridge,
+  WorkBridgeResponse,
   WorkCompiledBootContextDto,
   WorkDigestQuery,
   WorkGlassBoxCardDto,
@@ -76,11 +77,25 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+export interface ElectronWorkActionsOptions {
+  /**
+   * Merge in-flight optimistic `sessionBindings` hints recorded at or after
+   * `fetchStartedAtMs` so a stale `work.bridge` response cannot clobber newer
+   * Chief delegation hints during refresh cooldowns.
+   */
+  readonly mergeOptimisticBridge?: (
+    nodeId: string,
+    fetchStartedAtMs: number,
+    bridge: WorkBridgeResponse,
+  ) => WorkBridgeResponse;
+}
+
 export function createElectronWorkActions(
   api: ElectronDesktopApi,
   state: DesktopSnapshot,
   emit: () => void,
   now: () => number = () => Date.now(),
+  actionOpts?: ElectronWorkActionsOptions,
 ): WorkBridgeMethods {
   const digestSeqByNode = new Map<string, number>();
   const graphSeqByNode = new Map<string, number>();
@@ -576,6 +591,7 @@ export function createElectronWorkActions(
       if (!api.work?.bridge) {
         return { ok: true, supported: false };
       }
+      const fetchStartedAtMs = now();
       const res = await safeInvoke(() =>
         api.work!.bridge!({ nodeId, ...(opts ?? {}) }),
       );
@@ -617,6 +633,9 @@ export function createElectronWorkActions(
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "加载控制室状态失败") };
       }
+      const mergedBridge = actionOpts?.mergeOptimisticBridge
+        ? actionOpts.mergeOptimisticBridge(nodeId, fetchStartedAtMs, res.data)
+        : res.data;
       setNodeWorkState(nodeId, {
         ...(latest ?? { status: "ready" }),
         status:
@@ -626,11 +645,11 @@ export function createElectronWorkActions(
           latest?.status === "loading"
             ? "ready"
             : (latest?.status ?? "ready"),
-        bridge: res.data,
+        bridge: mergedBridge,
         error: null,
         updatedAtMs: now(),
       });
-      return { ok: true, supported: true, bridge: res.data };
+      return { ok: true, supported: true, bridge: mergedBridge };
     },
 
     async bindSessionToWork(nodeId, req) {

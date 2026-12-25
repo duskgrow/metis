@@ -29,6 +29,7 @@ import {
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
+  isInternalMetisChiefCwd,
   isLikelyManagedWorktreePath,
   pathBaseName,
   resolveMainRepoRootFromGit,
@@ -766,9 +767,15 @@ export function normalizeAcpSessionSummary(
   );
   const lastTurnError = str(raw.errorMessage) ?? str(raw.lastError);
 
-  const origin: SessionItem["origin"] =
-    raw.origin === "subagent" ? "subagent" : undefined;
   const parentSessionId = str(raw.parentSessionId);
+  const origin: SessionItem["origin"] =
+    raw.origin === "subagent"
+      ? "subagent"
+      : raw.origin === "chief" ||
+          (!parentSessionId &&
+            (str(raw.roleId) === "chief" || isInternalMetisChiefCwd(cwd)))
+        ? "chief"
+        : undefined;
   const forkedFromSessionId = str(raw.forkedFromSessionId);
   const forkedAtSeq = num(raw.forkedAtSeq);
   const forkedAtCursorId = str(raw.forkedAtCursorId);

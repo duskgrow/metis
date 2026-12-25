@@ -106,6 +106,7 @@ import {
   type WorkWorkspaceDriverKind,
 } from '@metis/protocol'
 import {
+  METIS_SESSION_CHANNEL_ID,
   WorkDispatcher,
   WorkKernel,
   WorkKernelError,
@@ -138,6 +139,11 @@ import {
 } from '@metis/work-core'
 import { HostRuntimeError } from './host-runtime.ts'
 import { expandHostCwd } from './host-runtime-env.ts'
+import type {
+  DelegationChildLifecycleEvent,
+  DelegationWorkBinderLike,
+} from './metis-delegation-service.ts'
+import type { MetisRoleRegistry } from './roles.ts'
 import {
   MetisHostExecutorDriver,
   createMetisHostExecutorDriver,
@@ -182,6 +188,7 @@ export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
 export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
   listEngines?(): Promise<HostEnginesListResponse>
   listSessions?(): Promise<HostSessionsListResponse>
+  getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
 }
 
 export interface MetisWorkServiceOptions {
@@ -845,6 +852,8 @@ export class MetisWorkService {
   private readonly trackedActiveRunIds = new Set<RunId>()
   private readonly routerBatchListeners = new Set<(item: RouterBatchItem) => void>()
   private lastNotifiedRouterBatchSeq = 0
+  private orphanDelegationRunsReconciled = false
+  private orphanDelegationRunsReconcileInFlight: Promise<void> | null = null
   private disposed = false
 
   constructor(options: MetisWorkServiceOptions) {
@@ -867,6 +876,37 @@ export class MetisWorkService {
   /** Return the underlying `WorkKernel` only if already opened (never creates `ledger.sqlite`). */
   getKernelIfOpen(): WorkKernel | null {
     return this.disposed ? null : this.kernel
+  }
+
+  private async reconcileOrphanDelegationRunsOnce(kernel: WorkKernel): Promise<void> {
+    if (this.orphanDelegationRunsReconciled || this.disposed) return
+    if (this.orphanDelegationRunsReconcileInFlight) {
+      await this.orphanDelegationRunsReconcileInFlight
+      return
+    }
+    const task = reconcileOrphanDelegationRuns({
+      kernel,
+      inspectSessionSummary: async (childSid) => {
+        if (typeof this.options.hostRuntime?.getSessionSummary !== 'function') {
+          return null
+        }
+        return await this.options.hostRuntime.getSessionSummary(childSid).catch(() => null)
+      },
+      isDisposed: () => this.disposed,
+    })
+      .then(() => {
+        this.orphanDelegationRunsReconciled = true
+      })
+      .catch(() => {
+        // Best-effort startup cleanup; never break Work bridge reads.
+      })
+      .finally(() => {
+        if (this.orphanDelegationRunsReconcileInFlight === task) {
+          this.orphanDelegationRunsReconcileInFlight = null
+        }
+      })
+    this.orphanDelegationRunsReconcileInFlight = task
+    await task
   }
 
   /** Return a snapshot of queued router batch items without eagerly opening SQLite. */
@@ -2993,6 +3033,7 @@ export class MetisWorkService {
     opts: { readonly projectKey?: string; readonly includeTerminal?: boolean } = {},
   ): Promise<WorkBridgeResponse> {
     const { kernel } = this.ensureOpen()
+    await this.reconcileOrphanDelegationRunsOnce(kernel)
     const nowIso = kernel.clock.nowIso()
     const nowMs = kernel.clock.nowMs()
 
@@ -3416,7 +3457,16 @@ export class MetisWorkService {
     for (const work of scopedWorks) {
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSessionIds = workSessionIdsMap.get(work.id) ?? []
-      const boundSessions: WorkBridgeSessionSummaryDto[] = boundSessionIds.map((sid) => {
+      const boundSessionIdSet = new Set(boundSessionIds)
+      const topLevelBoundSessionIds = boundSessionIds.filter((sid) => {
+        const live = sessionById.get(sid)
+        return !(
+          live?.origin === 'subagent' &&
+          live.parentSessionId &&
+          boundSessionIdSet.has(live.parentSessionId)
+        )
+      })
+      const boundSessions: WorkBridgeSessionSummaryDto[] = topLevelBoundSessionIds.map((sid) => {
         const live = sessionById.get(sid)
         if (live) {
           return {
@@ -3662,6 +3712,21 @@ export class MetisWorkService {
       sessionBindings,
       coordinatorSessions,
       installedPacks,
+    }
+  }
+
+  /** Compile bounded Layer 3 Work context for a bound session or delegated child. */
+  buildWorkContextForSession(workId: KernelWorkId): string | null {
+    const kernel = this.getKernelIfOpen() ?? this.ensureOpen().kernel
+    return this.buildWorkContextForItem(kernel, workId)
+  }
+
+  /** Notify session policy registry of an updated per-session Work context (best-effort). */
+  syncSessionWorkContext(sessionId: string, workContext: string | null): void {
+    try {
+      this.options.onSessionWorkContextChanged?.(sessionId, workContext)
+    } catch {
+      // Best-effort prompt context sync; never break Work binding.
     }
   }
 
@@ -5192,4 +5257,337 @@ export function createWorkFetchHandler(
       return mapWorkErrorToResponse(error)
     }
   }
+}
+
+const VALID_WORK_ID_RE = /^wrk_[a-z0-9_]+$/i
+
+function truncateDelegationRunSummary(text: string, maxChars = 500): string {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return clean
+  return `${clean.slice(0, Math.max(0, maxChars - 3))}...`
+}
+
+export interface CreateDelegationWorkBinderOptions {
+  readonly getWorkService: () => MetisWorkService | undefined
+  readonly roleRegistry: Pick<MetisRoleRegistry, 'getRole'>
+  readonly onChildWorkBound?: (
+    childSessionId: string,
+    workId: string | null,
+    workContext: string | null,
+  ) => void
+}
+
+/**
+ * Narrow callback adapter connecting `MetisDelegationService` to `MetisWorkService`
+ * without introducing circular construction dependencies or eager SQLite cold starts.
+ */
+export function createDelegationWorkBinder(
+  options: CreateDelegationWorkBinderOptions,
+): DelegationWorkBinderLike {
+  return {
+    prepareSpawnBinding({ callerSessionId, explicitWorkId }) {
+      if (explicitWorkId !== undefined) {
+        if (!VALID_WORK_ID_RE.test(explicitWorkId)) {
+          return {
+            ok: false,
+            code: 'INVALID_WORK_ID',
+            error: `Invalid work_id "${explicitWorkId}": expected format wrk_...`,
+          }
+        }
+        const service = options.getWorkService()
+        if (!service) {
+          return {
+            ok: false,
+            code: 'WORK_NOT_FOUND',
+            error: `Work OS service is unavailable; cannot bind work_id "${explicitWorkId}"`,
+          }
+        }
+        const kernel = service.getKernel()
+        const work = kernel.getWork(explicitWorkId as KernelWorkId)
+        if (!work) {
+          return {
+            ok: false,
+            code: 'WORK_NOT_FOUND',
+            error: `Work item "${explicitWorkId}" not found`,
+          }
+        }
+        const workContext = service.buildWorkContextForSession(work.id) ?? undefined
+        return {
+          ok: true,
+          workId: work.id,
+          ...(workContext ? { workContext } : {}),
+          inherited: false,
+        }
+      }
+
+      // Omitted work_id: inspect already-open ledger ONLY (zero cold-start SQLite I/O).
+      const service = options.getWorkService()
+      const kernel = service?.getKernelIfOpen()
+      if (!service || !kernel) {
+        return { ok: true }
+      }
+      const callerSub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, callerSessionId)
+      if (!callerSub || !callerSub.active) {
+        return { ok: true }
+      }
+      const work = kernel.getWork(callerSub.workId)
+      if (!work) {
+        return { ok: true }
+      }
+      const workContext = service.buildWorkContextForSession(work.id) ?? undefined
+      return {
+        ok: true,
+        workId: work.id,
+        ...(workContext ? { workContext } : {}),
+        inherited: true,
+      }
+    },
+
+    commitSpawnBinding({
+      childSessionId,
+      callerSessionId,
+      callerRoleId,
+      targetRoleId,
+      title,
+      workId,
+    }) {
+      const service = options.getWorkService()
+      if (!service) {
+        throw new Error('Work OS service is unavailable')
+      }
+      const kernel = service.getKernel()
+      const targetRole = options.roleRegistry.getRole(targetRoleId)
+      const workRole = targetRole?.runtime?.workRole
+      const kind: RunKind =
+        targetRoleId === 'reviewer' || workRole === 'audit'
+          ? 'audit'
+          : targetRoleId === 'explorer' || workRole === 'ask'
+            ? 'ask'
+            : 'execute'
+
+      const run = kernel.store.transaction(() => {
+        const started = kernel.startRun({
+          workId: workId as KernelWorkId,
+          kind,
+          executorId: `delegation:${targetRoleId}:${childSessionId}`,
+          status: 'running',
+          summary: truncateDelegationRunSummary(title, 500),
+        })
+
+        const callerSub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, callerSessionId)
+        if (callerSub?.active && callerSub.runId) {
+          try {
+            kernel.repo.incrementRunSpawns(callerSub.runId)
+          } catch {
+            // Best-effort spawn count increment; never block child binding.
+          }
+        }
+
+        kernel.bindSessionToWork(childSessionId, workId as KernelWorkId, {
+          mode: 'direct',
+          runId: started.id,
+          actor: `agent:${callerRoleId}`,
+        })
+
+        return started
+      })
+
+      const workContext = service.buildWorkContextForSession(workId as KernelWorkId)
+      service.syncSessionWorkContext(childSessionId, workContext)
+      try {
+        options.onChildWorkBound?.(childSessionId, workId, workContext)
+      } catch {
+        // Best-effort metadata sync.
+      }
+      return { runId: run.id }
+    },
+
+    failSpawnBeforeStart({ childSessionId, runId, error }) {
+      const service = options.getWorkService()
+      const kernel = service?.getKernelIfOpen()
+      if (!service || !kernel) return
+      try {
+        kernel.updateRun(runId as RunId, {
+          status: 'failed',
+          summary: truncateDelegationRunSummary(error || 'Failed before child started', 500),
+        })
+      } catch {
+        // Best-effort run rollback.
+      }
+      try {
+        kernel.unbindSessionFromWork(childSessionId, { actor: 'system:delegation' })
+      } catch {
+        // Best-effort binding rollback.
+      }
+      service.syncSessionWorkContext(childSessionId, null)
+      try {
+        options.onChildWorkBound?.(childSessionId, null, null)
+      } catch {
+        // Best-effort metadata cleanup.
+      }
+    },
+
+    getBoundWorkIdIfOpen(sessionId) {
+      const kernel = options.getWorkService()?.getKernelIfOpen()
+      if (!kernel) return undefined
+      const sub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+      return sub?.active ? sub.workId : undefined
+    },
+  }
+}
+
+/**
+ * Subscribe to `MetisDelegationService` child lifecycle events and synchronize
+ * bound Work OS `runs` terminal/resumed states without cold-opening SQLite.
+ */
+export function attachDelegationWorkLifecycleSync(options: {
+  readonly delegationService: {
+    onChildLifecycleEvent(listener: (event: DelegationChildLifecycleEvent) => void): () => void
+  }
+  readonly getWorkService: () => MetisWorkService | undefined
+}): () => void {
+  return options.delegationService.onChildLifecycleEvent((event) => {
+    try {
+      const kernel = options.getWorkService()?.getKernelIfOpen()
+      if (!kernel) return
+      const sub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, event.childSessionId)
+      const runId = (event.runId ?? sub?.runId ?? undefined) as RunId | undefined
+      if (!runId) return
+      const run = kernel.getRun(runId)
+      if (!run) return
+      const workId = ((event.workId ?? sub?.workId ?? run.workId) || null) as KernelWorkId | null
+
+      if (event.kind === 'completed' || event.status === 'completed') {
+        if (run.status !== 'completed') {
+          kernel.updateRun(runId, {
+            status: 'completed',
+            ...(event.summary ? { summary: truncateDelegationRunSummary(event.summary, 500) } : {}),
+          })
+          kernel.appendEvent({
+            workId,
+            runId,
+            actor: `executor:delegation:${event.roleId}`,
+            type: 'run.completed',
+            payload: { childSessionId: event.childSessionId },
+          })
+        }
+        return
+      }
+
+      if (event.kind === 'error' || event.status === 'error') {
+        if (run.status !== 'failed') {
+          kernel.updateRun(runId, {
+            status: 'failed',
+            ...(event.error ? { summary: truncateDelegationRunSummary(event.error, 500) } : {}),
+          })
+          kernel.appendEvent({
+            workId,
+            runId,
+            actor: `executor:delegation:${event.roleId}`,
+            type: 'run.failed',
+            payload: {
+              childSessionId: event.childSessionId,
+              error: event.error ?? null,
+            },
+          })
+        }
+        return
+      }
+
+      if (event.kind === 'cancelled' || event.status === 'cancelled') {
+        if (run.status !== 'cancelled') {
+          kernel.updateRun(runId, {
+            status: 'cancelled',
+            summary: 'Cancelled',
+          })
+          kernel.appendEvent({
+            workId,
+            runId,
+            actor: `executor:delegation:${event.roleId}`,
+            type: 'run.cancelled',
+            payload: { childSessionId: event.childSessionId },
+          })
+        }
+        return
+      }
+
+      if (
+        event.status === 'running' &&
+        (event.turnEpoch > 1 || event.kind !== 'spawned') &&
+        run.status !== 'running'
+      ) {
+        kernel.updateRun(runId, {
+          status: 'running',
+          endedAt: null,
+          inputsDelivered: run.inputsDelivered + 1,
+        })
+      }
+    } catch {
+      // Never allow Work run sync errors to disrupt delegation lifecycle delivery.
+    }
+  })
+}
+
+/**
+ * Reconcile zombie `status = 'running'` `delegation:*` Runs against live runtime
+ * session state after a host restart (used by both `MetisWorkService` on first
+ * bridge load and `MetisChiefService` startup reconciliation).
+ */
+export async function reconcileOrphanDelegationRuns(options: {
+  readonly kernel: WorkKernel
+  readonly inspectSessionSummary: (childSessionId: string) => Promise<HostSessionSummary | null>
+  readonly isDisposed?: () => boolean
+}): Promise<number> {
+  const { kernel, inspectSessionSummary, isDisposed } = options
+  const runningRuns = kernel.listRuns({ statuses: ['running'], limit: 200 })
+  const summaryCache = new Map<string, HostSessionSummary | null>()
+  let reconciledCount = 0
+  for (const run of runningRuns) {
+    if (isDisposed?.()) break
+    if (!run.executorId.startsWith('delegation:')) continue
+    const parts = run.executorId.split(':')
+    const childSid = parts.slice(2).join(':').trim()
+    let targetRunStatus: 'completed' | 'failed' | 'cancelled' = 'cancelled'
+    let targetSummary = 'Interrupted by host restart'
+    if (childSid) {
+      let summary: HostSessionSummary | null
+      if (summaryCache.has(childSid)) {
+        summary = summaryCache.get(childSid) ?? null
+      } else {
+        summary = await inspectSessionSummary(childSid).catch(() => null)
+        summaryCache.set(childSid, summary)
+      }
+      if (
+        summary &&
+        !summary.archived &&
+        (summary.state === 'running' ||
+          summary.state === 'approval' ||
+          summary.state === 'question')
+      ) {
+        continue
+      }
+      if (summary?.state === 'error') {
+        targetRunStatus = 'failed'
+        targetSummary = 'Failed before host restart'
+      } else if (
+        summary &&
+        !summary.archived &&
+        summary.state === 'idle' &&
+        (summary.lastSeq ?? 0) > 0
+      ) {
+        targetRunStatus = 'completed'
+        targetSummary = 'Completed before host restart'
+      }
+    }
+    try {
+      kernel.updateRun(run.id, {
+        status: targetRunStatus,
+        summary: truncateDelegationRunSummary(targetSummary, 500),
+      })
+      reconciledCount += 1
+    } catch {
+      // Best-effort startup run cleanup.
+    }
+  }
+  return reconciledCount
 }

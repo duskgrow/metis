@@ -637,8 +637,10 @@ describe('Phase 1C chief foundation', () => {
         join(metisHome, 'work'),
       )
 
-      const totalSchemaBytes =
-        getWorkMcpToolsByteSize('router') + getCapabilityMcpToolsByteSize('metis-agents')
+      const agentsBytes = getCapabilityMcpToolsByteSize('metis-agents')
+      assert.equal(agentsBytes, 1_905, `expected metis-agents schema to be 1905 B, got ${agentsBytes}`)
+      const totalSchemaBytes = getWorkMcpToolsByteSize('router') + agentsBytes
+      assert.equal(totalSchemaBytes, 3_549, `expected Chief total MCP schema to be 3549 B, got ${totalSchemaBytes}`)
       assert.ok(
         totalSchemaBytes > 0 && totalSchemaBytes <= 6 * 1024,
         `expected <= 6144 B, got ${totalSchemaBytes}`,

@@ -1,3 +1,4 @@
+import { isMetisChiefRootPath } from "@metis/dsh-adapter";
 import {
   parseHostEngineAuthState,
   parseHostPermissionDecision,
@@ -1446,11 +1447,18 @@ export function convertLegacyAcpSessionSummary(
   );
   const usage = normalizeUsageSummary(raw.usage);
   const lastTelemetry = normalizeTelemetrySummary(raw.lastTelemetry);
-  const origin =
-    raw.origin === "subagent" || raw.origin === "user"
-      ? raw.origin
-      : undefined;
+  const roleId = strTrim(raw, "roleId");
   const parentSessionId = strTrim(raw, "parentSessionId");
+  const origin =
+    raw.origin === "subagent"
+      ? "subagent"
+      : raw.origin === "chief" ||
+          (!parentSessionId &&
+            (roleId === "chief" || Boolean(cwd && isMetisChiefRootPath(cwd))))
+        ? "chief"
+        : raw.origin === "user"
+          ? "user"
+          : undefined;
   const subagentMode = parseSubagentMode(raw.subagentMode);
   const subagentLabel = strTrim(raw, "subagentLabel");
   const subagentName = strTrim(raw, "subagentName");
@@ -1522,6 +1530,7 @@ export function convertLegacyAcpSessionSummary(
     ...(usage ? { usage } : {}),
     ...(lastTelemetry ? { lastTelemetry } : {}),
     ...(origin ? { origin } : {}),
+    ...(roleId ? { roleId } : {}),
     ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
@@ -1660,11 +1669,19 @@ export function convertLegacyDshSessionSummary(
 
   const subagentRec =
     values && isRecord(values.subagent) ? values.subagent : undefined;
+  const roleId = strTrim(raw, "roleId");
   const parentSessionId =
     strTrim(raw, "parentSessionId") ??
     (subagentRec ? strTrim(subagentRec, "parentSessionId") : undefined);
   const origin =
-    raw.origin === "subagent" || parentSessionId ? "subagent" : undefined;
+    raw.origin === "chief" ||
+    (!parentSessionId &&
+      raw.origin !== "subagent" &&
+      (roleId === "chief" || Boolean(cwd && isMetisChiefRootPath(cwd))))
+      ? "chief"
+      : raw.origin === "subagent" || parentSessionId
+        ? "subagent"
+        : undefined;
   const subagentMode =
     parseSubagentMode(raw.subagentMode) ??
     (subagentRec ? parseSubagentMode(subagentRec.mode) : undefined);
@@ -1708,6 +1725,7 @@ export function convertLegacyDshSessionSummary(
     ...(asOfSeq !== undefined ? { lastSeq: asOfSeq, asOfSeq } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
     ...(origin ? { origin } : {}),
+    ...(roleId ? { roleId } : {}),
     ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
@@ -15,10 +15,12 @@ import {
   type MetisSessionArtifactContent,
   type MetisSessionEvent,
 } from '@metis/protocol'
+import { METIS_SESSION_CHANNEL_ID, type WorkId } from '@metis/work-core'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   MAX_DELEGATION_JSON_BYTES,
   MetisDelegationService,
+  isActiveDelegationSnapshotStatus,
   type DelegationHostRuntimeLike,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
@@ -29,6 +31,12 @@ import {
 import { MetisFileArtifactStore } from '../src/metis-file-artifact-store.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
 import { SessionEventBus } from '../src/session-event-bus.ts'
+import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
+import {
+  MetisWorkService,
+  attachDelegationWorkLifecycleSync,
+  createDelegationWorkBinder,
+} from '../src/work-http.ts'
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -2630,6 +2638,543 @@ describe('MetisDelegationService', () => {
 
       service.dispose()
     } finally {
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 5 (Stream C): restart isolation excludes persisted historical children from includeCompleted=false and reconciles genuinely active warm children', async () => {
+    const root = makeTempDir('metis-deleg-restart-')
+    const workspace = join(root, 'workspace')
+    const metisHome = join(root, 'metis-home')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(metisHome, { recursive: true })
+
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const policyRegistry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+      })
+
+      // Persist 8 historical completed children for chief-backing-restart
+      const parentId = 'chief-backing-restart'
+      policyRegistry.bindSessionRole(parentId, {
+        roleId: 'chief',
+        origin: 'chief',
+        cwd: join(metisHome, 'work', 'chief'),
+        engine: 'acp:agy',
+      })
+      for (let i = 1; i <= 8; i += 1) {
+        policyRegistry.recordDelegatedChildMeta({
+          sessionId: `hist-child-${i}`,
+          roleId: i % 2 === 0 ? 'orchestrator' : 'explorer',
+          cwd: workspace,
+          engine: 'acp:agy',
+          origin: 'subagent',
+          delegatedByChief: true,
+          parentSessionId: parentId,
+          subagentMode: 'one-shot',
+          subagentLabel: `历史任务 ${i}`,
+          subagentName: i % 2 === 0 ? 'orchestrator' : 'explorer',
+          delegationDepth: 1,
+          ...(i === 1 ? { workId: 'wrk_hist_1' } : {}),
+        })
+      }
+
+      // Simulate host restart with fresh MetisSessionPolicyRegistry & MetisDelegationService
+      const restartedPolicy = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+      })
+      const summaryById = new Map<string, HostSessionSummary | null>([
+        ['hist-child-1', { sessionId: 'hist-child-1', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'idle', archived: false, lastSeq: 12, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-2', { sessionId: 'hist-child-2', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'idle', archived: false, lastSeq: 8, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-3', { sessionId: 'hist-child-3', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'error', archived: false, lastSeq: 4, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-4', { sessionId: 'hist-child-4', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'idle', archived: false, lastSeq: 0, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-5', null],
+        ['hist-child-6', { sessionId: 'hist-child-6', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'archived', archived: true, lastSeq: 9, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-7', { sessionId: 'hist-child-7', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'running', archived: false, lastSeq: 3, lastActivityMs: 1_700_000_000_000, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+        ['hist-child-8', { sessionId: 'hist-child-8', engineId: 'acp:agy', protocol: 'acp', cwd: workspace, state: 'approval', archived: false, lastSeq: 5, lastActivityMs: 1_700_000_000_100, capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES }],
+      ])
+
+      const stubHost = new MockHostRuntime()
+      stubHost.onGetSummary = async (sid) => summaryById.get(sid) ?? null
+
+      const restartedDelegation = new MetisDelegationService({
+        hostRuntime: stubHost,
+        roleRegistry,
+        sessionMetaStore: restartedPolicy,
+        fileArtifactStore: new MetisFileArtifactStore({ metisHome }),
+        metisHome,
+      })
+
+      // Before reconciliation: includeCompleted=false MUST return [] (ZERO stale historical leaks!)
+      assert.deepEqual(
+        restartedDelegation.listChildrenForParent(parentId, { includeCompleted: false }),
+        [],
+      )
+
+      // includeCompleted=true MUST return all 8 marked completed=true, status='completed' (NEVER idle/false!)
+      const allHistorical = restartedDelegation.listChildrenForParent(parentId, {
+        includeCompleted: true,
+      })
+      assert.equal(allHistorical.length, 8)
+      for (const snap of allHistorical) {
+        assert.equal(snap.completed, true)
+        assert.equal(snap.status, 'completed')
+        assert.equal(isActiveDelegationSnapshotStatus(snap.status), false)
+      }
+      assert.equal(
+        allHistorical.find((c) => c.childSessionId === 'hist-child-1')?.workId,
+        'wrk_hist_1',
+      )
+
+      // Reconcile against live runtime: ONLY hist-child-7 (running) and hist-child-8 (approval) rehydrate
+      const reconciled = await restartedDelegation.reconcilePersistedChildrenForParent(parentId)
+      const byId = new Map(reconciled.map((r) => [r.childSessionId, r]))
+      assert.equal(byId.get('hist-child-1')?.status, 'completed')
+      assert.equal(byId.get('hist-child-2')?.status, 'completed')
+      assert.equal(byId.get('hist-child-3')?.status, 'error')
+      assert.equal(byId.get('hist-child-4')?.status, 'cancelled')
+      assert.equal(byId.get('hist-child-5')?.status, 'cancelled')
+      assert.equal(byId.get('hist-child-6')?.status, 'cancelled')
+      assert.equal(byId.get('hist-child-7')?.status, 'rehydrated_active')
+      assert.equal(byId.get('hist-child-8')?.status, 'rehydrated_active')
+
+      const activeAfterReconcile = restartedDelegation.listChildrenForParent(parentId, {
+        includeCompleted: false,
+      })
+      assert.deepEqual(
+        activeAfterReconcile.map((c) => ({ id: c.childSessionId, status: c.status })).sort((a, b) => a.id.localeCompare(b.id)),
+        [
+          { id: 'hist-child-7', status: 'running' },
+          { id: 'hist-child-8', status: 'waiting_permission' },
+        ],
+      )
+
+      restartedDelegation.dispose()
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Work 5 (Stream B): agent_spawn work_id validation, auto-inheritance, runs lifecycle across all paths, rollback, cold-start SQLite isolation, and bridge dedup', async () => {
+    const root = makeTempDir('metis-deleg-work-bind-')
+    const workspace = join(root, 'workspace')
+    const metisHome = join(root, 'metis-home')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(metisHome, { recursive: true })
+
+    const eventBus = new SessionEventBus({ coalesceMs: 1 })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(metisHome, 'roles'),
+      hostConfigDir: join(metisHome, 'host'),
+    })
+    const policyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+    })
+    const hostRuntime = new MockHostRuntime()
+    hostRuntime.eventBus = eventBus
+    let failNextSendPrompt = false
+    hostRuntime.onPrompt = async (_sid, _text) => {
+      if (failNextSendPrompt) {
+        failNextSendPrompt = false
+        throw new Error('simulated spawn prompt failure')
+      }
+    }
+
+    const workService = new MetisWorkService({
+      metisHome,
+      hostRuntime: {
+        listSessions: async () => ({
+          sessions: [...hostRuntime.sessions.values()].map((c) => c.summary),
+        }),
+        createSession: async (req) => {
+          const res = await hostRuntime.createSession(req)
+          return { ok: true, sessionId: res.sessionId!, ...(res.session ? { session: res.session } : {}) }
+        },
+        sendPrompt: async (req) => {
+          await hostRuntime.sendPrompt(req.sessionId, req.text ?? '')
+          return { ok: true, sessionId: req.sessionId, delivered: true }
+        },
+        cancelSession: async (req) => {
+          await hostRuntime.cancelSession(req.sessionId)
+          return { ok: true, sessionId: req.sessionId }
+        },
+        getSessionSummary: (sid) => hostRuntime.getSessionSummary(sid),
+        getSessionEvents: (q) => hostRuntime.getSessionEvents(q),
+      },
+      onSessionWorkContextChanged: (sid, workContext) => {
+        if (workContext !== null || policyRegistry.getSessionBinding(sid)) {
+          policyRegistry.bindSessionRole(sid, { workContext })
+        }
+      },
+    })
+
+    const workBinder = createDelegationWorkBinder({
+      getWorkService: () => workService,
+      roleRegistry,
+      onChildWorkBound: (childSessionId, workId, workContext) => {
+        if (workId !== null || policyRegistry.getSessionBinding(childSessionId)) {
+          policyRegistry.bindSessionRole(childSessionId, { workId, workContext })
+        }
+      },
+    })
+    const service = new MetisDelegationService({
+      hostRuntime,
+      roleRegistry,
+      sessionMetaStore: policyRegistry,
+      fileArtifactStore: new MetisFileArtifactStore({ metisHome }),
+      eventBus,
+      metisHome,
+      wakeupCoalesceMs: 10,
+      listRegisteredWorkspacePaths: () => [workspace],
+      workBinder,
+    })
+    const detachWorkSync = attachDelegationWorkLifecycleSync({
+      delegationService: service,
+      getWorkService: () => workService,
+    })
+
+    try {
+      // 1. Cold-start SQLite zero-side-effect check: ordinary session omitting work_id must NOT open SQLite
+      policyRegistry.bindSessionRole('human-normal-1', {
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+      })
+      const normalSpawn = await service.callTool(
+        { sessionId: 'human-normal-1', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'Quick read without work' },
+      )
+      assert.notEqual(normalSpawn.isError, true)
+      assert.equal(workService.isOpen(), false, 'ordinary spawn omitting work_id must NOT cold-open Work SQLite')
+      assert.equal(existsSync(join(metisHome, 'work', 'ledger.sqlite')), false)
+
+      // 2. Now create a real Work item and register Chief backing session
+      const createdWork = await workService.createItem({
+        title: '验证四层分离与委派绑定',
+        summary: '端到端追踪 agent_spawn work_id 与 runs 生命周期',
+        livingSpec: 'Keep Work OS runs synchronized.',
+        acceptance: ['Runs track execute/audit/ask'],
+        projectKey: 'workspace',
+      })
+      const workId = createdWork.body.work.id as WorkId
+
+      const chiefSessionId = 'chief-backing-work5'
+      policyRegistry.bindSessionRole(chiefSessionId, {
+        roleId: 'chief',
+        origin: 'chief',
+        cwd: join(metisHome, 'work', 'chief'),
+        engine: 'acp:agy',
+      })
+
+      // 3. Invalid / missing work_id -> fail-closed with ZERO child sessions created
+      const childrenBeforeBad = hostRuntime.sessions.size
+      const invalidWorkRes = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        { role: 'orchestrator', cwd: workspace, prompt: 'Do work', work_id: '   ' },
+      )
+      assert.equal(invalidWorkRes.isError, true)
+      assert.equal((invalidWorkRes.result as { code?: string }).code, 'INVALID_WORK_ID')
+
+      const missingWorkRes = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        { role: 'orchestrator', cwd: workspace, prompt: 'Do work', work_id: 'wrk_missing_999' },
+      )
+      assert.equal(missingWorkRes.isError, true)
+      assert.equal((missingWorkRes.result as { code?: string }).code, 'WORK_NOT_FOUND')
+      assert.equal(hostRuntime.sessions.size, childrenBeforeBad, 'fail-closed must create zero child sessions')
+
+      // 4. sendPrompt failure rolls back Run -> failed and unbinds session
+      failNextSendPrompt = true
+      const failedStartRes = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        { role: 'orchestrator', cwd: workspace, title: '会失败的派发', prompt: 'Start', work_id: workId },
+      )
+      assert.equal(failedStartRes.isError, true)
+      const kernel = workService.getKernel()
+      const runsAfterRollback = kernel.listRuns({ workId })
+      assert.equal(runsAfterRollback.length, 1)
+      assert.equal(runsAfterRollback[0]!.status, 'failed')
+      assert.equal(kernel.getWorkSessions(workId).length, 0, 'failed start must unbind session')
+
+      // 5. Chief spawns continuable orchestrator with explicit work_id -> creates execute Run, binds session, injects workContext
+      const orchSpawn = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        {
+          role: 'orchestrator',
+          cwd: workspace,
+          title: '主控实施',
+          prompt: 'Execute Work 5',
+          mode: 'continuable',
+          work_id: workId,
+        },
+      )
+      assert.notEqual(orchSpawn.isError, true)
+      const orchPayload = orchSpawn.result as { child_session_id: string; work_id?: string; run_id?: string }
+      const orchId = orchPayload.child_session_id
+      assert.equal(orchPayload.work_id, workId)
+      assert.ok(orchPayload.run_id)
+      const orchRunId = orchPayload.run_id!
+      assert.equal(kernel.getSubscription(METIS_SESSION_CHANNEL_ID, orchId)?.workId, workId)
+      assert.equal(kernel.getRun(orchRunId as never)?.kind, 'execute')
+      assert.equal(kernel.getRun(orchRunId as never)?.status, 'running')
+      assert.match(hostRuntime.sessions.get(orchId)!.request.workContext ?? '', new RegExp(workId))
+      assert.equal(policyRegistry.getSessionBinding(orchId)?.workId, workId)
+
+      // 6. Orchestrator omits work_id -> worker (wait:true), reviewer (wait_ms), explorer (notify_on_complete:false) ALL auto-inherit workId!
+      const workerPromise = service.callTool(
+        { sessionId: orchId, cwd: workspace },
+        'agent_spawn',
+        { role: 'worker', title: '子执行器', prompt: 'Edit code', wait: true },
+      )
+      await new Promise((r) => setTimeout(r, 15))
+      const workerId = [...hostRuntime.sessions.keys()].find(
+        (id) => hostRuntime.sessions.get(id)!.request.parentSessionId === orchId && hostRuntime.sessions.get(id)!.request.roleId === 'worker',
+      )!
+      assert.ok(workerId)
+      hostRuntime.pushAssistantReply(workerId, 'Worker finished cleanly')
+      const workerRes = await workerPromise
+      assert.notEqual(workerRes.isError, true)
+      const workerPayload = workerRes.result as { work_id?: string; run_id?: string }
+      assert.equal(workerPayload.work_id, workId)
+      assert.ok(workerPayload.run_id)
+      const workerRun = kernel.getRun(workerPayload.run_id as never)!
+      assert.equal(workerRun.kind, 'execute')
+      assert.equal(workerRun.status, 'completed')
+      assert.ok(workerRun.endedAt !== null)
+
+      // Reviewer with soft wait_ms -> errors out -> Run transitions to 'failed'
+      const reviewerPromise = service.callTool(
+        { sessionId: orchId, cwd: workspace },
+        'agent_spawn',
+        { role: 'reviewer', title: '对抗审查', prompt: 'Review diff', wait_ms: 500 },
+      )
+      await new Promise((r) => setTimeout(r, 15))
+      const reviewerId = [...hostRuntime.sessions.keys()].find(
+        (id) => hostRuntime.sessions.get(id)!.request.parentSessionId === orchId && hostRuntime.sessions.get(id)!.request.roleId === 'reviewer',
+      )!
+      assert.ok(reviewerId)
+      hostRuntime.setSessionState(reviewerId, 'error')
+      const reviewerRes = await reviewerPromise
+      const reviewerPayload = reviewerRes.result as { work_id?: string; run_id?: string }
+      assert.equal(reviewerPayload.work_id, workId)
+      const reviewerRun = kernel.getRun(reviewerPayload.run_id as never)!
+      assert.equal(reviewerRun.kind, 'audit')
+      assert.equal(reviewerRun.status, 'failed')
+      assert.ok(reviewerRun.endedAt !== null)
+
+      // Explorer with notify_on_complete: false -> completes asynchronously -> syncChildLifecycleFromSummary transitions Run to 'completed'
+      const explorerSpawn = await service.callTool(
+        { sessionId: orchId, cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', title: '静默探路', prompt: 'Inspect files', notify_on_complete: false },
+      )
+      const explorerPayload = explorerSpawn.result as { child_session_id: string; work_id?: string; run_id?: string }
+      assert.equal(explorerPayload.work_id, workId)
+      const explorerRunBefore = kernel.getRun(explorerPayload.run_id as never)!
+      assert.equal(explorerRunBefore.kind, 'ask')
+      assert.equal(explorerRunBefore.status, 'running')
+      hostRuntime.pushAssistantReply(explorerPayload.child_session_id, 'Silent scout done')
+      await new Promise((r) => setTimeout(r, 40))
+      const explorerRunAfter = kernel.getRun(explorerPayload.run_id as never)!
+      assert.equal(explorerRunAfter.status, 'completed')
+      assert.ok(explorerRunAfter.endedAt !== null)
+
+      // Parent orchestrator Run spawnsUsed incremented for all 3 inherited children
+      assert.equal(kernel.getRun(orchRunId as never)!.spawnsUsed, 3)
+
+      // 7. Bridge deduplication: node.boundSessions contains orchId ONLY (not worker/reviewer/explorer), while activeSubagents includes children
+      const bridge = await workService.getBridge()
+      const workNode =
+        bridge.standaloneWorks.find((n) => n.work.id === workId) ??
+        bridge.connectedClusters.flatMap((c) => c.nodes).find((n) => n.work.id === workId)
+      assert.ok(workNode)
+      assert.deepEqual(
+        workNode.boundSessions.map((s) => s.sessionId),
+        [orchId],
+        'boundSessions must deduplicate child subagents whose parent is bound to the same workId',
+      )
+      assert.ok(workNode.activeSubagents.some((s) => s.sessionId === workerId))
+      assert.ok(workNode.activeSubagents.some((s) => s.sessionId === reviewerId))
+
+      // 8. Orchestrator completes turn 1 -> Run completed; continuable agent_send turn 2 -> Run resumes in-place; agent_cancel -> Run cancelled
+      hostRuntime.pushAssistantReply(orchId, 'Orchestrator turn 1 done')
+      await new Promise((r) => setTimeout(r, 45))
+      const orchAfterT1 = kernel.getRun(orchRunId as never)!
+      assert.equal(orchAfterT1.status, 'completed')
+      assert.ok(orchAfterT1.endedAt !== null)
+
+      await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_send',
+        { child_session_id: orchId, prompt: 'Turn 2 follow-up' },
+      )
+      const orchAfterSend = kernel.getRun(orchRunId as never)!
+      assert.equal(orchAfterSend.status, 'running')
+      assert.equal(orchAfterSend.endedAt, null)
+      assert.equal(orchAfterSend.inputsDelivered, orchAfterT1.inputsDelivered + 1)
+
+      await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_cancel',
+        { child_session_id: orchId },
+      )
+      const orchAfterCancel = kernel.getRun(orchRunId as never)!
+      assert.equal(orchAfterCancel.status, 'cancelled')
+      assert.ok(orchAfterCancel.endedAt !== null)
+
+      // 9. Reviewer P1-1a regression: default one_shot parent -> async child (default notify_on_complete:true) settles Run -> completed
+      const oneShotParentSpawn = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        { role: 'orchestrator', cwd: workspace, title: '单次主控', prompt: 'One-shot orch', work_id: workId },
+      )
+      assert.notEqual(oneShotParentSpawn.isError, true)
+      const oneShotParentId = (oneShotParentSpawn.result as { child_session_id: string }).child_session_id
+      const asyncChildFromOneShot = await service.callTool(
+        { sessionId: oneShotParentId, cwd: workspace },
+        'agent_spawn',
+        { role: 'worker', title: '单次主控异步子任务', prompt: 'Run async under one-shot parent' },
+      )
+      assert.notEqual(asyncChildFromOneShot.isError, true)
+      const asyncChildPayload = asyncChildFromOneShot.result as {
+        child_session_id: string
+        work_id?: string
+        run_id?: string
+      }
+      assert.equal(asyncChildPayload.work_id, workId)
+      assert.equal(kernel.getRun(asyncChildPayload.run_id as never)?.status, 'running')
+      hostRuntime.pushAssistantReply(asyncChildPayload.child_session_id, 'Done under one-shot parent')
+      await new Promise((r) => setTimeout(r, 45))
+      assert.equal(
+        kernel.getRun(asyncChildPayload.run_id as never)?.status,
+        'completed',
+        'async child under one_shot parent must NOT strand Work Run in running',
+      )
+
+      // 10. Reviewer P1-1b regression: agent_status direct consumption closes Run -> completed
+      const statusChildSpawn = await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_spawn',
+        { role: 'explorer', cwd: workspace, title: '直接轮询消费任务', prompt: 'Poll status', work_id: workId },
+      )
+      const statusChildPayload = statusChildSpawn.result as {
+        child_session_id: string
+        run_id?: string
+      }
+      // Flip underlying state directly (without bus emit) and consume via agent_status
+      const statusChildEntry = hostRuntime.sessions.get(statusChildPayload.child_session_id)!
+      statusChildEntry.events.push({
+        seq: statusChildEntry.events.length + 1,
+        sessionId: statusChildPayload.child_session_id,
+        protocol: 'dsh',
+        timestampMs: Date.now(),
+        type: 'assistant_message',
+        text: 'Consumed via agent_status',
+      } as never)
+      statusChildEntry.summary = {
+        ...statusChildEntry.summary,
+        state: 'idle',
+        lastSeq: statusChildEntry.events.length,
+        lastActivityMs: Date.now(),
+      }
+      await service.callTool(
+        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        'agent_status',
+        { child_session_id: statusChildPayload.child_session_id },
+      )
+      assert.equal(
+        kernel.getRun(statusChildPayload.run_id as never)?.status,
+        'completed',
+        'agent_status consumption must settle Work Run to completed',
+      )
+
+      // 11. Reviewer P1-3b regression: commitSpawnBinding is atomic (if work disappears before bind, zero orphan running Run)
+      const runsBeforeAtomicFail = kernel.listRuns({ workId }).length
+      assert.throws(() => {
+        workBinder.commitSpawnBinding({
+          childSessionId: 'orphan-atomic-check',
+          callerSessionId: chiefSessionId,
+          callerRoleId: 'chief',
+          targetRoleId: 'worker',
+          title: '原子回滚验证',
+          workId: 'wrk_nonexistent_atomic',
+        })
+      })
+      assert.equal(kernel.listRuns({ workId }).length, runsBeforeAtomicFail)
+      assert.equal(
+        kernel.listRuns({ statuses: ['running'] }).some((r) => r.executorId.includes('orphan-atomic-check')),
+        false,
+        'failed commitSpawnBinding must roll back startRun atomically',
+      )
+
+      // 12. Reviewer P2-7 regression: reconcilePersistedChildrenForParent respects turnEpochByChildId
+      const warmEpochChild = 'warm-turn2-child'
+      policyRegistry.recordDelegatedChildMeta({
+        sessionId: warmEpochChild,
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        origin: 'subagent',
+        delegatedByChief: true,
+        parentSessionId: chiefSessionId,
+        subagentMode: 'continuable',
+        subagentLabel: '热恢复轮次2',
+        workId,
+      })
+      hostRuntime.sessions.set(warmEpochChild, {
+        summary: {
+          sessionId: warmEpochChild,
+          engineId: 'dsh',
+          protocol: 'dsh',
+          cwd: workspace,
+          state: 'running',
+          archived: false,
+          lastSeq: 5,
+          lastActivityMs: Date.now(),
+          capabilities: {
+            supportsQueue: true,
+            supportsSteer: false,
+            supportsFork: false,
+            supportsDelete: false,
+            supportsResume: false,
+            supportsQuestions: true,
+            supportsPermissionModes: true,
+            supportsTurnDiff: false,
+            supportsSubagentCancel: true,
+            supportsCompact: false,
+            imageInput: false,
+            fileUpload: false,
+          },
+        },
+        request: { cwd: workspace, roleId: 'orchestrator', parentSessionId: chiefSessionId },
+        events: [],
+        prompts: [],
+        cancelled: false,
+      })
+      await service.reconcilePersistedChildrenForParent(chiefSessionId, {
+        turnEpochByChildId: new Map([[warmEpochChild, 2]]),
+      })
+      const rehydratedWarm = service
+        .listChildrenForParent(chiefSessionId, { includeCompleted: false })
+        .find((c) => c.childSessionId === warmEpochChild)
+      assert.equal(rehydratedWarm?.turnEpoch, 2)
+    } finally {
+      detachWorkSync()
+      service.dispose()
+      await workService.dispose()
       eventBus.dispose()
       safeRemoveTree(root)
     }

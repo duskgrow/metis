@@ -62,7 +62,10 @@ import {
 import { formatUserError } from "./error-messages";
 import { buildSafeImageDataUrl } from "./media-attachments";
 import { isOptimisticUserMessage } from "./optimistic-matching";
-import { sameWorkspacePath } from "./path-utils";
+import {
+  isInternalMetisChiefCwd,
+  sameWorkspacePath,
+} from "./path-utils";
 import {
   effectiveDraftCwd,
   FALLBACK_METIS_PLATFORM_COMMANDS,
@@ -417,6 +420,8 @@ export function createElectronBridge(
         st === "running" ||
         st === "approval" ||
         st === "question" ||
+        st === "waiting_permission" ||
+        st === "waiting_question" ||
         st === "queued" ||
         st === "pending"
       );
@@ -427,6 +432,14 @@ export function createElectronBridge(
     nodeId: string,
     summary: HostSessionSummary,
   ): boolean => {
+    if (
+      summary.origin === "chief" ||
+      (!summary.parentSessionId &&
+        summary.origin !== "subagent" &&
+        (summary.roleId === "chief" || isInternalMetisChiefCwd(summary.cwd)))
+    ) {
+      return false;
+    }
     if (
       !summary.sessionId ||
       state.sessions.some((s) => s.id === summary.sessionId)
@@ -649,9 +662,22 @@ export function createElectronBridge(
     }
   };
 
+  const WORK_BRIDGE_HINT_REFRESH_COOLDOWN_MS = 500;
+  const lastWorkBridgeHintRefreshAtByNode = new Map<string, number>();
+  const workBridgeHintRefreshTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  const optimisticWorkBindingsByNode = new Map<
+    string,
+    Map<string, { readonly workId: string; readonly recordedAt: number }>
+  >();
+  let scheduleWorkBridgeRefreshRef: ((nodeId: string) => void) | undefined;
+
   const clearDelegationDiscoveryTimer = (nodeId?: string): void => {
     if (nodeId !== undefined) {
       pendingFollowUpHydrateByNode.delete(nodeId);
+      optimisticWorkBindingsByNode.delete(nodeId);
       const t = delegationDiscoveryTimers.get(nodeId);
       if (t) {
         clearTimeout(t);
@@ -662,13 +688,28 @@ export function createElectronBridge(
         clearTimeout(trailing);
         missingSubagentHydrateTimers.delete(nodeId);
       }
+      const wbTimer = workBridgeHintRefreshTimers.get(nodeId);
+      if (wbTimer) {
+        clearTimeout(wbTimer);
+        workBridgeHintRefreshTimers.delete(nodeId);
+      }
       return;
     }
     pendingFollowUpHydrateByNode.clear();
+    optimisticWorkBindingsByNode.clear();
     for (const t of delegationDiscoveryTimers.values()) clearTimeout(t);
     delegationDiscoveryTimers.clear();
     for (const t of missingSubagentHydrateTimers.values()) clearTimeout(t);
     missingSubagentHydrateTimers.clear();
+    for (const t of workBridgeHintRefreshTimers.values()) clearTimeout(t);
+    workBridgeHintRefreshTimers.clear();
+  };
+
+  const triggerSubagentHydrateAndWorkBridge = (nodeId: string): void => {
+    void hydrateAndSync(nodeId);
+    if (state.workByNode?.[nodeId]?.status !== "unsupported") {
+      scheduleWorkBridgeRefreshRef?.(nodeId);
+    }
   };
 
   const scheduleHydrateForMissingSubagents = (nodeId: string): void => {
@@ -681,7 +722,7 @@ export function createElectronBridge(
           pendingFollowUpHydrateByNode.delete(nodeId);
           if (!isHostOnlineAndVisible(nodeId)) return;
           lastMissingChildHydrateAtByNode.set(nodeId, now());
-          void hydrateAndSync(nodeId);
+          triggerSubagentHydrateAndWorkBridge(nodeId);
         });
       }
       return;
@@ -696,7 +737,7 @@ export function createElectronBridge(
           missingSubagentHydrateTimers.delete(nodeId);
           if (!isHostOnlineAndVisible(nodeId)) return;
           lastMissingChildHydrateAtByNode.set(nodeId, now());
-          void hydrateAndSync(nodeId);
+          triggerSubagentHydrateAndWorkBridge(nodeId);
         }, remainingMs);
         if (typeof timer === "object" && timer !== null && "unref" in timer) {
           (timer as { unref?: () => void }).unref?.();
@@ -711,7 +752,7 @@ export function createElectronBridge(
       missingSubagentHydrateTimers.delete(nodeId);
     }
     lastMissingChildHydrateAtByNode.set(nodeId, nowMs);
-    void hydrateAndSync(nodeId);
+    triggerSubagentHydrateAndWorkBridge(nodeId);
   };
 
   const scheduleDelegationChildDiscovery = (
@@ -1443,6 +1484,7 @@ export function createElectronBridge(
         }
       } else if (becameHidden) {
         chiefActions.stopChiefEvents(h.id);
+        clearDelegationDiscoveryTimer(h.id);
       }
     }
     emit();
@@ -1513,7 +1555,71 @@ export function createElectronBridge(
     await Promise.all(onlineVisible.map((h) => hydrateAndSync(h.id)));
   };
 
-  const workActions = createElectronWorkActions(api, state, emit, now);
+  const workActions = createElectronWorkActions(api, state, emit, now, {
+    mergeOptimisticBridge: (nodeId, fetchStartedAtMs, bridge) => {
+      const nodeHints = optimisticWorkBindingsByNode.get(nodeId);
+      if (!nodeHints || nodeHints.size === 0) return bridge;
+      let nextBindings: Record<string, string> | null = null;
+      for (const [sid, entry] of [...nodeHints.entries()]) {
+        if (entry.recordedAt < fetchStartedAtMs) {
+          // This bridge fetch started AFTER the optimistic hint was recorded, so the
+          // server payload is now authoritative for this session.
+          nodeHints.delete(sid);
+          continue;
+        }
+        if (!bridge.sessionBindings[sid]) {
+          if (!nextBindings) {
+            nextBindings = { ...bridge.sessionBindings };
+          }
+          nextBindings[sid] = entry.workId;
+        }
+      }
+      if (nodeHints.size === 0) {
+        optimisticWorkBindingsByNode.delete(nodeId);
+      }
+      if (!nextBindings) return bridge;
+      return {
+        ...bridge,
+        sessionBindings: nextBindings as typeof bridge.sessionBindings,
+      };
+    },
+  });
+  const scheduleWorkBridgeRefresh = (nodeId: string): void => {
+    if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
+    if (state.workByNode?.[nodeId]?.status === "unsupported") return;
+    const nowMs = now();
+    const last = lastWorkBridgeHintRefreshAtByNode.get(nodeId) ?? 0;
+    const elapsed = nowMs - last;
+    if (elapsed < WORK_BRIDGE_HINT_REFRESH_COOLDOWN_MS) {
+      if (!workBridgeHintRefreshTimers.has(nodeId)) {
+        const delayMs = Math.max(
+          1,
+          WORK_BRIDGE_HINT_REFRESH_COOLDOWN_MS - elapsed,
+        );
+        const timer = setTimeout(() => {
+          workBridgeHintRefreshTimers.delete(nodeId);
+          if (!isHostOnlineAndVisible(nodeId)) return;
+          if (state.workByNode?.[nodeId]?.status === "unsupported") return;
+          lastWorkBridgeHintRefreshAtByNode.set(nodeId, now());
+          void workActions.loadWorkBridge?.(nodeId);
+        }, delayMs);
+        if (typeof timer === "object" && timer !== null && "unref" in timer) {
+          (timer as { unref?: () => void }).unref?.();
+        }
+        workBridgeHintRefreshTimers.set(nodeId, timer);
+      }
+      return;
+    }
+    const existingTimer = workBridgeHintRefreshTimers.get(nodeId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      workBridgeHintRefreshTimers.delete(nodeId);
+    }
+    lastWorkBridgeHintRefreshAtByNode.set(nodeId, nowMs);
+    void workActions.loadWorkBridge?.(nodeId);
+  };
+  scheduleWorkBridgeRefreshRef = scheduleWorkBridgeRefresh;
+
   const chiefActions = createElectronChiefActions(api, state, emit, {
     now,
     ...(opts?.longPollWaitMs !== undefined
@@ -1522,6 +1628,55 @@ export function createElectronBridge(
     ...(opts?.errorBackoffScheduleMs !== undefined
       ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
       : {}),
+    onWorkBindingHint: (nodeId, bindings, shouldRefreshBridge) => {
+      if (!nodeId) return;
+      const recordedAt = now();
+      if (bindings.length > 0) {
+        let nodeHints = optimisticWorkBindingsByNode.get(nodeId);
+        for (const item of bindings) {
+          const sid = item.childSessionId?.trim();
+          const wid = item.workId?.trim();
+          if (!sid || !wid) continue;
+          if (!nodeHints) {
+            nodeHints = new Map();
+            optimisticWorkBindingsByNode.set(nodeId, nodeHints);
+          }
+          nodeHints.set(sid, { workId: wid, recordedAt });
+        }
+      }
+      const hostWork = state.workByNode?.[nodeId];
+      if (hostWork?.bridge && bindings.length > 0) {
+        let mutated = false;
+        const nextBindings: Record<string, string> = {
+          ...hostWork.bridge.sessionBindings,
+        };
+        for (const item of bindings) {
+          const sid = item.childSessionId?.trim();
+          const wid = item.workId?.trim();
+          if (!sid || !wid) continue;
+          if (nextBindings[sid] !== wid) {
+            nextBindings[sid] = wid;
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          state.workByNode = {
+            ...state.workByNode,
+            [nodeId]: {
+              ...hostWork,
+              bridge: {
+                ...hostWork.bridge,
+                sessionBindings: nextBindings as typeof hostWork.bridge.sessionBindings,
+              },
+            },
+          };
+          emit();
+        }
+      }
+      if (shouldRefreshBridge) {
+        scheduleWorkBridgeRefresh(nodeId);
+      }
+    },
     onDelegationDiscovered: (nodeId, childSessionIds) => {
       if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
       const missingChildId = childSessionIds.find(

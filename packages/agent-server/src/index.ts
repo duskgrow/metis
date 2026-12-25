@@ -193,16 +193,21 @@ import {
   MAX_DELEGATION_JSON_BYTES,
   MAX_WAIT_TIMEOUT_MS,
   MetisDelegationService,
+  isActiveDelegationSnapshotStatus,
   type DelegationHostRuntimeLike,
   type DelegationChildLifecycleEvent,
   type DelegationChildLifecycleKind,
   type DelegationChildSnapshot,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
+  type DelegationWorkBindErrorResult,
+  type DelegationWorkBindPrepareResult,
+  type DelegationWorkBinderLike,
   type MetisDelegationNativeToolCallContext,
   type MetisDelegationNativeToolResult,
   type MetisDelegationServiceOptions,
   type MetisDelegationToolName,
+  type ReconciledPersistedChildResult,
 } from "./metis-delegation-service.ts";
 import {
   evaluateAgyHookInput,
@@ -322,6 +327,7 @@ import {
   createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
+  isChiefBackingSummary,
   mapDshPresetToHostPermissionMode,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
@@ -454,9 +460,12 @@ import {
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
   WorkHttpError,
+  attachDelegationWorkLifecycleSync,
   buildWorkMermaidGraph,
+  createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
   type WorkRouteDef,
@@ -670,9 +679,12 @@ export {
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
   WorkHttpError,
+  attachDelegationWorkLifecycleSync,
   buildWorkMermaidGraph,
+  createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
   type WorkRouteDef,
@@ -687,6 +699,7 @@ export {
   createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
+  isChiefBackingSummary,
   mapDshPresetToHostPermissionMode,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
@@ -949,16 +962,21 @@ export {
   MAX_DELEGATION_JSON_BYTES,
   MAX_WAIT_TIMEOUT_MS,
   MetisDelegationService,
+  isActiveDelegationSnapshotStatus,
   type DelegationHostRuntimeLike,
   type DelegationChildLifecycleEvent,
   type DelegationChildLifecycleKind,
   type DelegationChildSnapshot,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
+  type DelegationWorkBindErrorResult,
+  type DelegationWorkBindPrepareResult,
+  type DelegationWorkBinderLike,
   type MetisDelegationNativeToolCallContext,
   type MetisDelegationNativeToolResult,
   type MetisDelegationServiceOptions,
   type MetisDelegationToolName,
+  type ReconciledPersistedChildResult,
 };
 export {
   evaluateAgyHookInput,
@@ -1756,6 +1774,25 @@ export function apply(
     ctx.on("dispose", disposeHostResources);
   }
 
+  let workServiceRef: MetisWorkService | undefined;
+  const getKnownChiefBackingSessionIds = (): ReadonlySet<string> => {
+    const ids = new Set<string>();
+    const kernel = workServiceRef?.getKernelIfOpen();
+    if (!kernel) return ids;
+    const thread = kernel.getChiefThread("main");
+    if (thread?.activeSessionId) {
+      ids.add(thread.activeSessionId);
+    }
+    const rollovers = kernel.listChiefRollovers({ threadId: "main", limit: 1_000 });
+    for (const record of rollovers) {
+      if (record.fromSessionId) ids.add(record.fromSessionId);
+      if (record.toSessionId) ids.add(record.toSessionId);
+    }
+    return ids;
+  };
+  const isKnownChiefBackingSessionId = (sessionId: string): boolean =>
+    getKnownChiefBackingSessionIds().has(sessionId);
+
   const hostRuntime = new MetisHostRuntime(
     [
       createAcpEngineRuntime(acpService, {
@@ -1768,6 +1805,7 @@ export function apply(
         mcpCatalogProvider,
         roleRegistry,
         sessionPolicyRegistry,
+        metisHome,
       }),
     ],
     {
@@ -1779,9 +1817,11 @@ export function apply(
       projectEnvResolver,
       internalCapabilityBridge,
       fileArtifactStore,
+      metisHome,
+      isKnownChiefBackingSessionId,
+      getKnownChiefBackingSessionIds,
     },
   );
-  let workServiceRef: MetisWorkService | undefined;
   const listRegisteredWorkspacePaths = (): readonly string[] => {
     const seen = new Set<string>();
     const paths: string[] = [];
@@ -1868,6 +1908,18 @@ export function apply(
 
     return paths;
   };
+  const delegationWorkBinder = createDelegationWorkBinder({
+    getWorkService: () => workServiceRef,
+    roleRegistry,
+    onChildWorkBound: (childSessionId, workId, workContext) => {
+      if (workId !== null || sessionPolicyRegistry.getSessionBinding(childSessionId)) {
+        sessionPolicyRegistry.bindSessionRole(childSessionId, {
+          workId,
+          workContext,
+        });
+      }
+    },
+  });
   const metisDelegationService = new MetisDelegationService({
     hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
     roleRegistry,
@@ -1876,6 +1928,11 @@ export function apply(
     eventBus: sessionEventBus,
     metisHome,
     listRegisteredWorkspacePaths,
+    workBinder: delegationWorkBinder,
+  });
+  const detachDelegationWorkLifecycleSync = attachDelegationWorkLifecycleSync({
+    delegationService: metisDelegationService,
+    getWorkService: () => workServiceRef,
   });
   metisDelegationServiceRef = metisDelegationService;
   hostRuntime.setDelegationService(metisDelegationService);
@@ -2017,6 +2074,7 @@ export function apply(
   provideHostService(ctx, "metisChiefService", chiefService);
 
   ctx.effect?.(() => () => {
+    detachDelegationWorkLifecycleSync();
     chiefLoop.dispose();
     chiefService.dispose();
     void workService.dispose();

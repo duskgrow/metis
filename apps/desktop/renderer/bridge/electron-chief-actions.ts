@@ -52,6 +52,14 @@ export interface ElectronChiefActionsOptions {
     nodeId: string,
     childSessionIds: readonly string[],
   ) => void;
+  readonly onWorkBindingHint?: (
+    nodeId: string,
+    bindings: ReadonlyArray<{
+      readonly childSessionId: string;
+      readonly workId?: string;
+    }>,
+    shouldRefreshBridge: boolean,
+  ) => void;
 }
 
 const DEFAULT_EVENTS_WAIT_MS = 25_000;
@@ -370,6 +378,8 @@ export function createElectronChiefActions(
     nodeId: string,
     event: ChiefEventDto,
     discoveredChildIds?: Set<string>,
+    discoveredBindings?: Map<string, string | undefined>,
+    refreshSignal?: { shouldRefreshBridge: boolean },
   ): boolean => {
     const cur = getChiefState(nodeId);
     if (
@@ -380,10 +390,21 @@ export function createElectronChiefActions(
       return false;
     }
 
-    const collectDelegationId = (raw: unknown): void => {
-      if (!discoveredChildIds || typeof raw !== "string") return;
-      const trimmed = raw.trim();
-      if (trimmed) discoveredChildIds.add(trimmed);
+    const collectDelegation = (rawChildId: unknown, rawWorkId?: unknown): void => {
+      if (typeof rawChildId !== "string") return;
+      const trimmed = rawChildId.trim();
+      if (!trimmed) return;
+      discoveredChildIds?.add(trimmed);
+      if (discoveredBindings) {
+        const workId =
+          typeof rawWorkId === "string" && rawWorkId.trim()
+            ? rawWorkId.trim()
+            : undefined;
+        const prev = discoveredBindings.get(trimmed);
+        if (workId || !discoveredBindings.has(trimmed)) {
+          discoveredBindings.set(trimmed, workId ?? prev);
+        }
+      }
     };
 
     const patch: {
@@ -409,7 +430,11 @@ export function createElectronChiefActions(
           patch.messages = merged.messages;
           patch.latestSeq = Math.max(cur.latestSeq, merged.maxRealSeq);
           if (event.message.kind === "delegation_card") {
-            collectDelegationId(event.message.meta.childSessionId);
+            collectDelegation(
+              event.message.meta.childSessionId,
+              event.message.meta.workId,
+            );
+            if (refreshSignal) refreshSignal.shouldRefreshBridge = true;
           }
         }
         break;
@@ -436,7 +461,10 @@ export function createElectronChiefActions(
         if (event.activeDelegations !== undefined) {
           patch.activeDelegations = [...event.activeDelegations];
           for (const d of event.activeDelegations) {
-            collectDelegationId(d.childSessionId);
+            collectDelegation(d.childSessionId, d.workId);
+          }
+          if (refreshSignal && event.activeDelegations.length > 0) {
+            refreshSignal.shouldRefreshBridge = true;
           }
         }
         if (event.queuedMessages !== undefined) {
@@ -480,11 +508,12 @@ export function createElectronChiefActions(
         if (event.activeDelegations !== undefined) {
           patch.activeDelegations = [...event.activeDelegations];
           for (const d of event.activeDelegations) {
-            collectDelegationId(d.childSessionId);
+            collectDelegation(d.childSessionId, d.workId);
           }
           for (const prev of cur.activeDelegations) {
-            collectDelegationId(prev.childSessionId);
+            collectDelegation(prev.childSessionId, prev.workId);
           }
+          if (refreshSignal) refreshSignal.shouldRefreshBridge = true;
         }
         break;
       }
@@ -569,9 +598,21 @@ export function createElectronChiefActions(
     const prevEventSeq = before.latestEventSeq;
     const prevLoadedMaxSeq = getMaxRealSeq(before.messages);
     const discoveredChildIds = new Set<string>();
+    const discoveredBindings = new Map<string, string | undefined>();
+    const refreshSignal = { shouldRefreshBridge: false };
     let changed = false;
     for (const ev of sortedEvents) {
-      if (applyChiefEvent(nodeId, ev, discoveredChildIds)) changed = true;
+      if (
+        applyChiefEvent(
+          nodeId,
+          ev,
+          discoveredChildIds,
+          discoveredBindings,
+          refreshSignal,
+        )
+      ) {
+        changed = true;
+      }
     }
 
     const after = getChiefState(nodeId);
@@ -610,6 +651,19 @@ export function createElectronChiefActions(
       changed = true;
     }
 
+    if (discoveredBindings.size > 0 || refreshSignal.shouldRefreshBridge) {
+      const bindingHints = [...discoveredBindings.entries()].map(
+        ([childSessionId, workId]) => ({
+          childSessionId,
+          ...(workId ? { workId } : {}),
+        }),
+      );
+      opts?.onWorkBindingHint?.(
+        nodeId,
+        bindingHints,
+        refreshSignal.shouldRefreshBridge,
+      );
+    }
     if (changed) emit();
     if (discoveredChildIds.size > 0) {
       opts?.onDelegationDiscovered?.(nodeId, [...discoveredChildIds]);

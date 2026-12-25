@@ -34,7 +34,7 @@
 ### 3. 无条件挂载 `metis-work` 与双层 Layer 3 上下文预算
 
 - **DSH 与 ACP 统一无条件挂载**：以 `shouldAttachMetisWork(role, origin)` 作为唯一真源判定——只要 `origin === 'chief'`、`role?.id === 'chief'` 或角色声明 `work.mutate`，即在 DSH 与 ACP 两条路径无条件 eager 挂载 `metis-work` 本地 MCP（`--role router`）。
-- **严格控制工具 schema 预算**：`chief` 挂载 `metis-work`（完整 4 动词实测 `1,644 B` / `1.61 KiB`）与 `metis-agents`（实测 `1,852 B` / `1.81 KiB`），合计 **`3,496 B`（`3.41 KiB`）**；主动排除 `metis-search`、`metis-terminal` 与 `metis-config`，单测硬锁 `<= 6 KiB`（`6,144 B`），在 [ADR 0008](./0008-multi-engine-acp-runtime.md) 的 `12 KiB`（`12,288 B`）AGY 硬预算下保留充裕余量。
+- **严格控制工具 schema 预算**：`chief` 挂载 `metis-work`（完整 4 动词实测 `1,644 B` / `1.61 KiB`）与 `metis-agents`（实测 `1,905 B` / `1.86 KiB`，含 `agent_spawn.work_id`），合计 **`3,549 B`（`3.47 KiB`）**；主动排除 `metis-search`、`metis-terminal` 与 `metis-config`，单测硬锁 `<= 6 KiB`（`6,144 B`），在 [ADR 0008](./0008-multi-engine-acp-runtime.md) 的 `12 KiB`（`12,288 B`）AGY 硬预算下保留充裕余量。
 - **双层有界 Layer 3 上下文**（`packages/agent-server/src/chief-context.ts`）：
   1. **`<METIS_CHIEF_BOOT_CONTEXT>`（`<= 3,686 B` / `3.6 KiB`）**：仅在创建新底层支撑会话时编译一次，按 `[REGISTERED_WORKSPACES]`（`1.1 KiB`）、`[LIVE_WORK_DIGEST]`（`1.0 KiB`）、`[WORKING_MEMORY]`（`1.2 KiB`）与 `[RECENT_TAIL]`（`0.3 KiB`）分区预算拼装，超预算时按 `RECENT_TAIL → REGISTERED_WORKSPACES → LIVE_WORK_DIGEST → WORKING_MEMORY` 顺序确定性裁剪；
   2. **`<METIS_CHIEF_LIVE_STATE>`（`<= 1,536 B` / `1.5 KiB`）**：每轮随线前缀注入（**绝不写入人类可见消息气泡**），按需承载 `[WORK_AND_WORKSPACE_DELTA]`（基于 `last_work_event_seq` 与 `last_ws_catalog_hash` 增量指纹）、`[PENDING_PIGGYBACK]`（L1 顺风车摘要）以及被动视野提示 `<FOREGROUND_VIEWPORT_HINT passive="true">`。视野提示显式声明仅供被动感知，绝不授予工作区所有权或写文件授权；标签净化正则同步剥离伪造闭合标签。
@@ -66,10 +66,14 @@
 - **L3（即时安灯，`<= 300 ms`）**：`approval_required`、`question`、`conflict` 与 `andon` 零合并延迟立即写入 `approval_card` / `work_card` 并推高统一待处理注意力计数；
 - **全异步无阻塞与条件卫生巡检**：`chief` 委派由提示词与服务端双重保障非阻塞全异步（服务端对 `origin === 'chief'` 钳制 `wait_ms = 0`），主动唤醒不再设 `3 次 / 10 分钟` 限流与 `consecutiveWakeups = 5` 自动暂停熔断（仅保留用户显式停止 `user_cancelled` 与会话归档/终结边界）；每 `30 min` 的 0-Token 卫生检查仅在 Work SQLite 已打开时执行，保持冷启动零副作用。
 
-### 7. `origin: 'chief'` 支撑会话隔离与 `delegatedByChief` 谱系透传
+### 7. 四层会话与空间归属契约及重启对账不变量
 
-- `chief` 创建的底层支撑会话统一写入 `origin: 'chief'` 并持久化于 `$METIS_HOME/sessions-meta.json`（DSH 与 ACP 跨重启保真）；`MetisHostRuntime.listSessions` 与 `GET /api/metis/sessions` 默认过滤隔离 `origin === 'chief'`，防止内部支撑窗口污染普通会话列表与侧栏。
-- 由 `chief`（`origin === 'chief'` 或 `roleId === 'chief'`）委派创建的子会话自动持久化 **`delegatedByChief: true`**，在会话汇总与 UI 侧保持溯源可见，与普通用户对话清晰区分。
+为彻底消除内部控制目录泄漏（如幽灵 `chief` / `scratch` 工作区）、临时委派污染侧栏「独立对话」以及进程重启后历史任务滞留「进行中」等状态割裂，系统确立严格的四层会话与空间归属契约：
+
+1. **Layer 1（Metis Chief 底层支撑会话，严格隐身）**：服务端以四重纵深判定（`origin === 'chief'`、非子代理的 `roleId === 'chief'`、规范 `cwd` 位于 `$METIS_HOME/work/chief`、以及命中 `chief_threads.active_session_id` / `chief_rollovers.{from,to}_session_id`）统一收敛为 `origin: 'chief'`，且对损坏的 `$METIS_HOME/sessions-meta.json` 执行 `.corrupt-<ts>.bak` 备份与单条目抢救；DSH `workspaces:list`、主进程回退与 Desktop 5 处 normalizer / 侧栏同步剔除内部控制目录（`work/chief`、`work/scratch`、`acp-cwd`、`acp-overlay`，显式放行用户托管 `worktrees/**`），彻底根除幽灵工作区与支撑会话外泄。
+2. **Layer 2（绑定事项的委派与执行会话，归入事项树）**：`agent_spawn` 支持可选 `work_id` 参数并在调用方已绑定事项时自动继承其 `workId`（形成 `chief` 显式传入 → `orchestrator` 绑定 → `worker` / `reviewer` 自动继承的不断链传递）；派发时经 `DelegationWorkBinderLike` 在 `WorkKernel` 中原子校验事项存在性、创建 `running` 态 `Run`、调用 `bindSessionToWork`、注入 Layer 3 `workContext`，并随子会话生命周期同步 `runs` 终态（`running → completed | failed | cancelled`）。侧栏「按项目」统一归入 `目标工作区（或未关联空间事项） → Work 事项 → 执行会话树`，并在 `WorkBridge` 与 `WorkItemHomeView` 去重父子同绑节点。
+3. **Layer 3（Chief 未绑事项的临时委派，收敛于中枢卡片）**：由 `chief` 派发且未绑定 `workId` 的临时调研/探路会话持久化 `delegatedByChief: true`，默认严格收纳于 `MetisChiefSurface` 内联 `ChiefDelegationCard` 与活跃「进行中」条（支持点击「查看过程」下钻完整 `ConversationPane` 并一键返回 Metis，且保留手动「关联到事项」升入 Layer 2 的能力），彻底排除在侧栏「独立对话」、「按状态」与 `ArchiveView` 之外。
+4. **Layer 4（人类工作区独立对话）与重启对账不变量**：人类在业务工作区主动发起的未绑事项对话及本地子代理保持于「独立对话」；跨进程重启后，`MetisDelegationService.listChildrenForParent({ includeCompleted: false })` 严格仅返回内存中仍在活跃追踪的子任务，并在 `MetisChiefService` 启动对账（`reconcilePersistedChildrenForParent`）中精准重水合真正仍在运行的子会话、同时将崩溃前滞留的 `delegation_card` 与 `delegation:*` 运行记录收敛至终态。
 
 ### 8. 单实例 `MetisChiefSurface`、按需 `WorkLedgerView` 与渐进卡片
 

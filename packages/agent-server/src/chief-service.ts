@@ -67,7 +67,11 @@ import {
   type ChiefWorkspaceSummary,
 } from './chief-context.ts'
 import type { HostPromptInternalOptions } from './host-runtime.ts'
-import type { DelegationChildSnapshot } from './metis-delegation-service.ts'
+import {
+  isActiveDelegationSnapshotStatus,
+  type DelegationChildSnapshot,
+  type ReconciledPersistedChildResult,
+} from './metis-delegation-service.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 
@@ -132,6 +136,12 @@ export interface ChiefDelegationServiceLike {
     opts?: { readonly includeCompleted?: boolean },
   ): readonly DelegationChildSnapshot[]
   reparentActiveChildren(fromParentSessionId: string, toParentSessionId: string): number
+  reconcilePersistedChildrenForParent?(
+    parentSessionId: string,
+    options?: {
+      readonly turnEpochByChildId?: ReadonlyMap<string, number>
+    },
+  ): Promise<readonly ReconciledPersistedChildResult[]>
   cancelChild?(parentSessionId: string, childSessionId: string): Promise<boolean>
   pauseParentAutoWakeup?(
     parentSessionId: string,
@@ -308,6 +318,33 @@ function toRolloverDto(record: ChiefRolloverRecord): ChiefRolloverDto {
   }
 }
 
+const TERMINAL_DELEGATION_CARD_STATUSES = new Set([
+  'completed',
+  'error',
+  'failed',
+  'cancelled',
+])
+
+function formatDelegationStatusText(status: string): string {
+  switch (status) {
+    case 'running':
+      return '执行中'
+    case 'completed':
+      return '已完成'
+    case 'waiting_permission':
+      return '等待权限确认'
+    case 'waiting_question':
+      return '等待回复'
+    case 'cancelled':
+      return '已停止'
+    case 'error':
+    case 'failed':
+      return '异常'
+    default:
+      return status
+  }
+}
+
 function toDelegationSummaryDto(snapshot: DelegationChildSnapshot): ChiefDelegationSummaryDto {
   return {
     childSessionId: snapshot.childSessionId,
@@ -315,6 +352,7 @@ function toDelegationSummaryDto(snapshot: DelegationChildSnapshot): ChiefDelegat
     ...(snapshot.roleName ? { roleName: snapshot.roleName } : {}),
     ...(snapshot.title ? { title: snapshot.title } : {}),
     ...(snapshot.cwd ? { cwd: snapshot.cwd, workspace: basename(snapshot.cwd) } : {}),
+    ...(snapshot.workId ? { workId: snapshot.workId } : {}),
     status: snapshot.status,
     ...(snapshot.startedAtMs !== undefined ? { startedAtMs: snapshot.startedAtMs } : {}),
     ...(snapshot.lastActivityMs !== undefined ? { lastActivityMs: snapshot.lastActivityMs } : {}),
@@ -377,6 +415,7 @@ export class MetisChiefService {
   private rolloverInFlight: Promise<ChiefRolloverResponse> | null = null
   private bootInFlight: Promise<{ thread: ChiefThreadRecord; rolledOver: boolean }> | null = null
   private migrationChecked = false
+  private startupReconciled = false
   private migrationInFlight: Promise<void> | null = null
   private disposed = false
 
@@ -400,6 +439,8 @@ export class MetisChiefService {
   }> = []
   private readonly idempotencyCache = new Map<string, { readonly message: ChiefMessageDto; readonly turnId: string }>()
   private readonly delegationCardMessageIds = new Map<string, ChiefMessageId>()
+  private readonly delegationCardStatusByKey = new Map<string, string>()
+  private readonly delegationCardWorkIdByKey = new Map<string, string>()
   private readonly cardDedupeMessageIds = new Map<string, ChiefMessageId>()
 
   constructor(options: MetisChiefServiceOptions) {
@@ -691,6 +732,201 @@ export class MetisChiefService {
     this.lastCursorBySessionId.set(sessionId, Math.max(prev, minSeq))
   }
 
+  /**
+   * Startup self-healing pass (idempotent, runs once per process):
+   * 1. Pre-warms `delegationCardMessageIds` / status cache from persisted `chief_messages`.
+   * 2. Reconciles persisted children via `delegationService.reconcilePersistedChildrenForParent`
+   *    so live warm children stay active while crashed/cold `delegation_card` entries settle.
+   * 3. Converges orphaned `status = 'running'` `delegation:*` Runs to `'cancelled'`.
+   */
+  private async reconcileStartupDelegationsAndRuns(
+    kernel: WorkKernel,
+    activeSessionId: string | null,
+  ): Promise<void> {
+    if (this.startupReconciled || this.disposed) return
+    this.startupReconciled = true
+
+    const recentMessages = kernel.listChiefMessages({
+      threadId: this.threadId,
+      limit: 200,
+    }).messages
+
+    const staleCardCandidates: Array<{
+      readonly msg: ChiefMessageRecord
+      readonly childSessionId: string
+      readonly turnEpoch: number
+      readonly key: string
+    }> = []
+
+    const maxTurnEpochByChildId = new Map<string, number>()
+
+    for (const msg of recentMessages) {
+      if (msg.kind !== 'delegation_card') continue
+      const childSessionId = optTrimmedStr(msg.meta.childSessionId)
+      if (!childSessionId) continue
+      const turnEpoch =
+        typeof msg.meta.turnEpoch === 'number' && Number.isFinite(msg.meta.turnEpoch)
+          ? Math.trunc(msg.meta.turnEpoch)
+          : 0
+      if (turnEpoch >= 1) {
+        const prevMax = maxTurnEpochByChildId.get(childSessionId) ?? 0
+        if (turnEpoch > prevMax) {
+          maxTurnEpochByChildId.set(childSessionId, turnEpoch)
+        }
+      }
+      const key = `${childSessionId}:${turnEpoch}`
+      this.delegationCardMessageIds.set(key, msg.id)
+      const cardStatus = optTrimmedStr(msg.meta.status)
+      if (cardStatus) {
+        this.delegationCardStatusByKey.set(key, cardStatus)
+      }
+      const cardWorkId = optTrimmedStr(msg.meta.workId)
+      if (cardWorkId) {
+        this.delegationCardWorkIdByKey.set(key, cardWorkId)
+      }
+      if (cardStatus && isActiveDelegationSnapshotStatus(cardStatus)) {
+        staleCardCandidates.push({ msg, childSessionId, turnEpoch, key })
+      }
+    }
+
+    const reconciledList =
+      activeSessionId && this.delegationService?.reconcilePersistedChildrenForParent
+        ? await this.delegationService
+            .reconcilePersistedChildrenForParent(activeSessionId, {
+              turnEpochByChildId: maxTurnEpochByChildId,
+            })
+            .catch(() => [] as readonly ReconciledPersistedChildResult[])
+        : []
+    const reconciledById = new Map<string, ReconciledPersistedChildResult>()
+    for (const item of reconciledList) {
+      reconciledById.set(item.childSessionId, item)
+    }
+
+    const summaryCache = new Map<string, HostSessionSummary | null>()
+    const inspectSummaryOnce = async (childSid: string): Promise<HostSessionSummary | null> => {
+      if (summaryCache.has(childSid)) {
+        return summaryCache.get(childSid) ?? null
+      }
+      const summary = await this.hostRuntime.getSessionSummary(childSid).catch(() => null)
+      summaryCache.set(childSid, summary)
+      return summary
+    }
+
+    for (const candidate of staleCardCandidates) {
+      if (this.disposed) return
+      const rec = reconciledById.get(candidate.childSessionId)
+      if (rec?.status === 'rehydrated_active') {
+        continue
+      }
+      let settledStatus: 'completed' | 'error' | 'cancelled' | null = null
+      if (rec) {
+        settledStatus = rec.status
+      } else {
+        const summary = await inspectSummaryOnce(candidate.childSessionId)
+        if (
+          summary &&
+          !summary.archived &&
+          (summary.state === 'running' ||
+            summary.state === 'approval' ||
+            summary.state === 'question')
+        ) {
+          continue
+        }
+        settledStatus =
+          summary?.state === 'error'
+            ? 'error'
+            : summary && !summary.archived && summary.state === 'idle' && (summary.lastSeq ?? 0) > 0
+              ? 'completed'
+              : 'cancelled'
+      }
+      if (!settledStatus) continue
+
+      const label =
+        optTrimmedStr(candidate.msg.meta.title) ??
+        optTrimmedStr(candidate.msg.meta.roleName) ??
+        optTrimmedStr(candidate.msg.meta.roleId) ??
+        candidate.childSessionId
+      const ws =
+        optTrimmedStr(candidate.msg.meta.workspace) ??
+        (optTrimmedStr(candidate.msg.meta.cwd)
+          ? basename(optTrimmedStr(candidate.msg.meta.cwd)!)
+          : undefined)
+      const detail =
+        optTrimmedStr(candidate.msg.meta.error) ?? optTrimmedStr(candidate.msg.meta.summary)
+      const nextContentMd = `${label}${ws ? ` · ${ws}` : ''} — ${formatDelegationStatusText(settledStatus)}${detail ? `\n${truncateUtf8Bytes(detail, 240)}` : ''}`
+      try {
+        kernel.updateChiefMessage(candidate.msg.id, {
+          contentMd: nextContentMd,
+          meta: {
+            ...candidate.msg.meta,
+            status: settledStatus,
+          },
+        })
+        this.delegationCardStatusByKey.set(candidate.key, settledStatus)
+      } catch {
+        // Best-effort startup card reconciliation.
+      }
+    }
+
+    // Converge zombie delegation runs left in `running` state across host restarts,
+    // aligning terminal Run status (`completed` / `failed` / `cancelled`) with child state.
+    const runningRuns = kernel.listRuns({ statuses: ['running'], limit: 200 })
+    for (const run of runningRuns) {
+      if (this.disposed) return
+      if (!run.executorId.startsWith('delegation:')) continue
+      const parts = run.executorId.split(':')
+      const childSid = parts.slice(2).join(':').trim()
+      let targetRunStatus: 'completed' | 'failed' | 'cancelled' = 'cancelled'
+      let targetSummary = 'Interrupted by host restart'
+      if (childSid) {
+        const rec = reconciledById.get(childSid)
+        if (rec?.status === 'rehydrated_active') {
+          continue
+        }
+        if (rec) {
+          if (rec.status === 'completed') {
+            targetRunStatus = 'completed'
+            targetSummary = 'Completed before host restart'
+          } else if (rec.status === 'error') {
+            targetRunStatus = 'failed'
+            targetSummary = 'Failed before host restart'
+          }
+        } else {
+          const summary = await inspectSummaryOnce(childSid)
+          if (
+            summary &&
+            !summary.archived &&
+            (summary.state === 'running' ||
+              summary.state === 'approval' ||
+              summary.state === 'question')
+          ) {
+            continue
+          }
+          if (summary?.state === 'error') {
+            targetRunStatus = 'failed'
+            targetSummary = 'Failed before host restart'
+          } else if (
+            summary &&
+            !summary.archived &&
+            summary.state === 'idle' &&
+            (summary.lastSeq ?? 0) > 0
+          ) {
+            targetRunStatus = 'completed'
+            targetSummary = 'Completed before host restart'
+          }
+        }
+      }
+      try {
+        kernel.updateRun(run.id, {
+          status: targetRunStatus,
+          summary: truncateUtf8Bytes(targetSummary, 500),
+        })
+      } catch {
+        // Best-effort startup run cleanup.
+      }
+    }
+  }
+
   /** Idempotent single-flight v1 coordinator -> v2 Chief timeline backfill and restart cursor seeding. */
   private async ensureMigratedFromV1(): Promise<ChiefThreadRecord> {
     const kernel = this.getKernel()
@@ -707,11 +943,13 @@ export class MetisChiefService {
       return kernel.getOrCreateChiefThread(this.threadId)
     }
     if (!activeSessionId) {
+      await this.reconcileStartupDelegationsAndRuns(kernel, null)
       this.migrationChecked = true
       return thread
     }
 
     const run = (async (): Promise<void> => {
+      await this.reconcileStartupDelegationsAndRuns(kernel, activeSessionId)
       const existingMessages = kernel.listChiefMessages({ threadId: this.threadId, limit: 1 })
       let summaryReadOk = true
       const summary = await this.hostRuntime
@@ -1134,6 +1372,7 @@ export class MetisChiefService {
     if (!activeSessionId) return []
     return this.delegationService
       .listChildrenForParent(activeSessionId, { includeCompleted: false })
+      .filter((snap) => !snap.completed && isActiveDelegationSnapshotStatus(snap.status))
       .map(toDelegationSummaryDto)
   }
 
@@ -2421,6 +2660,7 @@ export class MetisChiefService {
     readonly roleName?: string
     readonly title?: string
     readonly cwd?: string
+    readonly workId?: string
     readonly status: string
     readonly turnEpoch?: number
     readonly summary?: string
@@ -2429,20 +2669,26 @@ export class MetisChiefService {
     this.assertNotDisposed()
     const kernel = this.getKernel()
     const key = `${input.childSessionId}:${input.turnEpoch ?? 0}`
+    const existingId = this.delegationCardMessageIds.get(key)
+    const prevStatus = this.delegationCardStatusByKey.get(key)
+    if (
+      existingId &&
+      prevStatus &&
+      TERMINAL_DELEGATION_CARD_STATUSES.has(prevStatus) &&
+      input.status === 'idle'
+    ) {
+      const existingRecord = kernel
+        .listChiefMessages({ threadId: this.threadId, limit: 200 })
+        .messages.find((m) => m.id === existingId)
+      if (existingRecord) {
+        return toMessageDto(existingRecord)
+      }
+    }
+
+    const effectiveWorkId = optTrimmedStr(input.workId) ?? this.delegationCardWorkIdByKey.get(key)
     const label = input.title ?? input.roleName ?? input.roleId
     const ws = input.cwd ? basename(input.cwd) : undefined
-    const statusText =
-      input.status === 'running'
-        ? '执行中'
-        : input.status === 'completed'
-          ? '已完成'
-          : input.status === 'waiting_permission'
-            ? '等待权限确认'
-            : input.status === 'waiting_question'
-              ? '等待回复'
-              : input.status === 'error'
-                ? '异常'
-                : input.status
+    const statusText = formatDelegationStatusText(input.status)
     const detail = input.error ?? input.summary
     const contentMd = `${label}${ws ? ` · ${ws}` : ''} — ${statusText}${detail ? `\n${truncateUtf8Bytes(detail, 240)}` : ''}`
     const meta: Record<string, unknown> = {
@@ -2452,6 +2698,7 @@ export class MetisChiefService {
       ...(input.title ? { title: input.title } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(ws ? { workspace: ws } : {}),
+      ...(effectiveWorkId ? { workId: effectiveWorkId } : {}),
       status: input.status,
       turnEpoch: input.turnEpoch ?? 0,
       ...(input.summary ? { summary: input.summary } : {}),
@@ -2459,10 +2706,11 @@ export class MetisChiefService {
       level: 'L0',
     }
 
-    const existingId = this.delegationCardMessageIds.get(key)
     let dto: ChiefMessageDto
     if (existingId) {
       const updated = kernel.updateChiefMessage(existingId, { contentMd, meta })
+      this.delegationCardStatusByKey.set(key, input.status)
+      if (effectiveWorkId) this.delegationCardWorkIdByKey.set(key, effectiveWorkId)
       dto = toMessageDto(updated)
       this.emitEvent('message_updated', { message: dto })
     } else {
@@ -2476,6 +2724,8 @@ export class MetisChiefService {
         createdAt: this.nowIso(),
       })
       this.delegationCardMessageIds.set(key, created.id)
+      this.delegationCardStatusByKey.set(key, input.status)
+      if (effectiveWorkId) this.delegationCardWorkIdByKey.set(key, effectiveWorkId)
       dto = toMessageDto(created)
       this.emitEvent('message_appended', { message: dto })
     }

@@ -34,6 +34,7 @@ import {
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
+  isInternalMetisChiefCwd,
   isLikelyManagedWorktreePath,
   pathBaseName,
   resolveMainRepoRootFromGit,
@@ -59,7 +60,10 @@ import {
   clearSessionErrorsOnState,
   recordScopedErrorOnState,
 } from "./scoped-error-store";
-import { propagateArchivedToDescendants } from "./session-tree";
+import {
+  isChiefBackingSessionItem,
+  propagateArchivedToDescendants,
+} from "./session-tree";
 import type {
   DesktopSnapshot,
   ExternalEngineInfo,
@@ -946,7 +950,14 @@ export function normalizeHostSessionSummaries(
     const isAcp = summary.protocol !== "dsh";
     const driverId = summary.engineId.replace(/^acp:/u, "").trim() || "acp";
     const origin: SessionItem["origin"] =
-      summary.origin === "subagent" ? "subagent" : undefined;
+      summary.origin === "subagent"
+        ? "subagent"
+        : summary.origin === "chief" ||
+            (!summary.parentSessionId &&
+              (summary.roleId === "chief" ||
+                isInternalMetisChiefCwd(summary.cwd)))
+          ? "chief"
+          : undefined;
     const subagentMode =
       narrowSummarySubagentMode(summary.subagentMode) ??
       (isAcp && origin === "subagent" ? "one-shot" : undefined);
@@ -1489,7 +1500,7 @@ export async function hydrateNodeTier1(
     const prevNodeSessionIds = state.sessions
       .filter((s) => s.hostId === nodeId)
       .map((s) => s.id);
-    const incoming = hasUnifiedSessions
+    const rawIncoming = hasUnifiedSessions
       ? normalizeHostSessionSummaries(
           unifiedSessRes!.data!.sessions,
           liveHost,
@@ -1499,6 +1510,9 @@ export async function hydrateNodeTier1(
           fetchStartedAtMs,
         )
       : normalizeSessions(legacySessRes!.data, liveHost, wsData);
+    // Layer 1 defense-in-depth: never admit Chief backing sessions from older
+    // remote nodes into `state.sessions`.
+    const incoming = rawIncoming.filter((s) => !isChiefBackingSessionItem(s));
     const incomingIdSet = new Set(incoming.map((s) => s.id));
     opts?.onAuthoritativeSessionIds?.(incomingIdSet);
     if (opts?.shouldPreserveSession) {

@@ -90,6 +90,115 @@ export function isLikelyManagedWorktreePath(
   );
 }
 
+const INTERNAL_WORKTREES_CWD_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
+const INTERNAL_CHIEF_CWD_RE = /(?:^|\/)\.metis\/work\/chief(?:\/|$)/i;
+const INTERNAL_CONTROL_CWD_RE =
+  /(?:^|\/)\.metis\/(?:work\/(?:chief|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+
+function collapsePortableDotSegments(normPath: string): string {
+  const raw = normPath.trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  let prefix = "";
+  let rest = raw;
+  const driveMatch = /^([a-zA-Z]:)(\/|$)/.exec(raw);
+  if (driveMatch) {
+    prefix = `${driveMatch[1]}${driveMatch[2] ? "/" : ""}`;
+    rest = raw.slice(prefix.length);
+  } else if (raw.startsWith("//")) {
+    const uncMatch = /^(\/\/[^/]+\/[^/]+)(\/|$)/.exec(raw);
+    if (uncMatch) {
+      prefix = `${uncMatch[1]}${uncMatch[2] ? "/" : ""}`;
+      rest = raw.slice(prefix.length);
+    } else {
+      prefix = "//";
+      rest = raw.slice(2);
+    }
+  } else if (raw.startsWith("/")) {
+    prefix = "/";
+    rest = raw.slice(1);
+  }
+
+  const resolved: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
+        resolved.pop();
+      } else if (!prefix) {
+        resolved.push("..");
+      }
+      continue;
+    }
+    resolved.push(seg);
+  }
+  const joined = `${prefix}${resolved.join("/")}`;
+  if (joined === "/" || /^[a-zA-Z]:\/$/.test(joined)) return joined;
+  return joined.replace(/\/+$/, "");
+}
+
+function isEqualOrInsideNormalizedRoot(
+  normCandidate: string,
+  normRoot: string,
+): boolean {
+  if (!normCandidate || !normRoot) return false;
+  const candKey = workspacePathKey(normCandidate);
+  const rootKey = workspacePathKey(normRoot);
+  if (!candKey || !rootKey) return false;
+  return candKey === rootKey || candKey.startsWith(`${rootKey}/`);
+}
+
+/**
+ * Returns true if `cwd` points to or inside Metis's neutral Chief root
+ * (`<METIS_HOME>/work/chief`). Explicitly excludes `<METIS_HOME>/worktrees/**`.
+ */
+export function isInternalMetisChiefCwd(
+  cwd?: string | null,
+  metisHome?: string | null,
+): boolean {
+  const norm = collapsePortableDotSegments(normalizeWorkspacePath(cwd));
+  if (!norm) return false;
+  const normHome = collapsePortableDotSegments(normalizeWorkspacePath(metisHome));
+  if (normHome) {
+    if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/worktrees`)) {
+      return false;
+    }
+    if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/chief`)) {
+      return true;
+    }
+  }
+  if (INTERNAL_WORKTREES_CWD_RE.test(norm)) return false;
+  return INTERNAL_CHIEF_CWD_RE.test(norm);
+}
+
+/**
+ * Returns true if `cwd` points to or inside a Metis internal control directory
+ * (`work/chief`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must never
+ * appear as a user workspace node. Explicitly allows `<METIS_HOME>/worktrees/**`.
+ */
+export function isInternalMetisControlCwd(
+  cwd?: string | null,
+  metisHome?: string | null,
+): boolean {
+  const norm = collapsePortableDotSegments(normalizeWorkspacePath(cwd));
+  if (!norm) return false;
+  const normHome = collapsePortableDotSegments(normalizeWorkspacePath(metisHome));
+  if (normHome) {
+    if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/worktrees`)) {
+      return false;
+    }
+    if (
+      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/chief`) ||
+      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/scratch`) ||
+      isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-cwd`) ||
+      isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-overlay`)
+    ) {
+      return true;
+    }
+  }
+  if (INTERNAL_WORKTREES_CWD_RE.test(norm)) return false;
+  return INTERNAL_CONTROL_CWD_RE.test(norm);
+}
+
 export function deriveMainRepoRootFromCommonDir(
   commonDir?: string | null,
   cwd?: string | null,
