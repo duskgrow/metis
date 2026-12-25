@@ -1,4 +1,8 @@
 import type {
+  FastModelConfigResponse,
+  FastModelConfigUpdateRequest,
+  FastSlotsRequest,
+  FastSlotsResponse,
   MetisDirenvMode,
   MetisEnvSettingsResponse,
   MetisGlobalPermissionBaseline,
@@ -37,22 +41,20 @@ import type {
 } from "@metis/protocol/runtime";
 import type {
   CapabilityPackId,
-  ChiefCancelRequest,
-  ChiefCancelResponse,
-  ChiefConfigRequest,
-  ChiefConfigResponse,
-  ChiefEventsQuery,
-  ChiefEventsResponse,
-  ChiefMemoryGetResponse,
-  ChiefMemoryUpdateRequest,
-  ChiefMemoryUpdateResponse,
-  ChiefRolloverRequest,
-  ChiefRolloverResponse,
-  ChiefSendRequest,
-  ChiefSendResponse,
-  ChiefStateResponse,
-  ChiefTimelineQuery,
-  ChiefTimelineResponse,
+  SidecarAskRequest,
+  SidecarAskResponse,
+  SidecarCancelRequest,
+  SidecarCancelResponse,
+  SidecarEventsQuery,
+  SidecarEventsResponse,
+  SidecarPromoteRequest,
+  SidecarPromoteResponse,
+  SidecarThreadDeleteRequest,
+  SidecarThreadDeleteResponse,
+  SidecarThreadDetailResponse,
+  SidecarThreadQuery,
+  SidecarThreadsQuery,
+  SidecarThreadsResponse,
   WorkActionRequest,
   WorkActionResponse,
   WorkArtifactReadQuery,
@@ -73,6 +75,8 @@ import type {
   WorkDetailResponse,
   WorkDigestQuery,
   WorkDigestResponse,
+  WorkDispatchRequest,
+  WorkDispatchResponse,
   WorkEdgeMutateRequest,
   WorkEdgeMutateResponse,
   WorkEventsQuery,
@@ -97,6 +101,10 @@ import type {
   WorkRecallResponse,
   WorkSessionBindRequest,
   WorkSessionBindResponse,
+  WorkStreamQuery,
+  WorkStreamResponse,
+  WorkTriageRequest,
+  WorkTriageResponse,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkspaceFileWriteRequest,
@@ -633,6 +641,18 @@ export interface ElectronDesktopApi {
       direnv?: { readonly enabled?: MetisDirenvMode };
       cwd?: string;
     }): RpcRes<MetisEnvSettingsResponse>;
+    getFastModel?(req: {
+      nodeId: string;
+    }): RpcRes<FastModelConfigResponse & { readonly supported?: boolean }>;
+    saveFastModel?(
+      req: {
+        readonly nodeId: string;
+        readonly config?: FastModelConfigUpdateRequest;
+      } & FastModelConfigUpdateRequest,
+    ): RpcRes<FastModelConfigResponse>;
+    suggestFastSlots?(
+      req: { readonly nodeId: string } & FastSlotsRequest,
+    ): RpcRes<FastSlotsResponse>;
     sessionGrantsList?(req: {
       nodeId: string;
       sessionId: string;
@@ -972,44 +992,48 @@ export interface ElectronDesktopApi {
     }): RpcRes<
       WorkPacksResponse & { readonly supported?: boolean; readonly reason?: string }
     >;
-  };
-  readonly chief?: {
-    state(req: {
-      readonly nodeId: string;
-    }): RpcRes<ChiefStateResponse | { readonly supported: false }>;
-    timeline(
-      req: { readonly nodeId: string } & ChiefTimelineQuery,
+    stream?(
+      req: { readonly nodeId: string } & WorkStreamQuery,
     ): RpcRes<
-      | (ChiefTimelineResponse & { readonly supported?: true })
-      | { readonly supported: false }
+      WorkStreamResponse & { readonly supported?: boolean; readonly reason?: string }
     >;
-    send(
-      req: { readonly nodeId: string } & ChiefSendRequest,
-    ): RpcRes<ChiefSendResponse>;
-    config(
-      req: { readonly nodeId: string } & ChiefConfigRequest,
-    ): RpcRes<ChiefConfigResponse>;
-    cancel(
-      req: { readonly nodeId: string } & ChiefCancelRequest,
-    ): RpcRes<ChiefCancelResponse>;
-    events(
-      req: { readonly nodeId: string } & ChiefEventsQuery,
+    dispatch?(
+      req: { readonly nodeId: string } & WorkDispatchRequest,
+    ): RpcRes<WorkDispatchResponse>;
+    triage?(
+      req: { readonly nodeId: string } & WorkTriageRequest,
+    ): RpcRes<WorkTriageResponse>;
+    sidecarThreads?(
+      req: { readonly nodeId: string } & SidecarThreadsQuery,
     ): RpcRes<
-      | (ChiefEventsResponse & { readonly supported?: true })
-      | { readonly supported: false }
+      SidecarThreadsResponse & {
+        readonly supported?: boolean;
+        readonly reason?: string;
+      }
     >;
-    memoryGet(req: {
-      readonly nodeId: string;
-    }): RpcRes<
-      | (ChiefMemoryGetResponse & { readonly supported?: true })
-      | { readonly supported: false }
+    sidecarThreadGet?(
+      req: { readonly nodeId: string } & SidecarThreadQuery,
+    ): RpcRes<SidecarThreadDetailResponse>;
+    sidecarThreadDelete?(
+      req: { readonly nodeId: string } & SidecarThreadDeleteRequest,
+    ): RpcRes<SidecarThreadDeleteResponse>;
+    sidecarAsk?(
+      req: { readonly nodeId: string } & SidecarAskRequest,
+    ): RpcRes<SidecarAskResponse>;
+    sidecarCancel?(
+      req: { readonly nodeId: string } & SidecarCancelRequest,
+    ): RpcRes<SidecarCancelResponse>;
+    sidecarEvents?(
+      req: { readonly nodeId: string } & SidecarEventsQuery,
+    ): RpcRes<
+      SidecarEventsResponse & {
+        readonly supported?: boolean;
+        readonly reason?: string;
+      }
     >;
-    memoryUpdate(
-      req: { readonly nodeId: string } & ChiefMemoryUpdateRequest,
-    ): RpcRes<ChiefMemoryUpdateResponse>;
-    rollover(
-      req: { readonly nodeId: string } & ChiefRolloverRequest,
-    ): RpcRes<ChiefRolloverResponse>;
+    sidecarPromote?(
+      req: { readonly nodeId: string } & SidecarPromoteRequest,
+    ): RpcRes<SidecarPromoteResponse>;
   };
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;

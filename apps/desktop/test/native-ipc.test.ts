@@ -1185,3 +1185,69 @@ test("resolveDesktopAppIconPath selects platform icon when present and launchNat
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("P1-D IPC cutover: retires all 9 chief:* channels and registers runtime:fast* + work:{stream,dispatch,triage,sidecar*} channels", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-ipc-p1d-"));
+  try {
+    const channelValues = Object.values(METIS_IPC_CHANNELS);
+    assert.equal(
+      channelValues.some((ch) => ch.startsWith("metis:chief:")),
+      false,
+      "All legacy metis:chief:* IPC channels must be removed",
+    );
+
+    const requiredNewChannels = [
+      METIS_IPC_CHANNELS.runtimeGetFastModel,
+      METIS_IPC_CHANNELS.runtimeSaveFastModel,
+      METIS_IPC_CHANNELS.runtimeSuggestFastSlots,
+      METIS_IPC_CHANNELS.workStream,
+      METIS_IPC_CHANNELS.workDispatch,
+      METIS_IPC_CHANNELS.workTriage,
+      METIS_IPC_CHANNELS.workSidecarThreads,
+      METIS_IPC_CHANNELS.workSidecarThreadGet,
+      METIS_IPC_CHANNELS.workSidecarThreadDelete,
+      METIS_IPC_CHANNELS.workSidecarAsk,
+      METIS_IPC_CHANNELS.workSidecarCancel,
+      METIS_IPC_CHANNELS.workSidecarEvents,
+      METIS_IPC_CHANNELS.workSidecarPromote,
+    ];
+    for (const ch of requiredNewChannels) {
+      assert.ok(channelValues.includes(ch), `Missing expected IPC channel ${ch}`);
+    }
+
+    const fakeIpc = createFakeIpcMain();
+    const rpcCalls: Array<{ nodeId: string; method: string; params: unknown }> =
+      [];
+    const handle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain,
+      configStore: new DesktopConfigStore({ configDir: dir }),
+      getSnapshot: () => ({
+        deviceId: "dev-p1d",
+        publicKeyPem: "pk",
+        hubConnected: false,
+        activeNodeId: "local-private",
+        nodes: [],
+      }),
+      refreshNodes: async () => {},
+      nodeRpc: {
+        async call(nodeId, method, params) {
+          rpcCalls.push({ nodeId, method, params });
+          return { ok: true, data: { ok: true, method } };
+        },
+      },
+    });
+
+    for (const ch of requiredNewChannels) {
+      const res = (await fakeIpc.invoke(ch, { nodeId: "local-private" })) as {
+        ok: boolean;
+        data?: { method: string };
+      };
+      assert.equal(res.ok, true, `IPC channel ${ch} failed`);
+      assert.equal(res.data?.method, ch.replace(/^metis:/, ""));
+    }
+    assert.equal(rpcCalls.length, requiredNewChannels.length);
+    handle.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,4 @@
-import { isMetisChiefRootPath } from "@metis/dsh-adapter";
+import { isMetisWorkSidecarPath } from "@metis/dsh-adapter";
 import {
   parseHostEngineAuthState,
   parseHostPermissionDecision,
@@ -62,7 +62,6 @@ import {
 } from "@metis/protocol";
 import type { HostSessionOrigin } from "@metis/protocol/runtime";
 import type {
-  ChiefUnsupportedPayload,
   IpcResult,
   WorkBridgeIpcResponse,
   WorkCoordinatorIpcResponse,
@@ -73,6 +72,9 @@ import type {
   WorkListIpcResponse,
   WorkPacksIpcResponse,
   WorkRecallIpcResponse,
+  WorkSidecarEventsIpcResponse,
+  WorkSidecarThreadsIpcResponse,
+  WorkStreamIpcResponse,
 } from "./ipc-contract.js";
 import {
   ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
@@ -1449,13 +1451,12 @@ export function convertLegacyAcpSessionSummary(
   const lastTelemetry = normalizeTelemetrySummary(raw.lastTelemetry);
   const roleId = strTrim(raw, "roleId");
   const parentSessionId = strTrim(raw, "parentSessionId");
-  const origin =
+  const origin: HostSessionOrigin | undefined =
     raw.origin === "subagent"
       ? "subagent"
-      : raw.origin === "chief" ||
-          (!parentSessionId &&
-            (roleId === "chief" || Boolean(cwd && isMetisChiefRootPath(cwd))))
-        ? "chief"
+      : raw.origin === "sidecar" ||
+          (!parentSessionId && Boolean(cwd && isMetisWorkSidecarPath(cwd)))
+        ? "sidecar"
         : raw.origin === "user"
           ? "user"
           : undefined;
@@ -1531,7 +1532,6 @@ export function convertLegacyAcpSessionSummary(
     ...(lastTelemetry ? { lastTelemetry } : {}),
     ...(origin ? { origin } : {}),
     ...(roleId ? { roleId } : {}),
-    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
@@ -1673,12 +1673,12 @@ export function convertLegacyDshSessionSummary(
   const parentSessionId =
     strTrim(raw, "parentSessionId") ??
     (subagentRec ? strTrim(subagentRec, "parentSessionId") : undefined);
-  const origin =
-    raw.origin === "chief" ||
+  const origin: HostSessionOrigin | undefined =
+    raw.origin === "sidecar" ||
     (!parentSessionId &&
       raw.origin !== "subagent" &&
-      (roleId === "chief" || Boolean(cwd && isMetisChiefRootPath(cwd))))
-      ? "chief"
+      Boolean(cwd && isMetisWorkSidecarPath(cwd)))
+      ? "sidecar"
       : raw.origin === "subagent" || parentSessionId
         ? "subagent"
         : undefined;
@@ -1726,7 +1726,6 @@ export function convertLegacyDshSessionSummary(
     ...(queuedCount !== undefined ? { queuedCount } : {}),
     ...(origin ? { origin } : {}),
     ...(roleId ? { roleId } : {}),
-    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
@@ -2934,22 +2933,37 @@ export function buildUnsupportedWorkPacks(): WorkPacksIpcResponse {
   };
 }
 
+export function buildUnsupportedWorkStream(): WorkStreamIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    events: [],
+    latestStreamSeq: 0,
+  };
+}
+
+export function buildUnsupportedWorkSidecarThreads(): WorkSidecarThreadsIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    threads: [],
+    total: 0,
+  };
+}
+
+export function buildUnsupportedWorkSidecarEvents(): WorkSidecarEventsIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    events: [],
+    latestSeq: 0,
+  };
+}
+
 export function buildUnsupportedWorkWriteError(): IpcResult<never> {
   return {
     ok: false,
     code: "WORK_UNSUPPORTED",
     error: "当前节点版本暂不支持 Metis Work OS，请升级节点服务端",
-  };
-}
-
-export function buildUnsupportedChiefPayload(): ChiefUnsupportedPayload {
-  return { supported: false };
-}
-
-export function buildUnsupportedChiefWriteError(): IpcResult<never> {
-  return {
-    ok: false,
-    code: "CHIEF_UNSUPPORTED",
-    error: "当前节点版本暂不支持 Metis Chief，请升级节点服务端",
   };
 }

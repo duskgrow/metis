@@ -92,6 +92,11 @@ export function resolveMetisEnvSettingsPath(metisHome?: string): string {
   return join(resolveMetisHostConfigDir(metisHome), "env-settings.json");
 }
 
+/** Resolve Metis fast-model configuration file under `METIS_HOME/host/fast-model.json`. */
+export function resolveMetisFastModelConfigPath(metisHome?: string): string {
+  return join(resolveMetisHostConfigDir(metisHome), "fast-model.json");
+}
+
 /** Resolve Metis managed terminal temp directory under `METIS_HOME/tmp/terminal`. */
 export function resolveMetisTerminalTmpDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "tmp", "terminal");
@@ -102,9 +107,9 @@ export function resolveMetisArtifactsDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "artifacts");
 }
 
-/** Resolve Metis workspace-neutral chief root directory under `METIS_HOME/work/chief`. */
-export function resolveMetisChiefRootDir(metisHome?: string): string {
-  return join(resolveMetisRoot(metisHome), "work", "chief");
+/** Resolve Metis isolated read-only sidecar directory under `METIS_HOME/work/sidecar`. */
+export function resolveMetisWorkSidecarDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "work", "sidecar");
 }
 
 /** Resolve Metis fallback scratch directory for zero-workspace Work items under `METIS_HOME/work/scratch`. */
@@ -182,16 +187,16 @@ function normalizePortableSlashes(candidatePath: string): string {
 }
 
 const PORTABLE_WORKTREES_SEGMENT_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
-const PORTABLE_CHIEF_ROOT_RE = /(?:^|\/)\.metis\/work\/chief(?:\/|$)/i;
+const PORTABLE_WORK_SIDECAR_RE = /(?:^|\/)\.metis\/work\/sidecar(?:\/|$)/i;
 const PORTABLE_INTERNAL_CONTROL_RE =
-  /(?:^|\/)\.metis\/(?:work\/(?:chief|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+  /(?:^|\/)\.metis\/(?:work\/(?:sidecar|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
 
 /**
- * Returns true if `candidatePath` is equal to or inside `<METIS_HOME>/work/chief`
- * (or a standard remote `.../.metis/work/chief` path). Explicitly excludes
- * `<METIS_HOME>/worktrees/**`.
+ * Returns true if `candidatePath` is equal to or inside `<METIS_HOME>/work/sidecar`
+ * (or a standard remote `.../.metis/work/sidecar` path). Explicitly excludes
+ * `<METIS_HOME>/worktrees/**` and keeps `<METIS_HOME>/work/scratch` distinct.
  */
-export function isMetisChiefRootPath(
+export function isMetisWorkSidecarPath(
   candidatePath: string,
   metisHome?: string,
 ): boolean {
@@ -205,15 +210,15 @@ export function isMetisChiefRootPath(
   ) {
     return false;
   }
-  if (isPathEqualOrInside(resolveMetisChiefRootDir(root), trimmed)) {
+  if (isPathEqualOrInside(resolveMetisWorkSidecarDir(root), trimmed)) {
     return true;
   }
-  return PORTABLE_CHIEF_ROOT_RE.test(portable);
+  return PORTABLE_WORK_SIDECAR_RE.test(portable);
 }
 
 /**
  * Returns true if `candidatePath` points to or inside a Metis internal control
- * directory (`work/chief`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must
+ * directory (`work/sidecar`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must
  * never be surfaced as a user workspace.
  *
  * Explicitly allows `<METIS_HOME>/worktrees/**`, which are user-managed Git
@@ -234,7 +239,7 @@ export function isMetisInternalControlPath(
     return false;
   }
   const internalRoots = [
-    resolveMetisChiefRootDir(root),
+    resolveMetisWorkSidecarDir(root),
     resolveMetisWorkScratchDir(root),
     resolveMetisAcpCwdDir(root),
     resolveMetisAcpOverlayDir(root),

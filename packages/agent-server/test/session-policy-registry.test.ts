@@ -270,55 +270,52 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         'ask_strict',
       )
 
-      // Router role: ZERO write/shell/config tools on DSH, allows work_mutate (with compost ask_strict)
-      registry.bindSessionRole('dsh-router', { roleId: 'router', cwd })
-      const routerDenied = provider.getDeniedToolNames('dsh-router') ?? []
-      assert.ok(routerDenied.includes('write'))
-      assert.ok(routerDenied.includes('edit'))
-      assert.ok(routerDenied.includes('apply_patch'))
-      assert.ok(routerDenied.includes('bash'))
-      assert.ok(routerDenied.includes('config_read'))
-      assert.ok(routerDenied.includes('config_propose'))
+      // Sidecar origin: hard zero-tool isolation (all read/search/write/shell/ui/media/work/config/mcp tools denied)
+      registry.bindSessionRole('dsh-sidecar', { roleId: 'explorer', origin: 'sidecar', cwd })
+      const sidecarDenied = provider.getDeniedToolNames('dsh-sidecar') ?? []
+      assert.ok(sidecarDenied.includes('write'))
+      assert.ok(sidecarDenied.includes('edit'))
+      assert.ok(sidecarDenied.includes('apply_patch'))
+      assert.ok(sidecarDenied.includes('bash'))
+      assert.ok(sidecarDenied.includes('glob'))
+      assert.ok(sidecarDenied.includes('grep'))
+      assert.ok(sidecarDenied.includes('list_dir'))
+      assert.ok(sidecarDenied.includes('ask_user'))
+      assert.ok(sidecarDenied.includes('todo_write'))
+      assert.ok(sidecarDenied.includes('update_plan'))
+      assert.ok(sidecarDenied.includes('generate_image'))
+      assert.ok(sidecarDenied.includes('config_read'))
+      assert.ok(sidecarDenied.includes('config_propose'))
+      assert.ok(sidecarDenied.includes('work_query'))
+      assert.ok(sidecarDenied.includes('work_mutate'))
+      assert.ok(sidecarDenied.includes('mcp__metis-work__work_query'))
+      assert.ok(sidecarDenied.includes('mcp__*'))
+      assert.equal(provider.getSessionOrigin?.('dsh-sidecar'), 'sidecar')
       assert.equal(
-        provider.evaluateTool('dsh-router', {
+        provider.evaluateTool('dsh-sidecar', {
           name: 'write',
           arguments: { path: join(cwd, 'docs/guide.md') },
         })?.decision,
         'deny',
       )
       assert.equal(
-        provider.evaluateTool('dsh-router', {
-          name: 'bash',
-          arguments: { command: 'ls' },
+        provider.evaluateTool('dsh-sidecar', {
+          name: 'work_query',
+          arguments: { op: 'digest' },
         })?.decision,
         'deny',
       )
-      assert.equal(
-        provider.evaluateTool('dsh-router', {
-          name: 'mcp__metis-work__work_mutate',
-          arguments: { op: 'advance', workId: 'wrk_1' },
-        })?.decision,
-        'allow',
-      )
-      assert.equal(
-        provider.evaluateTool('dsh-router', {
-          name: 'mcp__metis-work__work_mutate',
-          arguments: { op: 'compost', workId: 'wrk_1' },
-        })?.decision,
-        'ask_strict',
-      )
 
-      // Work OS fallback role synthesis: !allowWorkspaceWrite + work_mutate resolves router (zero write tools)
+      // Work OS fallback role synthesis: !allowWorkspaceWrite + work_mutate resolves fail-closed read-only explorer + work.mutate
       registry.setDshWorkPolicy('dsh-work-router-fallback', {
         allowedMcpVerbs: ['work_query', 'work_recall', 'work_signal', 'work_mutate'],
         allowWorkspaceWrite: false,
       })
       const routerFallbackCaps = provider.getSessionCapabilities('dsh-work-router-fallback') ?? []
       assert.ok(routerFallbackCaps.includes('work.mutate'))
-      assert.ok(routerFallbackCaps.includes('ui.ask_user'))
-      assert.ok(routerFallbackCaps.includes('agents.delegate'))
       assert.equal(routerFallbackCaps.includes('fs.write'), false)
       assert.equal(routerFallbackCaps.includes('terminal.exec'), false)
+      assert.equal(routerFallbackCaps.includes('agents.delegate'), false)
       assert.ok((provider.getDeniedToolNames('dsh-work-router-fallback') ?? []).includes('write'))
       assert.equal(
         provider.evaluateTool('dsh-work-router-fallback', {
@@ -333,6 +330,13 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
           arguments: { op: 'advance', workId: 'wrk_2' },
         })?.decision,
         'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-router-fallback', {
+          name: 'work_mutate',
+          arguments: { op: 'compost', workId: 'wrk_2' },
+        })?.decision,
+        'deny',
       )
 
       // Planner allows .metis/plans/spec.md and docs/guide.md, denies src/app.ts
@@ -725,9 +729,9 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       })
       const provider = registry.asAgentBaseProvider()
 
-      // Root chief (depth 0, maxDepth 2) spawns planner (depth 1, maxDepth 1) -> remainingDepth = 0
-      registry.bindSessionRole('chief-root', {
-        roleId: 'chief',
+      // Root orchestrator (depth 0, maxDepth 2) spawns planner (depth 1, maxDepth 1) -> remainingDepth = 0
+      registry.bindSessionRole('orch-root', {
+        roleId: 'orchestrator',
         cwd,
         delegationDepth: 0,
       })
@@ -735,21 +739,21 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         roleId: 'planner',
         cwd,
         origin: 'subagent',
-        parentSessionId: 'chief-root',
+        parentSessionId: 'orch-root',
         subagentMode: 'continuable',
         delegationDepth: 1,
       })
 
-      // Chief at depth 0 keeps agent_spawn and receives DELEGATION_ROSTER with explorer/planner/orchestrator
-      const chiefDenied = provider.getDeniedToolNames('chief-root') ?? []
-      assert.equal(chiefDenied.includes('agent_spawn'), false)
-      const chiefSections = provider.getPromptSections('chief-root', { model: 'gemini-3-pro' }) ?? []
-      const chiefBoundaries = chiefSections.find((s) => s.id === 'metis-runtime-boundaries')!
-      assert.match(chiefBoundaries.content, /<DELEGATION_ROSTER>/)
-      assert.ok(chiefBoundaries.content.includes('| `orchestrator` |'))
-      assert.ok(chiefBoundaries.content.includes('| `planner` |'))
+      // Orchestrator at depth 0 keeps agent_spawn and receives DELEGATION_ROSTER with explorer/planner/worker/reviewer
+      const orchDenied = provider.getDeniedToolNames('orch-root') ?? []
+      assert.equal(orchDenied.includes('agent_spawn'), false)
+      const orchSections = provider.getPromptSections('orch-root', { model: 'gemini-3-pro' }) ?? []
+      const orchBoundaries = orchSections.find((s) => s.id === 'metis-runtime-boundaries')!
+      assert.match(orchBoundaries.content, /<DELEGATION_ROSTER>/)
+      assert.ok(orchBoundaries.content.includes('| `worker` |'))
+      assert.ok(orchBoundaries.content.includes('| `planner` |'))
 
-      // Planner at depth 1 under chief has remainingDepth 0 -> agent_spawn denied + DELEGATION_BUDGET_EXHAUSTED
+      // Planner at depth 1 under orchestrator has remainingDepth 0 -> agent_spawn denied + DELEGATION_BUDGET_EXHAUSTED
       const plannerDenied = provider.getDeniedToolNames('planner-depth-1') ?? []
       assert.ok(plannerDenied.includes('agent_spawn'))
       const plannerSections = provider.getPromptSections('planner-depth-1') ?? []
@@ -759,11 +763,11 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       assert.equal(plannerBoundaries.content.includes('<DELEGATION_ROSTER>'), false)
 
       // Work context set -> Layer 3 appears; workContext: null -> Layer 3 cleared
-      registry.bindSessionRole('chief-root', { workContext: 'Bound Work Item: wrk_7 (active)' })
-      const withWork = provider.getPromptSections('chief-root') ?? []
+      registry.bindSessionRole('orch-root', { workContext: 'Bound Work Item: wrk_7 (active)' })
+      const withWork = provider.getPromptSections('orch-root') ?? []
       assert.ok(withWork.some((s) => s.id === 'metis-work-context' && s.content.includes('wrk_7')))
-      registry.bindSessionRole('chief-root', { workContext: null })
-      const withoutWork = provider.getPromptSections('chief-root') ?? []
+      registry.bindSessionRole('orch-root', { workContext: null })
+      const withoutWork = provider.getPromptSections('orch-root') ?? []
       assert.equal(withoutWork.some((s) => s.id === 'metis-work-context'), false)
     } finally {
       safeRemoveTree(metisHome)

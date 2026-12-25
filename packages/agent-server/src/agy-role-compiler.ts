@@ -11,7 +11,6 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
   type HostSessionOrigin,
   type MetisGlobalPermissionBaseline,
@@ -305,7 +304,10 @@ function isCapabilityPermittedByRole(
     | 'search.code'
     | 'agents.delegate'
     | 'agents.message'
-    | 'metis.config',
+    | 'metis.config'
+    | 'work.read'
+    | 'work.signal'
+    | 'work.mutate',
 ): boolean {
   const rules = role.permissions.rules ?? []
   const hasScopedNonDenyRule = rules.some(
@@ -382,16 +384,21 @@ export function shouldAttachMetisAgents(
 
 /**
  * SSOT predicate determining whether a session should have the built-in
- * `metis-work` 4-verb Work OS MCP server attached (always true when
- * `origin === 'chief'`, `role?.id === 'chief'`, or `role` includes `'work.mutate'`).
+ * `metis-work` capability MCP shim attached via `InternalCapabilityBridge`.
+ * Returns `false` unconditionally for `origin === 'sidecar'`, and `true` if
+ * the role permits any of `'work.read' | 'work.signal' | 'work.mutate'`.
  */
 export function shouldAttachMetisWork(
   role: MetisRoleSpec | undefined,
   origin?: HostSessionOrigin,
 ): boolean {
-  if (origin === 'chief') return true
-  if (role?.id === CHIEF_METIS_ROLE_ID) return true
-  return role?.capabilities.includes('work.mutate') === true
+  if (origin === 'sidecar') return false
+  if (!role) return false
+  return (
+    isCapabilityPermittedByRole(role, 'work.read') ||
+    isCapabilityPermittedByRole(role, 'work.signal') ||
+    isCapabilityPermittedByRole(role, 'work.mutate')
+  )
 }
 
 /**
@@ -413,6 +420,9 @@ function deriveEagerMcpServers(
     readonly remainingDelegationDepth?: number
   },
 ): string[] {
+  if (options?.origin === 'sidecar') {
+    return []
+  }
   const attachedSet =
     attachedMcpServers && attachedMcpServers.length > 0
       ? new Set(attachedMcpServers.map((s) => s.trim()).filter(Boolean))
@@ -432,17 +442,15 @@ function deriveEagerMcpServers(
     if (delegationBackend === 'metis-mcp' && server === 'metis-agents') {
       return true
     }
-    if (server === 'metis-config') {
+    if (server === 'metis-config' || server === 'metis-work') {
       return true
     }
     return false
   }
 
-  let hasWorkCap = false
   let hasWildcardMcp = false
   for (const cap of role.capabilities) {
     if (cap === 'work.read' || cap === 'work.signal' || cap === 'work.mutate') {
-      hasWorkCap = true
       continue
     }
     if (cap === 'mcp:*') {
@@ -473,7 +481,7 @@ function deriveEagerMcpServers(
     }
   }
 
-  if ((hasWorkCap || shouldAttachMetisWork(role, options?.origin)) && attachedSet?.has('metis-work')) {
+  if (shouldAttachMetisWork(role, options?.origin) && attachedSet?.has('metis-work')) {
     eager.add('metis-work')
   }
 
@@ -698,7 +706,8 @@ export class AgyRoleCompiler {
     const platform = options.platform ?? this.platform
     const globalBaseline = options.globalBaseline ?? DEFAULT_GLOBAL_PERMISSION_BASELINE
 
-    const agentName = `metis-${role.id}`
+    const isSidecar = options.origin === 'sidecar'
+    const agentName = isSidecar ? 'metis-sidecar' : `metis-${role.id}`
     const remainingDelegationDepth =
       options.delegationContext !== undefined
         ? Math.max(
@@ -707,12 +716,14 @@ export class AgyRoleCompiler {
               (options.delegationContext.currentDepth ?? 0),
           )
         : undefined
-    const tools = mapRoleCapabilitiesToAgyTools(
-      role,
-      terminalBackend,
-      delegationBackend,
-      remainingDelegationDepth,
-    )
+    const tools = isSidecar
+      ? []
+      : mapRoleCapabilitiesToAgyTools(
+          role,
+          terminalBackend,
+          delegationBackend,
+          remainingDelegationDepth,
+        )
     const toolSet = new Set(tools)
 
     const agentMdPath = join(this.overlayDir, '.agents', 'agents', agentName, 'agent.md')
@@ -752,11 +763,14 @@ export class AgyRoleCompiler {
       }
     }
 
-    // For roles without write access (no fs.write or read-only sandbox without scoped write allow),
-    // deny ALL known file-write tool aliases as defense-in-depth.
+    // For sidecar sessions or roles without write access (no fs.write or read-only sandbox
+    // without scoped write allow), deny ALL known file-write tool aliases as defense-in-depth.
     const capSet = new Set<string>(role.capabilities)
     const hasScopedAllow = hasScopedWriteAllowRule(role)
-    if (!hasScopedAllow && (!capSet.has('fs.write') || role.permissions.sandbox === 'read-only')) {
+    if (
+      isSidecar ||
+      (!hasScopedAllow && (!capSet.has('fs.write') || role.permissions.sandbox === 'read-only'))
+    ) {
       for (const writeAlias of AGY_WRITE_TOOL_ALIASES) {
         deniedToolsSet.add(writeAlias)
       }

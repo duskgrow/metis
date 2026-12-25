@@ -29,7 +29,7 @@ import {
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
-  isInternalMetisChiefCwd,
+  isInternalMetisSidecarCwd,
   isLikelyManagedWorktreePath,
   pathBaseName,
   resolveMainRepoRootFromGit,
@@ -771,10 +771,9 @@ export function normalizeAcpSessionSummary(
   const origin: SessionItem["origin"] =
     raw.origin === "subagent"
       ? "subagent"
-      : raw.origin === "chief" ||
-          (!parentSessionId &&
-            (str(raw.roleId) === "chief" || isInternalMetisChiefCwd(cwd)))
-        ? "chief"
+      : raw.origin === "sidecar" ||
+          (!parentSessionId && isInternalMetisSidecarCwd(cwd))
+        ? "sidecar"
         : undefined;
   const forkedFromSessionId = str(raw.forkedFromSessionId);
   const forkedAtSeq = num(raw.forkedAtSeq);
@@ -844,7 +843,6 @@ export function normalizeAcpSessionSummary(
     ...(repoRoot ? { repoRoot } : {}),
     ...(mainRepoRoot ? { mainRepoRoot } : {}),
     ...(origin ? { origin } : {}),
-    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(forkedFromSessionId ? { forkedFromSessionId } : {}),
     ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),

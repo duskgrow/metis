@@ -89,23 +89,15 @@ export function TopBar({
     totalCount: pendingCount,
     runningCount,
     blockingCount,
-    chiefAttentionCount,
     hasActivity,
   } = useMemo(() => buildUnifiedAttentionItems(snapshot), [snapshot]);
 
-  const activeChiefState = useMemo(() => {
-    if (activeNodeId && snapshot.chiefByNode?.[activeNodeId]) {
-      return snapshot.chiefByNode[activeNodeId];
-    }
-    const online = snapshot.hosts.find((h) => h.status === "online");
-    return online ? snapshot.chiefByNode?.[online.id] : undefined;
-  }, [activeNodeId, snapshot.chiefByNode, snapshot.hosts]);
+  void activeNodeId;
 
-  const chiefOrbTone =
-    blockingCount > 0 || chiefAttentionCount > 0
+  const orbTone =
+    blockingCount > 0
       ? "attention"
-      : activeChiefState?.status === "running" ||
-          activeChiefState?.status === "rolling_over"
+      : runningCount > 0
         ? "running"
         : "idle";
 
@@ -188,8 +180,7 @@ export function TopBar({
   const isWorkMode =
     effectiveMode === "work_ledger" || effectiveMode === "work_item";
   const showCompactBreadcrumb =
-    effectiveMode !== "chief" &&
-    (isWorkMode || effectiveMode === "archive" || !sidebarOpen || inspectorFull);
+    isWorkMode || effectiveMode === "archive" || !sidebarOpen || inspectorFull;
 
   const badgeLabel = (item: UnifiedAttentionItem): string => {
     if (item.kind === "work_conflict") return "方案分歧";
@@ -501,23 +492,17 @@ export function TopBar({
         {onToggleChiefDrawer && (
           <button
             type="button"
-            className={`metis-summon-orb tone-${chiefOrbTone} ${
-              chiefDrawerOpen || effectiveMode === "chief" ? "active" : ""
+            className={`metis-summon-orb tone-${orbTone} ${
+              chiefDrawerOpen ? "active" : ""
             }`}
-            aria-pressed={chiefDrawerOpen || effectiveMode === "chief"}
-            aria-label={
-              effectiveMode === "chief"
-                ? "Metis 主舞台"
-                : chiefDrawerOpen
-                  ? "收起 Metis 抽屉"
-                  : "唤起 Metis 抽屉"
-            }
+            aria-pressed={chiefDrawerOpen}
+            aria-label={chiefDrawerOpen ? "收起快捷唤起" : "随手唤起 Metis"}
             title={chiefDrawerKey ? `Metis (${chiefDrawerKey})` : "Metis"}
             onClick={onToggleChiefDrawer}
             data-testid="topbar-metis-orb"
-            data-orb-tone={chiefOrbTone}
+            data-orb-tone={orbTone}
           >
-            <span className={`metis-orb-dot tone-${chiefOrbTone}`} aria-hidden="true" />
+            <span className={`metis-orb-dot tone-${orbTone}`} aria-hidden="true" />
             <Sparkles size={12} className="metis-orb-icon" aria-hidden="true" />
             <span className="metis-orb-label">Metis</span>
           </button>

@@ -147,7 +147,6 @@ export interface SidebarProps {
   selectedWorkId?: WorkId | null;
   defaultGroupBy?: SessionGroupBy;
   onSelectTab: (tab: PrimaryTab) => void;
-  onSelectChief?: () => void;
   onSelectWorkLedger?: () => void;
   onQuickNewWork?: () => void;
   onSelectWorkId?: (workId: WorkId) => void;
@@ -1100,7 +1099,7 @@ function buildProjectTree(
       if (byProj) return byProj;
     }
 
-    if (s.origin === "chief" || isInternalMetisControlCwd(s.cwd)) {
+    if (s.origin === "sidecar" || isInternalMetisControlCwd(s.cwd)) {
       return null;
     }
 
@@ -1414,7 +1413,6 @@ export function Sidebar({
   selectedWorkId = null,
   defaultGroupBy = "project",
   onSelectTab,
-  onSelectChief,
   onSelectWorkLedger,
   onQuickNewWork,
   onSelectWorkId,
@@ -3884,9 +3882,6 @@ export function Sidebar({
   const filterKey =
     getCommandPrimaryBinding(kb.commands, "sidebar.filter", kb.isMac, "/") ??
     "/";
-  const chiefChordKey =
-    getCommandPrimaryBinding(kb.commands, "chief.open-stage", kb.isMac, "g m") ??
-    "g m";
   const workChordKey =
     getCommandPrimaryBinding(kb.commands, "work.open-ledger", kb.isMac, "g w") ??
     getCommandPrimaryBinding(kb.commands, "chord.work", kb.isMac, "g w") ??
@@ -4281,25 +4276,6 @@ export function Sidebar({
     }
     return seen.size;
   }, [snapshot.workByNode, visibleHosts]);
-  const activeChiefStatus = useMemo(() => {
-    const targetHostId =
-      effectiveScope !== "all"
-        ? effectiveScope
-        : (visibleHosts.find((h) => h.status === "online")?.id ??
-          visibleHosts[0]?.id ??
-          "");
-    return targetHostId
-      ? snapshot.chiefByNode?.[targetHostId]?.status
-      : undefined;
-  }, [effectiveScope, snapshot.chiefByNode, visibleHosts]);
-  const metisDotTone =
-    unifiedAttention.blockingCount > 0 || unifiedAttention.chiefAttentionCount > 0
-      ? "approval"
-      : activeChiefStatus === "running" || activeChiefStatus === "rolling_over"
-        ? "working"
-        : "online";
-
-  const isMetisActive = effectiveCanvasMode === "chief";
   const isWorkLedgerActive =
     effectiveCanvasMode === "work_ledger" ||
     effectiveCanvasMode === "work_item";
@@ -4319,32 +4295,41 @@ export function Sidebar({
         <div className="sidebar-pinned-row">
           <button
             type="button"
-            className={`sidebar-bridge-entry sidebar-metis-entry ${isMetisActive ? "active" : ""}`}
-            aria-current={isMetisActive ? "page" : undefined}
+            className={`sidebar-bridge-entry sidebar-ledger-entry ${isWorkLedgerActive ? "active" : ""}`}
+            aria-current={isWorkLedgerActive ? "page" : undefined}
             onClick={() => {
-              if (onSelectChief) onSelectChief();
-              else onSelectTab("sessions");
+              if (onSelectWorkLedger) onSelectWorkLedger();
+              else onSelectTab("work");
             }}
-            data-testid="sidebar-nav-metis"
-            title={chiefChordKey ? `Metis (${chiefChordKey})` : "Metis"}
+            data-testid="sidebar-tab-work"
+            title={workChordKey ? `事项账本 (${workChordKey})` : "事项账本"}
           >
             <span className="sidebar-bridge-entry-left">
-              <span
-                className={`sidebar-metis-dot tone-${metisDotTone}`}
+              <BookOpen
+                size={13}
+                className="sidebar-bridge-icon"
                 aria-hidden="true"
               />
-              <span>Metis</span>
+              <span>事项账本</span>
             </span>
             <span className="sidebar-entry-right">
               {unifiedAttention.totalCount > 0 ? (
                 <span
                   className="sidebar-work-badge tnum"
-                  data-testid="sidebar-metis-badge"
+                  data-testid="sidebar-work-badge"
                 >
                   {unifiedAttention.totalCount}
                 </span>
-              ) : (
-                <kbd className="sidebar-chord-hint mono">{chiefChordKey}</kbd>
+              ) : activeWorkCount > 0 ? (
+                <span
+                  className="sidebar-ledger-count tnum"
+                  data-testid="sidebar-work-count"
+                >
+                  {activeWorkCount}
+                </span>
+              ) : null}
+              {workChordKey && (
+                <kbd className="sidebar-chord-hint mono">{workChordKey}</kbd>
               )}
             </span>
           </button>
@@ -4405,37 +4390,6 @@ export function Sidebar({
             )}
           </div>
         </div>
-        <button
-          type="button"
-          className={`sidebar-bridge-entry sidebar-ledger-entry ${isWorkLedgerActive ? "active" : ""}`}
-          aria-current={isWorkLedgerActive ? "page" : undefined}
-          onClick={() => {
-            if (onSelectWorkLedger) onSelectWorkLedger();
-            else onSelectTab("work");
-          }}
-          data-testid="sidebar-tab-work"
-          title={workChordKey ? `事项账本 (${workChordKey})` : "事项账本"}
-        >
-          <span className="sidebar-bridge-entry-left">
-            <BookOpen
-              size={13}
-              className="sidebar-bridge-icon"
-              aria-hidden="true"
-            />
-            <span>事项账本</span>
-          </span>
-          <span className="sidebar-entry-right">
-            {activeWorkCount > 0 && (
-              <span
-                className="sidebar-ledger-count tnum"
-                data-testid="sidebar-work-count"
-              >
-                {activeWorkCount}
-              </span>
-            )}
-            <kbd className="sidebar-chord-hint mono">{workChordKey}</kbd>
-          </span>
-        </button>
       </div>
       <HostScopeHeader
         hosts={snapshot.hosts}

@@ -1,12 +1,26 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { DSH_TARGET_VERSION, applyIsolatedRuntimeEnv, resolveMetisHome } from '@metis/dsh-adapter'
-import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
+import {
+  AuthorizedDeviceStore,
+  METIS_WORK_ROUTES,
+  generateDeviceKeyPair,
+  signAuthExchangeRequest,
+} from '@metis/protocol'
 import { createHubServer } from '@metis/hub'
 import { runWorkCli } from '@metis/work-core/cli'
 import { METIS_VERSION } from './version.generated.js'
-import { resolveNodeKind } from './presence.js'
-import { resolveServerProfileBundles, startMetisServer } from './launcher.js'
+import {
+  readServerPresence,
+  resolveNodeKind,
+  type ServerPresenceFile,
+} from './presence.js'
+import {
+  cliDeviceCredentialPath,
+  readCliDeviceCredential,
+  resolveServerProfileBundles,
+  startMetisServer,
+} from './launcher.js'
 
 export interface CliIo {
   readonly log: (line: string) => void
@@ -14,6 +28,9 @@ export interface CliIo {
   readonly env: NodeJS.ProcessEnv
   readonly readStdin?: () => string
   readonly cwd?: string
+  readonly fetchImpl?: typeof globalThis.fetch
+  readonly isPidAlive?: (pid: number) => boolean
+  readonly healthTimeoutMs?: number
 }
 
 export function getFlag(args: readonly string[], name: string): string | undefined {
@@ -156,6 +173,528 @@ export function extractWorkHomeOption(args: readonly string[]): ExtractedWorkHom
   }
 
   return { home, forwardArgs }
+}
+
+const DEFAULT_CLI_HEALTH_TIMEOUT_MS = 500
+
+const WORK_MUTATING_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'add',
+  'update',
+  'edge',
+  'compost',
+  'supersede',
+  'inherit',
+  'review',
+  'mount',
+  'unmount',
+  'hygiene',
+  'checkin',
+  'evolve',
+  'artifact',
+])
+
+const WORK_HTTP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  'summary',
+  'spec',
+  'project',
+  'status',
+  'cadence',
+  'autonomy',
+  'parent',
+  'ttl',
+  'priority',
+  'title',
+  'reason',
+  'actor',
+  'limit',
+  'edge',
+  'work',
+  'override-reason',
+  'allow-guard',
+  'acceptance',
+  'kind',
+  'body',
+  'rating',
+  'role',
+  'max-bytes',
+  'note',
+  'window-days',
+  'min',
+])
+
+interface ParsedWorkForwardArgs {
+  readonly positional: readonly string[]
+  readonly flags: ReadonlyMap<string, readonly string[]>
+  readonly json: boolean
+  readonly help: boolean
+}
+
+function parseWorkForwardArgs(argv: readonly string[]): ParsedWorkForwardArgs {
+  const positional: string[] = []
+  const flags = new Map<string, string[]>()
+  let json = false
+  let help = false
+  let endOfOptions = false
+
+  const pushFlag = (key: string, val: string): void => {
+    const existing = flags.get(key)
+    if (existing) existing.push(val)
+    else flags.set(key, [val])
+  }
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!
+    if (!endOfOptions && token === '--') {
+      endOfOptions = true
+      continue
+    }
+    if (endOfOptions) {
+      positional.push(token)
+      continue
+    }
+    if (token === '--json') {
+      json = true
+      continue
+    }
+    if (token === '--help' || token === '-h') {
+      help = true
+      continue
+    }
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=')
+      if (eqIdx !== -1) {
+        pushFlag(token.slice(2, eqIdx), token.slice(eqIdx + 1))
+        continue
+      }
+      const key = token.slice(2)
+      if (WORK_HTTP_VALUE_FLAGS.has(key)) {
+        const next = argv[i + 1]
+        if (next === undefined || next === '--' || next.startsWith('--')) {
+          throw new Error(`Missing value for option --${key}`)
+        }
+        pushFlag(key, next)
+        i += 1
+      } else {
+        pushFlag(key, 'true')
+      }
+      continue
+    }
+    positional.push(token)
+  }
+
+  return { positional, flags, json, help }
+}
+
+function getWorkFlag(parsed: ParsedWorkForwardArgs, key: string): string | undefined {
+  const vals = parsed.flags.get(key)
+  return vals && vals.length > 0 ? vals[vals.length - 1] : undefined
+}
+
+function getWorkFlagAll(parsed: ParsedWorkForwardArgs, key: string): readonly string[] {
+  return parsed.flags.get(key) ?? []
+}
+
+function hasWorkBoolFlag(parsed: ParsedWorkForwardArgs, key: string): boolean {
+  const val = getWorkFlag(parsed, key)
+  return val === 'true' || val === '1'
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function normalizeConnectHost(rawHost: string): string {
+  const trimmed = rawHost.trim().replace(/^\[|\]$/g, '')
+  if (!trimmed || trimmed === '0.0.0.0' || trimmed === '*') return '127.0.0.1'
+  if (trimmed === '::' || trimmed === '0:0:0:0:0:0:0:0') return '[::1]'
+  if (trimmed.includes(':')) return `[${trimmed}]`
+  return trimmed
+}
+
+export interface OnlineLocalHostTarget {
+  readonly baseUrl: string
+  readonly hostHeader: string
+  readonly presence: ServerPresenceFile
+}
+
+export async function probeOnlineLocalHost(
+  metisHome: string,
+  io: Pick<CliIo, 'fetchImpl' | 'isPidAlive' | 'healthTimeoutMs'> = {},
+): Promise<OnlineLocalHostTarget | null> {
+  const presence = readServerPresence(metisHome)
+  if (!presence) return null
+
+  const isPidAlive = io.isPidAlive ?? defaultIsPidAlive
+  if (!isPidAlive(presence.pid)) return null
+
+  const connectHost = normalizeConnectHost(presence.host)
+  const hostHeader = `${connectHost}:${presence.port}`
+  const baseUrl = `http://${hostHeader}`
+  const fetchFn = io.fetchImpl ?? globalThis.fetch
+  const timeoutMs = Math.max(
+    1,
+    Math.min(io.healthTimeoutMs ?? DEFAULT_CLI_HEALTH_TIMEOUT_MS, DEFAULT_CLI_HEALTH_TIMEOUT_MS),
+  )
+
+  try {
+    const res = await fetchFn(`${baseUrl}/metis/health`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) return null
+    return { baseUrl, hostHeader, presence }
+  } catch {
+    return null
+  }
+}
+
+async function exchangeLocalCliAuthCookie(
+  target: OnlineLocalHostTarget,
+  metisHome: string,
+  fetchFn: typeof globalThis.fetch,
+): Promise<string> {
+  const cred = readCliDeviceCredential(metisHome)
+  if (!cred) {
+    throw new Error(
+      `Local Metis host is online (${target.baseUrl}), but local CLI credential is missing or invalid at ${cliDeviceCredentialPath(metisHome)}`,
+    )
+  }
+  const signed = signAuthExchangeRequest({
+    host: target.hostHeader,
+    deviceId: cred.deviceId,
+    privateKeyPem: cred.privateKeyPem,
+    mode: 'api',
+    interactions: 'answer',
+  })
+  const res = await fetchFn(`${target.baseUrl}/metis/auth/exchange`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(signed),
+  })
+  if (res.status !== 200 && res.status !== 302 && res.status !== 303) {
+    const detail = await res.text().catch(() => '')
+    throw new Error(`Local CLI auth exchange failed (${res.status}): ${detail || res.statusText}`)
+  }
+  const setCookie = res.headers.get('set-cookie')
+  if (!setCookie) {
+    throw new Error('Local CLI auth exchange succeeded without Set-Cookie header')
+  }
+  return setCookie.split(';', 1)[0] ?? ''
+}
+
+interface WorkHttpForwardSpec {
+  readonly path: string
+  readonly body: Record<string, unknown>
+  readonly formatText: (data: Record<string, unknown>) => string
+}
+
+function buildWorkMutationHttpSpec(
+  parsed: ParsedWorkForwardArgs,
+  cwd: string,
+): WorkHttpForwardSpec | null {
+  const subcommand = parsed.positional[0]
+  if (!subcommand || parsed.help || !WORK_MUTATING_SUBCOMMANDS.has(subcommand)) {
+    return null
+  }
+  if (subcommand === 'artifact' && parsed.positional[1] !== 'add') {
+    return null
+  }
+
+  const buildOverride = (): Record<string, unknown> | undefined => {
+    const reason = getWorkFlag(parsed, 'override-reason')
+    const allowGuards = getWorkFlagAll(parsed, 'allow-guard')
+    if (!reason && allowGuards.length === 0) return undefined
+    return { reason: reason ?? '', allowGuards: [...allowGuards] }
+  }
+
+  const parseNum = (raw: string | undefined, name: string): number | undefined => {
+    if (raw === undefined) return undefined
+    const n = Number(raw)
+    if (!Number.isFinite(n)) throw new Error(`Invalid numeric value for --${name}: ${raw}`)
+    return n
+  }
+
+  switch (subcommand) {
+    case 'add': {
+      const title = parsed.positional.slice(1).join(' ').trim()
+      if (!title) throw new Error('Usage: metis work add <title>')
+      const override = buildOverride()
+      const acceptance = getWorkFlagAll(parsed, 'acceptance')
+      const priorityScore = parseNum(getWorkFlag(parsed, 'priority'), 'priority')
+      return {
+        path: METIS_WORK_ROUTES.items,
+        body: {
+          title,
+          ...(getWorkFlag(parsed, 'summary') !== undefined ? { summary: getWorkFlag(parsed, 'summary') } : {}),
+          ...(getWorkFlag(parsed, 'spec') !== undefined ? { livingSpec: getWorkFlag(parsed, 'spec') } : {}),
+          ...(getWorkFlag(parsed, 'project') !== undefined ? { projectKey: getWorkFlag(parsed, 'project') } : {}),
+          ...(getWorkFlag(parsed, 'status') !== undefined ? { status: getWorkFlag(parsed, 'status') } : {}),
+          ...(getWorkFlag(parsed, 'cadence') !== undefined ? { cadence: getWorkFlag(parsed, 'cadence') } : {}),
+          ...(getWorkFlag(parsed, 'autonomy') !== undefined ? { autonomy: getWorkFlag(parsed, 'autonomy') } : {}),
+          ...(priorityScore !== undefined ? { priorityScore } : {}),
+          ...(getWorkFlag(parsed, 'parent') !== undefined ? { parentId: getWorkFlag(parsed, 'parent') } : {}),
+          ...(getWorkFlag(parsed, 'ttl') !== undefined ? { ttlAt: getWorkFlag(parsed, 'ttl') } : {}),
+          ...(acceptance.length > 0 ? { acceptance: [...acceptance] } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+          ...(override ? { override } : {}),
+          ...(hasWorkBoolFlag(parsed, 'no-dedup') ? { skipDedup: true } : {}),
+        },
+        formatText: (data) => {
+          const work = (data.work ?? {}) as { id?: string; status?: string; title?: string }
+          return `${String(data.outcome ?? 'created')}: ${work.id ?? ''} [${work.status ?? ''}] ${work.title ?? ''}`
+        },
+      }
+    }
+
+    case 'update': {
+      const workId = parsed.positional[1]
+      if (!workId) throw new Error('Usage: metis work update <workId> [options]')
+      const override = buildOverride()
+      const priorityScore = parseNum(getWorkFlag(parsed, 'priority'), 'priority')
+      const acceptance = getWorkFlagAll(parsed, 'acceptance')
+      return {
+        path: METIS_WORK_ROUTES.itemUpdate,
+        body: {
+          workId,
+          ...(getWorkFlag(parsed, 'title') !== undefined ? { title: getWorkFlag(parsed, 'title') } : {}),
+          ...(getWorkFlag(parsed, 'summary') !== undefined ? { summary: getWorkFlag(parsed, 'summary') } : {}),
+          ...(getWorkFlag(parsed, 'spec') !== undefined ? { livingSpec: getWorkFlag(parsed, 'spec') } : {}),
+          ...(getWorkFlag(parsed, 'status') !== undefined ? { status: getWorkFlag(parsed, 'status') } : {}),
+          ...(getWorkFlag(parsed, 'cadence') !== undefined ? { cadence: getWorkFlag(parsed, 'cadence') } : {}),
+          ...(getWorkFlag(parsed, 'autonomy') !== undefined ? { autonomy: getWorkFlag(parsed, 'autonomy') } : {}),
+          ...(getWorkFlag(parsed, 'project') !== undefined ? { projectKey: getWorkFlag(parsed, 'project') } : {}),
+          ...(priorityScore !== undefined ? { priorityScore } : {}),
+          ...(getWorkFlag(parsed, 'ttl') !== undefined ? { ttlAt: getWorkFlag(parsed, 'ttl') } : {}),
+          ...(acceptance.length > 0 ? { acceptance: [...acceptance] } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+          ...(override ? { override } : {}),
+        },
+        formatText: (data) => {
+          const work = (data.work ?? {}) as { id?: string; status?: string; revision?: number }
+          return `Updated ${work.id ?? workId} [${work.status ?? ''}] rev=${work.revision ?? ''}`
+        },
+      }
+    }
+
+    case 'edge': {
+      const fromId = parsed.positional[1]
+      const kind = parsed.positional[2]
+      const toId = parsed.positional[3]
+      if (!fromId || !kind || !toId) {
+        throw new Error('Usage: metis work edge <fromId> <kind> <toId> [--reason R] [--remove]')
+      }
+      const override = buildOverride()
+      const remove = hasWorkBoolFlag(parsed, 'remove')
+      return {
+        path: METIS_WORK_ROUTES.edges,
+        body: {
+          op: remove ? 'remove' : 'add',
+          fromId,
+          kind,
+          toId,
+          ...(getWorkFlag(parsed, 'reason') !== undefined ? { reason: getWorkFlag(parsed, 'reason') } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+          ...(override ? { override } : {}),
+        },
+        formatText: () =>
+          remove
+            ? `Removed edge ${fromId} -[${kind}]-> ${toId}`
+            : `Added edge ${fromId} -[${kind}]-> ${toId}`,
+      }
+    }
+
+    case 'compost': {
+      const workId = parsed.positional[1]
+      if (!workId) throw new Error('Usage: metis work compost <workId> [--reason R] [--cascade]')
+      const reason = getWorkFlag(parsed, 'reason')
+      return {
+        path: METIS_WORK_ROUTES.action,
+        body: {
+          workId,
+          action: 'compost',
+          ...(reason !== undefined ? { reason } : {}),
+          cascade: hasWorkBoolFlag(parsed, 'cascade'),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+          frictionAck: { confirmed: true, ...(reason ? { reason } : {}) },
+        },
+        formatText: () => `Composted ${workId}`,
+      }
+    }
+
+    case 'supersede': {
+      const oldId = parsed.positional[1]
+      const newId = parsed.positional[2]
+      if (!oldId || !newId) {
+        throw new Error('Usage: metis work supersede <oldId> <newId> [--reason R]')
+      }
+      const reason = getWorkFlag(parsed, 'reason')
+      return {
+        path: METIS_WORK_ROUTES.action,
+        body: {
+          workId: oldId,
+          newWorkId: newId,
+          action: 'supersede',
+          ...(reason !== undefined ? { reason } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+          frictionAck: { confirmed: true, ...(reason ? { reason } : {}) },
+        },
+        formatText: () => `Superseded ${oldId} with ${newId}`,
+      }
+    }
+
+    case 'inherit': {
+      const fromId = parsed.positional[1]
+      const toId = parsed.positional[2]
+      if (!fromId || !toId) {
+        throw new Error('Usage: metis work inherit <fromId> <toId> [--edge discovered_from|supersedes]')
+      }
+      return {
+        path: METIS_WORK_ROUTES.action,
+        body: {
+          workId: toId,
+          sourceWorkId: fromId,
+          action: 'inherit',
+          ...(getWorkFlag(parsed, 'edge') !== undefined ? { edgeKind: getWorkFlag(parsed, 'edge') } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => `Inherited heritage from ${fromId} -> ${toId}`,
+      }
+    }
+
+    case 'review': {
+      const workId = parsed.positional[1]
+      const rating = getWorkFlag(parsed, 'rating') ?? parsed.positional[2]
+      if (!workId || !rating) {
+        throw new Error('Usage: metis work review <workId> --rating <again|hard|good|easy>')
+      }
+      return {
+        path: METIS_WORK_ROUTES.action,
+        body: {
+          workId,
+          action: 'review_rating',
+          rating,
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => `Reviewed ${workId} (rating=${rating})`,
+      }
+    }
+
+    case 'artifact': {
+      const workId = parsed.positional[2]
+      const kind = getWorkFlag(parsed, 'kind')
+      const title = getWorkFlag(parsed, 'title')
+      const body = getWorkFlag(parsed, 'body')
+      if (!workId || !kind || !title) {
+        throw new Error('Usage: metis work artifact add <workId> --kind <kind> --title <title> [--body <text>]')
+      }
+      return {
+        path: METIS_WORK_ROUTES.action,
+        body: {
+          workId,
+          action: 'add_artifact',
+          artifact: {
+            kind,
+            title,
+            ...(body !== undefined ? { content: body } : {}),
+          },
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => `Added artifact "${title}" (${kind}) to ${workId}`,
+      }
+    }
+
+    case 'mount': {
+      const workId = parsed.positional[1]
+      const driver = parsed.positional[2]
+      const rawPath = parsed.positional[3] ?? ''
+      if (!workId || !driver || (driver !== 'null' && !rawPath)) {
+        throw new Error('Usage: metis work mount <workId> <null|folder|git> <rootPath>')
+      }
+      const rootPath = driver === 'null' ? '' : resolve(cwd, rawPath)
+      return {
+        path: METIS_WORK_ROUTES.mount,
+        body: {
+          op: 'mount',
+          workId,
+          driver,
+          rootPath,
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => `Mounted ${driver} (${rootPath || 'null'}) onto ${workId}`,
+      }
+    }
+
+    case 'unmount': {
+      const workId = parsed.positional[1]
+      if (!workId) throw new Error('Usage: metis work unmount <workId>')
+      return {
+        path: METIS_WORK_ROUTES.mount,
+        body: {
+          op: 'unmount',
+          workId,
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => `Unmounted workspace from ${workId}`,
+      }
+    }
+
+    case 'hygiene':
+      return {
+        path: METIS_WORK_ROUTES.hygiene,
+        body: { actor: getWorkFlag(parsed, 'actor') ?? 'kernel:hygiene' },
+        formatText: () => 'Hygiene pass complete.',
+      }
+
+    case 'checkin': {
+      const workId = parsed.positional[1]
+      if (!workId) {
+        throw new Error('Usage: metis work checkin <workId> [--skip] [--note <text>] [--json]')
+      }
+      const outcome = hasWorkBoolFlag(parsed, 'skip') ? 'skipped' : 'completed'
+      return {
+        path: METIS_WORK_ROUTES.checkin,
+        body: {
+          workId,
+          outcome,
+          ...(getWorkFlag(parsed, 'note') !== undefined ? { note: getWorkFlag(parsed, 'note') } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: (data) => {
+          const streak = typeof data.currentStreak === 'number' ? data.currentStreak : undefined
+          const best = typeof data.bestStreak === 'number' ? data.bestStreak : undefined
+          const next = typeof data.nextGentleWindowAt === 'string' ? data.nextGentleWindowAt : undefined
+          if (streak !== undefined && best !== undefined && next !== undefined) {
+            return `Checked in ${workId} (${outcome}): streak=${streak} (best=${best}), next=${next}`
+          }
+          return `Recorded check-in (${outcome}) for ${workId}`
+        },
+      }
+    }
+
+    case 'evolve': {
+      const windowDays = parseNum(getWorkFlag(parsed, 'window-days'), 'window-days')
+      const minOccurrences = parseNum(getWorkFlag(parsed, 'min'), 'min')
+      return {
+        path: METIS_WORK_ROUTES.evolve,
+        body: {
+          propose: hasWorkBoolFlag(parsed, 'propose'),
+          ...(windowDays !== undefined ? { windowDays } : {}),
+          ...(minOccurrences !== undefined ? { minOccurrences } : {}),
+          actor: getWorkFlag(parsed, 'actor') ?? 'human',
+        },
+        formatText: () => 'Evolution pass complete.',
+      }
+    }
+
+    default:
+      return null
+  }
 }
 
 export async function runMetisCli(
@@ -327,6 +866,76 @@ export async function runMetisCli(
       const metisHome = extracted.home
         ? resolve(cwd, extracted.home)
         : resolveMetisHome(io.env)
+
+      // Check whether this invocation is a mutating Work OS command while the
+      // local Metis host is online: if so, forward over signed HTTP so the
+      // host WorkHostEventBus broadcasts real-time updates. Fall back to direct
+      // SQLite ONLY when the local host is offline.
+      let parsedForward: ParsedWorkForwardArgs | null = null
+      let mutationSpec: WorkHttpForwardSpec | null = null
+      let parseErr: string | null = null
+      try {
+        parsedForward = parseWorkForwardArgs(extracted.forwardArgs)
+        mutationSpec = buildWorkMutationHttpSpec(parsedForward, cwd)
+      } catch (err) {
+        parseErr = err instanceof Error ? err.message : String(err)
+      }
+
+      if (mutationSpec !== null) {
+        const onlineHost = await probeOnlineLocalHost(metisHome, io)
+        if (onlineHost) {
+          const fetchFn = io.fetchImpl ?? globalThis.fetch
+          try {
+            const cookie = await exchangeLocalCliAuthCookie(onlineHost, metisHome, fetchFn)
+            const res = await fetchFn(`${onlineHost.baseUrl}${mutationSpec.path}`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                cookie,
+              },
+              body: JSON.stringify(mutationSpec.body),
+            })
+            const rawText = await res.text()
+            let jsonBody: Record<string, unknown> | null = null
+            try {
+              jsonBody = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null
+            } catch {
+              jsonBody = null
+            }
+            if (!res.ok || (jsonBody && jsonBody.ok === false)) {
+              const errMsg =
+                (jsonBody && typeof jsonBody.error === 'string' && jsonBody.error) ||
+                rawText ||
+                `HTTP ${res.status}`
+              if (parsedForward?.json) {
+                io.error(JSON.stringify({ ok: false, status: res.status, error: errMsg }))
+              } else {
+                io.error(`error: ${errMsg}`)
+              }
+              return 1
+            }
+            const payload = jsonBody ?? { ok: true }
+            if (parsedForward?.json) {
+              io.log(JSON.stringify({ ok: true, data: payload }, null, 2))
+            } else {
+              io.log(mutationSpec.formatText(payload))
+            }
+            return 0
+          } catch (err) {
+            // Host WAS online: surface auth/HTTP failure directly; NEVER silently bypass to SQLite.
+            const msg = err instanceof Error ? err.message : String(err)
+            if (parsedForward?.json) {
+              io.error(JSON.stringify({ ok: false, error: msg }))
+            } else {
+              io.error(`error: ${msg}`)
+            }
+            return 1
+          }
+        }
+      } else if (parseErr !== null) {
+        // Let runWorkCli produce canonical CLI usage/validation errors when offline or non-mutating.
+      }
+
       const dataDir = join(metisHome, 'work')
       const result = await runWorkCli(extracted.forwardArgs, {
         dataDir,

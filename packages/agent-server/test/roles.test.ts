@@ -22,10 +22,10 @@ function makeTempDir(prefix: string): string {
 }
 
 describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Global Baseline', () => {
-  it('ships 6 backend-agnostic built-in roles with canonical capabilities, sandbox, delegation, and enriched prompts', () => {
+  it('ships 5 backend-agnostic built-in roles with canonical capabilities, sandbox, delegation, and enriched prompts', () => {
     assert.deepEqual(
       BUILTIN_METIS_ROLES.map((r) => r.id),
-      ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer'],
+      ['orchestrator', 'planner', 'worker', 'explorer', 'reviewer'],
     )
     for (const role of BUILTIN_METIS_ROLES) {
       assert.equal(role.source, 'builtin')
@@ -79,25 +79,8 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
     assert.equal(orchestrator.delegation?.allowedSubagents, undefined)
     assert.equal(orchestrator.runtime?.workRole, 'execute')
     assert.equal(orchestrator.dispatch?.delegatable, true)
-
-    const chief = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
-    assert.equal(chief.name, 'Metis')
-    assert.equal(chief.permissions.sandbox, 'read-only')
-    assert.equal(chief.permissions.onAsk, 'prompt')
-    assert.equal(chief.capabilities.includes('fs.write'), false)
-    assert.equal(chief.capabilities.includes('terminal.exec'), false)
-    assert.equal(chief.capabilities.includes('search.code'), false)
-    assert.equal(chief.capabilities.includes('metis.config'), false)
-    assert.ok(chief.capabilities.includes('work.mutate'))
-    assert.deepEqual(chief.permissions.rules, [])
-    assert.deepEqual(chief.delegation?.allow, ['explorer', 'planner', 'orchestrator'])
-    assert.equal(chief.delegation?.allowedSubagents, undefined)
-    assert.equal(chief.delegation?.maxDepth, 2)
-    assert.equal(chief.delegation?.crossWorkspace, 'registered_workspaces')
-    assert.equal(chief.runtime?.workRole, 'router')
-    assert.equal(chief.dispatch?.delegatable, false)
-    for (const other of BUILTIN_METIS_ROLES.filter((r) => r.id !== 'chief')) {
-      assert.equal(other.delegation?.crossWorkspace, undefined)
+    for (const role of BUILTIN_METIS_ROLES) {
+      assert.equal(role.delegation?.crossWorkspace, undefined)
     }
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
@@ -157,13 +140,12 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.equal(existsSync(rolesDir), false)
       assert.equal(existsSync(hostConfigDir), false)
 
-      // Initial list returns all 6 built-ins without touching disk
+      // Initial list returns all 5 built-ins without touching disk
       const initial = registry.listRoles()
       assert.deepEqual(
         initial.map((r) => `${r.id}:${r.source}`),
         [
           'orchestrator:builtin',
-          'chief:builtin',
           'planner:builtin',
           'worker:builtin',
           'explorer:builtin',
@@ -171,9 +153,10 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         ],
       )
       assert.equal(registry.getDefaultRoleId(), 'orchestrator')
-      // Legacy aliases resolve transparently to canonical built-ins
+      // Legacy aliases resolve transparently to canonical built-ins; retired chief/router return undefined
       assert.equal(registry.getRole('default')?.id, 'orchestrator')
-      assert.equal(registry.getRole('router')?.id, 'chief')
+      assert.equal(registry.getRole('router'), undefined)
+      assert.equal(registry.getRole('chief'), undefined)
       assert.equal(initial.every((r) => r.overridesBuiltin === undefined), true)
       assert.equal(existsSync(rolesDir), false)
 
@@ -222,7 +205,6 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         afterSave.map((r) => `${r.id}:${r.source}:${Boolean(r.overridesBuiltin)}`),
         [
           'orchestrator:builtin:false',
-          'chief:builtin:false',
           'planner:builtin:false',
           'worker:builtin:false',
           'explorer:user:true',
@@ -337,16 +319,16 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         logger: { warn: (msg) => warnings.push(msg) },
       })
       const roles = registry.listRoles()
-      assert.equal(roles.length, 7)
+      assert.equal(roles.length, 6)
       assert.ok(roles.some((r) => r.id === 'valid-helper' && r.source === 'user'))
       assert.equal(warnings.length, 1)
       assert.match(warnings[0]!, /broken\.md/)
 
-      // resolveRoleForWorkKind maps all 7 Work OS kinds and fails closed to explorer for unknown kinds
-      assert.equal(registry.resolveRoleForWorkKind('router').id, 'chief')
-      assert.equal(registry.resolveRoleForWorkKind('chief').id, 'chief')
-      assert.equal(registry.resolveRoleForWorkKind('coordinator').id, 'chief')
-      assert.equal(registry.resolveRoleForWorkKind('classifier').id, 'chief')
+      // resolveRoleForWorkKind fails closed to read-only explorer for retired router/chief/coordinator/classifier & unknown kinds
+      assert.equal(registry.resolveRoleForWorkKind('router').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('chief').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('coordinator').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('classifier').id, 'explorer')
       assert.equal(registry.resolveRoleForWorkKind('plan').id, 'planner')
       assert.equal(registry.resolveRoleForWorkKind('planner').id, 'planner')
       assert.equal(registry.resolveRoleForWorkKind('worker').id, 'worker')

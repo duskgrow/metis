@@ -1,9 +1,5 @@
 import type {
   AssistantBlock,
-  ChiefMemorySnapshot,
-  ChiefNodeState,
-  ChiefRolloverDto,
-  ChiefThreadDto,
   DesktopSnapshot,
   ExternalEngineInfo,
   HostElicitationFieldSchema,
@@ -280,56 +276,6 @@ function cloneExternalEngineInfo(engine: ExternalEngineInfo): ExternalEngineInfo
               : {}),
           },
         }
-      : {}),
-  };
-}
-
-function cloneChiefMemorySnapshot(
-  snap: ChiefMemorySnapshot,
-): ChiefMemorySnapshot {
-  return {
-    ...snap,
-    userPreferences: [...snap.userPreferences],
-    activeDecisions: snap.activeDecisions.map((d) => ({ ...d })),
-    openThreads: snap.openThreads.map((t) => ({ ...t })),
-    ...(snap.legacyCoordinatorRefs
-      ? { legacyCoordinatorRefs: { ...snap.legacyCoordinatorRefs } }
-      : {}),
-  };
-}
-
-function cloneChiefThread(thread: ChiefThreadDto): ChiefThreadDto {
-  return {
-    ...thread,
-    memorySnapshot: cloneChiefMemorySnapshot(thread.memorySnapshot),
-  };
-}
-
-function cloneChiefRollover(rollover: ChiefRolloverDto): ChiefRolloverDto {
-  return {
-    ...rollover,
-    memorySnapshot: cloneChiefMemorySnapshot(rollover.memorySnapshot),
-  };
-}
-
-function cloneChiefNodeState(entry: ChiefNodeState): ChiefNodeState {
-  return {
-    ...entry,
-    thread: entry.thread ? cloneChiefThread(entry.thread) : null,
-    messages: entry.messages.map((m) => ({
-      ...m,
-      blocks: [...m.blocks],
-      meta: { ...m.meta },
-    })),
-    liveTurn: entry.liveTurn
-      ? { ...entry.liveTurn, blocks: [...entry.liveTurn.blocks] }
-      : null,
-    activeDelegations: entry.activeDelegations.map((d) => ({ ...d })),
-    ...(entry.queuedMessages
-      ? { queuedMessages: entry.queuedMessages.map((q) => ({ ...q })) }
-      : {}),
-    ...(entry.recentRollovers
-      ? { recentRollovers: entry.recentRollovers.map(cloneChiefRollover) }
       : {}),
   };
 }
@@ -717,14 +663,6 @@ export function cloneDesktopSnapshotShallow(
     quotaByNodeSource[k] = cloneProviderQuotaSnapshot(snap);
   }
 
-  let chiefByNode: Record<string, ChiefNodeState> | undefined;
-  if (state.chiefByNode) {
-    chiefByNode = {};
-    for (const [k, entry] of Object.entries(state.chiefByNode)) {
-      chiefByNode[k] = cloneChiefNodeState(entry);
-    }
-  }
-
   return {
     ...state,
     ...(hostHydrationByNode ? { hostHydrationByNode } : {}),
@@ -770,7 +708,6 @@ export function cloneDesktopSnapshotShallow(
     queuedMessagesBySession: { ...state.queuedMessagesBySession },
     workItems: state.workItems.map((w) => ({ ...w })),
     ...(state.workByNode ? { workByNode: { ...state.workByNode } } : {}),
-    ...(chiefByNode ? { chiefByNode } : {}),
     directNodes: state.directNodes.map((n) => ({ ...n })),
     settingsByNode: { ...state.settingsByNode },
     terminals: state.terminals.map((t) => ({ ...t })),

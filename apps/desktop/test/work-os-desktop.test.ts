@@ -1344,11 +1344,11 @@ test("node-rpc dispatchWork preserves structured details for INTENTIONAL_FRICTIO
   }
 });
 
-test("METIS_IPC_CHANNELS includes all 24 Work & Workspace-edit channels (23 metis:work:* + metis:workspace:writeFile)", () => {
+test("METIS_IPC_CHANNELS includes all 34 Work & Workspace-edit channels (33 metis:work:* + metis:workspace:writeFile)", () => {
   const workChannels = Object.values(METIS_IPC_CHANNELS).filter((v) =>
     v.startsWith("metis:work:"),
   );
-  assert.equal(workChannels.length, 23);
+  assert.equal(workChannels.length, 33);
   assert.ok(workChannels.includes("metis:work:lens"));
   assert.ok(workChannels.includes("metis:work:checkin"));
   assert.ok(workChannels.includes("metis:work:evolve"));
@@ -1356,6 +1356,16 @@ test("METIS_IPC_CHANNELS includes all 24 Work & Workspace-edit channels (23 meti
   assert.ok(workChannels.includes("metis:work:bind"));
   assert.ok(workChannels.includes("metis:work:coordinator"));
   assert.ok(workChannels.includes("metis:work:packs"));
+  assert.ok(workChannels.includes("metis:work:stream"));
+  assert.ok(workChannels.includes("metis:work:dispatch"));
+  assert.ok(workChannels.includes("metis:work:triage"));
+  assert.ok(workChannels.includes("metis:work:sidecarThreads"));
+  assert.ok(workChannels.includes("metis:work:sidecarThreadGet"));
+  assert.ok(workChannels.includes("metis:work:sidecarThreadDelete"));
+  assert.ok(workChannels.includes("metis:work:sidecarAsk"));
+  assert.ok(workChannels.includes("metis:work:sidecarCancel"));
+  assert.ok(workChannels.includes("metis:work:sidecarEvents"));
+  assert.ok(workChannels.includes("metis:work:sidecarPromote"));
   assert.equal(
     METIS_IPC_CHANNELS.workspaceWriteFile,
     "metis:workspace:writeFile",
@@ -1364,7 +1374,7 @@ test("METIS_IPC_CHANNELS includes all 24 Work & Workspace-edit channels (23 meti
     ...workChannels,
     METIS_IPC_CHANNELS.workspaceWriteFile,
   ];
-  assert.equal(workAndWorkspaceEditChannels.length, 24);
+  assert.equal(workAndWorkspaceEditChannels.length, 34);
   for (const ch of workChannels) {
     assert.ok(ch.startsWith("metis:work:"), `unexpected channel: ${ch}`);
   }
@@ -3295,12 +3305,10 @@ test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane c
       );
     });
 
-    // Pinned Metis & 事项账本 entries with unified pending badge
-    const metisNav = container.querySelector('[data-testid="sidebar-nav-metis"]')!;
-    assert.ok(metisNav.textContent.includes("Metis"));
-    assert.ok(container.querySelector('[data-testid="sidebar-metis-badge"]'));
+    // Pinned 事项账本 entry with unified pending badge
     const workTab = container.querySelector('[data-testid="sidebar-tab-work"]')!;
     assert.ok(workTab.textContent.includes("事项账本"));
+    assert.ok(container.querySelector('[data-testid="sidebar-work-badge"]'));
 
     // Footer 能力包 trigger works
     const packsBtn = container.querySelector('[data-testid="sidebar-packs-trigger"]')!;
@@ -5598,14 +5606,24 @@ test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unifie
     });
 
     assert.ok(
-      container.querySelector('[data-chief-surface="true"][data-presentation="stage"]'),
-      "App must land directly on MetisChiefSurface stage on startup",
+      container.querySelector('[data-testid="work-ledger-view"]'),
+      "App must land directly on WorkLedgerView on startup",
     );
-    const metisNavBtn = container.querySelector('[data-testid="sidebar-nav-metis"]');
-    assert.ok(metisNavBtn, "Expected pinned Metis nav button");
+    const workLedgerNavBtn = container.querySelector('[data-testid="sidebar-tab-work"]');
+    assert.ok(workLedgerNavBtn, "Expected pinned 事项账本 nav button");
     assert.ok(
-      metisNavBtn!.className.includes("active"),
-      "Pinned Metis nav button must be active on Chief stage",
+      workLedgerNavBtn!.className.includes("active"),
+      "Pinned 事项账本 nav button must be active on startup",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="topbar-metis-orb"]'),
+      null,
+      "Phase 1 interim must hide dead topbar-metis-orb button",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="ledger-ask-metis-btn"]'),
+      null,
+      "Phase 1 interim must hide dead ask-metis button when onAskMetis is omitted",
     );
     assert.equal(
       container.querySelector(".sidebar-tabs"),
@@ -6028,7 +6046,7 @@ test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disc
 
   const renderSidebar = async (opts?: {
     snapshot?: DesktopSnapshot;
-    canvasMode?: "chief" | "session" | "work_ledger" | "work_item" | "archive";
+    canvasMode?: "session" | "work_ledger" | "work_item" | "archive";
     selectedWorkId?: WorkId | null;
   }) => {
     await act(async () => {

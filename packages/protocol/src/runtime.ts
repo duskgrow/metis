@@ -29,6 +29,8 @@ export const METIS_RUNTIME_ROUTES = {
   roles: '/api/metis/runtime/roles',
   permissionsBaseline: '/api/metis/runtime/permissions',
   envSettings: '/api/metis/runtime/env-settings',
+  fastModel: '/api/metis/runtime/fast-model',
+  fastSlots: '/api/metis/runtime/fast-slots',
   engineAuthStatus: '/api/metis/runtime/auth/status',
   engineAuthenticate: '/api/metis/runtime/auth/login',
   engineLogout: '/api/metis/runtime/auth/logout',
@@ -327,7 +329,17 @@ export function parseHostSessionState(value: unknown): HostSessionState | undefi
   return HOST_SESSION_STATES.find((state) => state === normalized)
 }
 
-export type HostSessionOrigin = 'user' | 'subagent' | 'chief'
+/** Canonical origins for host runtime sessions. */
+export const HOST_SESSION_ORIGINS = ['user', 'subagent', 'sidecar'] as const
+
+export type HostSessionOrigin = (typeof HOST_SESSION_ORIGINS)[number]
+
+/** Narrow an arbitrary value to a canonical `HostSessionOrigin`. */
+export function parseHostSessionOrigin(value: unknown): HostSessionOrigin | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_SESSION_ORIGINS.find((origin) => origin === normalized)
+}
 
 export type HostSessionSubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
 
@@ -448,8 +460,6 @@ export interface HostSessionSummary {
   readonly usage?: HostSessionUsageSummary
   readonly lastTelemetry?: HostSessionTelemetrySummary
   readonly origin?: HostSessionOrigin
-  /** Derived metadata: true when this child session was delegated by Metis chief (`origin: 'chief'`). */
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -493,7 +503,7 @@ export interface HostCreateSessionRequest {
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
   readonly branch?: string
-  readonly origin?: 'subagent' | 'chief'
+  readonly origin?: 'subagent' | 'sidecar'
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string

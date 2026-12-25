@@ -36,18 +36,14 @@ export interface DesktopCommandBindings {
   activeWorkspaceId: string;
   primaryTab: PrimaryTab | "archive";
   canvasMode?: CanvasMode;
-  chiefDrawerOpen?: boolean;
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
   inspectorTab?: InspectorTab;
   terminalOpen: boolean;
   composerTextareaRef: MutableRefObject<HTMLElement | null>;
-  chiefComposerRef?: MutableRefObject<HTMLElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
-  onToggleChiefDrawer?: () => void;
-  onOpenChiefStage?: () => void;
   onOpenWorkLedger?: () => void;
-  onToggleViewportContext?: () => void;
+  onQuickCapture?: () => void;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
@@ -253,11 +249,6 @@ export function createDesktopCommands(
   };
   const focusComposer = () => {
     const s = ref.current;
-    if (s.canvasMode === "chief") {
-      if (s.chiefComposerRef?.current) s.chiefComposerRef.current.focus();
-      else requestAnimationFrame(() => s.chiefComposerRef?.current?.focus());
-      return;
-    }
     s.setPrimaryTab("sessions");
     s.kb.focusRegion("composer");
     if (s.composerTextareaRef.current) s.composerTextareaRef.current.focus();
@@ -740,17 +731,6 @@ export function createDesktopCommands(
           window.dispatchEvent(quoteEvent);
           if (quoteEvent.defaultPrevented) return;
           const s = ref.current;
-          if (s.canvasMode === "chief") {
-            const chiefStatus = s.activeNodeId
-              ? s.snapshot.chiefByNode?.[s.activeNodeId]?.status
-              : undefined;
-            if (chiefStatus === "running" || chiefStatus === "rolling_over") {
-              void s.bridge.cancelChief?.(s.activeNodeId);
-              return;
-            }
-            focusComposer();
-            return;
-          }
           if (s.canvasMode && s.canvasMode !== "session") {
             return;
           }
@@ -785,42 +765,19 @@ export function createDesktopCommands(
         },
       },
       {
-        id: "chief.toggle-drawer",
-        title: "唤起 / 收起 Metis 抽屉",
+        id: "work.quick-capture",
+        title: "快速记录事项",
         category: "导航",
-        description: "在任意会话或终端中呼出 Metis 协作抽屉",
-        keywords: ["metis", "chief", "drawer", "summon", "墨提斯", "抽屉"],
+        description: "切至事项账本并聚焦快速输入框",
+        keywords: ["metis", "work", "capture", "quick", "记一笔", "事项"],
         defaultBindings: ["mod+j"],
         inputSafe: true,
         terminalSafe: true,
         run: () => {
           const s = ref.current;
-          if (s.onToggleChiefDrawer) s.onToggleChiefDrawer();
-          else s.onOpenChiefStage?.();
-        },
-      },
-      {
-        id: "chief.toggle-viewport-context",
-        title: "切换 Metis 前台视野附带",
-        category: "输入",
-        description: "控制唤起 Metis 抽屉时是否自动附带当前工作区或文件上下文",
-        keywords: ["metis", "viewport", "context", "视野", "上下文"],
-        defaultBindings: ["mod+shift+c"],
-        inputSafe: true,
-        terminalSafe: true,
-        run: () => ref.current.onToggleViewportContext?.(),
-      },
-      {
-        id: "chief.open-stage",
-        title: "前往 Metis 主舞台",
-        chordLabel: "Metis",
-        category: "导航",
-        keywords: ["metis", "chief", "home", "stage", "墨提斯", "主舞台"],
-        defaultBindings: ["g m"],
-        when: (ctx) => !ctx.hasOverlay,
-        run: () => {
-          const s = ref.current;
-          if (s.onOpenChiefStage) s.onOpenChiefStage();
+          if (s.onQuickCapture) s.onQuickCapture();
+          else if (s.onOpenWorkLedger) s.onOpenWorkLedger();
+          else s.setPrimaryTab("work");
         },
       },
       {
@@ -828,8 +785,8 @@ export function createDesktopCommands(
         title: "前往事项账本",
         chordLabel: "事项账本",
         category: "导航",
-        keywords: ["work", "ledger", "tasks", "事项", "账本"],
-        defaultBindings: ["g w"],
+        keywords: ["work", "ledger", "tasks", "metis", "事项", "账本"],
+        defaultBindings: ["g m", "g w"],
         when: (ctx) => !ctx.hasOverlay,
         run: () => {
           const s = ref.current;

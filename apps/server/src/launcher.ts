@@ -1,7 +1,11 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { mergePathEntries, resolveHostUserShellPath } from "@metis/agent-server";
+import {
+  AuthorizedDeviceStore,
+  generateDeviceKeyPair,
+} from "@metis/protocol";
 import {
   DSH_TARGET_VERSION,
   applyIsolatedRuntimeEnv,
@@ -36,6 +40,98 @@ export {
   unlinkMetisProfileLinks,
   type EnsureMetisServerProfileOptions,
 };
+
+export const CLI_DEVICE_FILENAME = "cli-device.json";
+export const CLI_DEVICE_TMP_FILENAME = "cli-device.json.tmp";
+export const LOCAL_CLI_DEVICE_ID = "metis-local-cli";
+export const LOCAL_CLI_DEVICE_LABEL = "Metis Local CLI";
+
+export interface CliDeviceCredential {
+  readonly deviceId: string;
+  readonly label: string;
+  readonly publicKeyPem: string;
+  readonly privateKeyPem: string;
+  readonly createdAt: string;
+}
+
+export function cliDeviceCredentialPath(metisHome: string): string {
+  return join(metisHome, "host", CLI_DEVICE_FILENAME);
+}
+
+export function readCliDeviceCredential(metisHome: string): CliDeviceCredential | null {
+  const credPath = cliDeviceCredentialPath(metisHome);
+  if (!existsSync(credPath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(credPath, "utf8")) as Record<string, unknown>;
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof raw.deviceId !== "string" ||
+      !raw.deviceId.trim() ||
+      typeof raw.publicKeyPem !== "string" ||
+      !raw.publicKeyPem.includes("BEGIN PUBLIC KEY") ||
+      typeof raw.privateKeyPem !== "string" ||
+      !raw.privateKeyPem.includes("BEGIN PRIVATE KEY")
+    ) {
+      return null;
+    }
+    return {
+      deviceId: raw.deviceId.trim(),
+      label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : LOCAL_CLI_DEVICE_LABEL,
+      publicKeyPem: raw.publicKeyPem,
+      privateKeyPem: raw.privateKeyPem,
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Idempotently generate and register the local headless CLI Ed25519 credential
+ * at `<METIS_HOME>/host/cli-device.json` (`0o600`) in `AuthorizedDeviceStore`
+ * without any dependency on `desktop-config.json`.
+ */
+export function ensureCliDeviceCredential(
+  metisHome: string,
+  authorizedDevicesFile?: string,
+): CliDeviceCredential {
+  const hostDir = join(metisHome, "host");
+  mkdirSync(hostDir, { recursive: true });
+  const existing = readCliDeviceCredential(metisHome);
+  let cred: CliDeviceCredential;
+  if (existing) {
+    cred = existing;
+  } else {
+    const pair = generateDeviceKeyPair();
+    cred = {
+      deviceId: LOCAL_CLI_DEVICE_ID,
+      label: LOCAL_CLI_DEVICE_LABEL,
+      publicKeyPem: pair.publicKeyPem,
+      privateKeyPem: pair.privateKeyPem,
+      createdAt: new Date().toISOString(),
+    };
+    const tmpPath = join(hostDir, CLI_DEVICE_TMP_FILENAME);
+    writeFileSync(tmpPath, `${JSON.stringify(cred, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(tmpPath, cliDeviceCredentialPath(metisHome));
+  }
+
+  const devicesPath = authorizedDevicesFile ?? join(metisHome, "authorized_devices.json");
+  const store = new AuthorizedDeviceStore(devicesPath);
+  const existingAuth = store.findActive(cred.deviceId);
+  if (!existingAuth || existingAuth.publicKeyPem.trim() !== cred.publicKeyPem.trim()) {
+    store.addOrUpdate({
+      deviceId: cred.deviceId,
+      label: cred.label,
+      publicKeyPem: cred.publicKeyPem,
+      addedAt: Date.now(),
+    });
+  }
+  return cred;
+}
 
 export interface MetisServerLaunchOptions {
   readonly metisHome?: string;
@@ -178,8 +274,10 @@ export interface FinalizeServerReadinessOptions {
   readonly ctx: ServerPresenceContext;
   readonly nodeId: string;
   readonly presence: ResolvedServerPresenceConfig;
+  readonly authorizedDevicesFile?: string;
   readonly logger?: DefaultWorkspaceBootstrapLogger;
   readonly ensurePresence?: typeof ensureServerPresence;
+  readonly ensureCliDevice?: typeof ensureCliDeviceCredential;
   readonly bootstrapWorkspace?: typeof bootstrapServerDefaultWorkspace;
   readonly resolveOrigin?: (
     ctx: ServerPresenceContext,
@@ -199,10 +297,19 @@ export async function finalizeServerReadiness(
     warn: (line) => console.warn(line),
   };
   const ensurePresenceFn = options.ensurePresence ?? ensureServerPresence;
+  const ensureCliDeviceFn = options.ensureCliDevice ?? ensureCliDeviceCredential;
   const bootstrapWorkspaceFn =
     options.bootstrapWorkspace ?? bootstrapServerDefaultWorkspace;
   const resolveOriginFn =
     options.resolveOrigin ?? ((ctx) => waitForServerOrigin(ctx));
+
+  try {
+    ensureCliDeviceFn(options.metisHome, options.authorizedDevicesFile);
+  } catch (error) {
+    logger.warn(
+      `[metis-server] cli-device: failed to ensure local CLI credential: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   let presenceWritten = false;
   try {
@@ -263,6 +370,9 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   const isolated = applyIsolatedRuntimeEnv({ metisHome, dshInstallDir });
   mkdirSync(isolated.hostHome, { recursive: true });
   mkdirSync(isolated.agentsHome, { recursive: true });
+  // Ensure local CLI Ed25519 device credential exists & is authorized before listen
+  // (headless server friendly; zero dependency on desktop-config.json).
+  ensureCliDeviceCredential(isolated.metisHome, options.authorizedDevicesFile);
 
   // Hydrate process PATH from the user's login interactive shell concurrently
   // with profile preparation & runtime module load, bounded by a short startup
@@ -359,6 +469,7 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     ctx: booted.ctx as ServerPresenceContext,
     nodeId,
     presence,
+    authorizedDevicesFile: options.authorizedDevicesFile,
   });
 
   return booted;

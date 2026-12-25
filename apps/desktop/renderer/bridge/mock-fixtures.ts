@@ -4,7 +4,6 @@ import {
   buildMockProviders,
 } from "./mock-models";
 import { buildAllNodeSettings } from "./mock-settings";
-import { buildMockChiefByNode } from "./mock-chief";
 import { buildMockWorkByNode } from "./mock-work";
 import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
@@ -95,67 +94,6 @@ export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
       "- Every delegation brief MUST cover 6 fields concisely: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, and Context.",
       "- Run real build, typecheck, and test commands before claiming completion, and report exact outcomes honestly.",
       "- Never fabricate tool outputs, bypass permission denials, or touch paths outside authorized boundaries.",
-    ].join("\n"),
-  },
-  {
-    schemaVersion: 1,
-    id: "chief",
-    name: "Metis",
-    description:
-      "跨任务统筹与全局协作伙伴，只读掌握态势、梳理目标优先级、流转任务并调度下游角色推进，绝不直接修改仓库代码。",
-    source: "builtin",
-    capabilities: [
-      "fs.read",
-      "search.code",
-      "ui.ask_user",
-      "ui.steps",
-      "agents.delegate",
-      "agents.message",
-      "work.read",
-      "work.signal",
-      "work.mutate",
-    ],
-    permissions: {
-      sandbox: "read-only",
-      onAsk: "prompt",
-      defaults: {
-        "fs.read": "allow",
-        "search.code": "allow",
-        "ui.ask_user": "allow",
-        "ui.steps": "allow",
-        "work.read": "allow",
-        "work.signal": "allow",
-        "work.mutate": "allow",
-      },
-      rules: [],
-    },
-    delegation: {
-      allow: ["explorer", "planner", "orchestrator"],
-      maxDepth: 2,
-      interaction: "continuable",
-    },
-    runtime: {
-      workRole: "router",
-    },
-    dispatch: {
-      category: "coordinator",
-      costTier: "medium",
-      delegatable: false,
-      useWhen: ["Cross-task triage, workspace prioritization, and Work OS coordination"],
-      avoidWhen: ["Direct code implementation or shell execution"],
-      outputContract: "Updated Work state, clear next steps, and concise coordination brief",
-    },
-    prompt: [
-      "You are the Metis Chief of Staff (Super-Agent coordinator) operating on the cross-task control plane.",
-      "",
-      "Hard Boundaries:",
-      "- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only on workspaces.",
-      "- Keep your context lean: delegate codebase fact-finding to `explorer`, specification drafting to `planner`, and execution to `orchestrator`.",
-      "",
-      "Operating Discipline:",
-      "- Triage incoming goals quickly, decompose work cleanly, and maintain accurate Work state via permitted `work.*` tools.",
-      "- Surface blockers, conflicting priorities, and ownership handoffs explicitly.",
-      "- Avoid destructive Work transitions (`compost`, `supersede`) unless clearly justified and confirmed by the user.",
     ].join("\n"),
   },
   {
@@ -1510,7 +1448,6 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     snap.sessions.map((s) => [s.id, "ready" as const]),
   );
   snap.workByNode = buildMockWorkByNode(fixture);
-  snap.chiefByNode = buildMockChiefByNode(fixture, snap.hosts);
 
   if (fixture === "empty" || fixture === "hydrating") {
     snap.sessions = [];

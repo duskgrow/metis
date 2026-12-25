@@ -5,6 +5,8 @@ import type {
   DesktopSnapshot,
   FixtureName,
   RendererBridge,
+  SidecarMessageDto,
+  SidecarThreadDto,
   WorkActionRequest,
   WorkActionResponse,
   WorkArtifactDto,
@@ -2516,6 +2518,16 @@ type MockWorkMethods = Pick<
   | "setWorkCoordinator"
   | "listWorkPacks"
   | "mutateWorkPack"
+  | "getWorkStream"
+  | "dispatchWork"
+  | "triageWork"
+  | "listSidecarThreads"
+  | "getSidecarThread"
+  | "deleteSidecarThread"
+  | "askSidecar"
+  | "cancelSidecar"
+  | "getSidecarEvents"
+  | "promoteSidecar"
 >;
 
 export function createMockWorkActions(
@@ -2524,6 +2536,11 @@ export function createMockWorkActions(
   emit: () => void,
 ): MockWorkMethods {
   const datasetsByNode = new Map<string, MockWorkDataset>();
+  const sidecarThreadsByNode = new Map<
+    string,
+    Array<{ thread: SidecarThreadDto; messages: SidecarMessageDto[] }>
+  >();
+  let sidecarSeq = 1;
   const ensureDataset = (nodeId: string): MockWorkDataset | null => {
     const host = state.hosts.find((h) => h.id === nodeId);
     if (host?.status === "offline") return null;
@@ -3767,6 +3784,336 @@ export function createMockWorkActions(
         installedPacks: ds.installedPacks.map((p) => ({ ...p })),
       };
       return { ok: true, data };
+    },
+
+    async getWorkStream(nodeId, query) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      return {
+        ok: true,
+        supported: true,
+        data: {
+          ok: true,
+          events: [],
+          latestStreamSeq: query?.afterSeq ?? 0,
+        },
+      };
+    },
+
+    async dispatchWork(nodeId, req) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持派发后台任务",
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const workId = `wrk_dispatch_${ds.nextId++}` as WorkId;
+      const runId = `run_dispatch_${ds.nextId++}` as WorkRunId;
+      const sessionId = `ses-dispatch-${ds.nextId++}`;
+      const work: WorkRecordDto = {
+        id: workId,
+        title: req.title.trim(),
+        summary: req.summary?.trim() ?? req.prompt?.trim() ?? req.title.trim(),
+        livingSpec: req.livingSpec ?? "",
+        status: "active",
+        cadence: "once",
+        cadenceState: {},
+        autonomy: "observe",
+        prototypeMode: false,
+        workspaceMountId: null,
+        projectKey: req.projectKey ?? null,
+        acceptance: req.acceptance ? [...req.acceptance] : [],
+        anchors: [],
+        traits: {},
+        priorityScore: 50,
+        ttlAt: null,
+        revision: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const run: WorkRunDto = {
+        id: runId,
+        workId,
+        kind: req.roleId === "explorer" ? "ask" : "execute",
+        executorId: sessionId,
+        status: "running",
+        inputsDelivered: 1,
+        inputsRead: 0,
+        spawnsUsed: 0,
+        contextWatermark: 0,
+        summary: req.title.trim(),
+        startedAt: nowIso,
+        endedAt: null,
+      };
+      ds.works.unshift(work);
+      ds.runs.unshift(run);
+      ds.sessionBindings[sessionId] = workId;
+      syncNodeState(nodeId);
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          work,
+          run,
+          sessionId,
+          cwd: req.cwd,
+          ...(req.clientRequestId ? { clientRequestId: req.clientRequestId } : {}),
+        },
+      };
+    },
+
+    async triageWork(nodeId, req) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持事项分拣",
+        };
+      }
+      const targetId = req.workId ?? req.id;
+      const idx = ds.works.findIndex((w) => w.id === targetId);
+      if (idx < 0) {
+        return { ok: false, code: "ERR_NOT_FOUND", error: "未找到对应事项" };
+      }
+      const prev = ds.works[idx]!;
+      const nowIso = new Date().toISOString();
+      const updated: WorkRecordDto = {
+        ...prev,
+        ...(req.action === "assign_project" && req.projectKey !== undefined
+          ? { projectKey: req.projectKey }
+          : {}),
+        ...(req.action === "promote_ready" ? { status: "ready" } : {}),
+        revision: prev.revision + 1,
+        updatedAt: nowIso,
+      };
+      ds.works[idx] = updated;
+      syncNodeState(nodeId);
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          action: req.action,
+          work: updated,
+        },
+      };
+    },
+
+    async listSidecarThreads(nodeId, query) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      const all = sidecarThreadsByNode.get(nodeId) ?? [];
+      const filtered = query?.includePromoted === false
+        ? all.filter((entry) => entry.thread.promotedWorkId === null)
+        : all;
+      const limit = query?.limit ?? filtered.length;
+      return {
+        ok: true,
+        supported: true,
+        data: {
+          ok: true,
+          threads: filtered.slice(0, limit).map((e) => ({ ...e.thread })),
+          total: filtered.length,
+        },
+      };
+    },
+
+    async getSidecarThread(nodeId, query) {
+      const id = typeof query === "string" ? query : (query.id ?? query.threadId ?? "");
+      const list = sidecarThreadsByNode.get(nodeId) ?? [];
+      const found = list.find((e) => e.thread.id === id);
+      if (!found) {
+        return { ok: false, code: "ERR_NOT_FOUND", error: "未找到对应便签问答" };
+      }
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          thread: { ...found.thread },
+          messages: found.messages.map((m) => ({ ...m })),
+        },
+      };
+    },
+
+    async deleteSidecarThread(nodeId, query) {
+      const id = typeof query === "string" ? query : (query.id ?? query.threadId ?? "");
+      const list = sidecarThreadsByNode.get(nodeId) ?? [];
+      const next = list.filter((e) => e.thread.id !== id);
+      const deleted = next.length !== list.length;
+      sidecarThreadsByNode.set(nodeId, next);
+      return {
+        ok: true,
+        data: { ok: true, threadId: id, deleted },
+      };
+    },
+
+    async askSidecar(nodeId, req) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持便签问答",
+        };
+      }
+      const list = sidecarThreadsByNode.get(nodeId) ?? [];
+      const nowIso = new Date().toISOString();
+      let entry = req.threadId
+        ? list.find((e) => e.thread.id === req.threadId)
+        : undefined;
+      if (!entry) {
+        const threadId = `sc_${sidecarSeq++}`;
+        entry = {
+          thread: {
+            id: threadId,
+            title: req.title?.trim() || req.question.trim().slice(0, 48),
+            modelLabel: "mock-fast-ask",
+            viewport: req.viewportHint ?? null,
+            promotedWorkId: null,
+            messageCount: 0,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          messages: [],
+        };
+        list.unshift(entry);
+        sidecarThreadsByNode.set(nodeId, list);
+      }
+      const userMessage: SidecarMessageDto = {
+        seq: entry.messages.length + 1,
+        id: `scm_${sidecarSeq++}`,
+        threadId: entry.thread.id,
+        role: "user",
+        contentMd: req.question,
+        meta: {},
+        createdAt: nowIso,
+      };
+      const assistantMessageId = `scm_${sidecarSeq++}`;
+      const assistantMessage: SidecarMessageDto = {
+        seq: entry.messages.length + 2,
+        id: assistantMessageId,
+        threadId: entry.thread.id,
+        role: "assistant",
+        contentMd: `已收到问题：${req.question}`,
+        meta: {},
+        createdAt: nowIso,
+      };
+      entry.messages.push(userMessage, assistantMessage);
+      entry.thread = {
+        ...entry.thread,
+        messageCount: entry.messages.length,
+        updatedAt: nowIso,
+      };
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          thread: { ...entry.thread },
+          userMessage,
+          turnId: `sct_${sidecarSeq++}`,
+          assistantMessageId,
+          accepted: true,
+        },
+      };
+    },
+
+    async cancelSidecar(_nodeId, req) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          threadId: req.threadId,
+          ...(req.turnId ? { turnId: req.turnId } : {}),
+          cancelled: true,
+        },
+      };
+    },
+
+    async getSidecarEvents(nodeId, query) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      return {
+        ok: true,
+        supported: true,
+        data: {
+          ok: true,
+          events: [],
+          latestSeq: query?.afterSeq ?? 0,
+        },
+      };
+    },
+
+    async promoteSidecar(nodeId, req) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持将便签转为事项",
+        };
+      }
+      const list = sidecarThreadsByNode.get(nodeId) ?? [];
+      const entry = list.find((e) => e.thread.id === req.threadId);
+      if (!entry) {
+        return { ok: false, code: "ERR_NOT_FOUND", error: "未找到对应便签问答" };
+      }
+      const nowIso = new Date().toISOString();
+      const workId = `wrk_sidecar_${ds.nextId++}` as WorkId;
+      const work: WorkRecordDto = {
+        id: workId,
+        title: req.title?.trim() || entry.thread.title,
+        summary: req.summary?.trim() || entry.thread.title,
+        livingSpec: req.livingSpec ?? "",
+        status: "shaping",
+        cadence: "once",
+        cadenceState: {},
+        autonomy: "observe",
+        prototypeMode: false,
+        workspaceMountId: null,
+        projectKey: req.projectKey ?? null,
+        acceptance: req.acceptance ? [...req.acceptance] : [],
+        anchors: [],
+        traits: {},
+        priorityScore: 50,
+        ttlAt: null,
+        revision: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const artifactId = `art_sidecar_${ds.nextId++}` as WorkArtifactId;
+      const artifact: WorkArtifactDto = {
+        id: artifactId,
+        workId,
+        runId: null,
+        kind: "note",
+        title: `${work.title} — 便签问答记录`,
+        contentHash: `mock-${artifactId}`,
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: work.summary,
+        l2Detail: {},
+        createdAt: nowIso,
+      };
+      ds.works.unshift(work);
+      ds.artifacts.unshift(artifact);
+      entry.thread = {
+        ...entry.thread,
+        promotedWorkId: workId,
+        updatedAt: nowIso,
+      };
+      syncNodeState(nodeId);
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          thread: { ...entry.thread },
+          work,
+          artifact,
+        },
+      };
     },
   };
 }

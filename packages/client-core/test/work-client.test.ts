@@ -4,13 +4,22 @@ import {
   METIS_WORKSPACE_FILE_ROUTE,
   METIS_WORK_ROUTES,
   MetisWorkClientError,
+  SIDECAR_EVENT_KINDS,
+  SIDECAR_MESSAGE_ROLES,
   WORK_ACTION_TYPES,
   WORK_CADENCES,
   WORK_CAPABILITY_PACK_IDS,
+  WORK_DISPATCH_ROLE_IDS,
   WORK_EDGE_KINDS,
+  WORK_INTAKE_MODES,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_STATUSES,
+  WORK_STREAM_EVENT_KINDS,
+  WORK_TRIAGE_ACTIONS,
+  buildSidecarEventsPath,
+  buildSidecarThreadPath,
+  buildSidecarThreadsPath,
   buildWorkArtifactPath,
   buildWorkAskStatusPath,
   buildWorkBridgePath,
@@ -22,14 +31,21 @@ import {
   buildWorkItemsPath,
   buildWorkLensPath,
   buildWorkRecallPath,
+  buildWorkStreamPath,
   createMetisWorkClient,
   parseCapabilityPackId,
+  parseSidecarEventKind,
+  parseSidecarMessageRole,
   parseWorkActionType,
   parseWorkCadence,
+  parseWorkDispatchRoleId,
   parseWorkEdgeKind,
+  parseWorkIntakeMode,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkStatus,
+  parseWorkStreamEventKind,
+  parseWorkTriageAction,
   writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
@@ -53,9 +69,9 @@ function makeMockTransport(
 }
 
 describe('client-core work protocol re-exports & route invariants', () => {
-  it('exposes all 22 exact static work routes with zero dynamic :param segments', () => {
+  it('exposes all 31 exact static work routes with zero dynamic :param segments', () => {
     const entries = Object.entries(METIS_WORK_ROUTES)
-    assert.equal(entries.length, 22)
+    assert.equal(entries.length, 31)
     for (const [, path] of entries) {
       assert.ok(path.startsWith('/api/metis/work/'), `unexpected route prefix: ${path}`)
       assert.equal(path.includes(':'), false, `route must be static exact path: ${path}`)
@@ -71,10 +87,22 @@ describe('client-core work protocol re-exports & route invariants', () => {
     assert.equal(parseWorkLifeCheckInOutcome('missed'), undefined)
     assert.equal(parseCapabilityPackId('CODE_WORKSPACE'), 'code_workspace')
     assert.equal(parseCapabilityPackId('unknown_pack'), undefined)
+    assert.equal(parseWorkIntakeMode('FAST_CAPTURE'), 'fast_capture')
+    assert.equal(parseWorkDispatchRoleId('PLANNER'), 'planner')
+    assert.equal(parseWorkStreamEventKind('WORK_UPSERTED'), 'work_upserted')
+    assert.equal(parseWorkTriageAction('ACCEPT_MERGE'), 'accept_merge')
+    assert.equal(parseSidecarMessageRole('USER'), 'user')
+    assert.equal(parseSidecarEventKind('DELTA'), 'delta')
     assert.ok(WORK_STATUSES.includes('composted'))
     assert.ok(WORK_CADENCES.includes('decaying'))
     assert.ok(WORK_EDGE_KINDS.includes('discovered_from'))
     assert.ok(WORK_ACTION_TYPES.includes('review_rating'))
+    assert.deepEqual([...WORK_INTAKE_MODES], ['standard', 'fast_capture'])
+    assert.deepEqual([...WORK_DISPATCH_ROLE_IDS], ['orchestrator', 'planner', 'explorer'])
+    assert.ok(WORK_STREAM_EVENT_KINDS.includes('decision_queue_updated'))
+    assert.ok(WORK_TRIAGE_ACTIONS.includes('accept_conflict'))
+    assert.deepEqual([...SIDECAR_MESSAGE_ROLES], ['user', 'assistant'])
+    assert.deepEqual([...SIDECAR_EVENT_KINDS], ['delta', 'completed', 'cancelled', 'error'])
     assert.deepEqual([...WORK_LENS_KINDS], ['learning', 'life', 'evolution'])
     assert.deepEqual([...WORK_LIFE_CHECKIN_OUTCOMES], ['completed', 'skipped'])
     assert.deepEqual([...WORK_CAPABILITY_PACK_IDS], [
@@ -195,6 +223,26 @@ describe('work client query path builders', () => {
       buildWorkCoordinatorPath({ scopeKey: 'workspace:metis' }),
       '/api/metis/work/coordinator?scopeKey=workspace%3Ametis',
     )
+    assert.equal(buildWorkStreamPath(), '/api/metis/work/stream')
+    assert.equal(
+      buildWorkStreamPath({ afterSeq: 7, waitMs: 25_000, limit: 50, projectKey: 'metis' }),
+      '/api/metis/work/stream?afterSeq=7&waitMs=25000&limit=50&projectKey=metis',
+    )
+    assert.equal(buildSidecarThreadsPath(), '/api/metis/work/sidecar/threads')
+    assert.equal(
+      buildSidecarThreadsPath({ limit: 30, includePromoted: false }),
+      '/api/metis/work/sidecar/threads?limit=30&includePromoted=0',
+    )
+    assert.equal(buildSidecarThreadPath('sct_1'), '/api/metis/work/sidecar/thread?id=sct_1')
+    assert.equal(
+      buildSidecarThreadPath({ threadId: 'sct_2', limit: 60 }),
+      '/api/metis/work/sidecar/thread?id=sct_2&limit=60',
+    )
+    assert.equal(buildSidecarEventsPath(), '/api/metis/work/sidecar/events')
+    assert.equal(
+      buildSidecarEventsPath({ threadId: 'sct_1', turnId: 'turn_1', afterSeq: 3, waitMs: 15_000 }),
+      '/api/metis/work/sidecar/events?threadId=sct_1&turnId=turn_1&afterSeq=3&waitMs=15000',
+    )
   })
 
   it('rejects empty or invalid required identifiers before touching transport', async () => {
@@ -231,6 +279,33 @@ describe('work client query path builders', () => {
       /requires packId to be one of/,
     )
     await assert.rejects(
+      () => client.dispatch({ title: '  ', cwd: '/tmp/ws' }),
+      /requires a non-empty title/,
+    )
+    await assert.rejects(
+      () => client.dispatch({ title: 'Task', cwd: '  ' }),
+      /requires a non-empty cwd/,
+    )
+    await assert.rejects(
+      () => client.dispatch({ title: 'Task', cwd: '/tmp/ws', roleId: 'chief' as never }),
+      /requires roleId to be one of/,
+    )
+    await assert.rejects(
+      () => client.triage({ workId: 'wrk_1', action: 'invalid' as never }),
+      /requires action to be one of/,
+    )
+    await assert.rejects(() => client.getSidecarThread('   '), /requires a non-empty id/)
+    await assert.rejects(() => client.deleteSidecarThread({ id: '' }), /requires a non-empty id/)
+    await assert.rejects(() => client.askSidecar({ question: '  ' }), /requires a non-empty question/)
+    await assert.rejects(
+      () => client.cancelSidecar({ threadId: '' }),
+      /requires a non-empty threadId/,
+    )
+    await assert.rejects(
+      () => client.promoteSidecar({ threadId: '   ' }),
+      /requires a non-empty threadId/,
+    )
+    await assert.rejects(
       () => writeWorkspaceFile(transport, { cwd: '', path: 'a.txt', content: 'hi' }),
       /requires a non-empty cwd/,
     )
@@ -239,7 +314,7 @@ describe('work client query path builders', () => {
 })
 
 describe('createMetisWorkClient round-trips & error handling', () => {
-  it('dispatches typed requests across all 22 work routes and workspace file write with exact paths and JSON payloads', async () => {
+  it('dispatches typed requests across all 31 work routes and workspace file write with exact paths and JSON payloads', async () => {
     const { transport, calls } = makeMockTransport((path) => {
       if (path.startsWith(METIS_WORK_ROUTES.digest)) {
         return { ok: true, generatedAt: '2026-12-21T00:00:00.000Z', schemaVersion: 1 }
@@ -275,12 +350,18 @@ describe('createMetisWorkClient round-trips & error handling', () => {
 
     await client.listItems({ status: 'ready', limit: 10 })
     await client.getItem('wrk_1')
-    await client.createItem({ title: 'New Work', projectKey: 'core' })
+    await client.createItem({
+      title: 'New Work',
+      projectKey: 'core',
+      intakeMode: 'fast_capture',
+      clientRequestId: 'req-capture-1',
+    })
     await client.updateItem({ workId: 'wrk_1', livingSpec: 'Updated spec' })
     await client.performAction({
       workId: 'wrk_1',
       action: 'compost',
       frictionAck: { confirmed: true, reason: 'obsolete' },
+      skipFrictionWithinUndoGrace: true,
     })
     await client.getGraph({ projectKey: 'core' })
     await client.mutateEdge({ op: 'add', fromId: 'wrk_1', toId: 'wrk_2', kind: 'blocks' })
@@ -304,6 +385,38 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     await client.setCoordinator({ scopeKey: 'global', sessionId: 'sess_coord', rotate: true })
     await client.listPacks()
     await client.mutatePack({ action: 'install', packId: 'spaced_review' })
+    const streamController = new AbortController()
+    await client.getStream({ afterSeq: 2, waitMs: 5000 }, { signal: streamController.signal })
+    await client.dispatch({
+      title: 'Fix SSE reconnect',
+      cwd: '/tmp/ws',
+      roleId: 'orchestrator',
+      createWorktree: true,
+      reasoningEffort: 'high',
+      clientRequestId: 'req-dispatch-1',
+    })
+    await client.triage({
+      workId: 'wrk_1',
+      action: 'accept_conflict',
+      targetWorkId: 'wrk_2',
+      expectedRevision: 3,
+    })
+    await client.listSidecarThreads({ limit: 30 })
+    await client.getSidecarThread('sct_1')
+    await client.deleteSidecarThread('sct_1')
+    await client.askSidecar({
+      threadId: 'sct_1',
+      question: 'Explain this diff',
+      viewportHint: { activeFile: 'src/index.ts', snippet: 'const x = 1' },
+      includeViewport: true,
+    })
+    await client.cancelSidecar({ threadId: 'sct_1', turnId: 'turn_1' })
+    const sidecarEventsController = new AbortController()
+    await client.getSidecarEvents(
+      { threadId: 'sct_1', afterSeq: 1, waitMs: 10_000 },
+      { signal: sidecarEventsController.signal },
+    )
+    await client.promoteSidecar({ threadId: 'sct_1', title: 'Promoted Note', projectKey: 'core' })
     await client.writeWorkspaceFile({
       cwd: '/tmp/ws',
       path: 'README.md',
@@ -311,7 +424,7 @@ describe('createMetisWorkClient round-trips & error handling', () => {
       expectedSha256: 'abc',
     })
 
-    assert.equal(calls.length, 26)
+    assert.equal(calls.length, 36)
     assert.equal(calls[0]?.path, '/api/metis/work/digest?project=core&limit=3')
     assert.equal(calls[0]?.init, undefined)
 
@@ -320,6 +433,8 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     assert.deepEqual(JSON.parse(String(calls[3]?.init?.body)), {
       title: 'New Work',
       projectKey: 'core',
+      intakeMode: 'fast_capture',
+      clientRequestId: 'req-capture-1',
     })
 
     assert.equal(calls[5]?.path, METIS_WORK_ROUTES.action)
@@ -327,6 +442,7 @@ describe('createMetisWorkClient round-trips & error handling', () => {
       workId: 'wrk_1',
       action: 'compost',
       frictionAck: { confirmed: true, reason: 'obsolete' },
+      skipFrictionWithinUndoGrace: true,
     })
 
     assert.equal(calls[12]?.path, METIS_WORK_ROUTES.askPromote)
@@ -378,9 +494,45 @@ describe('createMetisWorkClient round-trips & error handling', () => {
       action: 'install',
       packId: 'spaced_review',
     })
-    assert.equal(calls[25]?.path, METIS_WORKSPACE_FILE_ROUTE)
-    assert.equal(calls[25]?.init?.method, 'PUT')
-    assert.deepEqual(JSON.parse(String(calls[25]?.init?.body)), {
+    assert.equal(calls[25]?.path, '/api/metis/work/stream?afterSeq=2&waitMs=5000')
+    assert.equal(calls[25]?.init?.signal, streamController.signal)
+    assert.equal(calls[26]?.path, METIS_WORK_ROUTES.dispatch)
+    assert.equal(calls[26]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[26]?.init?.body)), {
+      title: 'Fix SSE reconnect',
+      cwd: '/tmp/ws',
+      roleId: 'orchestrator',
+      createWorktree: true,
+      reasoningEffort: 'high',
+      clientRequestId: 'req-dispatch-1',
+    })
+    assert.equal(calls[27]?.path, METIS_WORK_ROUTES.triage)
+    assert.equal(calls[27]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[27]?.init?.body)), {
+      workId: 'wrk_1',
+      action: 'accept_conflict',
+      targetWorkId: 'wrk_2',
+      expectedRevision: 3,
+    })
+    assert.equal(calls[28]?.path, '/api/metis/work/sidecar/threads?limit=30')
+    assert.equal(calls[29]?.path, '/api/metis/work/sidecar/thread?id=sct_1')
+    assert.equal(calls[29]?.init, undefined)
+    assert.equal(calls[30]?.path, '/api/metis/work/sidecar/thread?id=sct_1')
+    assert.equal(calls[30]?.init?.method, 'DELETE')
+    assert.equal(calls[31]?.path, METIS_WORK_ROUTES.sidecarAsk)
+    assert.equal(calls[31]?.init?.method, 'POST')
+    assert.equal(calls[32]?.path, METIS_WORK_ROUTES.sidecarCancel)
+    assert.equal(calls[32]?.init?.method, 'POST')
+    assert.equal(
+      calls[33]?.path,
+      '/api/metis/work/sidecar/events?threadId=sct_1&afterSeq=1&waitMs=10000',
+    )
+    assert.equal(calls[33]?.init?.signal, sidecarEventsController.signal)
+    assert.equal(calls[34]?.path, METIS_WORK_ROUTES.sidecarPromote)
+    assert.equal(calls[34]?.init?.method, 'POST')
+    assert.equal(calls[35]?.path, METIS_WORKSPACE_FILE_ROUTE)
+    assert.equal(calls[35]?.init?.method, 'PUT')
+    assert.deepEqual(JSON.parse(String(calls[35]?.init?.body)), {
       cwd: '/tmp/ws',
       path: 'README.md',
       content: '# Hello\n',

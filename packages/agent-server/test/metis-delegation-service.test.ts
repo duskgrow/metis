@@ -1240,14 +1240,14 @@ describe('MetisDelegationService', () => {
         )
         assert.equal(res.isError, undefined, `expected orchestrator to delegate to ${targetRole}: ${JSON.stringify(res.result)}`)
       }
-      for (const nonDelegatable of ['chief', 'router'] as const) {
-        const blockedChief = await service.callTool(
+      for (const retiredRole of ['chief', 'router'] as const) {
+        const blockedRetired = await service.callTool(
           { sessionId: 'default-root', cwd: workspace },
           'agent_spawn',
-          { role: nonDelegatable, prompt: `escalate to ${nonDelegatable}` },
+          { role: retiredRole, prompt: `escalate to ${retiredRole}` },
         )
-        assert.equal(blockedChief.isError, true, `expected ${nonDelegatable} to be non-delegatable`)
-        assert.match(JSON.stringify(blockedChief.result), /non-delegatable/i)
+        assert.equal(blockedRetired.isError, true, `expected retired role ${retiredRole} to be rejected`)
+        assert.match(JSON.stringify(blockedRetired.result), /does not exist/i)
       }
     } finally {
       safeRemoveTree(root)
@@ -2496,146 +2496,38 @@ describe('MetisDelegationService', () => {
     }
   })
 
-  it('enforces server-side wait_ms = 0 guardrail for origin === chief across agent_spawn, agent_send, and agent_status', async () => {
-    const root = makeTempDir('metis-deleg-chief-wait0-')
+  it('enforces hard zero-delegation guardrail for origin === sidecar across all metis-agents tools', async () => {
+    const root = makeTempDir('metis-deleg-sidecar-deny-')
     const eventBus = new SessionEventBus({ coalesceMs: 0 })
     try {
-      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root, {
+      const { workspace, sessionMetaStore, service } = setupDelegationEnv(root, {
         eventBus,
-        wakeupCoalesceMs: 15,
         listRegisteredWorkspacePaths: () => [join(root, 'workspace')],
       })
 
       sessionMetaStore.set({
-        sessionId: 'chief-backing-1',
-        roleId: 'chief',
-        cwd: workspace,
+        sessionId: 'sidecar-session-1',
+        roleId: 'explorer',
+        cwd: join(root, 'metis-home', 'work', 'sidecar'),
         engine: 'acp:agy',
         delegationDepth: 0,
-        origin: 'chief',
-      })
-      hostRuntime.registerSession({
-        sessionId: 'chief-backing-1',
-        engineId: 'acp:agy',
-        provider: 'agy',
-        protocol: 'acp',
-        cwd: workspace,
-        state: 'idle',
-        archived: false,
-        roleId: 'chief',
-        lastSeq: 1,
-        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+        origin: 'sidecar',
       })
 
-      // 1. agent_spawn with wait: true and notify_on_complete: false must clamp immediately to non-blocking async
-      const t0 = Date.now()
-      const spawnRes = await service.callTool(
-        { sessionId: 'chief-backing-1', cwd: workspace },
-        'agent_spawn',
-        {
-          role: 'orchestrator',
-          mode: 'continuable',
-          cwd: workspace,
-          prompt: 'Long running delegated task',
-          wait: true,
-          notify_on_complete: false,
-        },
-      )
-      const spawnElapsed = Date.now() - t0
-      assert.ok(spawnElapsed < 1500, `chief agent_spawn must return immediately, took ${spawnElapsed}ms`)
-      const spawnPayload = spawnRes.result as Record<string, unknown>
-      assert.equal(spawnRes.isError, undefined, `unexpected chief spawn error: ${JSON.stringify(spawnPayload)}`)
-      const childId = spawnPayload.child_session_id as string
-      assert.ok(childId)
-      assert.equal(spawnPayload.status, 'running')
-      assert.equal(spawnPayload.wait_clamped_to_zero, true)
-      assert.match(String(spawnPayload.note ?? ''), /wait_ms=0/)
-
-      // 1b. agent_spawn with wait_ms: 30_000 also clamps immediately to non-blocking async
-      const t0b = Date.now()
-      const spawnWaitMsRes = await service.callTool(
-        { sessionId: 'chief-backing-1', cwd: workspace },
-        'agent_spawn',
-        {
-          role: 'explorer',
-          cwd: workspace,
-          prompt: 'Second long running delegated task',
-          wait_ms: 30_000,
-        },
-      )
-      assert.ok(Date.now() - t0b < 1500, 'chief agent_spawn(wait_ms) must return immediately')
-      const spawnWaitMsPayload = spawnWaitMsRes.result as Record<string, unknown>
-      assert.ok(spawnWaitMsPayload.child_session_id)
-      assert.equal(spawnWaitMsPayload.wait_clamped_to_zero, true)
-
-      // 2. agent_status with wait_ms: 30_000 (single child and list mode) must return snapshot immediately
-      const tStatus1 = Date.now()
-      const singleStatus = await service.callTool(
-        { sessionId: 'chief-backing-1', cwd: workspace },
-        'agent_status',
-        { child_session_id: childId, wait_ms: 30_000 },
-      )
-      assert.ok(Date.now() - tStatus1 < 1500, 'chief single agent_status must not block')
-      const singlePayload = singleStatus.result as Record<string, unknown>
-      assert.equal(singlePayload.status, 'running')
-      assert.equal(singlePayload.wait_clamped_to_zero, true)
-
-      const tStatus2 = Date.now()
-      const listStatus = await service.callTool(
-        { sessionId: 'chief-backing-1', cwd: workspace },
-        'agent_status',
-        { wait_ms: 30_000 },
-      )
-      assert.ok(Date.now() - tStatus2 < 1500, 'chief list agent_status must not block')
-      const listPayload = listStatus.result as Record<string, unknown>
-      assert.equal(listPayload.wait_clamped_to_zero, true)
-
-      // Complete turn 1 -> Chief receives async wakeup even though notify_on_complete: false was passed
-      hostRuntime.pushAssistantReply(childId, 'Turn 1 completed asynchronously')
-      await new Promise((r) => setTimeout(r, 60))
-      assert.equal(hostRuntime.wakeupNotifications.length, 1)
-      assert.match(hostRuntime.wakeupNotifications[0]!.input.text, /Turn 1 completed asynchronously/)
-
-      // 3. agent_send with wait_ms: 30_000 must also clamp immediately to non-blocking async
-      const tSend = Date.now()
-      const sendRes = await service.callTool(
-        { sessionId: 'chief-backing-1', cwd: workspace },
-        'agent_send',
-        {
-          child_session_id: childId,
-          prompt: 'Follow-up task',
-          wait_ms: 30_000,
-          notify_on_complete: false,
-        },
-      )
-      assert.ok(Date.now() - tSend < 1500, 'chief agent_send must not block')
-      const sendPayload = sendRes.result as Record<string, unknown>
-      assert.equal(sendPayload.status, 'running')
-      assert.equal(sendPayload.wait_clamped_to_zero, true)
-      assert.match(String(sendPayload.note ?? ''), /wait_ms=0/)
-
-      // Complete turn 2 -> Chief receives second async wakeup
-      hostRuntime.pushAssistantReply(childId, 'Turn 2 completed asynchronously')
-      await new Promise((r) => setTimeout(r, 60))
-      assert.equal(hostRuntime.wakeupNotifications.length, 2)
-      assert.match(hostRuntime.wakeupNotifications[1]!.input.text, /Turn 2 completed asynchronously/)
-
-      // 4. Verify non-chief session with wait_ms > 0 is NOT clamped
-      sessionMetaStore.set({
-        sessionId: 'regular-parent-1',
-        roleId: 'orchestrator',
-        cwd: workspace,
-        engine: 'dsh',
-        delegationDepth: 0,
-      })
-      const regularSpawn = await service.callTool(
-        { sessionId: 'regular-parent-1', cwd: workspace },
-        'agent_spawn',
-        { role: 'explorer', prompt: 'Short bounded wait', wait_ms: 40 },
-      )
-      const regularPayload = regularSpawn.result as Record<string, unknown>
-      assert.equal(regularPayload.wait_clamped_to_zero, undefined)
-
+      for (const [tool, args] of [
+        ['agent_spawn', { role: 'explorer', cwd: workspace, prompt: 'Attempt spawn' }],
+        ['agent_send', { child_session_id: 'child-1', prompt: 'Attempt send' }],
+        ['agent_status', {}],
+        ['agent_cancel', { child_session_id: 'child-1' }],
+      ] as const) {
+        const res = await service.callTool(
+          { sessionId: 'sidecar-session-1', cwd: join(root, 'metis-home', 'work', 'sidecar') },
+          tool,
+          { ...args },
+        )
+        assert.equal(res.isError, true, `expected ${tool} to be denied for sidecar`)
+        assert.match(JSON.stringify(res.result), /sidecar/i)
+      }
       service.dispose()
     } finally {
       eventBus.dispose()
@@ -2660,12 +2552,12 @@ describe('MetisDelegationService', () => {
         roleRegistry,
       })
 
-      // Persist 8 historical completed children for chief-backing-restart
-      const parentId = 'chief-backing-restart'
+      // Persist 8 historical completed children for orchestrator-restart-parent
+      const parentId = 'orchestrator-restart-parent'
       policyRegistry.bindSessionRole(parentId, {
-        roleId: 'chief',
-        origin: 'chief',
-        cwd: join(metisHome, 'work', 'chief'),
+        roleId: 'orchestrator',
+        origin: 'user',
+        cwd: workspace,
         engine: 'acp:agy',
       })
       for (let i = 1; i <= 8; i += 1) {
@@ -2675,7 +2567,6 @@ describe('MetisDelegationService', () => {
           cwd: workspace,
           engine: 'acp:agy',
           origin: 'subagent',
-          delegatedByChief: true,
           parentSessionId: parentId,
           subagentMode: 'one-shot',
           subagentLabel: `历史任务 ${i}`,
@@ -2867,18 +2758,19 @@ describe('MetisDelegationService', () => {
       })
       const workId = createdWork.body.work.id as WorkId
 
-      const chiefSessionId = 'chief-backing-work5'
-      policyRegistry.bindSessionRole(chiefSessionId, {
-        roleId: 'chief',
-        origin: 'chief',
-        cwd: join(metisHome, 'work', 'chief'),
+      const rootSessionId = 'orch-root-work5'
+      policyRegistry.bindSessionRole(rootSessionId, {
+        roleId: 'orchestrator',
+        origin: 'user',
+        cwd: workspace,
         engine: 'acp:agy',
+        delegationDepth: 0,
       })
 
       // 3. Invalid / missing work_id -> fail-closed with ZERO child sessions created
       const childrenBeforeBad = hostRuntime.sessions.size
       const invalidWorkRes = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         { role: 'orchestrator', cwd: workspace, prompt: 'Do work', work_id: '   ' },
       )
@@ -2886,7 +2778,7 @@ describe('MetisDelegationService', () => {
       assert.equal((invalidWorkRes.result as { code?: string }).code, 'INVALID_WORK_ID')
 
       const missingWorkRes = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         { role: 'orchestrator', cwd: workspace, prompt: 'Do work', work_id: 'wrk_missing_999' },
       )
@@ -2897,7 +2789,7 @@ describe('MetisDelegationService', () => {
       // 4. sendPrompt failure rolls back Run -> failed and unbinds session
       failNextSendPrompt = true
       const failedStartRes = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         { role: 'orchestrator', cwd: workspace, title: '会失败的派发', prompt: 'Start', work_id: workId },
       )
@@ -2908,9 +2800,9 @@ describe('MetisDelegationService', () => {
       assert.equal(runsAfterRollback[0]!.status, 'failed')
       assert.equal(kernel.getWorkSessions(workId).length, 0, 'failed start must unbind session')
 
-      // 5. Chief spawns continuable orchestrator with explicit work_id -> creates execute Run, binds session, injects workContext
+      // 5. Root orchestrator spawns continuable orchestrator with explicit work_id -> creates execute Run, binds session, injects workContext
       const orchSpawn = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         {
           role: 'orchestrator',
@@ -3017,7 +2909,7 @@ describe('MetisDelegationService', () => {
       assert.ok(orchAfterT1.endedAt !== null)
 
       await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_send',
         { child_session_id: orchId, prompt: 'Turn 2 follow-up' },
       )
@@ -3027,7 +2919,7 @@ describe('MetisDelegationService', () => {
       assert.equal(orchAfterSend.inputsDelivered, orchAfterT1.inputsDelivered + 1)
 
       await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_cancel',
         { child_session_id: orchId },
       )
@@ -3037,7 +2929,7 @@ describe('MetisDelegationService', () => {
 
       // 9. Reviewer P1-1a regression: default one_shot parent -> async child (default notify_on_complete:true) settles Run -> completed
       const oneShotParentSpawn = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         { role: 'orchestrator', cwd: workspace, title: '单次主控', prompt: 'One-shot orch', work_id: workId },
       )
@@ -3066,7 +2958,7 @@ describe('MetisDelegationService', () => {
 
       // 10. Reviewer P1-1b regression: agent_status direct consumption closes Run -> completed
       const statusChildSpawn = await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_spawn',
         { role: 'explorer', cwd: workspace, title: '直接轮询消费任务', prompt: 'Poll status', work_id: workId },
       )
@@ -3091,7 +2983,7 @@ describe('MetisDelegationService', () => {
         lastActivityMs: Date.now(),
       }
       await service.callTool(
-        { sessionId: chiefSessionId, cwd: join(metisHome, 'work', 'chief') },
+        { sessionId: rootSessionId, cwd: workspace },
         'agent_status',
         { child_session_id: statusChildPayload.child_session_id },
       )
@@ -3106,8 +2998,8 @@ describe('MetisDelegationService', () => {
       assert.throws(() => {
         workBinder.commitSpawnBinding({
           childSessionId: 'orphan-atomic-check',
-          callerSessionId: chiefSessionId,
-          callerRoleId: 'chief',
+          callerSessionId: rootSessionId,
+          callerRoleId: 'orchestrator',
           targetRoleId: 'worker',
           title: '原子回滚验证',
           workId: 'wrk_nonexistent_atomic',
@@ -3128,8 +3020,7 @@ describe('MetisDelegationService', () => {
         cwd: workspace,
         engine: 'dsh',
         origin: 'subagent',
-        delegatedByChief: true,
-        parentSessionId: chiefSessionId,
+        parentSessionId: rootSessionId,
         subagentMode: 'continuable',
         subagentLabel: '热恢复轮次2',
         workId,
@@ -3159,16 +3050,16 @@ describe('MetisDelegationService', () => {
             fileUpload: false,
           },
         },
-        request: { cwd: workspace, roleId: 'orchestrator', parentSessionId: chiefSessionId },
+        request: { cwd: workspace, roleId: 'orchestrator', parentSessionId: rootSessionId },
         events: [],
         prompts: [],
         cancelled: false,
       })
-      await service.reconcilePersistedChildrenForParent(chiefSessionId, {
+      await service.reconcilePersistedChildrenForParent(rootSessionId, {
         turnEpochByChildId: new Map([[warmEpochChild, 2]]),
       })
       const rehydratedWarm = service
-        .listChildrenForParent(chiefSessionId, { includeCompleted: false })
+        .listChildrenForParent(rootSessionId, { includeCompleted: false })
         .find((c) => c.childSessionId === warmEpochChild)
       assert.equal(rehydratedWarm?.turnEpoch, 2)
     } finally {

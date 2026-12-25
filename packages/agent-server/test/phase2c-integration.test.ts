@@ -936,7 +936,7 @@ describe('Phase 2C full integration wiring', () => {
   it('keeps BUILTIN_METIS_ROLES strict separation: backend-agnostic, orchestrator has metis.config, other built-ins do not', () => {
     assert.deepEqual(
       BUILTIN_METIS_ROLES.map((r) => r.id),
-      ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer'],
+      ['orchestrator', 'planner', 'worker', 'explorer', 'reviewer'],
     )
     const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
     assert.ok(defaultRole.capabilities.includes('metis.config'))
@@ -944,7 +944,7 @@ describe('Phase 2C full integration wiring', () => {
       assert.equal(role.runtime?.engineAffinity, undefined)
       assert.equal(role.capabilities.includes('media.generate_image'), false)
     }
-    for (const roleId of ['chief', 'planner', 'worker', 'explorer', 'reviewer']) {
+    for (const roleId of ['planner', 'worker', 'explorer', 'reviewer']) {
       const role = BUILTIN_METIS_ROLES.find((r) => r.id === roleId)!
       assert.equal(
         role.capabilities.includes('metis.config'),
@@ -1494,17 +1494,17 @@ describe('Phase 2C full integration wiring', () => {
     })
 
     try {
-      const chiefSess = await acpService.createSession({
+      const plannerSess = await acpService.createSession({
         driverId: 'agy',
         cwd: workspaceDir,
-        roleId: 'chief',
+        roleId: 'planner',
         permissionMode: 'plan',
       })
-      const chiefDrvId = harness.latestDriverSessionId()
+      const plannerDrvId = harness.latestDriverSessionId()
 
-      // Attached built-in (metis-agents) with AGY _<8hex> suffix auto-allows for chief.
+      // Attached built-in (metis-agents) with AGY _<8hex> suffix auto-allows for planner.
       const agentStatusRes = await harness.sendPermissionRequest('perm-hashed-agent-status', {
-        sessionId: chiefDrvId,
+        sessionId: plannerDrvId,
         toolCall: {
           toolCallId: 'tc-hashed-agent-status',
           name: 'mcp_metis-agents_f40692af_agent_status',
@@ -1520,9 +1520,9 @@ describe('Phase 2C full integration wiring', () => {
         outcome: { outcome: 'selected', optionId: 'allow_once' },
       })
 
-      // Built-in metis-search is no longer attached or permitted for chief (removed search.code for 12 KiB budget).
+      // Attached built-in (metis-search) with AGY _<8hex> suffix auto-allows for planner (read-only search role).
       const searchFilesRes = await harness.sendPermissionRequest('perm-hashed-search-files', {
-        sessionId: chiefDrvId,
+        sessionId: plannerDrvId,
         toolCall: {
           toolCallId: 'tc-hashed-search-files',
           name: 'mcp_metis-search_fe50b861_search_files',
@@ -1535,12 +1535,12 @@ describe('Phase 2C full integration wiring', () => {
         ],
       })
       assert.deepEqual(searchFilesRes, {
-        outcome: { outcome: 'selected', optionId: 'reject_once' },
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
       })
 
-      // Unattached built-in (metis-terminal) with _<8hex> suffix stays fail-closed denied for chief.
+      // Unattached built-in (metis-terminal) with _<8hex> suffix stays fail-closed denied for planner.
       const unattachedRes = await harness.sendPermissionRequest('perm-hashed-terminal-denied', {
-        sessionId: chiefDrvId,
+        sessionId: plannerDrvId,
         toolCall: {
           toolCallId: 'tc-hashed-terminal-denied',
           name: 'mcp_metis-terminal_9de17c95_task_list',
@@ -1556,7 +1556,7 @@ describe('Phase 2C full integration wiring', () => {
         outcome: { outcome: 'selected', optionId: 'reject_once' },
       })
       assert.equal(
-        acpService.getSessionSummary(chiefSess.sessionId)?.pendingPermissions.length ?? 0,
+        acpService.getSessionSummary(plannerSess.sessionId)?.pendingPermissions.length ?? 0,
         0,
       )
 

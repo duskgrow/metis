@@ -91,9 +91,9 @@ export function isLikelyManagedWorktreePath(
 }
 
 const INTERNAL_WORKTREES_CWD_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
-const INTERNAL_CHIEF_CWD_RE = /(?:^|\/)\.metis\/work\/chief(?:\/|$)/i;
+const INTERNAL_SIDECAR_CWD_RE = /(?:^|\/)\.metis\/work\/sidecar(?:\/|$)/i;
 const INTERNAL_CONTROL_CWD_RE =
-  /(?:^|\/)\.metis\/(?:work\/(?:chief|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+  /(?:^|\/)\.metis\/(?:work\/(?:sidecar|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
 
 function collapsePortableDotSegments(normPath: string): string {
   const raw = normPath.trim().replace(/\\/g, "/");
@@ -148,10 +148,10 @@ function isEqualOrInsideNormalizedRoot(
 }
 
 /**
- * Returns true if `cwd` points to or inside Metis's neutral Chief root
- * (`<METIS_HOME>/work/chief`). Explicitly excludes `<METIS_HOME>/worktrees/**`.
+ * Returns true if `cwd` points to or inside Metis's transient read-only Sidecar Ask root
+ * (`<METIS_HOME>/work/sidecar`). Explicitly excludes `<METIS_HOME>/worktrees/**`.
  */
-export function isInternalMetisChiefCwd(
+export function isInternalMetisSidecarCwd(
   cwd?: string | null,
   metisHome?: string | null,
 ): boolean {
@@ -162,17 +162,17 @@ export function isInternalMetisChiefCwd(
     if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/worktrees`)) {
       return false;
     }
-    if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/chief`)) {
+    if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/sidecar`)) {
       return true;
     }
   }
   if (INTERNAL_WORKTREES_CWD_RE.test(norm)) return false;
-  return INTERNAL_CHIEF_CWD_RE.test(norm);
+  return INTERNAL_SIDECAR_CWD_RE.test(norm);
 }
 
 /**
  * Returns true if `cwd` points to or inside a Metis internal control directory
- * (`work/chief`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must never
+ * (`work/sidecar`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must never
  * appear as a user workspace node. Explicitly allows `<METIS_HOME>/worktrees/**`.
  */
 export function isInternalMetisControlCwd(
@@ -187,7 +187,7 @@ export function isInternalMetisControlCwd(
       return false;
     }
     if (
-      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/chief`) ||
+      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/sidecar`) ||
       isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/scratch`) ||
       isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-cwd`) ||
       isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-overlay`)

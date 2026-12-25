@@ -237,7 +237,7 @@ export function buildAttentionSummary(
   };
 }
 
-export type UnifiedAttentionSource = "session" | "work" | "chief";
+export type UnifiedAttentionSource = "session" | "work";
 
 export interface UnifiedAttentionItem {
   readonly id: string;
@@ -268,13 +268,12 @@ export interface UnifiedAttentionSummary {
   readonly sessionPendingCount: number;
   readonly workPendingCount: number;
   readonly runningCount: number;
-  readonly chiefAttentionCount: number;
   readonly hasActivity: boolean;
 }
 
 /**
- * Single canonical attention inbox aggregator shared across TopBar, Sidebar,
- * and Metis Chief indicators so counts never diverge between surfaces.
+ * Single canonical attention inbox aggregator shared across TopBar and Sidebar
+ * so counts never diverge between surfaces.
  */
 export function buildUnifiedAttentionItems(
   snapshot: DesktopSnapshot,
@@ -291,7 +290,6 @@ export function buildUnifiedAttentionItems(
   const items: UnifiedAttentionItem[] = [];
   const seenKeys = new Set<string>();
   const accountedSessionIds = new Set<string>();
-  let chiefAttentionCount = 0;
 
   const pushItem = (item: UnifiedAttentionItem) => {
     if (seenKeys.has(item.id)) return;
@@ -300,9 +298,6 @@ export function buildUnifiedAttentionItems(
   };
 
   for (const host of visibleHosts) {
-    const chiefCount = snapshot.chiefByNode?.[host.id]?.pendingAttentionCount ?? 0;
-    if (chiefCount > 0) chiefAttentionCount += chiefCount;
-
     const hostWork = snapshot.workByNode?.[host.id];
     const hostSessions = snapshot.sessions.filter(
       (s) => !s.archived && s.hostId === host.id,
@@ -533,7 +528,6 @@ export function buildUnifiedAttentionItems(
     sessionPendingCount,
     workPendingCount,
     runningCount: running.length,
-    chiefAttentionCount,
     hasActivity: items.length > 0 || running.length > 0,
   };
 }

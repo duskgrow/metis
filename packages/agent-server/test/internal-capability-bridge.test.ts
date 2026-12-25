@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import {
+  getWorkMcpToolDefinitions,
+  getWorkMcpToolsByteSize,
+} from '@metis/work-core'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   INTERNAL_CAPABILITIES_BASE_PATH,
@@ -1395,4 +1399,106 @@ test('Phase 2C: schema byte budgets for all 4 capability MCP servers and real st
     const closed = await configClient.close()
     assert.equal(closed.code, 0, closed.stderr)
   }
+})
+
+test('Phase 1 P1-C: 3-scope metis-work bridge enforcement (work.read/work.signal/work.mutate), extraEnv, and exact shim byte budgets', async (t) => {
+  // 1. Exact shim byte budgets vs @metis/work-core (exact 10 B delta for `{"tools":}`)
+  assert.equal(getWorkMcpToolsByteSize('execute'), 1_644)
+  assert.equal(getWorkMcpToolsByteSize('ask'), 1_210)
+  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_634)
+  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_200)
+  assert.equal(
+    getWorkMcpToolsByteSize('execute') - getCapabilityMcpToolsByteSize('metis-work', 'execute'),
+    10,
+  )
+  assert.equal(
+    getWorkMcpToolsByteSize('ask') - getCapabilityMcpToolsByteSize('metis-work', 'ask'),
+    10,
+  )
+  assert.deepStrictEqual(
+    getCapabilityMcpTools('metis-work', 'execute'),
+    getWorkMcpToolDefinitions('execute'),
+  )
+  assert.deepStrictEqual(
+    getCapabilityMcpTools('metis-work', 'ask'),
+    getWorkMcpToolDefinitions('ask'),
+  )
+
+  // 2. extraEnv attaches METIS_WORK_MCP_ROLE without leaking token in args
+  const cfg = buildCapabilityMcpServerConfig({
+    server: 'metis-work',
+    baseUrl: 'http://127.0.0.1:41234/api/metis/internal/capabilities',
+    token: 'tok-work-secret-1',
+    extraEnv: { METIS_WORK_MCP_ROLE: 'execute' },
+  })
+  assert.equal(cfg.name, 'metis-work')
+  assert.equal(cfg.env.METIS_WORK_MCP_ROLE, 'execute')
+  assert.equal(cfg.env.METIS_CAPABILITY_TOKEN, 'tok-work-secret-1')
+  assert.equal(cfg.args.join(' ').includes('tok-work-secret-1'), false)
+
+  // 3. 3-scope enforcement on POST /api/metis/internal/capabilities/work/call
+  const calls: Array<{ tool: string; sessionId: string }> = []
+  const bridge = new InternalCapabilityBridge({
+    workHandler: {
+      async callTool(input) {
+        calls.push({ tool: input.tool, sessionId: input.sessionId })
+        return { result: { ok: true, tool: input.tool } }
+      },
+    },
+  })
+  t.after(async () => {
+    await bridge.dispose()
+  })
+
+  const baseUrl = await bridge.ensureLoopbackBaseUrl()
+  const readOnly = bridge.issueToken({
+    sessionId: 's-read-only',
+    driverId: 'agy',
+    cwd: '/tmp/ws',
+    allowedCapabilities: ['work.read'],
+  })
+  const readSignal = bridge.issueToken({
+    sessionId: 's-read-signal',
+    driverId: 'agy',
+    cwd: '/tmp/ws',
+    allowedCapabilities: ['work.read', 'work.signal'],
+  })
+  const full = bridge.issueToken({
+    sessionId: 's-full',
+    driverId: 'agy',
+    cwd: '/tmp/ws',
+    allowedCapabilities: ['work.read', 'work.signal', 'work.mutate'],
+  })
+
+  const postWork = (token: string, tool: string) =>
+    fetch(`${baseUrl}/work/call`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ tool, arguments: { op: 'list' } }),
+    })
+
+  // work.read allows work_query & work_recall, denies work_signal & work_mutate
+  assert.equal((await postWork(readOnly.token, 'work_query')).status, 200)
+  assert.equal((await postWork(readOnly.token, 'work_recall')).status, 200)
+  assert.equal((await postWork(readOnly.token, 'work_signal')).status, 403)
+  assert.equal((await postWork(readOnly.token, 'work_mutate')).status, 403)
+
+  // work.read + work.signal allows work_signal, still denies work_mutate
+  assert.equal((await postWork(readSignal.token, 'work_signal')).status, 200)
+  assert.equal((await postWork(readSignal.token, 'work_mutate')).status, 403)
+
+  // full allows all 4 verbs
+  assert.equal((await postWork(full.token, 'work_mutate')).status, 200)
+  assert.deepEqual(
+    calls.map((c) => `${c.sessionId}:${c.tool}`),
+    [
+      's-read-only:work_query',
+      's-read-only:work_recall',
+      's-read-signal:work_signal',
+      's-full:work_mutate',
+    ],
+  )
 })

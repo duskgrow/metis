@@ -1,23 +1,20 @@
 import {
-  MetisChiefClientError,
   MetisWorkClientError,
-  createMetisChiefClient,
   createMetisRuntimeClient,
   createMetisWorkClient,
-  isLegacyChiefRouteNotFound,
   writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
 import {
-  isMetisChiefRootPath,
   isMetisInternalControlPath,
+  isMetisWorkSidecarPath,
   type MetisNodeHandle,
   type MetisRemoteStream,
 } from "@metis/dsh-adapter";
 import { resolveMetisHome } from "./config-store.js";
 import {
-  CHIEF_ROLLOVER_REASONS,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  createDefaultFastModelConfig,
   formatMetisInlineContextPart,
   parseCapabilityPackId,
   parseHostPermissionMode,
@@ -32,20 +29,17 @@ import {
   parseWorkCadence,
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
+  parseWorkDispatchRoleId,
   parseWorkEdgeKind,
+  parseWorkIntakeMode,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkModelTier,
   parseWorkStatus,
+  parseWorkTriageAction,
   parseWorkWorkspaceDriverKind,
-  type ChiefCancelRequest,
-  type ChiefConfigRequest,
-  type ChiefMemorySnapshot,
-  type ChiefMemoryUpdateRequest,
-  type ChiefRolloverReason,
-  type ChiefRolloverRequest,
-  type ChiefSendRequest,
-  type ChiefViewportHint,
+  type FastModelConfigUpdateRequest,
+  type FastSlotsRequest,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionQueueAction,
@@ -57,6 +51,10 @@ import {
   type MetisRoleSpec,
   type MetisSessionGrant,
   type MetisUpdateEnvSettingsRequest,
+  type SidecarAskRequest,
+  type SidecarCancelRequest,
+  type SidecarPromoteRequest,
+  type SidecarViewportHintDto,
   type WorkActionArtifactInputDto,
   type WorkActionRequest,
   type WorkArtifactId,
@@ -65,6 +63,7 @@ import {
   type WorkAskQuoteContextDto,
   type WorkAskRequest,
   type WorkCreateRequest,
+  type WorkDispatchRequest,
   type WorkEdgeMutateRequest,
   type WorkEvolveRequest,
   type WorkFrictionAckDto,
@@ -77,6 +76,7 @@ import {
   type WorkRunId,
   type WorkSessionBindRequest,
   type WorkStatus,
+  type WorkTriageRequest,
   type WorkUpdateRequest,
 } from "@metis/protocol";
 import type {
@@ -113,8 +113,6 @@ import {
 } from "./node-rpc-helpers.js";
 import {
   buildLegacyAcpPromptBlocks,
-  buildUnsupportedChiefPayload,
-  buildUnsupportedChiefWriteError,
   buildUnsupportedWorkBridge,
   buildUnsupportedWorkCoordinator,
   buildUnsupportedWorkDigest,
@@ -124,6 +122,9 @@ import {
   buildUnsupportedWorkList,
   buildUnsupportedWorkPacks,
   buildUnsupportedWorkRecall,
+  buildUnsupportedWorkSidecarEvents,
+  buildUnsupportedWorkSidecarThreads,
+  buildUnsupportedWorkStream,
   buildUnsupportedWorkWriteError,
   convertLegacyAcpSessionEventsResponse,
   convertLegacyAcpSessionSummary,
@@ -182,45 +183,6 @@ function createHandleWorkClient(handle: MetisNodeHandle) {
     fetchJson: (path, init) => handle.fetchJson(path, init),
   };
   return createMetisWorkClient(transport);
-}
-
-function createHandleChiefClient(handle: MetisNodeHandle) {
-  const transport: RuntimeJsonTransport = {
-    fetchJson: (path, init) => handle.fetchJson(path, init),
-  };
-  return createMetisChiefClient(transport);
-}
-
-function toChiefHttpError(error: unknown): IpcResult<never> {
-  if (error instanceof MetisChiefClientError) {
-    const details = isRecord(error.payload.details)
-      ? error.payload.details
-      : undefined;
-    return {
-      ok: false,
-      code: error.code,
-      error: error.payload.error,
-      ...(details ? { details } : {}),
-    };
-  }
-  if (error instanceof Error) {
-    const rawBody = parseRawHttpJsonBody(error.message);
-    if (rawBody) {
-      const code = strTrim(rawBody, "code");
-      const errMsg =
-        strTrim(rawBody, "error") ?? strTrim(rawBody, "message") ?? error.message;
-      const details = isRecord(rawBody.details) ? rawBody.details : undefined;
-      if (code) {
-        return {
-          ok: false,
-          code,
-          error: errMsg,
-          ...(details ? { details } : {}),
-        };
-      }
-    }
-  }
-  return toAcpHttpError(error);
 }
 
 function parseRawHttpJsonBody(
@@ -560,12 +522,11 @@ async function listSessionsLegacyFallback(
   const sessions: HostSessionSummary[] = [];
   const seen = new Set<string>();
   const metisHome = resolveMetisHome();
-  const isChiefLegacySummary = (summary: HostSessionSummary): boolean =>
-    summary.origin === "chief" ||
+  const isSidecarInternalSummary = (summary: HostSessionSummary): boolean =>
+    summary.origin === "sidecar" ||
     (summary.origin !== "subagent" &&
       !summary.parentSessionId &&
-      (summary.roleId === "chief" ||
-        Boolean(summary.cwd && isMetisChiefRootPath(summary.cwd, metisHome))));
+      Boolean(summary.cwd && isMetisWorkSidecarPath(summary.cwd, metisHome)));
   let anySourceSucceeded = false;
 
   if (dshListRes.status === "fulfilled") {
@@ -586,7 +547,7 @@ async function listSessionsLegacyFallback(
         workspaceIdBySessionId,
         workspaceIdByPath,
       );
-      if (!summary || seen.has(summary.sessionId) || isChiefLegacySummary(summary)) {
+      if (!summary || seen.has(summary.sessionId) || isSidecarInternalSummary(summary)) {
         continue;
       }
       seen.add(summary.sessionId);
@@ -606,7 +567,7 @@ async function listSessionsLegacyFallback(
           : [];
     for (const row of rows) {
       const summary = convertLegacyAcpSessionSummary(row);
-      if (!summary || seen.has(summary.sessionId) || isChiefLegacySummary(summary)) {
+      if (!summary || seen.has(summary.sessionId) || isSidecarInternalSummary(summary)) {
         continue;
       }
       seen.add(summary.sessionId);
@@ -1069,6 +1030,12 @@ async function dispatchWork(
           ? { override: p.override as unknown as WorkGuardOverrideDto }
           : {}),
         ...(typeof p.skipDedup === "boolean" ? { skipDedup: p.skipDedup } : {}),
+        ...(parseWorkIntakeMode(p.intakeMode)
+          ? { intakeMode: parseWorkIntakeMode(p.intakeMode) }
+          : {}),
+        ...(strTrim(p, "clientRequestId")
+          ? { clientRequestId: strTrim(p, "clientRequestId") }
+          : {}),
       };
       try {
         return ok(await workClient.createItem(req));
@@ -1168,6 +1135,9 @@ async function dispatchWork(
           ? { frictionAck: p.frictionAck as unknown as WorkFrictionAckDto }
           : {}),
         ...(checkedItems ? { checkedItems } : {}),
+        ...(typeof p.skipFrictionWithinUndoGrace === "boolean"
+          ? { skipFrictionWithinUndoGrace: p.skipFrictionWithinUndoGrace }
+          : {}),
         ...(toStatus ? { toStatus } : {}),
         ...(strTrim(p, "targetWorkId")
           ? { targetWorkId: strTrim(p, "targetWorkId") as WorkId }
@@ -1389,6 +1359,12 @@ async function dispatchWork(
         ...(acceptance ? { acceptance } : {}),
         ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
         ...(typeof p.skipDedup === "boolean" ? { skipDedup: p.skipDedup } : {}),
+        ...(parseWorkIntakeMode(p.intakeMode)
+          ? { intakeMode: parseWorkIntakeMode(p.intakeMode) }
+          : {}),
+        ...(strTrim(p, "clientRequestId")
+          ? { clientRequestId: strTrim(p, "clientRequestId") }
+          : {}),
       };
       try {
         return ok(await workClient.promoteAsk(req));
@@ -1645,243 +1621,292 @@ async function dispatchWork(
         return toWorkHttpError(error);
       }
     }
+    case "work:stream": {
+      const afterSeq = parseIntOpt(p.afterSeq);
+      const waitMs = parseIntOpt(p.waitMs);
+      const limit = parseIntOpt(p.limit);
+      const projectKey = strTrim(p, "projectKey");
+      try {
+        const res = await workClient.getStream({
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(projectKey ? { projectKey } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkStream());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:dispatch": {
+      const title = strTrim(p, "title");
+      const cwd = strTrim(p, "cwd");
+      if (!title || !cwd) return invalid("missing_work_dispatch_fields");
+      let roleId: WorkDispatchRequest["roleId"];
+      if (p.roleId !== undefined) {
+        const parsed = parseWorkDispatchRoleId(p.roleId);
+        if (!parsed) return invalid("invalid_work_dispatch_role");
+        roleId = parsed;
+      }
+      const acceptance = parseOptionalStringList(p.acceptance);
+      const req: WorkDispatchRequest = {
+        title,
+        cwd,
+        ...(typeof p.prompt === "string" ? { prompt: p.prompt } : {}),
+        ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+        ...(typeof p.livingSpec === "string" ? { livingSpec: p.livingSpec } : {}),
+        ...(strTrim(p, "workId") ? { workId: strTrim(p, "workId") as WorkId } : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(roleId ? { roleId } : {}),
+        ...(typeof p.createWorktree === "boolean"
+          ? { createWorktree: p.createWorktree }
+          : {}),
+        ...(strTrim(p, "worktreeBranch")
+          ? { worktreeBranch: strTrim(p, "worktreeBranch") }
+          : {}),
+        ...(strTrim(p, "baseBranch")
+          ? { baseBranch: strTrim(p, "baseBranch") }
+          : {}),
+        ...(strTrim(p, "provider") ? { provider: strTrim(p, "provider") } : {}),
+        ...(strTrim(p, "model") ? { model: strTrim(p, "model") } : {}),
+        ...(strTrim(p, "reasoningEffort")
+          ? { reasoningEffort: strTrim(p, "reasoningEffort") }
+          : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(strTrim(p, "clientRequestId")
+          ? { clientRequestId: strTrim(p, "clientRequestId") }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.dispatch(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:triage": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      const action = parseWorkTriageAction(p.action);
+      if (!workId || !action) return invalid("missing_work_triage_fields");
+      const req: WorkTriageRequest = {
+        workId,
+        action,
+        ...(strTrim(p, "targetWorkId")
+          ? { targetWorkId: strTrim(p, "targetWorkId") as WorkId }
+          : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(typeof p.note === "string" ? { note: p.note } : {}),
+        ...(parseIntOpt(p.expectedRevision) !== undefined
+          ? { expectedRevision: parseIntOpt(p.expectedRevision) }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.triage(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarThreads": {
+      const limit = parseIntOpt(p.limit);
+      const includePromoted =
+        typeof p.includePromoted === "boolean" ? p.includePromoted : undefined;
+      try {
+        const res = await workClient.listSidecarThreads({
+          ...(limit !== undefined ? { limit } : {}),
+          ...(includePromoted !== undefined ? { includePromoted } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkSidecarThreads());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarThreadGet": {
+      const id = strTrim(p, "id") ?? strTrim(p, "threadId");
+      if (!id) return invalid("missing_sidecar_thread_id");
+      const limit = parseIntOpt(p.limit);
+      try {
+        return ok(
+          await workClient.getSidecarThread({
+            id,
+            ...(limit !== undefined ? { limit } : {}),
+          }),
+        );
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarThreadDelete": {
+      const id = strTrim(p, "id") ?? strTrim(p, "threadId");
+      if (!id) return invalid("missing_sidecar_thread_id");
+      try {
+        return ok(await workClient.deleteSidecarThread({ id }));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarAsk": {
+      const question = strTrim(p, "question");
+      if (!question) return invalid("missing_sidecar_question");
+      const viewportHint = sanitizeSidecarViewportHint(p.viewportHint);
+      const req: SidecarAskRequest = {
+        question,
+        ...(strTrim(p, "threadId") ? { threadId: strTrim(p, "threadId") } : {}),
+        ...(strTrim(p, "title") ? { title: strTrim(p, "title") } : {}),
+        ...(viewportHint !== undefined ? { viewportHint } : {}),
+        ...(typeof p.includeViewport === "boolean"
+          ? { includeViewport: p.includeViewport }
+          : {}),
+        ...(strTrim(p, "clientRequestId")
+          ? { clientRequestId: strTrim(p, "clientRequestId") }
+          : {}),
+      };
+      try {
+        return ok(await workClient.askSidecar(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarCancel": {
+      const threadId = strTrim(p, "threadId");
+      if (!threadId) return invalid("missing_sidecar_thread_id");
+      const req: SidecarCancelRequest = {
+        threadId,
+        ...(strTrim(p, "turnId") ? { turnId: strTrim(p, "turnId") } : {}),
+      };
+      try {
+        return ok(await workClient.cancelSidecar(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarEvents": {
+      const threadId = strTrim(p, "threadId");
+      const turnId = strTrim(p, "turnId");
+      const afterSeq = parseIntOpt(p.afterSeq);
+      const waitMs = parseIntOpt(p.waitMs);
+      try {
+        const res = await workClient.getSidecarEvents({
+          ...(threadId ? { threadId } : {}),
+          ...(turnId ? { turnId } : {}),
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+          ...(waitMs !== undefined ? { waitMs } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkSidecarEvents());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:sidecarPromote": {
+      const threadId = strTrim(p, "threadId");
+      if (!threadId) return invalid("missing_sidecar_thread_id");
+      const acceptance = parseOptionalStringList(p.acceptance);
+      const req: SidecarPromoteRequest = {
+        threadId,
+        ...(strTrim(p, "title") ? { title: strTrim(p, "title") } : {}),
+        ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(typeof p.livingSpec === "string" ? { livingSpec: p.livingSpec } : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.promoteSidecar(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
     default:
       return undefined;
   }
 }
 
-const CHIEF_MEMORY_ACTIONS: ReadonlySet<string> = new Set<
-  ChiefMemoryUpdateRequest["action"]
->([
-  "replace",
-  "add_preference",
-  "remove_preference",
-  "remove_decision",
-  "remove_thread",
-  "clear_digest",
-]);
-
-function sanitizeChiefViewportHint(
+function sanitizeSidecarViewportHint(
   raw: unknown,
-): ChiefViewportHint | null | undefined {
+): SidecarViewportHintDto | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   if (!isRecord(raw)) return undefined;
   const hostId = strTrim(raw, "hostId");
   const workspace = strTrim(raw, "workspace");
-  const path = strTrim(raw, "path");
+  const cwd = strTrim(raw, "cwd");
   const branch = strTrim(raw, "branch");
   const sessionId = strTrim(raw, "sessionId");
   const sessionTitle = strTrim(raw, "sessionTitle");
-  const workId = strTrim(raw, "workId");
+  const workId = strTrim(raw, "workId") as WorkId | undefined;
   const workTitle = strTrim(raw, "workTitle");
   const activeFile = strTrim(raw, "activeFile");
+  const selectionLabel = strTrim(raw, "selectionLabel");
+  const snippet =
+    typeof raw.snippet === "string" && raw.snippet.length > 0
+      ? raw.snippet
+      : undefined;
   return {
     ...(hostId ? { hostId } : {}),
     ...(workspace ? { workspace } : {}),
-    ...(path ? { path } : {}),
+    ...(cwd ? { cwd } : {}),
     ...(branch ? { branch } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(sessionTitle ? { sessionTitle } : {}),
     ...(workId ? { workId } : {}),
     ...(workTitle ? { workTitle } : {}),
     ...(activeFile ? { activeFile } : {}),
+    ...(selectionLabel ? { selectionLabel } : {}),
+    ...(snippet ? { snippet } : {}),
   };
-}
-
-async function dispatchChief(
-  handle: MetisNodeHandle,
-  method: string,
-  p: Record<string, unknown>,
-): Promise<IpcResult<unknown> | undefined> {
-  if (!method.startsWith("chief:")) return undefined;
-  const chiefClient = createHandleChiefClient(handle);
-
-  switch (method) {
-    case "chief:state": {
-      try {
-        return ok(await chiefClient.getState());
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return ok(buildUnsupportedChiefPayload());
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:timeline": {
-      const beforeSeq = parseIntOpt(p.beforeSeq);
-      const afterSeq = parseIntOpt(p.afterSeq);
-      const limit = parseIntOpt(p.limit);
-      try {
-        return ok(
-          await chiefClient.getTimeline({
-            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
-            ...(afterSeq !== undefined ? { afterSeq } : {}),
-            ...(limit !== undefined && limit > 0 ? { limit } : {}),
-          }),
-        );
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return ok(buildUnsupportedChiefPayload());
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:send": {
-      if (
-        ("cwd" in p && p.cwd !== undefined) ||
-        ("workspaceId" in p && p.workspaceId !== undefined)
-      ) {
-        return {
-          ok: false,
-          code: "ERR_INVALID_INPUT",
-          error:
-            "Metis Chief operates in a neutral root and does not accept cwd or workspaceId",
-        };
-      }
-      const text = typeof p.text === "string" ? p.text : "";
-      const attachments = sanitizeUnifiedPromptAttachments(p.attachments);
-      const resourceLinks = sanitizePromptResourceLinks(p.resourceLinks);
-      const contentParts = parseMetisPromptContentParts(p.contentParts);
-      const hasRich =
-        attachments.length > 0 ||
-        resourceLinks.length > 0 ||
-        Boolean(contentParts && contentParts.length > 0);
-      if (!text.trim() && !hasRich) {
-        return invalid("missing_chief_text");
-      }
-      const mode = p.mode !== undefined ? parseHostPromptDeliveryMode(p.mode) : undefined;
-      if (p.mode !== undefined && !mode) {
-        return invalid("invalid_prompt_mode");
-      }
-      const viewportHint = sanitizeChiefViewportHint(p.viewportHint);
-      const idempotencyKey = strTrim(p, "idempotencyKey");
-      const req: ChiefSendRequest = {
-        text,
-        ...(contentParts && contentParts.length > 0 ? { contentParts } : {}),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(resourceLinks.length > 0 ? { resourceLinks } : {}),
-        ...(mode ? { mode } : {}),
-        ...(viewportHint !== undefined ? { viewportHint } : {}),
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-      };
-      try {
-        return ok(await chiefClient.send(req));
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return buildUnsupportedChiefWriteError();
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:config": {
-      const provider = strTrim(p, "provider");
-      const model = strTrim(p, "model");
-      const effort = strTrim(p, "effort");
-      const req: ChiefConfigRequest = {
-        ...(provider ? { provider } : {}),
-        ...(model ? { model } : {}),
-        ...(effort ? { effort } : {}),
-      };
-      try {
-        return ok(await chiefClient.updateConfig(req));
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return buildUnsupportedChiefWriteError();
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:cancel": {
-      const childSessionId = strTrim(p, "childSessionId");
-      const req: ChiefCancelRequest = {
-        ...(childSessionId ? { childSessionId } : {}),
-      };
-      try {
-        return ok(await chiefClient.cancel(req));
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return buildUnsupportedChiefWriteError();
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:events": {
-      const afterSeq = parseIntOpt(p.afterSeq);
-      const waitMs = parseIntOpt(p.waitMs);
-      try {
-        return ok(
-          await chiefClient.getEvents({
-            ...(afterSeq !== undefined ? { afterSeq } : {}),
-            ...(waitMs !== undefined ? { waitMs } : {}),
-          }),
-        );
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return ok(buildUnsupportedChiefPayload());
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:memoryGet": {
-      try {
-        return ok(await chiefClient.getMemory());
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return ok(buildUnsupportedChiefPayload());
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:memoryUpdate": {
-      const action = strTrim(p, "action");
-      if (!action || !CHIEF_MEMORY_ACTIONS.has(action)) {
-        return invalid("invalid_chief_memory_action");
-      }
-      const req: ChiefMemoryUpdateRequest = {
-        action: action as ChiefMemoryUpdateRequest["action"],
-        ...(isRecord(p.snapshot)
-          ? { snapshot: p.snapshot as unknown as ChiefMemorySnapshot }
-          : {}),
-        ...(typeof p.preference === "string"
-          ? { preference: p.preference }
-          : {}),
-        ...(typeof p.index === "number" && Number.isInteger(p.index)
-          ? { index: p.index }
-          : {}),
-      };
-      try {
-        return ok(await chiefClient.updateMemory(req));
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return buildUnsupportedChiefWriteError();
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    case "chief:rollover": {
-      const rawReason = strTrim(p, "reason");
-      if (
-        rawReason &&
-        !(CHIEF_ROLLOVER_REASONS as readonly string[]).includes(rawReason)
-      ) {
-        return invalid("invalid_chief_rollover_reason");
-      }
-      const req: ChiefRolloverRequest = {
-        ...(rawReason ? { reason: rawReason as ChiefRolloverReason } : {}),
-      };
-      try {
-        return ok(await chiefClient.rollover(req));
-      } catch (error) {
-        if (isLegacyChiefRouteNotFound(error)) {
-          return buildUnsupportedChiefWriteError();
-        }
-        return toChiefHttpError(error);
-      }
-    }
-    default:
-      return undefined;
-  }
 }
 
 async function dispatchConfigAndWorkspace(
@@ -2402,9 +2427,6 @@ export async function dispatchNodeRpc(
     const workRes = await dispatchWork(handle, method, p);
     if (workRes !== undefined) return workRes;
 
-    const chiefRes = await dispatchChief(handle, method, p);
-    if (chiefRes !== undefined) return chiefRes;
-
     const secondary = await dispatchConfigAndWorkspace(
       handle,
       method,
@@ -2489,12 +2511,14 @@ export async function dispatchNodeRpc(
           const metisHome = resolveMetisHome();
           const filteredItems = rawList.items.filter((item) => {
             if (!isRecord(item)) return true;
-            if (strTrim(item, "origin") === "chief") return false;
-            const roleId = strTrim(item, "roleId");
             const origin = strTrim(item, "origin");
-            if (roleId === "chief" && origin !== "subagent") return false;
+            if (origin === "sidecar") return false;
             const itemCwd = strTrim(item, "cwd");
-            if (itemCwd && isMetisChiefRootPath(itemCwd, metisHome)) {
+            if (
+              origin !== "subagent" &&
+              itemCwd &&
+              isMetisWorkSidecarPath(itemCwd, metisHome)
+            ) {
               return false;
             }
             return true;
@@ -3740,6 +3764,91 @@ export async function dispatchNodeRpc(
               code: "UNSUPPORTED_OPERATION",
               error: "远端节点版本过旧，暂不支持保存环境设置",
             };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:getFastModel": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.getFastModelConfig();
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              config: createDefaultFastModelConfig(),
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:saveFastModel": {
+        const rawConfig = isRecord(p.config) ? p.config : p;
+        const updatePayload: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rawConfig)) {
+          if (k === "nodeId" || k === "config") continue;
+          updatePayload[k] = v;
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.saveFastModelConfig(
+              updatePayload as FastModelConfigUpdateRequest,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持保存快捷模型设置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:suggestFastSlots": {
+        const text = typeof p.text === "string" ? p.text : "";
+        if (!text.trim()) return invalid("missing_fast_slots_text");
+        const req: FastSlotsRequest = {
+          text,
+          ...(p.currentIntent === "capture" ||
+          p.currentIntent === "dispatch" ||
+          p.currentIntent === "ask"
+            ? { currentIntent: p.currentIntent }
+            : {}),
+          ...(p.currentProjectKey === null ||
+          typeof p.currentProjectKey === "string"
+            ? { currentProjectKey: p.currentProjectKey }
+            : {}),
+          ...(p.currentCwd === null || typeof p.currentCwd === "string"
+            ? { currentCwd: p.currentCwd }
+            : {}),
+          ...(Array.isArray(p.workspaces)
+            ? { workspaces: p.workspaces as FastSlotsRequest["workspaces"] }
+            : {}),
+          ...(Array.isArray(p.availableRoles)
+            ? {
+                availableRoles: p.availableRoles.filter(
+                  (r): r is string => typeof r === "string",
+                ),
+              }
+            : {}),
+        };
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.suggestFastSlots(req));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              enabled: false,
+              degraded: true,
+              reason: "NODE_FAST_MODEL_UNSUPPORTED",
+              suggestion: null,
+            });
           }
           return toAcpHttpError(error);
         }

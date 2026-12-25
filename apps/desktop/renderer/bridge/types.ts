@@ -92,36 +92,24 @@ import type {
   BridgePendingSourceDto,
   CapabilityPackDto,
   CapabilityPackId,
-  ChiefCancelRequest,
-  ChiefCancelResponse,
-  ChiefConfigRequest,
-  ChiefConfigResponse,
-  ChiefDelegationSummaryDto,
-  ChiefEventDto,
-  ChiefEventKind,
-  ChiefEventsQuery,
-  ChiefEventsResponse,
-  ChiefLiveTurnDto,
-  ChiefMemoryDecision,
-  ChiefMemoryGetResponse,
-  ChiefMemoryOpenThread,
-  ChiefMemorySnapshot,
-  ChiefMemoryUpdateRequest,
-  ChiefMemoryUpdateResponse,
-  ChiefMessageDto,
-  ChiefMessageKind,
-  ChiefMessageRole,
-  ChiefRolloverDto,
-  ChiefRolloverReason,
-  ChiefRolloverRequest,
-  ChiefRolloverResponse,
-  ChiefSendRequest,
-  ChiefSendResponse,
-  ChiefStateResponse,
-  ChiefThreadDto,
-  ChiefTimelineQuery,
-  ChiefTimelineResponse,
-  ChiefViewportHint,
+  SidecarAskRequest,
+  SidecarAskResponse,
+  SidecarCancelRequest,
+  SidecarCancelResponse,
+  SidecarEventDto,
+  SidecarEventsQuery,
+  SidecarEventsResponse,
+  SidecarMessageDto,
+  SidecarPromoteRequest,
+  SidecarPromoteResponse,
+  SidecarThreadDeleteRequest,
+  SidecarThreadDeleteResponse,
+  SidecarThreadDetailResponse,
+  SidecarThreadDto,
+  SidecarThreadQuery,
+  SidecarThreadsQuery,
+  SidecarThreadsResponse,
+  SidecarViewportHintDto,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -165,6 +153,8 @@ import type {
   WorkDetailResponse,
   WorkDigestQuery,
   WorkDigestResponse,
+  WorkDispatchRequest,
+  WorkDispatchResponse,
   WorkEdgeDto,
   WorkEdgeKind,
   WorkEdgeMutateRequest,
@@ -228,6 +218,11 @@ import type {
   WorkSessionBindRequest,
   WorkSessionBindResponse,
   WorkStatus,
+  WorkStreamEventDto,
+  WorkStreamQuery,
+  WorkStreamResponse,
+  WorkTriageRequest,
+  WorkTriageResponse,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkWorkspaceDriverKind,
@@ -400,36 +395,24 @@ export type {
   BridgePendingSourceDto,
   CapabilityPackDto,
   CapabilityPackId,
-  ChiefCancelRequest,
-  ChiefCancelResponse,
-  ChiefConfigRequest,
-  ChiefConfigResponse,
-  ChiefDelegationSummaryDto,
-  ChiefEventDto,
-  ChiefEventKind,
-  ChiefEventsQuery,
-  ChiefEventsResponse,
-  ChiefLiveTurnDto,
-  ChiefMemoryDecision,
-  ChiefMemoryGetResponse,
-  ChiefMemoryOpenThread,
-  ChiefMemorySnapshot,
-  ChiefMemoryUpdateRequest,
-  ChiefMemoryUpdateResponse,
-  ChiefMessageDto,
-  ChiefMessageKind,
-  ChiefMessageRole,
-  ChiefRolloverDto,
-  ChiefRolloverReason,
-  ChiefRolloverRequest,
-  ChiefRolloverResponse,
-  ChiefSendRequest,
-  ChiefSendResponse,
-  ChiefStateResponse,
-  ChiefThreadDto,
-  ChiefTimelineQuery,
-  ChiefTimelineResponse,
-  ChiefViewportHint,
+  SidecarAskRequest,
+  SidecarAskResponse,
+  SidecarCancelRequest,
+  SidecarCancelResponse,
+  SidecarEventDto,
+  SidecarEventsQuery,
+  SidecarEventsResponse,
+  SidecarMessageDto,
+  SidecarPromoteRequest,
+  SidecarPromoteResponse,
+  SidecarThreadDeleteRequest,
+  SidecarThreadDeleteResponse,
+  SidecarThreadDetailResponse,
+  SidecarThreadDto,
+  SidecarThreadQuery,
+  SidecarThreadsQuery,
+  SidecarThreadsResponse,
+  SidecarViewportHintDto,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -473,6 +456,8 @@ export type {
   WorkDetailResponse,
   WorkDigestQuery,
   WorkDigestResponse,
+  WorkDispatchRequest,
+  WorkDispatchResponse,
   WorkEdgeDto,
   WorkEdgeKind,
   WorkEdgeMutateRequest,
@@ -536,6 +521,11 @@ export type {
   WorkSessionBindRequest,
   WorkSessionBindResponse,
   WorkStatus,
+  WorkStreamEventDto,
+  WorkStreamQuery,
+  WorkStreamResponse,
+  WorkTriageRequest,
+  WorkTriageResponse,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkWorkspaceDriverKind,
@@ -559,23 +549,6 @@ export interface WorkHostSnapshotState {
   readonly bridge?: WorkBridgeResponse | null;
   readonly error?: string | null;
   readonly updatedAtMs?: number;
-}
-
-export interface ChiefNodeState {
-  readonly supported: boolean;
-  readonly hydration: HydrationPhase;
-  readonly error?: string | null;
-  readonly thread: ChiefThreadDto | null;
-  readonly status: "idle" | "running" | "rolling_over" | "error";
-  readonly messages: ChiefMessageDto[];
-  readonly hasMoreBefore: boolean;
-  readonly latestSeq: number;
-  readonly latestEventSeq: number;
-  readonly liveTurn: ChiefLiveTurnDto | null;
-  readonly activeDelegations: ChiefDelegationSummaryDto[];
-  readonly pendingAttentionCount: number;
-  readonly queuedMessages?: readonly QueuedMessageItem[];
-  readonly recentRollovers?: ChiefRolloverDto[];
 }
 
 export type {
@@ -729,7 +702,6 @@ export type FixtureName =
   | "hydrating";
 export type PrimaryTab = "sessions" | "work";
 export type CanvasMode =
-  | "chief"
   | "session"
   | "work_ledger"
   | "work_item"
@@ -829,8 +801,7 @@ export interface SessionItem {
   forkedAtSeq?: number;
   forkedAtCursorId?: string;
   latestCursorId?: string;
-  origin?: "subagent" | "chief";
-  readonly delegatedByChief?: boolean;
+  origin?: "subagent" | "sidecar";
   subagentMode?: "one-shot" | "continuable" | "unknown";
   subagentLabel?: string;
   subagentName?: string;
@@ -923,7 +894,6 @@ export interface DesktopSnapshot {
   >;
   workItems: WorkItemPreview[];
   workByNode?: Record<string, WorkHostSnapshotState>;
-  chiefByNode?: Record<string, ChiefNodeState>;
   identityFingerprint: string;
   deviceId?: string;
   deviceLabel?: string;
@@ -1762,38 +1732,99 @@ export interface RendererBridge {
     error?: string;
     code?: string;
   }>;
-  loadChiefState?(nodeId: string): Promise<void>;
-  loadChiefTimeline?(
+  getWorkStream?(
     nodeId: string,
-    query?: ChiefTimelineQuery,
-  ): Promise<void>;
-  sendChiefMessage?(
-    nodeId: string,
-    req: ChiefSendRequest,
-  ): Promise<{ ok: boolean; error?: string; message?: ChiefMessageDto }>;
-  updateChiefConfig?(
-    nodeId: string,
-    req: ChiefConfigRequest,
-  ): Promise<{ ok: boolean; error?: string }>;
-  cancelChief?(
-    nodeId: string,
-    req?: ChiefCancelRequest,
-  ): Promise<{ ok: boolean; error?: string }>;
-  getChiefMemory?(
-    nodeId: string,
-  ): Promise<{ ok: boolean; data?: ChiefMemoryGetResponse; error?: string }>;
-  updateChiefMemory?(
-    nodeId: string,
-    req: ChiefMemoryUpdateRequest,
+    query?: WorkStreamQuery,
   ): Promise<{
     ok: boolean;
-    data?: ChiefMemoryUpdateResponse;
+    supported?: boolean;
+    data?: WorkStreamResponse;
     error?: string;
+    code?: string;
   }>;
-  rolloverChief?(
+  dispatchWork?(
     nodeId: string,
-    req?: ChiefRolloverRequest,
-  ): Promise<{ ok: boolean; error?: string }>;
+    req: WorkDispatchRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkDispatchResponse;
+    error?: string;
+    code?: string;
+  }>;
+  triageWork?(
+    nodeId: string,
+    req: WorkTriageRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkTriageResponse;
+    error?: string;
+    code?: string;
+  }>;
+  listSidecarThreads?(
+    nodeId: string,
+    query?: SidecarThreadsQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: SidecarThreadsResponse;
+    error?: string;
+    code?: string;
+  }>;
+  getSidecarThread?(
+    nodeId: string,
+    query: SidecarThreadQuery | string,
+  ): Promise<{
+    ok: boolean;
+    data?: SidecarThreadDetailResponse;
+    error?: string;
+    code?: string;
+  }>;
+  deleteSidecarThread?(
+    nodeId: string,
+    query: SidecarThreadDeleteRequest | string,
+  ): Promise<{
+    ok: boolean;
+    data?: SidecarThreadDeleteResponse;
+    error?: string;
+    code?: string;
+  }>;
+  askSidecar?(
+    nodeId: string,
+    req: SidecarAskRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: SidecarAskResponse;
+    error?: string;
+    code?: string;
+  }>;
+  cancelSidecar?(
+    nodeId: string,
+    req: SidecarCancelRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: SidecarCancelResponse;
+    error?: string;
+    code?: string;
+  }>;
+  getSidecarEvents?(
+    nodeId: string,
+    query?: SidecarEventsQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: SidecarEventsResponse;
+    error?: string;
+    code?: string;
+  }>;
+  promoteSidecar?(
+    nodeId: string,
+    req: SidecarPromoteRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: SidecarPromoteResponse;
+    error?: string;
+    code?: string;
+  }>;
   reconnectHost(hostId: string): Promise<void>;
   resyncHost(hostId: string): Promise<void>;
   refreshWorkbench(): Promise<void>;

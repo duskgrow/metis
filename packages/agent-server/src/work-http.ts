@@ -1,5 +1,11 @@
-import { existsSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import {
+  isMetisInternalControlPath,
+  resolveMetisWorktreesDir,
+} from '@metis/dsh-adapter'
 import {
   ACTIVE_WORK_STATUSES,
   METIS_WORK_ROUTES,
@@ -12,11 +18,13 @@ import {
   WORK_CAPABILITY_PACK_IDS,
   WORK_CONFLICT_RESOLUTIONS,
   WORK_DECAYING_REVIEW_RATINGS,
+  WORK_DISPATCH_ROLE_IDS,
   WORK_EDGE_KINDS,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_MODEL_TIERS,
   WORK_STATUSES,
+  WORK_TRIAGE_ACTIONS,
   WORK_WORKSPACE_DRIVER_KINDS,
   isTerminalWorkStatus,
   parseCapabilityPackId,
@@ -27,11 +35,14 @@ import {
   parseWorkCadence,
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
+  parseWorkDispatchRoleId,
   parseWorkEdgeKind,
+  parseWorkIntakeMode,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkModelTier,
   parseWorkStatus,
+  parseWorkTriageAction,
   parseWorkWorkspaceDriverKind,
   type BridgePendingActionDto,
   type BridgePendingInteractionDto,
@@ -41,6 +52,21 @@ import {
   type HostQuestionItem,
   type HostSessionSummary,
   type HostSessionsListResponse,
+  type SidecarAskRequest,
+  type SidecarAskResponse,
+  type SidecarCancelRequest,
+  type SidecarCancelResponse,
+  type SidecarEventsQuery,
+  type SidecarEventsResponse,
+  type SidecarMessageDto,
+  type SidecarPromoteRequest,
+  type SidecarPromoteResponse,
+  type SidecarThreadDeleteResponse,
+  type SidecarThreadDetailResponse,
+  type SidecarThreadDto,
+  type SidecarThreadsQuery,
+  type SidecarThreadsResponse,
+  type SidecarViewportHintDto,
   type WorkActionRequest,
   type WorkActionResponse,
   type WorkActionType,
@@ -68,6 +94,9 @@ import {
   type WorkCreateResponse,
   type WorkDetailResponse,
   type WorkDigestResponse,
+  type WorkDispatchRequest,
+  type WorkDispatchResponse,
+  type WorkDispatchRoleId,
   type WorkEdgeDto,
   type WorkEdgeKind,
   type WorkEdgeMutateRequest,
@@ -83,6 +112,7 @@ import {
   type WorkGuardOverrideDto,
   type WorkHygieneResponse,
   type WorkId,
+  type WorkIntakeTriageMetadataDto,
   type WorkLensQuery,
   type WorkLensResponse,
   type WorkLifeCheckInRequest,
@@ -101,6 +131,10 @@ import {
   type WorkSessionBindRequest,
   type WorkSessionBindResponse,
   type WorkStatus,
+  type WorkStreamQuery,
+  type WorkStreamResponse,
+  type WorkTriageRequest,
+  type WorkTriageResponse,
   type WorkUpdateRequest,
   type WorkUpdateResponse,
   type WorkWorkspaceDriverKind,
@@ -114,6 +148,7 @@ import {
   canonicalizePathWithAncestors,
   createWorkDispatcher,
   createWorkKernel,
+  createWorkMcpServer,
   isCoordinatorRun,
   type AnchorVerifier,
   type ArtifactId,
@@ -127,14 +162,19 @@ import {
   type ExecutorStartRequest,
   type IdGen,
   type IntakeClassifier,
+  type McpVerb,
   type RouterBatchItem,
   type RunId,
   type RunKind,
+  type SidecarMessage,
+  type SidecarThread,
+  type SidecarThreadId,
   type SubscriptionMode,
   type Work,
   type WorkEdge,
   type WorkEvent,
   type WorkId as KernelWorkId,
+  type WorkMcpRole,
   type WorkspaceMount,
 } from '@metis/work-core'
 import { HostRuntimeError } from './host-runtime.ts'
@@ -143,7 +183,10 @@ import type {
   DelegationChildLifecycleEvent,
   DelegationWorkBinderLike,
 } from './metis-delegation-service.ts'
+import { resolveCanonicalPath } from './permission-policy.ts'
 import type { MetisRoleRegistry } from './roles.ts'
+import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
+import { SidecarStreamHub, WorkHostEventBus } from './work-event-bus.ts'
 import {
   MetisHostExecutorDriver,
   createMetisHostExecutorDriver,
@@ -159,7 +202,7 @@ export interface WorkRouteDef {
   readonly methods: readonly string[]
 }
 
-/** Exact static route table & allowed methods for Metis Work OS. */
+/** Exact static route table & allowed methods for Metis Work OS (31 routes). */
 export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
   { path: METIS_WORK_ROUTES.digest, methods: ['GET'] },
   { path: METIS_WORK_ROUTES.items, methods: ['GET', 'POST'] },
@@ -183,18 +226,71 @@ export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
   { path: METIS_WORK_ROUTES.bind, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.coordinator, methods: ['GET', 'POST'] },
   { path: METIS_WORK_ROUTES.packs, methods: ['GET', 'POST'] },
+  { path: METIS_WORK_ROUTES.stream, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.dispatch, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.triage, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.sidecarThreads, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.sidecarThread, methods: ['GET', 'DELETE'] },
+  { path: METIS_WORK_ROUTES.sidecarAsk, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.sidecarCancel, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.sidecarEvents, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.sidecarPromote, methods: ['POST'] },
 ]
 
 export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
   listEngines?(): Promise<HostEnginesListResponse>
   listSessions?(): Promise<HostSessionsListResponse>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
+  deleteSession?(req: { readonly sessionId: string; readonly force?: boolean }): Promise<unknown>
 }
+
+export interface MetisWorkWorkspaceGitServiceLike {
+  createWorktree(params: {
+    readonly cwd: string
+    readonly branchName?: string
+    readonly baseRef?: string
+    readonly existingBranch?: string
+  }): Promise<{
+    readonly ok: true
+    readonly worktreePath: string
+    readonly branch: string
+    readonly baseRef: string
+    readonly repoRoot: string
+  }>
+  removeWorktree?(params: {
+    readonly worktreePath: string
+    readonly cwd?: string
+    readonly force?: boolean
+    readonly deleteBranch?: boolean
+  }): Promise<unknown>
+}
+
+export interface SidecarAskRunnerContext {
+  readonly thread: SidecarThreadDto
+  readonly question: string
+  readonly viewportHint: SidecarViewportHintDto | null
+  readonly turnId: string
+  readonly assistantMessageId: string
+  readonly signal: AbortSignal
+  readonly pushDelta: (delta: string) => void
+}
+
+export type SidecarAskRunner = (
+  ctx: SidecarAskRunnerContext,
+) => Promise<{ readonly contentMd: string; readonly modelLabel?: string }>
 
 export interface MetisWorkServiceOptions {
   readonly metisHome: string
   readonly dataDir?: string
   readonly hostRuntime?: MetisWorkHostRuntimeLike
+  readonly workspaceGitService?: MetisWorkWorkspaceGitServiceLike
+  readonly roleRegistry?: MetisRoleRegistry
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  readonly listRegisteredWorkspaces?: () => readonly string[]
+  readonly eventBus?: WorkHostEventBus
+  readonly sidecarHub?: SidecarStreamHub
+  readonly isFastAskDisabled?: () => boolean
+  readonly sidecarAskRunner?: SidecarAskRunner
   readonly executor?: ExecutorPort
   readonly resolveAskProvider?: () => Promise<string | null> | string | null
   readonly defaultAskProvider?: string
@@ -211,6 +307,88 @@ export interface MetisWorkServiceOptions {
   readonly allowedWorkspaceRoots?: readonly string[]
   readonly cwd?: string
   readonly homeDir?: string
+}
+
+export const MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES = 4_096
+export const OWNER_UNDO_GRACE_WINDOW_MS = 15_000
+
+const FORGED_PROMPT_DELIMITER_TAG_RE =
+  /<(\/?(?:PASSIVE_VIEWPORT_CONTEXT|METIS_[A-Z0-9_]+|system-reminder)\b[^>]*)>/gi
+
+/**
+ * Sanitize an untrusted passive viewport snippet before persisting or passing
+ * to Sidecar Ask: escapes forged prompt-delimiter tags (`PASSIVE_VIEWPORT_CONTEXT`,
+ * `METIS_*`, `system-reminder`) and caps UTF-8 size strictly at 4,096 B.
+ */
+export function sanitizeViewportSnippet(raw: string): string {
+  const escaped = raw.replace(FORGED_PROMPT_DELIMITER_TAG_RE, '&lt;$1&gt;')
+  if (Buffer.byteLength(escaped, 'utf8') <= MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES) {
+    return escaped
+  }
+  const buf = Buffer.from(escaped, 'utf8')
+  let end = MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
+
+function sanitizeViewportHint(
+  raw: SidecarViewportHintDto | null | undefined,
+): SidecarViewportHintDto | null {
+  if (!raw || typeof raw !== 'object') return null
+  const out: Record<string, unknown> = {}
+  const strKeys = [
+    'hostId',
+    'workspace',
+    'cwd',
+    'branch',
+    'sessionId',
+    'sessionTitle',
+    'workId',
+    'workTitle',
+    'activeFile',
+    'selectionLabel',
+  ] as const
+  for (const key of strKeys) {
+    const val = raw[key]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      out[key] = val.trim().slice(0, 512)
+    }
+  }
+  if (typeof raw.snippet === 'string' && raw.snippet.length > 0) {
+    out.snippet = sanitizeViewportSnippet(raw.snippet)
+  }
+  return Object.keys(out).length > 0 ? (out as SidecarViewportHintDto) : null
+}
+
+function toSidecarThreadDto(thread: SidecarThread): SidecarThreadDto {
+  const viewport =
+    thread.viewport && Object.keys(thread.viewport).length > 0
+      ? (thread.viewport as SidecarViewportHintDto)
+      : null
+  return {
+    id: thread.id,
+    title: thread.title,
+    modelLabel: thread.modelLabel,
+    viewport,
+    promotedWorkId: thread.promotedWorkId,
+    messageCount: thread.messageCount,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+  }
+}
+
+function toSidecarMessageDto(msg: SidecarMessage): SidecarMessageDto {
+  return {
+    seq: msg.seq,
+    id: msg.id,
+    threadId: msg.threadId,
+    role: msg.role,
+    contentMd: msg.contentMd,
+    meta: msg.meta,
+    createdAt: msg.createdAt,
+  }
 }
 
 export class WorkHttpError extends Error {
@@ -843,6 +1021,8 @@ export class MetisWorkService {
   private readonly metisHome: string
   private readonly dataDir: string
   private readonly cwd: string
+  private readonly eventBus: WorkHostEventBus
+  private readonly sidecarHub: SidecarStreamHub
 
   private kernel: WorkKernel | null = null
   private dispatcher: WorkDispatcher | null = null
@@ -854,6 +1034,8 @@ export class MetisWorkService {
   private lastNotifiedRouterBatchSeq = 0
   private orphanDelegationRunsReconciled = false
   private orphanDelegationRunsReconcileInFlight: Promise<void> | null = null
+  private staleRunsReconciledOnOpen = false
+  private staleRunsReconcileInFlight: Promise<number> | null = null
   private disposed = false
 
   constructor(options: MetisWorkServiceOptions) {
@@ -861,6 +1043,26 @@ export class MetisWorkService {
     this.metisHome = options.metisHome
     this.dataDir = options.dataDir ?? join(options.metisHome, 'work')
     this.cwd = options.cwd ?? process.cwd()
+    this.eventBus =
+      options.eventBus ??
+      new WorkHostEventBus({
+        nowIso: options.clock ? () => options.clock!.nowIso() : undefined,
+      })
+    this.sidecarHub =
+      options.sidecarHub ??
+      new SidecarStreamHub({
+        nowIso: options.clock ? () => options.clock!.nowIso() : undefined,
+      })
+  }
+
+  /** Return the 512-slot Work ledger/decision event bus (strictly isolated from Sidecar deltas). */
+  getEventBus(): WorkHostEventBus {
+    return this.eventBus
+  }
+
+  /** Return the isolated Sidecar Ask stream hub (`>= 50 ms` coalesced chunks). */
+  getSidecarHub(): SidecarStreamHub {
+    return this.sidecarHub
   }
 
   /** Returns true only after the SQLite ledger has been lazily opened. */
@@ -868,7 +1070,7 @@ export class MetisWorkService {
     return this.kernel !== null
   }
 
-  /** Lazily open and return the underlying `WorkKernel` (used by `MetisChiefService`). */
+  /** Lazily open and return the underlying `WorkKernel`. */
   getKernel(): WorkKernel {
     return this.ensureOpen().kernel
   }
@@ -876,6 +1078,141 @@ export class MetisWorkService {
   /** Return the underlying `WorkKernel` only if already opened (never creates `ledger.sqlite`). */
   getKernelIfOpen(): WorkKernel | null {
     return this.disposed ? null : this.kernel
+  }
+
+  /**
+   * Lazily reconcile stale `running` Runs (including `'pending:dispatch'` crash orphans
+   * and Runs whose bound host session no longer exists) when opening an existing ledger.
+   *
+   * Zero-side-effect invariant: returns `0` immediately without opening or creating
+   * `ledger.sqlite` when the ledger file does not exist on disk and kernel is closed.
+   */
+  async reconcileStaleRunsOnOpen(): Promise<number> {
+    if (this.disposed || this.staleRunsReconciledOnOpen) return 0
+    const ledgerPath = join(this.dataDir, 'ledger.sqlite')
+    if (!this.kernel && !existsSync(ledgerPath)) {
+      return 0
+    }
+    if (this.staleRunsReconcileInFlight) {
+      return this.staleRunsReconcileInFlight
+    }
+
+    const task = (async (): Promise<number> => {
+      const { kernel } = this.ensureOpen(true)
+      const runningRuns = kernel.listRuns({ statuses: ['running'] })
+      if (runningRuns.length === 0) {
+        this.staleRunsReconciledOnOpen = true
+        return 0
+      }
+
+      let liveSessionMap: Map<string, HostSessionSummary> | null = null
+      const loadLiveSessionMap = async (): Promise<Map<string, HostSessionSummary>> => {
+        if (liveSessionMap) return liveSessionMap
+        liveSessionMap = new Map()
+        if (typeof this.options.hostRuntime?.listSessions === 'function') {
+          const listed = await this.options.hostRuntime
+            .listSessions()
+            .catch(() => ({ ok: false, sessions: [] as readonly HostSessionSummary[] }))
+          for (const sess of listed.sessions ?? []) {
+            liveSessionMap.set(sess.sessionId, sess)
+          }
+        }
+        return liveSessionMap
+      }
+
+      let reconciled = 0
+      for (const run of runningRuns) {
+        if (this.disposed) break
+        if (this.trackedActiveRunIds.has(run.id)) continue
+
+        let isStale = run.executorId === 'pending:dispatch'
+        if (!isStale && run.executorId.startsWith('session:')) {
+          const boundSessionId = run.executorId.slice('session:'.length).trim()
+          if (!boundSessionId) {
+            isStale = true
+          } else if (typeof this.options.hostRuntime?.getSessionSummary === 'function') {
+            const summary = await this.options.hostRuntime
+              .getSessionSummary(boundSessionId)
+              .catch(() => null)
+            if (!summary || summary.archived || summary.state === 'error') {
+              isStale = true
+            }
+          } else if (typeof this.options.hostRuntime?.listSessions === 'function') {
+            const liveMap = await loadLiveSessionMap()
+            const summary = liveMap.get(boundSessionId)
+            if (!summary || summary.archived || summary.state === 'error') {
+              isStale = true
+            }
+          } else {
+            isStale = true
+          }
+        }
+        if (!isStale) continue
+
+        let rolledBackWork: Work | undefined
+        kernel.store.transaction(() => {
+          if (this.trackedActiveRunIds.has(run.id)) return
+          const freshRun = kernel.getRun(run.id)
+          if (!freshRun || freshRun.status !== 'running') return
+          kernel.updateRun(run.id, {
+            status: 'failed',
+            summary: 'host_restart_interrupted',
+          })
+          kernel.appendEvent({
+            workId: freshRun.workId,
+            runId: freshRun.id,
+            actor: 'system:reconcile',
+            type: 'run.reconciled',
+            payload: {
+              reason: 'host_restart_interrupted',
+              previousExecutorId: freshRun.executorId,
+            },
+          })
+          reconciled += 1
+
+          if (freshRun.workId) {
+            const work = kernel.getWork(freshRun.workId)
+            if (work && work.status === 'active') {
+              const otherRunning = kernel
+                .listRuns({ workId: work.id, statuses: ['running'] })
+                .some((other) => other.id !== freshRun.id)
+              if (!otherRunning) {
+                rolledBackWork = kernel.transitionWork(work.id, 'ready', {
+                  reason: 'host_restart_interrupted',
+                  actor: 'system:reconcile',
+                }).work
+              }
+            }
+          }
+        })
+
+        this.eventBus.publish({
+          kind: 'run_updated',
+          workId: run.workId,
+          runId: run.id,
+          payload: { status: 'failed', reason: 'host_restart_interrupted' },
+        })
+        if (rolledBackWork) {
+          this.eventBus.publish({
+            kind: 'work_upserted',
+            workId: rolledBackWork.id,
+            projectKey: rolledBackWork.projectKey,
+            work: rolledBackWork,
+            payload: { reason: 'host_restart_interrupted' },
+          })
+        }
+      }
+
+      this.staleRunsReconciledOnOpen = true
+      return reconciled
+    })().finally(() => {
+      if (this.staleRunsReconcileInFlight === task) {
+        this.staleRunsReconcileInFlight = null
+      }
+    })
+
+    this.staleRunsReconcileInFlight = task
+    return task
   }
 
   private async reconcileOrphanDelegationRunsOnce(kernel: WorkKernel): Promise<void> {
@@ -1015,13 +1352,19 @@ export class MetisWorkService {
     }
   }
 
-  private ensureOpen(): { readonly kernel: WorkKernel; readonly dispatcher: WorkDispatcher } {
+  private ensureOpen(skipReconcile = false): {
+    readonly kernel: WorkKernel
+    readonly dispatcher: WorkDispatcher
+  } {
     if (this.disposed) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'MetisWorkService has been disposed')
     }
     if (this.kernel && this.dispatcher) {
       return { kernel: this.kernel, dispatcher: this.dispatcher }
     }
+
+    const ledgerPath = join(this.dataDir, 'ledger.sqlite')
+    const existedBeforeOpen = existsSync(ledgerPath)
 
     const kernel = createWorkKernel({
       dataDir: this.dataDir,
@@ -1077,6 +1420,9 @@ export class MetisWorkService {
 
     this.kernel = kernel
     this.dispatcher = dispatcher
+    if (!skipReconcile && existedBeforeOpen && !this.staleRunsReconciledOnOpen) {
+      void this.reconcileStaleRunsOnOpen().catch(() => {})
+    }
     return { kernel, dispatcher }
   }
 
@@ -1190,6 +1536,135 @@ export class MetisWorkService {
     this.dispatcher = null
     this.qaOutputByRunId.clear()
     this.routerBatchListeners.clear()
+    this.eventBus.dispose()
+    this.sidecarHub.dispose()
+  }
+
+  /**
+   * Unified in-process / InternalCapabilityBridge Work tool execution entrypoint.
+   * Used by both DSH native tools (`@metis/agent-base`) and ACP `metis-work` shim.
+   */
+  async callTool(
+    ctx: { readonly sessionId: string; readonly cwd?: string },
+    tool: 'work_query' | 'work_mutate' | 'work_recall' | 'work_signal',
+    args: Record<string, unknown>,
+  ): Promise<{ readonly result: unknown; readonly isError?: boolean }> {
+    const sessionId = optStr(ctx.sessionId) ?? 'unknown'
+    const binding = this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    if (this.options.sessionPolicyRegistry?.isSidecarBinding(binding)) {
+      return {
+        isError: true,
+        result: {
+          error: 'Sidecar sessions operate in strict zero-tool read-only mode',
+          code: 'PERMISSION_DENIED',
+        },
+      }
+    }
+
+    const role = binding?.roleId ? this.options.roleRegistry?.getRole(binding.roleId) : undefined
+    const dshPolicy = binding?.dshWorkPolicy
+    const allowedVerbs: McpVerb[] = []
+
+    const permitsRead =
+      (!dshPolicy ||
+        dshPolicy.allowedMcpVerbs.includes('work_query') ||
+        dshPolicy.allowedMcpVerbs.includes('work_recall')) &&
+      (!role ||
+        (role.capabilities.includes('work.read') &&
+          role.permissions.defaults?.['work.read'] !== 'deny'))
+    const permitsSignal =
+      (!dshPolicy || dshPolicy.allowedMcpVerbs.includes('work_signal')) &&
+      (!role ||
+        (role.capabilities.includes('work.signal') &&
+          role.permissions.defaults?.['work.signal'] !== 'deny'))
+    const permitsMutate =
+      (!dshPolicy || dshPolicy.allowedMcpVerbs.includes('work_mutate')) &&
+      (role
+        ? role.capabilities.includes('work.mutate') &&
+          role.permissions.defaults?.['work.mutate'] !== 'deny'
+        : dshPolicy !== undefined && dshPolicy.allowedMcpVerbs.includes('work_mutate'))
+
+    if (permitsRead) {
+      if (!dshPolicy || dshPolicy.allowedMcpVerbs.includes('work_query')) {
+        allowedVerbs.push('work_query')
+      }
+      if (!dshPolicy || dshPolicy.allowedMcpVerbs.includes('work_recall')) {
+        allowedVerbs.push('work_recall')
+      }
+    }
+    if (permitsSignal) allowedVerbs.push('work_signal')
+    if (permitsMutate) allowedVerbs.push('work_mutate')
+
+    const workMcpRole: WorkMcpRole = permitsMutate ? 'execute' : 'ask'
+    const { kernel, dispatcher } = this.ensureOpen()
+
+    let boundWorkId: KernelWorkId | undefined = binding?.workId as KernelWorkId | undefined
+    if (!boundWorkId) {
+      const sub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+      if (sub && sub.active) {
+        boundWorkId = sub.workId
+      }
+    }
+
+    const allowedWorkspaceRoots = this.collectAllowedDispatchRoots(kernel)
+    const mcpServer = createWorkMcpServer(kernel, {
+      role: workMcpRole,
+      allowedVerbs,
+      ...(boundWorkId ? { boundWorkId } : {}),
+      ...(allowedWorkspaceRoots.length > 0 ? { allowedWorkspaceRoots } : {}),
+      dispatcher,
+      actor: `session:${sessionId}`,
+      ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
+    })
+
+    try {
+      const result = await mcpServer.callTool(tool, args)
+      if (tool === 'work_mutate' || tool === 'work_signal') {
+        const rawOp = typeof args.op === 'string' ? args.op.trim().toLowerCase() : ''
+        const targetWorkId =
+          (typeof args.id === 'string' && args.id.startsWith('wrk_')
+            ? (args.id as WorkId)
+            : typeof args.workId === 'string' && args.workId.startsWith('wrk_')
+              ? (args.workId as WorkId)
+              : isRecord(result) && isRecord(result.work) && typeof result.work.id === 'string'
+                ? (result.work.id as WorkId)
+                : boundWorkId) ?? null
+        const kind =
+          rawOp === 'edge'
+            ? 'edge_updated'
+            : tool === 'work_signal' && (rawOp === 'andon' || rawOp === 'human_action')
+              ? 'decision_queue_updated'
+              : 'work_upserted'
+        const updatedWork = targetWorkId ? kernel.getWork(targetWorkId) ?? undefined : undefined
+        this.eventBus.publish({
+          kind,
+          workId: targetWorkId,
+          sessionId,
+          projectKey: updatedWork?.projectKey ?? null,
+          ...(updatedWork ? { work: updatedWork } : {}),
+          payload: { tool, op: rawOp },
+        })
+      }
+      return { result, isError: false }
+    } catch (error) {
+      if (error instanceof WorkKernelError) {
+        return {
+          isError: true,
+          result: {
+            error: error.message,
+            code: error.code,
+            ...(error.details ? { details: error.details } : {}),
+          },
+        }
+      }
+      return {
+        isError: true,
+        result: {
+          error: error instanceof Error ? error.message : String(error),
+          code: 'INTERNAL_ERROR',
+        },
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1357,11 +1832,17 @@ export class MetisWorkService {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'Work title must not be empty')
     }
 
+    const intakeMode = req.intakeMode ?? 'standard'
+    const skipDedup = intakeMode === 'fast_capture' ? true : req.skipDedup
+    const effectiveStatus =
+      req.status ?? (intakeMode === 'fast_capture' ? 'shaping' : undefined)
+    const clientRequestId = optStr(req.clientRequestId)
+
     const outcome = await kernel.createWork({
       title,
       summary: typeof req.summary === 'string' ? req.summary : undefined,
       livingSpec: typeof req.livingSpec === 'string' ? req.livingSpec : undefined,
-      status: req.status,
+      status: effectiveStatus,
       cadence: req.cadence,
       cadenceState: req.cadenceState,
       autonomy: req.autonomy,
@@ -1379,10 +1860,23 @@ export class MetisWorkService {
       estimatedRuns: req.estimatedRuns,
       actor: optStr(req.actor) ?? 'human',
       override: req.override,
-      skipDedup: req.skipDedup,
+      skipDedup,
     })
 
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: outcome.work.id,
+      projectKey: outcome.work.projectKey,
+      work: outcome.work,
+      payload: { outcome: outcome.outcome, intakeMode },
+    })
     if (outcome.outcome === 'contradiction_frozen') {
+      this.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: outcome.work.id,
+        projectKey: outcome.work.projectKey,
+        payload: { reason: 'contradiction_frozen', conflictWith: outcome.targetWork.id },
+      })
       return {
         status: 201,
         body: {
@@ -1393,6 +1887,7 @@ export class MetisWorkService {
           verdict: outcome.verdict,
           stage1Matches: outcome.stage1Matches,
           conflictWith: outcome.targetWork,
+          ...(clientRequestId ? { clientRequestId } : {}),
         },
       }
     }
@@ -1409,6 +1904,7 @@ export class MetisWorkService {
           stage1Matches: outcome.stage1Matches,
           artifact: outcome.artifact,
           duplicateOf: outcome.work.id,
+          ...(clientRequestId ? { clientRequestId } : {}),
         },
       }
     }
@@ -1424,6 +1920,7 @@ export class MetisWorkService {
           verdict: outcome.verdict,
           stage1Matches: outcome.stage1Matches,
           duplicateOf: outcome.targetWorkId,
+          ...(clientRequestId ? { clientRequestId } : {}),
         },
       }
     }
@@ -1438,6 +1935,7 @@ export class MetisWorkService {
         verdict: outcome.verdict,
         stage1Matches: outcome.stage1Matches,
         classifierFallback: outcome.classifierFallback,
+        ...(clientRequestId ? { clientRequestId } : {}),
       },
     }
   }
@@ -1537,6 +2035,14 @@ export class MetisWorkService {
       override: req.override,
     })
 
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: work.id,
+      projectKey: work.projectKey,
+      work,
+      payload: { revision: work.revision },
+    })
+
     return {
       ok: true,
       work,
@@ -1554,7 +2060,38 @@ export class MetisWorkService {
     return enforceWorkIntentionalFriction(workId, action, card, req, opts)
   }
 
-  async performAction(req: WorkActionRequest): Promise<WorkActionResponse> {
+  async performAction(
+    req: WorkActionRequest,
+    authCtx: { readonly isOwnerAuthenticated?: boolean } = {},
+  ): Promise<WorkActionResponse> {
+    const response = await this.performActionInternal(req, authCtx)
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: response.work.id,
+      projectKey: response.work.projectKey,
+      work: response.work,
+      payload: { action: response.action, eventSeq: response.eventSeq },
+    })
+    if (
+      response.action === 'approve' ||
+      response.action === 'resolve_conflict' ||
+      response.action === 'compost' ||
+      response.action === 'supersede'
+    ) {
+      this.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: response.work.id,
+        projectKey: response.work.projectKey,
+        payload: { action: response.action },
+      })
+    }
+    return response
+  }
+
+  private async performActionInternal(
+    req: WorkActionRequest,
+    authCtx: { readonly isOwnerAuthenticated?: boolean } = {},
+  ): Promise<WorkActionResponse> {
     const { kernel, dispatcher } = this.ensureOpen()
     const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
     if (!workId) {
@@ -1566,9 +2103,24 @@ export class MetisWorkService {
     ) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'priorityScore must be a finite number')
     }
-    const actor = optStr(req.actor) ?? 'human'
     const current = kernel.requireWork(workId)
     const cardBefore = localizeCardChecklists(kernel.buildWorkCard(workId))
+
+    // Authenticated owner undo grace window: never trust client-supplied actor.
+    const isOwnerAuthenticated = authCtx.isOwnerAuthenticated !== false
+    const createdAtMs = Date.parse(current.createdAt)
+    const nowMs = kernel.clock.nowMs()
+    const withinUndoGrace =
+      req.action === 'compost' &&
+      req.skipFrictionWithinUndoGrace === true &&
+      isOwnerAuthenticated &&
+      current.status === 'shaping' &&
+      Number.isFinite(createdAtMs) &&
+      nowMs - createdAtMs >= 0 &&
+      nowMs - createdAtMs <= OWNER_UNDO_GRACE_WINDOW_MS &&
+      kernel.listRuns({ workId }).length === 0
+
+    const actor = withinUndoGrace ? 'human:owner_undo' : (optStr(req.actor) ?? 'human')
 
     if (
       !DESTRUCTIVE_ACTIONS.has(req.action) &&
@@ -1616,9 +2168,11 @@ export class MetisWorkService {
       )
     }
 
-    const frictionAudit = this.enforceIntentionalFriction(workId, req.action, cardBefore, req, {
-      forceFriction: leavingBlocked && cardBefore.l1.intentionalFriction,
-    })
+    const frictionAudit = withinUndoGrace
+      ? { enforced: false, checkedItems: [] as readonly string[] }
+      : this.enforceIntentionalFriction(workId, req.action, cardBefore, req, {
+          forceFriction: leavingBlocked && cardBefore.l1.intentionalFriction,
+        })
     const effectiveReason = optStr(req.reason) ?? optStr(req.frictionAck?.reason) ?? optStr(req.note)
 
     switch (req.action) {
@@ -2345,6 +2899,11 @@ export class MetisWorkService {
         actor,
         override: req.override,
       })
+      this.eventBus.publish({
+        kind: 'edge_updated',
+        workId: edge.toId,
+        payload: { op: 'add', fromId: edge.fromId, toId: edge.toId, kind: edge.kind },
+      })
       return {
         ok: true,
         op: 'add',
@@ -2363,6 +2922,11 @@ export class MetisWorkService {
         { fromId: req.fromId, toId: req.toId, kind: req.kind },
       )
     }
+    this.eventBus.publish({
+      kind: 'edge_updated',
+      workId: req.toId,
+      payload: { op: 'remove', fromId: req.fromId, toId: req.toId, kind: req.kind },
+    })
     return {
       ok: true,
       op: 'remove',
@@ -3812,6 +4376,12 @@ export class MetisWorkService {
       } catch {
         // Best-effort prompt context sync; never break Work binding.
       }
+      this.eventBus.publish({
+        kind: 'binding_updated',
+        workId,
+        sessionId,
+        payload: { action: 'bind', mode },
+      })
       return {
         ok: true,
         action: 'bind',
@@ -3828,6 +4398,12 @@ export class MetisWorkService {
     } catch {
       // Best-effort prompt context cleanup.
     }
+    this.eventBus.publish({
+      kind: 'binding_updated',
+      workId: null,
+      sessionId,
+      payload: { action: 'unbind' },
+    })
     return {
       ok: true,
       action: 'unbind',
@@ -3916,11 +4492,988 @@ export class MetisWorkService {
       req.action === 'install'
         ? kernel.installCapabilityPack(packId)
         : kernel.uninstallCapabilityPack(packId)
+    this.eventBus.publish({
+      kind: 'pack_updated',
+      payload: { action: req.action, packId },
+    })
     return {
       ok: true,
       action: req.action,
       packId,
       installedPacks,
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Work OS v2 Control Plane: Stream, Atomic Dispatch, Triage & Sidecar Ask
+  // -------------------------------------------------------------------------
+
+  async waitStream(
+    query: WorkStreamQuery = {},
+    signal?: AbortSignal,
+  ): Promise<WorkStreamResponse> {
+    return this.eventBus.waitForEvents({
+      afterSeq: query.afterSeq,
+      waitMs: query.waitMs,
+      limit: query.limit,
+      projectKey: query.projectKey,
+      signal,
+    })
+  }
+
+  private collectAllowedDispatchRoots(kernel?: WorkKernel | null): string[] {
+    const roots = new Set<string>()
+    const home = this.options.homeDir ?? homedir()
+    const addRoot = (raw: string | undefined): void => {
+      if (!raw || typeof raw !== 'string') return
+      const trimmed = raw.trim()
+      if (!trimmed || trimmed.includes('\0')) return
+      const expanded = expandHostCwd(trimmed, home)
+      if (!isAbsolute(expanded)) return
+      const canonical = resolveCanonicalPath(expanded) ?? resolve(expanded)
+      roots.add(canonical)
+    }
+
+    for (const r of this.options.listRegisteredWorkspaces?.() ?? []) addRoot(r)
+    for (const r of this.options.allowedWorkspaceRoots ?? []) addRoot(r)
+    const activeKernel = kernel ?? this.getKernelIfOpen()
+    if (activeKernel) {
+      for (const m of activeKernel.listWorkspaceMounts()) {
+        if (m.driver === 'git' || m.driver === 'folder') {
+          addRoot(m.rootPath)
+        }
+      }
+    }
+    return [...roots]
+  }
+
+  private isEqualOrInsideCanonical(rootPath: string, candidatePath: string): boolean {
+    const rootCmp = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath
+    const candCmp = process.platform === 'win32' ? candidatePath.toLowerCase() : candidatePath
+    if (rootCmp === candCmp) return true
+    const rel = relative(rootCmp, candCmp)
+    return (
+      rel.length > 0 &&
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !rel.startsWith('../') &&
+      !rel.startsWith('..\\') &&
+      !isAbsolute(rel)
+    )
+  }
+
+  /**
+   * 6-step fail-closed path allowlist for `POST /api/metis/work/dispatch` (zero side effects):
+   * 1. Non-empty, no NUL bytes, absolute or `~`-prefixed.
+   * 2. Canonicalize & verify existing directory on disk.
+   * 3. Reject `$METIS_HOME` root and internal control paths (`work/sidecar`, `work/scratch`, `acp-*`).
+   * 4. Allow managed worktrees strictly under `$METIS_HOME/worktrees/<repo>/<slug>`.
+   * 5. Allow paths equal to or inside a registered workspace root.
+   * 6. Fail closed with `ERR_WORKSPACE_PATH_ESCAPE`.
+   */
+  private validateDispatchCwd(rawCwd: string): string {
+    if (typeof rawCwd !== 'string' || rawCwd.includes('\0') || rawCwd.trim().length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Dispatch cwd must be a non-empty path')
+    }
+    const trimmed = rawCwd.trim()
+    const isTilde = trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+    if (!isAbsolute(trimmed) && !isTilde) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Dispatch cwd must be an absolute or ~-prefixed path (got "${rawCwd}")`,
+      )
+    }
+
+    const home = this.options.homeDir ?? homedir()
+    const expanded = expandHostCwd(trimmed, home)
+    const canonical = resolveCanonicalPath(expanded)
+    if (!canonical || !existsSync(canonical)) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_INVALID',
+        `Dispatch cwd does not exist on disk: "${rawCwd}"`,
+      )
+    }
+    try {
+      if (!statSync(canonical).isDirectory()) {
+        throw new WorkKernelError(
+          'ERR_WORKSPACE_INVALID',
+          `Dispatch cwd is not a directory: "${rawCwd}"`,
+        )
+      }
+    } catch (err) {
+      if (err instanceof WorkKernelError) throw err
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_INVALID',
+        `Unable to inspect dispatch cwd "${rawCwd}"`,
+      )
+    }
+
+    const canonicalMetisHome =
+      resolveCanonicalPath(expandHostCwd(this.metisHome, home)) ?? resolve(this.metisHome)
+    if (
+      canonical === canonicalMetisHome ||
+      isMetisInternalControlPath(canonical, this.metisHome)
+    ) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `Dispatch cwd "${rawCwd}" is inside a forbidden internal Metis control directory`,
+      )
+    }
+
+    const worktreesRootRaw = resolveMetisWorktreesDir(this.metisHome)
+    const canonicalWorktreesRoot =
+      resolveCanonicalPath(worktreesRootRaw) ?? resolve(worktreesRootRaw)
+    if (this.isEqualOrInsideCanonical(canonicalWorktreesRoot, canonical)) {
+      const rel = relative(canonicalWorktreesRoot, canonical)
+      const segments = rel.split(/[\\/]+/).filter(Boolean)
+      if (segments.length >= 2) {
+        return canonical
+      }
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `Managed worktree dispatch path must be under $METIS_HOME/worktrees/<repo>/<slug>`,
+      )
+    }
+
+    const allowedRoots = this.collectAllowedDispatchRoots()
+    for (const root of allowedRoots) {
+      if (this.isEqualOrInsideCanonical(root, canonical)) {
+        return canonical
+      }
+    }
+
+    throw new WorkKernelError(
+      'ERR_WORKSPACE_PATH_ESCAPE',
+      `Dispatch cwd "${rawCwd}" is outside registered workspaces and managed worktrees`,
+    )
+  }
+
+  async dispatchWork(req: WorkDispatchRequest): Promise<WorkDispatchResponse> {
+    const title = optStr(req.title)
+    if (!title) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: title')
+    }
+
+    const roleId: WorkDispatchRoleId =
+      req.roleId !== undefined
+        ? (parseWorkDispatchRoleId(req.roleId) ??
+          (() => {
+            throw new WorkKernelError(
+              'ERR_INVALID_INPUT',
+              `Invalid dispatch roleId '${String(req.roleId)}'. Allowed: ${WORK_DISPATCH_ROLE_IDS.join(', ')}`,
+            )
+          })())
+        : 'orchestrator'
+
+    const canonicalCwd = this.validateDispatchCwd(req.cwd)
+
+    const hostRuntime = this.options.hostRuntime
+    if (!hostRuntime) {
+      throw new WorkHttpError(
+        503,
+        'EXECUTOR_UNAVAILABLE',
+        'Host runtime is unavailable for Work dispatch',
+      )
+    }
+
+    let effectiveCwd = canonicalCwd
+    let createdWorktreePath: string | undefined
+    let createdWorktreeRepoRoot: string | undefined
+    let createdWorktreeBranch: string | undefined
+
+    if (req.createWorktree === true) {
+      const gitService = this.options.workspaceGitService
+      if (!gitService) {
+        throw new WorkHttpError(
+          503,
+          'EXECUTOR_UNAVAILABLE',
+          'Workspace Git service is unavailable to create a managed worktree',
+        )
+      }
+      const wt = await gitService.createWorktree({
+        cwd: canonicalCwd,
+        ...(optStr(req.worktreeBranch) ? { branchName: optStr(req.worktreeBranch) } : {}),
+        ...(optStr(req.baseBranch) ? { baseRef: optStr(req.baseBranch) } : {}),
+      })
+      effectiveCwd = wt.worktreePath
+      createdWorktreePath = wt.worktreePath
+      createdWorktreeRepoRoot = wt.repoRoot
+      createdWorktreeBranch = wt.branch
+    }
+
+    const actor = optStr(req.actor) ?? 'human'
+    const runKind: RunKind = roleId === 'explorer' ? 'ask' : 'execute'
+    const clientRequestId = optStr(req.clientRequestId)
+    const { kernel } = this.ensureOpen()
+
+    let committedWork!: Work
+    let committedRun!: ReturnType<WorkKernel['startRun']>
+    let committedMount!: WorkspaceMount
+    let createdNewWork = false
+    let previousStatus: WorkStatus | undefined
+
+    const cleanupWorktreeBestEffort = async (): Promise<void> => {
+      if (createdWorktreePath && this.options.workspaceGitService?.removeWorktree) {
+        await this.options.workspaceGitService
+          .removeWorktree({
+            worktreePath: createdWorktreePath,
+            ...(createdWorktreeRepoRoot ? { cwd: createdWorktreeRepoRoot } : {}),
+            force: true,
+            deleteBranch: true,
+          })
+          .catch(() => {})
+      }
+    }
+
+    try {
+      const driverKind: WorkWorkspaceDriverKind = existsSync(join(effectiveCwd, '.git'))
+        ? 'git'
+        : 'folder'
+
+      kernel.store.transaction(() => {
+        committedMount = kernel.repo.upsertMount({
+          driver: driverKind,
+          rootPath: effectiveCwd,
+          config: createdWorktreePath
+            ? {
+                worktree: true,
+                branch: createdWorktreeBranch ?? '',
+                repoRoot: createdWorktreeRepoRoot ?? canonicalCwd,
+              }
+            : {},
+        })
+
+        if (req.workId) {
+          const existing = kernel.requireWork(req.workId)
+          previousStatus = existing.status
+          committedWork = kernel.repo.updateWork(existing.id, {
+            workspaceMountId: committedMount.id,
+            status: 'active',
+            ...(req.projectKey !== undefined ? { projectKey: req.projectKey } : {}),
+            ...(typeof req.summary === 'string' ? { summary: req.summary } : {}),
+            ...(typeof req.livingSpec === 'string' ? { livingSpec: req.livingSpec } : {}),
+            ...(req.acceptance !== undefined ? { acceptance: req.acceptance } : {}),
+          })
+          if (existing.status !== 'active') {
+            kernel.appendEvent({
+              workId: committedWork.id,
+              actor,
+              type: 'work.status_changed',
+              payload: { from: existing.status, to: 'active', reason: 'dispatched' },
+            })
+          }
+        } else {
+          createdNewWork = true
+          committedWork = kernel.repo.createWork({
+            title,
+            summary: typeof req.summary === 'string' ? req.summary : '',
+            livingSpec:
+              typeof req.livingSpec === 'string'
+                ? req.livingSpec
+                : typeof req.prompt === 'string'
+                  ? req.prompt
+                  : '',
+            status: 'active',
+            workspaceMountId: committedMount.id,
+            projectKey: req.projectKey ?? basename(canonicalCwd),
+            acceptance: req.acceptance ?? [],
+          })
+          kernel.appendEvent({
+            workId: committedWork.id,
+            actor,
+            type: 'work.created',
+            payload: { title: committedWork.title, status: 'active', source: 'dispatch' },
+          })
+        }
+
+        committedRun = kernel.repo.createRun({
+          workId: committedWork.id,
+          kind: runKind,
+          executorId: 'pending:dispatch',
+          status: 'running',
+          summary: `dispatch:${roleId}`,
+        })
+        kernel.appendEvent({
+          workId: committedWork.id,
+          runId: committedRun.id,
+          actor,
+          type: 'run.created',
+          payload: { kind: runKind, roleId, executorId: 'pending:dispatch', status: 'running' },
+        })
+      })
+    } catch (txErr) {
+      await cleanupWorktreeBestEffort()
+      throw txErr
+    }
+
+    this.trackedActiveRunIds.add(committedRun.id)
+    let createdSessionId: string | undefined
+    try {
+      const workContext = this.buildWorkContextForItem(kernel, committedWork.id) ?? undefined
+      const created = await hostRuntime.createSession({
+        cwd: effectiveCwd,
+        roleId,
+        title: committedWork.title,
+        ...(optStr(req.provider) ? { provider: optStr(req.provider) } : {}),
+        ...(optStr(req.model) ? { model: optStr(req.model) } : {}),
+        ...(optStr(req.reasoningEffort) ? { reasoningEffort: optStr(req.reasoningEffort) } : {}),
+        ...(createdWorktreePath
+          ? {
+              isWorktree: true,
+              mainRepoRoot: createdWorktreeRepoRoot,
+              branch: createdWorktreeBranch,
+            }
+          : {}),
+        ...(workContext ? { workContext } : {}),
+      })
+      createdSessionId = created.sessionId
+
+      kernel.store.transaction(() => {
+        kernel.store.run('UPDATE runs SET executor_id = ? WHERE id = ?', [
+          `session:${createdSessionId!}`,
+          committedRun.id,
+        ])
+        committedRun = kernel.updateRun(committedRun.id, {
+          summary: `dispatched:${roleId}`,
+        })
+        kernel.bindSessionToWork(createdSessionId!, committedWork.id, {
+          runId: committedRun.id,
+          mode: runKind === 'ask' ? 'ask_only' : 'direct',
+          actor,
+        })
+      })
+    } catch (syncErr) {
+      if (createdSessionId) {
+        let deleted = false
+        if (typeof hostRuntime.deleteSession === 'function') {
+          try {
+            await hostRuntime.deleteSession({ sessionId: createdSessionId, force: true })
+            deleted = true
+          } catch {
+            // Built-in DSH runtime rejects hard delete (`UNSUPPORTED_OPERATION`); fall back to archiving.
+          }
+        }
+        if (!deleted && typeof hostRuntime.archiveSession === 'function') {
+          await hostRuntime
+            .archiveSession({ sessionId: createdSessionId, stopActivity: true })
+            .catch(() => {})
+        }
+        this.options.sessionPolicyRegistry?.unbindSession(createdSessionId)
+      }
+      await cleanupWorktreeBestEffort()
+      const rollbackTargetStatus: WorkStatus = createdNewWork
+        ? 'shaping'
+        : (previousStatus ?? 'ready')
+      try {
+        kernel.store.transaction(() => {
+          const freshRun = kernel.getRun(committedRun.id)
+          if (freshRun && freshRun.status === 'running') {
+            kernel.updateRun(committedRun.id, {
+              status: 'failed',
+              summary: `dispatch_sync_failed: ${
+                syncErr instanceof Error ? syncErr.message : String(syncErr)
+              }`,
+            })
+          }
+          if (createdSessionId) {
+            kernel.unbindSessionFromWork(createdSessionId, { actor: 'system:dispatch_rollback' })
+          }
+          const freshWork = kernel.getWork(committedWork.id)
+          if (
+            freshWork &&
+            freshWork.status === 'active' &&
+            freshWork.status !== rollbackTargetStatus
+          ) {
+            kernel.transitionWork(committedWork.id, rollbackTargetStatus, {
+              reason: 'dispatch_sync_failed',
+              actor: 'system:dispatch_rollback',
+            })
+          }
+        })
+      } catch {
+        // Preserve original sync failure error.
+      }
+      throw syncErr
+    } finally {
+      this.trackedActiveRunIds.delete(committedRun.id)
+    }
+
+    const committedWorkRevision = committedWork.revision
+    const sessionId = createdSessionId!
+    const promptText =
+      optStr(req.prompt) ??
+      optStr(req.livingSpec) ??
+      optStr(req.summary) ??
+      `Execute Work item ${committedWork.id}: ${committedWork.title}`
+
+    const onAsyncStartFailure = (err: unknown): void => {
+      if (this.disposed) return
+      const errMsg = err instanceof Error ? err.message : String(err)
+      let revertedWork: Work | undefined
+      try {
+        kernel.store.transaction(() => {
+          const freshRun = kernel.getRun(committedRun.id)
+          if (!freshRun || freshRun.status !== 'running') return
+          kernel.updateRun(committedRun.id, {
+            status: 'failed',
+            summary: `dispatch_async_start_failed: ${errMsg}`,
+          })
+          const freshWork = kernel.getWork(committedWork.id)
+          if (
+            freshWork &&
+            freshWork.status === 'active' &&
+            freshWork.revision === committedWorkRevision
+          ) {
+            const otherRunning = kernel
+              .listRuns({ workId: freshWork.id, statuses: ['running'] })
+              .some((r) => r.id !== committedRun.id)
+            if (!otherRunning) {
+              revertedWork = kernel.transitionWork(freshWork.id, 'ready', {
+                reason: 'dispatch_async_start_failed',
+                actor: 'system:dispatch',
+                expectedRevision: committedWorkRevision,
+              }).work
+            }
+          }
+        })
+        this.eventBus.publish({
+          kind: 'run_updated',
+          workId: committedWork.id,
+          runId: committedRun.id,
+          sessionId,
+          payload: { status: 'failed', reason: 'dispatch_async_start_failed', error: errMsg },
+        })
+        if (revertedWork) {
+          this.eventBus.publish({
+            kind: 'work_upserted',
+            workId: revertedWork.id,
+            projectKey: revertedWork.projectKey,
+            work: revertedWork,
+            payload: { reason: 'dispatch_async_start_failed' },
+          })
+        }
+      } catch {
+        // CAS mismatch or already disposed; never crash unhandled rejection.
+      }
+    }
+
+    void hostRuntime
+      .sendPrompt({
+        sessionId,
+        text: promptText,
+        mode: 'send',
+      })
+      .catch(onAsyncStartFailure)
+
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: committedWork.id,
+      projectKey: committedWork.projectKey,
+      work: committedWork,
+      sessionId,
+      runId: committedRun.id,
+      payload: { source: 'dispatch', roleId },
+    })
+    this.eventBus.publish({
+      kind: 'run_updated',
+      workId: committedWork.id,
+      runId: committedRun.id,
+      sessionId,
+      payload: { status: 'running', roleId },
+    })
+    this.eventBus.publish({
+      kind: 'binding_updated',
+      workId: committedWork.id,
+      sessionId,
+      payload: { action: 'bind' },
+    })
+
+    return {
+      ok: true,
+      work: committedWork,
+      run: committedRun,
+      sessionId,
+      cwd: effectiveCwd,
+      card: localizeCardChecklists(kernel.buildWorkCard(committedWork.id)),
+      mount: committedMount,
+      ...(createdWorktreePath ? { worktreeCreated: true } : {}),
+      ...(clientRequestId ? { clientRequestId } : {}),
+    }
+  }
+
+  triageWork(req: WorkTriageRequest): WorkTriageResponse {
+    const { kernel } = this.ensureOpen()
+    const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
+    if (!workId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
+    }
+    const action = parseWorkTriageAction(req.action)
+    if (!action) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Invalid triage action '${String(req.action)}'. Allowed: ${WORK_TRIAGE_ACTIONS.join(', ')}`,
+      )
+    }
+    const actor = optStr(req.actor) ?? 'human'
+    const nowIso = kernel.clock.nowIso()
+    const current = kernel.requireWork(workId)
+    const existingTriage = isRecord(current.traits.intakeTriage)
+      ? (current.traits.intakeTriage as unknown as WorkIntakeTriageMetadataDto)
+      : undefined
+
+    let updatedWork: Work = current
+    let targetWork: Work | undefined
+    let createdEdge: WorkEdge | undefined
+    let nextTriage: WorkIntakeTriageMetadataDto | null = null
+
+    switch (action) {
+      case 'dismiss': {
+        nextTriage = {
+          ...(existingTriage ?? {}),
+          state: 'dismissed',
+          updatedAt: nowIso,
+        }
+        updatedWork = kernel.updateWork(
+          workId,
+          {
+            mergeTraits: { intakeTriage: nextTriage },
+            expectedRevision: req.expectedRevision,
+            actor,
+          },
+          actor,
+        )
+        break
+      }
+
+      case 'assign_project': {
+        const nextProject =
+          req.projectKey === null ? null : (optStr(req.projectKey) ?? existingTriage?.suggestedProjectKey ?? null)
+        nextTriage = {
+          ...(existingTriage ?? {}),
+          state: 'applied',
+          suggestedProjectKey: nextProject,
+          updatedAt: nowIso,
+        }
+        updatedWork = kernel.updateWork(
+          workId,
+          {
+            projectKey: nextProject,
+            mergeTraits: { intakeTriage: nextTriage },
+            expectedRevision: req.expectedRevision,
+            actor,
+          },
+          actor,
+        )
+        break
+      }
+
+      case 'promote_ready': {
+        nextTriage = {
+          ...(existingTriage ?? {}),
+          state: 'applied',
+          updatedAt: nowIso,
+        }
+        updatedWork = kernel.updateWork(
+          workId,
+          {
+            status: 'ready',
+            mergeTraits: { intakeTriage: nextTriage },
+            expectedRevision: req.expectedRevision,
+            actor,
+          },
+          actor,
+        )
+        break
+      }
+
+      case 'accept_merge': {
+        const targetId = (optStr(req.targetWorkId) ?? existingTriage?.candidateWorkId) as
+          | WorkId
+          | undefined
+        if (!targetId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            "Triage action 'accept_merge' requires targetWorkId",
+          )
+        }
+        nextTriage = {
+          ...(existingTriage ?? {}),
+          state: 'applied',
+          candidateWorkId: targetId,
+          updatedAt: nowIso,
+        }
+        kernel.store.transaction(() => {
+          targetWork = kernel.requireWork(targetId)
+          createdEdge = kernel.addEdge({
+            fromId: workId,
+            toId: targetId,
+            kind: 'relates_to',
+            reason: optStr(req.note) ?? 'Merged via intake triage',
+            actor,
+          })
+          kernel.updateWork(
+            workId,
+            {
+              mergeTraits: { intakeTriage: nextTriage, mergedIntoWorkId: targetId },
+              expectedRevision: req.expectedRevision,
+              actor,
+            },
+            actor,
+          )
+          updatedWork = kernel.compostWork(workId, {
+            reason: optStr(req.note) ?? `Merged into ${targetId}`,
+            actor,
+          }).work
+        })
+        break
+      }
+
+      case 'accept_conflict': {
+        const targetId = (optStr(req.targetWorkId) ?? existingTriage?.candidateWorkId) as
+          | WorkId
+          | undefined
+        if (!targetId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            "Triage action 'accept_conflict' requires targetWorkId",
+          )
+        }
+        nextTriage = {
+          ...(existingTriage ?? {}),
+          state: 'applied',
+          candidateWorkId: targetId,
+          updatedAt: nowIso,
+        }
+        // Non-destructive: add `contradicts` edge without freezing an active target Work.
+        kernel.store.transaction(() => {
+          targetWork = kernel.requireWork(targetId)
+          createdEdge = kernel.addEdge({
+            fromId: workId,
+            toId: targetId,
+            kind: 'contradicts',
+            reason: optStr(req.note) ?? 'Confirmed conflict via intake triage',
+            actor,
+          })
+          updatedWork = kernel.updateWork(
+            workId,
+            {
+              mergeTraits: { intakeTriage: nextTriage },
+              expectedRevision: req.expectedRevision,
+              actor,
+            },
+            actor,
+          )
+        })
+        break
+      }
+
+      case 'reclassify': {
+        nextTriage = {
+          state: 'pending',
+          updatedAt: nowIso,
+        }
+        updatedWork = kernel.updateWork(
+          workId,
+          {
+            mergeTraits: { intakeTriage: nextTriage },
+            expectedRevision: req.expectedRevision,
+            actor,
+          },
+          actor,
+        )
+        break
+      }
+    }
+
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: updatedWork.id,
+      projectKey: updatedWork.projectKey,
+      work: updatedWork,
+      payload: { triageAction: action },
+    })
+    if (createdEdge) {
+      this.eventBus.publish({
+        kind: 'edge_updated',
+        workId: updatedWork.id,
+        payload: {
+          fromId: createdEdge.fromId,
+          toId: createdEdge.toId,
+          kind: createdEdge.kind,
+        },
+      })
+    }
+
+    return {
+      ok: true,
+      action,
+      work: updatedWork,
+      ...(targetWork ? { targetWork } : {}),
+      ...(createdEdge ? { edge: createdEdge } : {}),
+      card: localizeCardChecklists(kernel.buildWorkCard(updatedWork.id)),
+      triage: nextTriage,
+    }
+  }
+
+  listSidecarThreads(query: SidecarThreadsQuery = {}): SidecarThreadsResponse {
+    const { kernel } = this.ensureOpen()
+    const threads = kernel
+      .listSidecarThreads({
+        limit: query.limit,
+        includePromoted: query.includePromoted,
+      })
+      .map(toSidecarThreadDto)
+    return {
+      ok: true,
+      threads,
+      total: threads.length,
+    }
+  }
+
+  getSidecarThread(threadId: string, limit?: number): SidecarThreadDetailResponse {
+    const { kernel } = this.ensureOpen()
+    const cleanId = optStr(threadId) as SidecarThreadId | undefined
+    if (!cleanId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required threadId')
+    }
+    const found = kernel.getSidecarThread(cleanId)
+    if (!found) {
+      throw new WorkKernelError('ERR_NOT_FOUND', `Sidecar thread '${cleanId}' not found`)
+    }
+    const messages =
+      limit !== undefined && limit > 0
+        ? found.messages.slice(-limit).map(toSidecarMessageDto)
+        : found.messages.map(toSidecarMessageDto)
+    return {
+      ok: true,
+      thread: toSidecarThreadDto(found.thread),
+      messages,
+      activeTurnId: this.sidecarHub.getActiveTurnId(found.thread.id),
+    }
+  }
+
+  deleteSidecarThread(threadId: string): SidecarThreadDeleteResponse {
+    const { kernel } = this.ensureOpen()
+    const cleanId = optStr(threadId) as SidecarThreadId | undefined
+    if (!cleanId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required threadId')
+    }
+    this.sidecarHub.cancelTurn(cleanId)
+    const deleted = kernel.deleteSidecarThread(cleanId)
+    return {
+      ok: true,
+      threadId: cleanId,
+      deleted,
+    }
+  }
+
+  askSidecar(req: SidecarAskRequest): SidecarAskResponse {
+    if (this.options.isFastAskDisabled?.() === true) {
+      throw new WorkHttpError(
+        409,
+        'FAST_ASK_DISABLED',
+        'Sidecar Ask is disabled (ask.tier is set to off)',
+      )
+    }
+    const question = optStr(req.question)
+    if (!question) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: question')
+    }
+
+    const { kernel } = this.ensureOpen()
+    const sanitizedViewport =
+      req.includeViewport === false ? null : sanitizeViewportHint(req.viewportHint)
+
+    let threadRecord: SidecarThread
+    const existingThreadId = optStr(req.threadId) as SidecarThreadId | undefined
+    if (existingThreadId) {
+      const found = kernel.getSidecarThread(existingThreadId)
+      if (!found) {
+        throw new WorkKernelError(
+          'ERR_NOT_FOUND',
+          `Sidecar thread '${existingThreadId}' not found`,
+        )
+      }
+      threadRecord = found.thread
+    } else {
+      const derivedTitle = optStr(req.title) ?? question.replace(/\s+/g, ' ').slice(0, 64)
+      threadRecord = kernel.createSidecarThread({
+        title: derivedTitle,
+        viewport: sanitizedViewport ? (sanitizedViewport as Record<string, unknown>) : {},
+      })
+    }
+
+    const userMessageRecord = kernel.appendSidecarMessage({
+      threadId: threadRecord.id,
+      role: 'user',
+      contentMd: question,
+      meta: sanitizedViewport ? { viewport: sanitizedViewport } : {},
+    })
+    const turnId = `scturn_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const assistantMessageRecord = kernel.appendSidecarMessage({
+      threadId: threadRecord.id,
+      role: 'assistant',
+      contentMd: '',
+      meta: { turnId, status: 'streaming' },
+    })
+
+    const refreshed = kernel.getSidecarThread(threadRecord.id)
+    const threadDto = toSidecarThreadDto(refreshed?.thread ?? threadRecord)
+    const userMessageDto = toSidecarMessageDto(userMessageRecord)
+    const turn = this.sidecarHub.startTurn(threadDto.id, turnId, assistantMessageRecord.id)
+
+    const runner = this.options.sidecarAskRunner
+    void (async () => {
+      try {
+        if (turn.controller.signal.aborted) return
+        if (runner) {
+          const out = await runner({
+            thread: threadDto,
+            question,
+            viewportHint: sanitizedViewport,
+            turnId,
+            assistantMessageId: assistantMessageRecord.id,
+            signal: turn.controller.signal,
+            pushDelta: (delta: string) => {
+              if (!turn.controller.signal.aborted) {
+                this.sidecarHub.pushDelta({
+                  threadId: threadDto.id,
+                  turnId,
+                  messageId: assistantMessageRecord.id,
+                  delta,
+                })
+              }
+            },
+          })
+          if (turn.controller.signal.aborted || this.disposed) return
+          const savedMsg = kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
+            contentMd: out.contentMd,
+            meta: {
+              turnId,
+              status: 'completed',
+              ...(out.modelLabel ? { modelLabel: out.modelLabel } : {}),
+            },
+          })
+          this.sidecarHub.emitCompleted({
+            threadId: threadDto.id,
+            turnId,
+            messageId: savedMsg.id,
+            contentMd: savedMsg.contentMd,
+            message: toSidecarMessageDto(savedMsg),
+            ...(out.modelLabel ? { modelLabel: out.modelLabel } : {}),
+          })
+          return
+        }
+
+        // Default Phase 1 placeholder response until Phase 3 wires FastDecisionService.streamAsk
+        const placeholderText =
+          'Sidecar Ask fast-model backend is not yet connected on this host.'
+        if (turn.controller.signal.aborted || this.disposed) return
+        this.sidecarHub.pushDelta({
+          threadId: threadDto.id,
+          turnId,
+          messageId: assistantMessageRecord.id,
+          delta: placeholderText,
+        })
+        const savedMsg = kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
+          contentMd: placeholderText,
+          meta: { turnId, status: 'completed', placeholder: true },
+        })
+        this.sidecarHub.emitCompleted({
+          threadId: threadDto.id,
+          turnId,
+          messageId: savedMsg.id,
+          contentMd: savedMsg.contentMd,
+          message: toSidecarMessageDto(savedMsg),
+        })
+      } catch (err) {
+        if (turn.controller.signal.aborted || this.disposed) return
+        const message = err instanceof Error ? err.message : String(err)
+        try {
+          kernel.updateSidecarMessageContent(assistantMessageRecord.id, {
+            contentMd: '',
+            meta: { turnId, status: 'error', error: message },
+          })
+        } catch {
+          // Ignore persistence errors during error reporting.
+        }
+        this.sidecarHub.emitError({
+          threadId: threadDto.id,
+          turnId,
+          messageId: assistantMessageRecord.id,
+          error: message,
+        })
+      }
+    })()
+
+    return {
+      ok: true,
+      thread: threadDto,
+      userMessage: userMessageDto,
+      turnId,
+      assistantMessageId: assistantMessageRecord.id,
+      accepted: true,
+    }
+  }
+
+  cancelSidecar(req: SidecarCancelRequest): SidecarCancelResponse {
+    const threadId = optStr(req.threadId)
+    if (!threadId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: threadId')
+    }
+    const turnId = optStr(req.turnId)
+    const cancelled = this.sidecarHub.cancelTurn(threadId, turnId)
+    return {
+      ok: true,
+      threadId,
+      ...(turnId ? { turnId } : {}),
+      cancelled,
+    }
+  }
+
+  async waitSidecarEvents(
+    query: SidecarEventsQuery = {},
+    signal?: AbortSignal,
+  ): Promise<SidecarEventsResponse> {
+    return this.sidecarHub.waitForEvents({
+      threadId: query.threadId,
+      turnId: query.turnId,
+      afterSeq: query.afterSeq,
+      waitMs: query.waitMs,
+      signal,
+    })
+  }
+
+  promoteSidecar(req: SidecarPromoteRequest): SidecarPromoteResponse {
+    const { kernel } = this.ensureOpen()
+    const threadId = optStr(req.threadId) as SidecarThreadId | undefined
+    if (!threadId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: threadId')
+    }
+    const promoted = kernel.promoteSidecarToWork({
+      threadId,
+      title: optStr(req.title),
+      summary: typeof req.summary === 'string' ? req.summary : undefined,
+      projectKey: req.projectKey,
+      livingSpec: typeof req.livingSpec === 'string' ? req.livingSpec : undefined,
+      acceptance: req.acceptance,
+      actor: optStr(req.actor) ?? 'human',
+    })
+
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: promoted.work.id,
+      projectKey: promoted.work.projectKey,
+      work: promoted.work,
+      payload: { source: 'sidecar_promote', threadId },
+    })
+
+    return {
+      ok: true,
+      thread: toSidecarThreadDto(promoted.thread),
+      work: promoted.work,
+      artifact: promoted.artifact,
+      card: localizeCardChecklists(kernel.buildWorkCard(promoted.work.id)),
     }
   }
 }
@@ -4404,12 +5957,38 @@ function parseArtifactKindListParams(searchParams: URLSearchParams): WorkArtifac
   return kinds.length > 0 ? kinds : undefined
 }
 
+function parseQueryNonNegInt(raw: string | null, label: string): number | undefined {
+  if (raw === null || raw.trim().length === 0) return undefined
+  const num = Number(raw)
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `${label} must be a non-negative integer`)
+  }
+  return num
+}
+
+function parseQueryPositiveInt(raw: string | null, label: string): number | undefined {
+  if (raw === null || raw.trim().length === 0) return undefined
+  const num = Number(raw)
+  if (!Number.isSafeInteger(num) || num < 1) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `${label} must be a positive integer`)
+  }
+  return num
+}
+
+function parseQueryBool(raw: string | null): boolean | undefined {
+  if (raw === null || raw.trim().length === 0) return undefined
+  const lower = raw.trim().toLowerCase()
+  if (lower === '1' || lower === 'true') return true
+  if (lower === '0' || lower === 'false') return false
+  return undefined
+}
+
 // ---------------------------------------------------------------------------
 // Fetch Router Factory
 // ---------------------------------------------------------------------------
 
 /**
- * Creates a Fetch API handler serving all 22 exact-path `/api/metis/work/*` routes.
+ * Creates a Fetch API handler serving all 31 exact-path `/api/metis/work/*` routes.
  *
  * Critical 404 invariant: Missing Work / Artifact / Run / Edge resources ALWAYS return
  * HTTP `404` with `{ ok: false, code: "ERR_NOT_FOUND", error: "..." }` so Desktop's
@@ -4539,6 +6118,15 @@ export function createWorkFetchHandler(
                 })()
             : undefined
 
+        const intakeMode =
+          body.intakeMode !== undefined ? parseWorkIntakeMode(body.intakeMode) : undefined
+        if (body.intakeMode !== undefined && !intakeMode) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid intakeMode '${String(body.intakeMode)}'. Allowed: standard, fast_capture`,
+          )
+        }
+
         const reqPayload: WorkCreateRequest = {
           title,
           summary: typeof body.summary === 'string' ? body.summary : undefined,
@@ -4567,6 +6155,8 @@ export function createWorkFetchHandler(
           actor: optStr(body.actor),
           override: parseGuardOverrideField(body.override),
           skipDedup: body.skipDedup === true,
+          ...(intakeMode ? { intakeMode } : {}),
+          ...(optStr(body.clientRequestId) ? { clientRequestId: optStr(body.clientRequestId) } : {}),
         }
 
         const result = await service.createItem(reqPayload)
@@ -4803,6 +6393,7 @@ export function createWorkFetchHandler(
           override: parseGuardOverrideField(body.override),
           frictionAck: parseFrictionAckField(body.frictionAck),
           checkedItems: parseStringArrayField(body.checkedItems, 'checkedItems'),
+          skipFrictionWithinUndoGrace: body.skipFrictionWithinUndoGrace === true,
           toStatus,
           targetWorkId: optStr(body.targetWorkId) as WorkId | undefined,
           sourceWorkId: optStr(body.sourceWorkId) as WorkId | undefined,
@@ -4819,7 +6410,8 @@ export function createWorkFetchHandler(
           priorityScore,
         }
 
-        const result = await service.performAction(actionReq)
+        const isOwnerAuthenticated = request.headers.get('x-metis-internal-capability') === null
+        const result = await service.performAction(actionReq, { isOwnerAuthenticated })
         return jsonResponse(result)
       }
 
@@ -5250,6 +6842,237 @@ export function createWorkFetchHandler(
           packId,
         }
         return jsonResponse(service.mutatePack(packReq))
+      }
+
+      // 23. GET /api/metis/work/stream
+      if (pathname === METIS_WORK_ROUTES.stream && method === 'GET') {
+        const afterSeq = parseQueryNonNegInt(url.searchParams.get('afterSeq'), 'afterSeq')
+        const waitMs = parseQueryNonNegInt(url.searchParams.get('waitMs'), 'waitMs')
+        const limit = parseQueryPositiveInt(url.searchParams.get('limit'), 'limit')
+        const projectKey = optStr(
+          url.searchParams.get('projectKey') ?? url.searchParams.get('project'),
+        )
+        const result = await service.waitStream(
+          {
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(projectKey ? { projectKey } : {}),
+          },
+          request.signal,
+        )
+        return jsonResponse(result)
+      }
+
+      // 24. POST /api/metis/work/dispatch
+      if (pathname === METIS_WORK_ROUTES.dispatch && method === 'POST') {
+        const body = await readJsonObject(request)
+        const title = optStr(body.title)
+        if (!title) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: title')
+        }
+        const cwd = optStr(body.cwd)
+        if (!cwd) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: cwd')
+        }
+        const roleId =
+          body.roleId !== undefined ? parseWorkDispatchRoleId(body.roleId) : undefined
+        if (body.roleId !== undefined && !roleId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid dispatch roleId '${String(body.roleId)}'. Allowed: ${WORK_DISPATCH_ROLE_IDS.join(', ')}`,
+          )
+        }
+        const dispatchReq: WorkDispatchRequest = {
+          title,
+          cwd,
+          ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+          ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+          ...(typeof body.livingSpec === 'string' ? { livingSpec: body.livingSpec } : {}),
+          ...(optStr(body.workId) ? { workId: optStr(body.workId) as WorkId } : {}),
+          ...(body.projectKey === null
+            ? { projectKey: null }
+            : optStr(body.projectKey)
+              ? { projectKey: optStr(body.projectKey) }
+              : {}),
+          ...(roleId ? { roleId } : {}),
+          ...(typeof body.createWorktree === 'boolean'
+            ? { createWorktree: body.createWorktree }
+            : {}),
+          ...(optStr(body.worktreeBranch) ? { worktreeBranch: optStr(body.worktreeBranch) } : {}),
+          ...(optStr(body.baseBranch) ? { baseBranch: optStr(body.baseBranch) } : {}),
+          ...(optStr(body.provider) ? { provider: optStr(body.provider) } : {}),
+          ...(optStr(body.model) ? { model: optStr(body.model) } : {}),
+          ...(optStr(body.reasoningEffort)
+            ? { reasoningEffort: optStr(body.reasoningEffort) }
+            : {}),
+          ...(body.acceptance !== undefined
+            ? { acceptance: parseStringArrayField(body.acceptance, 'acceptance') }
+            : {}),
+          ...(optStr(body.clientRequestId)
+            ? { clientRequestId: optStr(body.clientRequestId) }
+            : {}),
+          ...(optStr(body.actor) ? { actor: optStr(body.actor) } : {}),
+        }
+        const result = await service.dispatchWork(dispatchReq)
+        return jsonResponse(result, 201)
+      }
+
+      // 25. POST /api/metis/work/triage
+      if (pathname === METIS_WORK_ROUTES.triage && method === 'POST') {
+        const body = await readJsonObject(request)
+        const workId = optStr(body.workId ?? body.id) as WorkId | undefined
+        if (!workId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
+        }
+        const action = parseWorkTriageAction(body.action)
+        if (!action) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid triage action '${String(body.action)}'. Allowed: ${WORK_TRIAGE_ACTIONS.join(', ')}`,
+          )
+        }
+        const expectedRevision =
+          body.expectedRevision !== undefined
+            ? typeof body.expectedRevision === 'number' &&
+              Number.isSafeInteger(body.expectedRevision) &&
+              body.expectedRevision >= 1
+              ? body.expectedRevision
+              : (() => {
+                  throw new WorkKernelError(
+                    'ERR_INVALID_INPUT',
+                    'expectedRevision must be a positive integer',
+                  )
+                })()
+            : undefined
+        const triageReq: WorkTriageRequest = {
+          workId,
+          action,
+          ...(optStr(body.targetWorkId) ? { targetWorkId: optStr(body.targetWorkId) as WorkId } : {}),
+          ...(body.projectKey === null
+            ? { projectKey: null }
+            : optStr(body.projectKey)
+              ? { projectKey: optStr(body.projectKey) }
+              : {}),
+          ...(typeof body.note === 'string' ? { note: body.note } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          ...(optStr(body.actor) ? { actor: optStr(body.actor) } : {}),
+        }
+        return jsonResponse(service.triageWork(triageReq))
+      }
+
+      // 26. GET /api/metis/work/sidecar/threads
+      if (pathname === METIS_WORK_ROUTES.sidecarThreads && method === 'GET') {
+        const limit = parseQueryPositiveInt(url.searchParams.get('limit'), 'limit')
+        const includePromoted = parseQueryBool(url.searchParams.get('includePromoted'))
+        return jsonResponse(
+          service.listSidecarThreads({
+            ...(limit !== undefined ? { limit } : {}),
+            ...(includePromoted !== undefined ? { includePromoted } : {}),
+          }),
+        )
+      }
+
+      // 27. GET | DELETE /api/metis/work/sidecar/thread
+      if (pathname === METIS_WORK_ROUTES.sidecarThread && method === 'GET') {
+        const threadId = optStr(url.searchParams.get('id') ?? url.searchParams.get('threadId'))
+        if (!threadId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required query param: id')
+        }
+        const limit = parseQueryPositiveInt(url.searchParams.get('limit'), 'limit')
+        return jsonResponse(service.getSidecarThread(threadId, limit))
+      }
+      if (pathname === METIS_WORK_ROUTES.sidecarThread && method === 'DELETE') {
+        const queryId = optStr(url.searchParams.get('id') ?? url.searchParams.get('threadId'))
+        const body = queryId ? {} : await readJsonObject(request, { allowEmpty: true })
+        const threadId = queryId ?? optStr(body.id ?? body.threadId)
+        if (!threadId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required threadId')
+        }
+        return jsonResponse(service.deleteSidecarThread(threadId))
+      }
+
+      // 28. POST /api/metis/work/sidecar/ask (202 Accepted)
+      if (pathname === METIS_WORK_ROUTES.sidecarAsk && method === 'POST') {
+        const body = await readJsonObject(request)
+        const question = optStr(body.question)
+        if (!question) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: question')
+        }
+        const askReq: SidecarAskRequest = {
+          question,
+          ...(optStr(body.threadId) ? { threadId: optStr(body.threadId) } : {}),
+          ...(optStr(body.title) ? { title: optStr(body.title) } : {}),
+          ...(isRecord(body.viewportHint)
+            ? { viewportHint: body.viewportHint as SidecarViewportHintDto }
+            : body.viewportHint === null
+              ? { viewportHint: null }
+              : {}),
+          ...(typeof body.includeViewport === 'boolean'
+            ? { includeViewport: body.includeViewport }
+            : {}),
+          ...(optStr(body.clientRequestId)
+            ? { clientRequestId: optStr(body.clientRequestId) }
+            : {}),
+        }
+        return jsonResponse(service.askSidecar(askReq), 202)
+      }
+
+      // 29. POST /api/metis/work/sidecar/cancel
+      if (pathname === METIS_WORK_ROUTES.sidecarCancel && method === 'POST') {
+        const body = await readJsonObject(request)
+        const threadId = optStr(body.threadId)
+        if (!threadId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: threadId')
+        }
+        const cancelReq: SidecarCancelRequest = {
+          threadId,
+          ...(optStr(body.turnId) ? { turnId: optStr(body.turnId) } : {}),
+        }
+        return jsonResponse(service.cancelSidecar(cancelReq))
+      }
+
+      // 30. GET /api/metis/work/sidecar/events
+      if (pathname === METIS_WORK_ROUTES.sidecarEvents && method === 'GET') {
+        const threadId = optStr(url.searchParams.get('threadId'))
+        const turnId = optStr(url.searchParams.get('turnId'))
+        const afterSeq = parseQueryNonNegInt(url.searchParams.get('afterSeq'), 'afterSeq')
+        const waitMs = parseQueryNonNegInt(url.searchParams.get('waitMs'), 'waitMs')
+        const result = await service.waitSidecarEvents(
+          {
+            ...(threadId ? { threadId } : {}),
+            ...(turnId ? { turnId } : {}),
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+          },
+          request.signal,
+        )
+        return jsonResponse(result)
+      }
+
+      // 31. POST /api/metis/work/sidecar/promote
+      if (pathname === METIS_WORK_ROUTES.sidecarPromote && method === 'POST') {
+        const body = await readJsonObject(request)
+        const threadId = optStr(body.threadId)
+        if (!threadId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: threadId')
+        }
+        const promoteReq: SidecarPromoteRequest = {
+          threadId,
+          ...(optStr(body.title) ? { title: optStr(body.title) } : {}),
+          ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+          ...(body.projectKey === null
+            ? { projectKey: null }
+            : optStr(body.projectKey)
+              ? { projectKey: optStr(body.projectKey) }
+              : {}),
+          ...(typeof body.livingSpec === 'string' ? { livingSpec: body.livingSpec } : {}),
+          ...(body.acceptance !== undefined
+            ? { acceptance: parseStringArrayField(body.acceptance, 'acceptance') }
+            : {}),
+          ...(optStr(body.actor) ? { actor: optStr(body.actor) } : {}),
+        }
+        return jsonResponse(service.promoteSidecar(promoteReq), 201)
       }
 
       return jsonResponse({ ok: false, code: 'NOT_FOUND', error: `Unknown Work route: ${pathname}` }, 404)

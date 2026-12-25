@@ -288,8 +288,6 @@ export interface ConversationPaneProps {
   linkedWork?: WorkRecordDto | null;
   onOpenWorkHome?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
-  returnedFromChief?: boolean;
-  onReturnToMetis?: () => void;
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
@@ -1389,8 +1387,6 @@ export function ConversationPane({
   linkedWork,
   onOpenWorkHome,
   onOpenBridge,
-  returnedFromChief = false,
-  onReturnToMetis,
   availableWorks,
   onBindToWork,
   onUnbindFromWork,
@@ -2428,37 +2424,7 @@ export function ConversationPane({
         snapshot.sessionErrorsBySession?.[pendingSessionId] ?? null;
       const pendingHistoryStatus =
         snapshot.historyStatusBySession?.[pendingSessionId];
-      let pendingTitle: string | null = null;
-      let pendingNodeId: string | null = null;
-      if (snapshot.chiefByNode) {
-        for (const [cid, entry] of Object.entries(snapshot.chiefByNode)) {
-          const del = entry.activeDelegations.find(
-            (d) => d.childSessionId === pendingSessionId,
-          );
-          if (del) {
-            pendingNodeId = cid;
-            if (del.title?.trim()) pendingTitle = del.title.trim();
-            break;
-          }
-          for (let i = entry.messages.length - 1; i >= 0; i -= 1) {
-            const msg = entry.messages[i];
-            if (
-              msg?.kind === "delegation_card" &&
-              typeof msg.meta.childSessionId === "string" &&
-              msg.meta.childSessionId.trim() === pendingSessionId
-            ) {
-              pendingNodeId = cid;
-              const metaTitle =
-                typeof msg.meta.title === "string" ? msg.meta.title.trim() : "";
-              if (metaTitle) pendingTitle = metaTitle;
-              break;
-            }
-          }
-          if (pendingNodeId) break;
-        }
-      }
       const fallbackPendingNodeId =
-        pendingNodeId ??
         activeWorkspace?.hostId ??
         snapshot.activeWorkspace?.hostId ??
         null;
@@ -2495,9 +2461,7 @@ export function ConversationPane({
               <div className="session-empty-title">
                 {isPendingHostOffline
                   ? "节点暂不可达"
-                  : pendingTitle
-                    ? `未能载入「${pendingTitle}」`
-                    : "加载会话内容失败"}
+                  : "加载会话内容失败"}
               </div>
               <div className="session-empty-sub session-error-detail">
                 {isPendingHostOffline
@@ -2527,17 +2491,6 @@ export function ConversationPane({
                     <span>重试</span>
                   </button>
                 )}
-                {returnedFromChief && onReturnToMetis && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={onReturnToMetis}
-                    data-testid="subagent-instrument-back-btn"
-                  >
-                    <ArrowLeft size={13} aria-hidden="true" />
-                    <span>返回 Metis</span>
-                  </button>
-                )}
               </div>
             </div>
           </section>
@@ -2559,9 +2512,7 @@ export function ConversationPane({
             <div className="loading-state-head">
               <span className="status-dot dot-working" aria-hidden="true" />
               <span className="loading-state-title">
-                {pendingTitle
-                  ? `正在载入「${pendingTitle}」的执行过程…`
-                  : "正在加载对话内容…"}
+                正在加载对话内容…
               </span>
             </div>
             <div className="session-loading-skeletons" aria-hidden="true">
@@ -2586,19 +2537,6 @@ export function ConversationPane({
                 />
               </div>
             </div>
-            {returnedFromChief && onReturnToMetis && (
-              <div className="session-error-actions" style={{ marginTop: 12 }}>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={onReturnToMetis}
-                  data-testid="subagent-instrument-back-btn"
-                >
-                  <ArrowLeft size={13} aria-hidden="true" />
-                  <span>返回 Metis</span>
-                </button>
-              </div>
-            )}
           </div>
         </section>
       );
@@ -3147,13 +3085,6 @@ export function ConversationPane({
     }
     return null;
   })();
-  const shouldReturnToMetis = Boolean(
-    onReturnToMetis &&
-      (returnedFromChief ||
-        (session.delegatedByChief &&
-          (!session.parentSessionId ||
-            !snapshot.sessions.some((s) => s.id === session.parentSessionId)))),
-  );
   const hasQuotaSlot = Boolean(
     resolveSessionQuotaSnapshot(session, snapshot.quotaByNodeSource),
   );
@@ -3370,51 +3301,20 @@ export function ConversationPane({
             : undefined
         }
       />
-      {isSubagent || Boolean(session.delegatedByChief) ? (
+      {isSubagent && (
         <SubagentInstrumentBar
           session={session}
           parentSessionTitle={
-            shouldReturnToMetis
-              ? undefined
-              : session.parentSessionId
-                ? snapshot.sessions.find(
-                    (s) => s.id === session.parentSessionId,
-                  )?.title
-                : undefined
+            session.parentSessionId
+              ? snapshot.sessions.find((s) => s.id === session.parentSessionId)
+                  ?.title
+              : undefined
           }
-          returnLabel={shouldReturnToMetis ? "返回 Metis" : undefined}
-          returnTitle={shouldReturnToMetis ? "返回 Metis (Ctrl+O)" : undefined}
           onStopSubagent={(id) => onStopRun(id)}
           onReturnToParent={(parentId) => {
-            if (shouldReturnToMetis && onReturnToMetis) {
-              onReturnToMetis();
-            } else {
-              navigateToSession(parentId);
-            }
+            navigateToSession(parentId);
           }}
         />
-      ) : (
-        returnedFromChief &&
-        onReturnToMetis && (
-          <div
-            className="chief-return-strip"
-            role="region"
-            aria-label="返回 Metis"
-            data-testid="chief-return-bar"
-          >
-            <button
-              type="button"
-              className="subagent-instrument-back-btn"
-              onClick={onReturnToMetis}
-              title="返回 Metis (Ctrl+O)"
-              data-testid="subagent-instrument-back-btn"
-            >
-              <ArrowLeft size={11} aria-hidden="true" />
-              <span>返回 Metis</span>
-              <kbd className="subagent-instrument-kbd mono">⌃O</kbd>
-            </button>
-          </div>
-        )
       )}
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
@@ -3663,32 +3563,20 @@ export function ConversationPane({
                     <RefreshCw size={13} aria-hidden="true" />
                     <span>重试</span>
                   </button>
-                  {shouldReturnToMetis && onReturnToMetis ? (
+                  {isSubagent && session.parentSessionId && (
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={onReturnToMetis}
+                      onClick={() => {
+                        const parentId = session.parentSessionId;
+                        if (!parentId) return;
+                        if (onSelectSession) onSelectSession(parentId);
+                        else void bridge.selectSession(parentId);
+                      }}
                     >
                       <ArrowLeft size={13} aria-hidden="true" />
-                      <span>返回 Metis</span>
+                      <span>返回父会话</span>
                     </button>
-                  ) : (
-                    isSubagent &&
-                    session.parentSessionId && (
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => {
-                          const parentId = session.parentSessionId;
-                          if (!parentId) return;
-                          if (onSelectSession) onSelectSession(parentId);
-                          else void bridge.selectSession(parentId);
-                        }}
-                      >
-                        <ArrowLeft size={13} aria-hidden="true" />
-                        <span>返回父会话</span>
-                      </button>
-                    )
                   )}
                 </div>
               </div>
@@ -4419,35 +4307,22 @@ export function ConversationPane({
                     <span>中断子代理</span>
                   </button>
                 )}
-                {shouldReturnToMetis && onReturnToMetis ? (
+                {session.parentSessionId && (
                   <button
                     type="button"
                     className="btn-primary subagent-parent-btn"
-                    onClick={onReturnToMetis}
-                    title="返回 Metis (Ctrl+O)"
+                    onClick={() => {
+                      const parentId = session.parentSessionId;
+                      if (!parentId) return;
+                      if (onSelectSession) onSelectSession(parentId);
+                      else void bridge.selectSession(parentId);
+                    }}
+                    title="返回父会话 (g p)"
                     data-testid="subagent-back-parent-btn"
                   >
                     <ArrowLeft size={12} aria-hidden="true" />
-                    <span>返回 Metis</span>
+                    <span>返回父会话</span>
                   </button>
-                ) : (
-                  session.parentSessionId && (
-                    <button
-                      type="button"
-                      className="btn-primary subagent-parent-btn"
-                      onClick={() => {
-                        const parentId = session.parentSessionId;
-                        if (!parentId) return;
-                        if (onSelectSession) onSelectSession(parentId);
-                        else void bridge.selectSession(parentId);
-                      }}
-                      title="返回父会话 (g p)"
-                      data-testid="subagent-back-parent-btn"
-                    >
-                      <ArrowLeft size={12} aria-hidden="true" />
-                      <span>返回父会话</span>
-                    </button>
-                  )
                 )}
               </span>
             </div>

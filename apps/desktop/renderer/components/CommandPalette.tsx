@@ -33,7 +33,7 @@ import {
   pathBaseName,
   workspaceGitKey,
 } from "../bridge/path-utils";
-import { isChiefBackingSessionItem } from "../bridge/session-tree";
+import { isHiddenInternalSessionItem } from "../bridge/session-tree";
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -305,7 +305,7 @@ export function CommandPalette({
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const visibleSessions = snapshot.sessions.filter(
-      (s) => !isChiefBackingSessionItem(s),
+      (s) => !isHiddenInternalSessionItem(s),
     );
     const sessionById = new Map(visibleSessions.map((s) => [s.id, s]));
     const sessions: PaletteEntry[] = visibleSessions.map((s) => {

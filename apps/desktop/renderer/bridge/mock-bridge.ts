@@ -22,7 +22,6 @@ import {
   DEFAULT_MOCK_ROLES,
   mockCommandsForSession,
 } from "./mock-fixtures";
-import { createMockChiefActions } from "./mock-chief";
 import { createMockWorkActions } from "./mock-work";
 import {
   APPROVAL_LABEL,
@@ -152,12 +151,10 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
   const worktreesByRepo = buildBaseWorktreesByRepo();
   const extra = createMockExtraActions(state, emit, worktreesByRepo);
   const mockWork = createMockWorkActions(fixture, state, emit);
-  const mockChief = createMockChiefActions(state, emit);
 
   const bridge: RendererBridge = {
     ...extra,
     ...mockWork,
-    ...mockChief,
     async getWorkspaceDiff(nodeId, workspaceId, opts) {
       if (opts?.fingerprintOnly) {
         const scope =

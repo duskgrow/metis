@@ -273,11 +273,11 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       const runtime = new MetisHostRuntime([], { roleRegistry, sessionPolicyRegistry })
       const handler = createHostRuntimeFetchHandler(runtime)
 
-      // 1. GET /api/metis/runtime/roles -> 6 built-ins
+      // 1. GET /api/metis/runtime/roles -> 5 built-ins
       const listRes = await handler(new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.roles}`))
       assert.equal(listRes.status, 200)
       const listJson = (await listRes.json()) as { readonly roles: readonly MetisRoleSpec[] }
-      assert.equal(listJson.roles.length, 6)
+      assert.equal(listJson.roles.length, 5)
 
       // GET /api/metis/runtime/roles?id=planner -> { role, markdown }
       const getPlannerRes = await handler(

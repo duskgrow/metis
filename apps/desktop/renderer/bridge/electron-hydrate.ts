@@ -34,7 +34,7 @@ import {
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
-  isInternalMetisChiefCwd,
+  isInternalMetisSidecarCwd,
   isLikelyManagedWorktreePath,
   pathBaseName,
   resolveMainRepoRootFromGit,
@@ -61,7 +61,6 @@ import {
   recordScopedErrorOnState,
 } from "./scoped-error-store";
 import {
-  isChiefBackingSessionItem,
   propagateArchivedToDescendants,
 } from "./session-tree";
 import type {
@@ -156,7 +155,6 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     pendingQuestionsBySession: {},
     queuedMessagesBySession: {},
     workItems: [],
-    chiefByNode: {},
     identityFingerprint: "",
     deviceId: "",
     deviceLabel: "",
@@ -472,7 +470,6 @@ export function mergeNodeSessions(
           ? prev.agentAvailable
           : undefined;
     const nextOrigin = s.origin ?? prev.origin;
-    const nextDelegatedByChief = s.delegatedByChief ?? prev.delegatedByChief;
     const nextParentSessionId = s.parentSessionId ?? prev.parentSessionId;
     const nextForkedFromSessionId =
       s.forkedFromSessionId ?? prev.forkedFromSessionId;
@@ -619,7 +616,6 @@ export function mergeNodeSessions(
         ? { agentAvailable: nextAgentAvailable }
         : {}),
       ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
-      ...(nextDelegatedByChief === true ? { delegatedByChief: true } : {}),
       ...(nextParentSessionId !== undefined
         ? { parentSessionId: nextParentSessionId }
         : {}),
@@ -952,11 +948,10 @@ export function normalizeHostSessionSummaries(
     const origin: SessionItem["origin"] =
       summary.origin === "subagent"
         ? "subagent"
-        : summary.origin === "chief" ||
+        : summary.origin === "sidecar" ||
             (!summary.parentSessionId &&
-              (summary.roleId === "chief" ||
-                isInternalMetisChiefCwd(summary.cwd)))
-          ? "chief"
+              isInternalMetisSidecarCwd(summary.cwd))
+          ? "sidecar"
           : undefined;
     const subagentMode =
       narrowSummarySubagentMode(summary.subagentMode) ??
@@ -1290,7 +1285,6 @@ export function normalizeHostSessionSummaries(
         ? { latestCursorId: summary.latestCursorId }
         : {}),
       ...(origin ? { origin } : {}),
-      ...(summary.delegatedByChief === true ? { delegatedByChief: true } : {}),
       ...(subagentMode ? { subagentMode } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
       ...(subagentName ? { subagentName } : {}),
@@ -1510,9 +1504,10 @@ export async function hydrateNodeTier1(
           fetchStartedAtMs,
         )
       : normalizeSessions(legacySessRes!.data, liveHost, wsData);
-    // Layer 1 defense-in-depth: never admit Chief backing sessions from older
-    // remote nodes into `state.sessions`.
-    const incoming = rawIncoming.filter((s) => !isChiefBackingSessionItem(s));
+    // Defense-in-depth: never admit transient Sidecar Ask sessions into `state.sessions`.
+    const incoming = rawIncoming.filter(
+      (s) => s.origin !== "sidecar" && !isInternalMetisSidecarCwd(s.cwd),
+    );
     const incomingIdSet = new Set(incoming.map((s) => s.id));
     opts?.onAuthoritativeSessionIds?.(incomingIdSet);
     if (opts?.shouldPreserveSession) {

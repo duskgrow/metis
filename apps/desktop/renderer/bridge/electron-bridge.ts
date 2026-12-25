@@ -36,7 +36,6 @@ import {
   type ElectronIpcResult,
   type SubagentSessionRef,
 } from "./electron-ipc-types";
-import { createElectronChiefActions } from "./electron-chief-actions";
 import { createElectronSessionActions } from "./electron-session-actions";
 import { createElectronWorkActions } from "./electron-work-actions";
 import { syncDraftSessionWithRolePreset } from "./role-preset-utils";
@@ -63,7 +62,7 @@ import { formatUserError } from "./error-messages";
 import { buildSafeImageDataUrl } from "./media-attachments";
 import { isOptimisticUserMessage } from "./optimistic-matching";
 import {
-  isInternalMetisChiefCwd,
+  isInternalMetisSidecarCwd,
   sameWorkspacePath,
 } from "./path-utils";
 import {
@@ -390,53 +389,18 @@ export function createElectronBridge(
       ? state.draftSession.hostId
       : undefined) ??
     state.sessions.find((s) => s.id === sessionId)?.hostId ??
-    (state.chiefByNode
-      ? Object.entries(state.chiefByNode).find(
-          ([chiefNodeId, entry]) =>
-            entry.thread?.activeSessionId === sessionId ||
-            `chief:${chiefNodeId}` === sessionId ||
-            entry.activeDelegations.some((d) => d.childSessionId === sessionId) ||
-            entry.messages.some(
-              (m) =>
-                m.kind === "delegation_card" &&
-                typeof m.meta.childSessionId === "string" &&
-                m.meta.childSessionId.trim() === sessionId,
-            ),
-        )?.[0]
-      : undefined) ??
     state.hosts.find((h) => h.status === "online" && h.lifecycle !== "hidden")
       ?.id;
-
-  const isActiveChiefDelegation = (
-    nodeId: string,
-    sessionId: string,
-  ): boolean => {
-    const entry = state.chiefByNode?.[nodeId];
-    if (!entry) return false;
-    return entry.activeDelegations.some((d) => {
-      if (d.childSessionId !== sessionId) return false;
-      const st = d.status.toLowerCase();
-      return (
-        st === "running" ||
-        st === "approval" ||
-        st === "question" ||
-        st === "waiting_permission" ||
-        st === "waiting_question" ||
-        st === "queued" ||
-        st === "pending"
-      );
-    });
-  };
 
   const upsertMissingSessionFromSummary = (
     nodeId: string,
     summary: HostSessionSummary,
   ): boolean => {
     if (
-      summary.origin === "chief" ||
+      summary.origin === "sidecar" ||
       (!summary.parentSessionId &&
         summary.origin !== "subagent" &&
-        (summary.roleId === "chief" || isInternalMetisChiefCwd(summary.cwd)))
+        isInternalMetisSidecarCwd(summary.cwd))
     ) {
       return false;
     }
@@ -1043,8 +1007,7 @@ export function createElectronBridge(
         !target?.archived &&
           (target?.status === "running" ||
             target?.status === "approval" ||
-            target?.status === "question" ||
-            (!target && isActiveChiefDelegation(nodeId, sessionId))),
+            target?.status === "question"),
       );
       const promoteToPollingIfActive = (): void => {
         if (followSeq !== mySeq || state.activeSessionId !== sessionId) return;
@@ -1352,7 +1315,6 @@ export function createElectronBridge(
       prefetchScheduler.scheduleHost(nodeId);
 
       // Tier 2 runs asynchronously in the background and NEVER blocks Tier 1 first paint.
-      hydrateChiefForNode(nodeId);
       const existingTier2 = inFlightTier2ByNode.get(nodeId);
       if (existingTier2) {
         tier2Promise = existingTier2;
@@ -1474,16 +1436,12 @@ export function createElectronBridge(
       const becameHidden = prev?.lifecycle !== "hidden" && h.lifecycle === "hidden";
       if (prevStatus !== h.status) {
         acpPoller.onHostStatusChanged?.(h.id, h.status);
-        if (h.status !== "online" || h.lifecycle === "hidden") {
-          chiefActions.stopChiefEvents(h.id);
-        }
         if (h.status !== "online") {
           clearDelegationDiscoveryTimer(h.id);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(h.id);
         }
       } else if (becameHidden) {
-        chiefActions.stopChiefEvents(h.id);
         clearDelegationDiscoveryTimer(h.id);
       }
     }
@@ -1620,113 +1578,6 @@ export function createElectronBridge(
   };
   scheduleWorkBridgeRefreshRef = scheduleWorkBridgeRefresh;
 
-  const chiefActions = createElectronChiefActions(api, state, emit, {
-    now,
-    ...(opts?.longPollWaitMs !== undefined
-      ? { eventsWaitMs: opts.longPollWaitMs }
-      : {}),
-    ...(opts?.errorBackoffScheduleMs !== undefined
-      ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
-      : {}),
-    onWorkBindingHint: (nodeId, bindings, shouldRefreshBridge) => {
-      if (!nodeId) return;
-      const recordedAt = now();
-      if (bindings.length > 0) {
-        let nodeHints = optimisticWorkBindingsByNode.get(nodeId);
-        for (const item of bindings) {
-          const sid = item.childSessionId?.trim();
-          const wid = item.workId?.trim();
-          if (!sid || !wid) continue;
-          if (!nodeHints) {
-            nodeHints = new Map();
-            optimisticWorkBindingsByNode.set(nodeId, nodeHints);
-          }
-          nodeHints.set(sid, { workId: wid, recordedAt });
-        }
-      }
-      const hostWork = state.workByNode?.[nodeId];
-      if (hostWork?.bridge && bindings.length > 0) {
-        let mutated = false;
-        const nextBindings: Record<string, string> = {
-          ...hostWork.bridge.sessionBindings,
-        };
-        for (const item of bindings) {
-          const sid = item.childSessionId?.trim();
-          const wid = item.workId?.trim();
-          if (!sid || !wid) continue;
-          if (nextBindings[sid] !== wid) {
-            nextBindings[sid] = wid;
-            mutated = true;
-          }
-        }
-        if (mutated) {
-          state.workByNode = {
-            ...state.workByNode,
-            [nodeId]: {
-              ...hostWork,
-              bridge: {
-                ...hostWork.bridge,
-                sessionBindings: nextBindings as typeof hostWork.bridge.sessionBindings,
-              },
-            },
-          };
-          emit();
-        }
-      }
-      if (shouldRefreshBridge) {
-        scheduleWorkBridgeRefresh(nodeId);
-      }
-    },
-    onDelegationDiscovered: (nodeId, childSessionIds) => {
-      if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
-      const missingChildId = childSessionIds.find(
-        (id) => id && !state.sessions.some((s) => s.id === id),
-      );
-      if (missingChildId) {
-        scheduleDelegationChildDiscovery(nodeId, "result", missingChildId);
-      }
-    },
-  });
-  const chiefBridgeMethods = {
-    loadChiefState: chiefActions.loadChiefState,
-    loadChiefTimeline: chiefActions.loadChiefTimeline,
-    sendChiefMessage: chiefActions.sendChiefMessage,
-    updateChiefConfig: chiefActions.updateChiefConfig,
-    cancelChief: chiefActions.cancelChief,
-    getChiefMemory: chiefActions.getChiefMemory,
-    updateChiefMemory: chiefActions.updateChiefMemory,
-    rolloverChief: chiefActions.rolloverChief,
-  };
-  const chiefHydrateInFlight = new Set<string>();
-  const hydrateChiefForNode = (nodeId: string): void => {
-    if (!api.chief?.state || !isHostOnlineAndVisible(nodeId)) return;
-    if (chiefHydrateInFlight.has(nodeId)) return;
-    const cur = state.chiefByNode?.[nodeId];
-    if (cur && cur.supported === false) {
-      return;
-    }
-    const needsHydrate =
-      !cur ||
-      cur.hydration === "idle" ||
-      cur.hydration === "error" ||
-      !chiefActions.isWatching(nodeId);
-    if (!needsHydrate) return;
-    chiefHydrateInFlight.add(nodeId);
-    void Promise.all([
-      chiefActions.loadChiefState(nodeId),
-      chiefActions.loadChiefTimeline(nodeId, { limit: 60 }),
-    ])
-      .then(() => {
-        const latest = state.chiefByNode?.[nodeId];
-        if (latest && latest.supported !== false && isHostOnlineAndVisible(nodeId)) {
-          chiefActions.startChiefEvents(nodeId);
-        }
-      })
-      .finally(() => {
-        chiefHydrateInFlight.delete(nodeId);
-      });
-  };
-
   const extra = createElectronExtraActions({
     api,
     state,
@@ -1745,7 +1596,6 @@ export function createElectronBridge(
     },
     onActiveSessionTransition: transitionActiveSession,
     onHostRemoved: (hostId) => {
-      chiefActions.clearNode(hostId);
       clearDelegationDiscoveryTimer(hostId);
       lastMissingChildHydrateAtByNode.delete(hostId);
       for (const [sid, rec] of [...eventUpsertedSessionById.entries()]) {
@@ -1892,7 +1742,6 @@ export function createElectronBridge(
         }
         acpPoller.onHostStatusChanged?.(nodeId, nextStatus);
         if (nextStatus !== "online") {
-          chiefActions.stopChiefEvents(nodeId);
           clearDelegationDiscoveryTimer(nodeId);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(nodeId);
@@ -1916,7 +1765,6 @@ export function createElectronBridge(
     ...extra,
     ...sessionActions,
     ...workActions,
-    ...chiefBridgeMethods,
     async getSnapshot() {
       recomputeHostCounts(state);
       projectScopedErrorsToSnapshot(errorStore, state);

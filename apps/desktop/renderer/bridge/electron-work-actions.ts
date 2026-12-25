@@ -44,6 +44,16 @@ type WorkBridgeMethods = Pick<
   | "setWorkCoordinator"
   | "listWorkPacks"
   | "mutateWorkPack"
+  | "getWorkStream"
+  | "dispatchWork"
+  | "triageWork"
+  | "listSidecarThreads"
+  | "getSidecarThread"
+  | "deleteSidecarThread"
+  | "askSidecar"
+  | "cancelSidecar"
+  | "getSidecarEvents"
+  | "promoteSidecar"
 >;
 
 function isUnsupportedError(res: ElectronIpcResult | undefined): boolean {
@@ -81,7 +91,7 @@ export interface ElectronWorkActionsOptions {
   /**
    * Merge in-flight optimistic `sessionBindings` hints recorded at or after
    * `fetchStartedAtMs` so a stale `work.bridge` response cannot clobber newer
-   * Chief delegation hints during refresh cooldowns.
+   * dispatch/binding hints during refresh cooldowns.
    */
   readonly mergeOptimisticBridge?: (
     nodeId: string,
@@ -786,6 +796,175 @@ export function createElectronWorkActions(
           },
           updatedAtMs: now(),
         });
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async getWorkStream(nodeId, query) {
+      if (!api.work?.stream) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.stream!({ nodeId, ...(query ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "订阅事项事件流失败") };
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async dispatchWork(nodeId, req) {
+      if (!api.work?.dispatch) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持派发后台任务",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.dispatch!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "派发后台任务失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async triageWork(nodeId, req) {
+      if (!api.work?.triage) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持事项分拣",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.triage!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "事项分拣失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async listSidecarThreads(nodeId, query) {
+      if (!api.work?.sidecarThreads) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.sidecarThreads!({ nodeId, ...(query ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "获取便签问答列表失败") };
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async getSidecarThread(nodeId, query) {
+      if (!api.work?.sidecarThreadGet) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持便签问答",
+        };
+      }
+      const normalized = typeof query === "string" ? { id: query } : query;
+      const res = await safeInvoke(() =>
+        api.work!.sidecarThreadGet!({ nodeId, ...normalized }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "读取便签问答失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async deleteSidecarThread(nodeId, query) {
+      if (!api.work?.sidecarThreadDelete) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持便签问答",
+        };
+      }
+      const normalized = typeof query === "string" ? { id: query } : query;
+      const res = await safeInvoke(() =>
+        api.work!.sidecarThreadDelete!({ nodeId, ...normalized }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "删除便签问答失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async askSidecar(nodeId, req) {
+      if (!api.work?.sidecarAsk) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持便签问答",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.sidecarAsk!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "发起便签问答失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async cancelSidecar(nodeId, req) {
+      if (!api.work?.sidecarCancel) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持便签问答",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.sidecarCancel!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "中止便签问答失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async getSidecarEvents(nodeId, query) {
+      if (!api.work?.sidecarEvents) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.sidecarEvents!({ nodeId, ...(query ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "读取便签问答事件失败") };
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async promoteSidecar(nodeId, req) {
+      if (!api.work?.sidecarPromote) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持将便签转为事项",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.sidecarPromote!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "将便签转为事项失败") };
       }
       return { ok: true, data: res.data };
     },

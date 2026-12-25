@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  METIS_WORK_TOOL_SPECS,
   apply,
   classifyDshMcpAccess,
   decideMetisDshToolPermission,
@@ -17,6 +18,7 @@ import {
   type MetisDelegationServiceLike,
   type MetisNativeToolCallContext,
   type MetisSessionPolicyProvider,
+  type MetisWorkServiceLike,
   type PreToolDecisionLike,
   type ToolExecutionLike,
 } from '../src/index.ts'
@@ -1917,4 +1919,173 @@ test('tools/pre-execute and approval/request enforce ask_strict, config_propose 
   assert.equal(noCallIdApprovalReq.command, sampleDiff)
   assert.equal(noCallIdApprovalReq.diffPreview, sampleDiff)
   assert.equal(noCallIdApprovalReq.title, 'role:fallback-no-callid')
+})
+
+test('registers in-process METIS_WORK_TOOL_SPECS scoped by work capabilities and enforces zero tools for origin=sidecar', async () => {
+  assert.deepEqual(
+    METIS_WORK_TOOL_SPECS.map((s) => s.name),
+    ['work_query', 'work_mutate', 'work_recall', 'work_signal'],
+  )
+
+  const workCalls: Array<{
+    readonly ctx: MetisNativeToolCallContext
+    readonly tool: string
+    readonly args: Record<string, unknown>
+  }> = []
+  const workService: MetisWorkServiceLike = {
+    async callTool(callCtx, tool, args) {
+      workCalls.push({ ctx: callCtx, tool, args })
+      return { result: { ok: true, tool, sessionId: callCtx.sessionId } }
+    },
+  }
+
+  const capsBySession = new Map<string, readonly string[]>([
+    ['sess-orch', ['work.read', 'work.signal', 'work.mutate']],
+    ['sess-worker', ['work.read', 'work.signal']],
+    ['sess-sidecar', ['work.read', 'work.signal', 'work.mutate', 'agents.delegate', 'metis.config']],
+  ])
+  const originsBySession = new Map<string, string>([
+    ['sess-orch', 'user'],
+    ['sess-worker', 'subagent'],
+    ['sess-sidecar', 'sidecar'],
+  ])
+
+  let agentCreatedListener: ((payload: unknown) => void) | undefined
+  let preExecuteListener:
+    | ((
+        exec: ToolExecutionLike,
+        next: () => Promise<PreToolDecisionLike>,
+      ) => Promise<PreToolDecisionLike>)
+    | undefined
+
+  const policyProvider: MetisSessionPolicyProvider = {
+    getSessionCapabilities: (sid) => capsBySession.get(sid),
+    getSessionOrigin: (sid) => originsBySession.get(sid),
+  }
+
+  const ctx: AgentBaseContextLike = {
+    metisSessionPolicy: policyProvider,
+    metisWorkService: workService,
+    metisDelegationService: {
+      async callTool() {
+        return { result: { ok: true } }
+      },
+    },
+    metisConfigService: {
+      async callTool() {
+        return { result: { ok: true } }
+      },
+    },
+    inject(names, cb) {
+      if (names.includes('tools')) {
+        cb({
+          metisSessionPolicy: policyProvider,
+          permissionPresets: { current: () => 'default' },
+          on(event: string, listener: typeof preExecuteListener) {
+            if (event === 'tools/pre-execute') {
+              preExecuteListener = listener
+            }
+          },
+        })
+      }
+    },
+    on(event, listener) {
+      if (event === 'agent/created') {
+        agentCreatedListener = listener
+      }
+    },
+  }
+
+  apply(ctx)
+  assert.ok(agentCreatedListener)
+  assert.ok(preExecuteListener)
+
+  // 1. Orchestrator gets all 4 work tools and dispatches in-process to metisWorkService
+  const orchRegistered = new Map<string, DshNativeToolDefinitionLike>()
+  agentCreatedListener({
+    agent: {
+      id: 'sess-orch',
+      session: { id: 'sess-orch', cwd: '/repo/metis' },
+      ctx: {
+        tools: {
+          register: (def: DshNativeToolDefinitionLike) => {
+            orchRegistered.set(def.name, def)
+          },
+        },
+      },
+    },
+  })
+  assert.deepEqual(
+    [...orchRegistered.keys()].sort(),
+    ['work_mutate', 'work_query', 'work_recall', 'work_signal'],
+  )
+  const mutateOut = await orchRegistered.get('work_mutate')!.execute({ op: 'create' }, {})
+  assert.deepEqual(mutateOut, { ok: true, tool: 'work_mutate', sessionId: 'sess-orch' })
+  assert.equal(workCalls.length, 1)
+  assert.equal(workCalls[0]!.ctx.cwd, '/repo/metis')
+
+  // 2. Worker with work.read + work.signal gets ONLY work_query, work_recall, work_signal (NO work_mutate)
+  const workerRegistered = new Map<string, DshNativeToolDefinitionLike>()
+  agentCreatedListener({
+    agent: {
+      id: 'sess-worker',
+      session: { id: 'sess-worker', cwd: '/repo/metis' },
+      ctx: {
+        tools: {
+          register: (def: DshNativeToolDefinitionLike) => {
+            workerRegistered.set(def.name, def)
+          },
+        },
+      },
+    },
+  })
+  assert.deepEqual(
+    [...workerRegistered.keys()].sort(),
+    ['work_query', 'work_recall', 'work_signal'],
+  )
+
+  // 3. origin === 'sidecar' receives ZERO registered tools, restricts all builtin tools, and denies pre-execute
+  const sidecarRegistered: string[] = []
+  let sidecarRestricted: readonly string[] | undefined
+  agentCreatedListener({
+    agent: {
+      id: 'sess-sidecar',
+      session: { id: 'sess-sidecar', cwd: '/tmp/sidecar' },
+      ctx: {
+        tools: {
+          view: () => ({ restrictableNames: ['read', 'write', 'bash', 'run_code'] }),
+          restrict: (filter: { readonly deny?: readonly string[] }) => {
+            sidecarRestricted = filter.deny
+          },
+          register: (def: DshNativeToolDefinitionLike) => {
+            sidecarRegistered.push(def.name)
+          },
+        },
+      },
+    },
+  })
+  assert.deepEqual(sidecarRegistered, [])
+  assert.deepEqual(sidecarRestricted?.slice().sort(), ['bash', 'read', 'write'])
+
+  const sidecarPreExec = await preExecuteListener(
+    {
+      name: 'read',
+      agent: { id: 'sess-sidecar', session: { id: 'sess-sidecar' } },
+    },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(sidecarPreExec.kind, 'deny')
+  assert.match(sidecarPreExec.reason, /sidecar/i)
+
+  // P0-2 regression: DSH Sidecar MUST NEVER bypass via outer PTC run_code transport
+  const sidecarRunCodePreExec = await preExecuteListener(
+    {
+      name: 'run_code',
+      parent: undefined,
+      agent: { id: 'sess-sidecar', session: { id: 'sess-sidecar' } },
+    },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(sidecarRunCodePreExec.kind, 'deny')
+  assert.match(sidecarRunCodePreExec.reason, /sidecar/i)
 })

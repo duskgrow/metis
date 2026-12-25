@@ -80,7 +80,7 @@ interface WorkGlassCardProps {
   ) => Promise<void>;
   onInheritHeritage: (sourceWorkId: WorkId, targetWorkId: WorkId | "__new__") => Promise<void>;
   onOpenL3: (workId: WorkId, artifactId?: WorkArtifactId) => void;
-  onOpenAsk: (work: WorkRecordDto, quote?: WorkAskQuoteContextDto) => void;
+  onOpenAsk?: (work: WorkRecordDto, quote?: WorkAskQuoteContextDto) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }
 
@@ -449,16 +449,18 @@ export function WorkGlassCard({
               {primaryLabel}
             </button>
           )}
-          <button
-            type="button"
-            className="work-btn work-btn-sm work-btn-ghost"
-            onClick={() => onOpenAsk(work)}
-            title="就地追问（仅查询，不改写文件与事项）"
-            data-testid={`work-card-ask-${work.id}`}
-          >
-            <MessageSquareText size={12} />
-            <span>追问</span>
-          </button>
+          {onOpenAsk && (
+            <button
+              type="button"
+              className="work-btn work-btn-sm work-btn-ghost"
+              onClick={() => onOpenAsk(work)}
+              title="就地追问（仅查询，不改写文件与事项）"
+              data-testid={`work-card-ask-${work.id}`}
+            >
+              <MessageSquareText size={12} />
+              <span>追问</span>
+            </button>
+          )}
           <button
             type="button"
             className="work-btn work-btn-sm work-btn-ghost"
@@ -978,7 +980,7 @@ export function WorkGlassCard({
             </div>
           )}
 
-          {selectionPop && (
+          {selectionPop && onOpenAsk && (
             <SelectionPopover
               rect={selectionPop.rect}
               boundsRect={l2Ref.current?.getBoundingClientRect() ?? null}

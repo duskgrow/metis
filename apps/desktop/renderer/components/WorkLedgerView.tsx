@@ -82,7 +82,7 @@ export interface WorkLedgerViewProps {
   ) => Promise<void> | void;
   readonly onOpenSubagent?: (subagentId: string) => void;
   readonly onOpenPacks?: (hostId?: string) => void;
-  readonly onAskMetis: (req: WorkLedgerAskRequest) => void;
+  readonly onAskMetis?: (req: WorkLedgerAskRequest) => void;
   readonly onOpenFile?: (
     target: ParsedFileReference,
     options?: OpenFileReferenceOptions,
@@ -512,8 +512,7 @@ export function WorkLedgerView({
         .filter(
           (s) =>
             s.origin !== "subagent" &&
-            s.origin !== "chief" &&
-            !s.delegatedByChief &&
+            s.origin !== "sidecar" &&
             !s.isDraft &&
             !s.id.startsWith("draft:") &&
             !bridgeData.sessionBindings[s.id],
@@ -994,15 +993,17 @@ export function WorkLedgerView({
           </div>
         )}
 
-        <button
-          type="button"
-          className="work-btn work-btn-sm work-btn-secondary"
-          onClick={() => onAskMetis({ hostId: effectiveHostId })}
-          data-testid="ledger-ask-metis-btn"
-        >
-          <Sparkles size={12} aria-hidden="true" />
-          <span>问 Metis</span>
-        </button>
+        {onAskMetis && (
+          <button
+            type="button"
+            className="work-btn work-btn-sm work-btn-secondary"
+            onClick={() => onAskMetis({ hostId: effectiveHostId })}
+            data-testid="ledger-ask-metis-btn"
+          >
+            <Sparkles size={12} aria-hidden="true" />
+            <span>问 Metis</span>
+          </button>
+        )}
 
         {!isOffline && !isUnsupported && (
           <button
@@ -1060,8 +1061,10 @@ export function WorkLedgerView({
           onRequestFriction={(action, work, card) =>
             handleRequestFriction(action, work, card)
           }
-          onAskMetis={(work) =>
-            onAskMetis({ work, hostId: effectiveHostId })
+          onAskMetis={
+            onAskMetis
+              ? (work) => onAskMetis({ work, hostId: effectiveHostId })
+              : undefined
           }
           onUpdated={() => loadHostWorkData(effectiveHostId)}
         />
@@ -1248,21 +1251,23 @@ export function WorkLedgerView({
                     >
                       {creatingQuick ? "保存中…" : "记入事项"}
                     </button>
-                    <button
-                      type="button"
-                      className="work-btn work-btn-sm work-btn-secondary"
-                      disabled={!quickInput.trim()}
-                      onClick={() => {
-                        const text = quickInput.trim();
-                        if (!text) return;
-                        setQuickInput("");
-                        onAskMetis({ prompt: text, hostId: effectiveHostId });
-                      }}
-                      data-testid="work-quick-capture-metis"
-                    >
-                      <Send size={11} aria-hidden="true" />
-                      <span>问 Metis</span>
-                    </button>
+                    {onAskMetis && (
+                      <button
+                        type="button"
+                        className="work-btn work-btn-sm work-btn-secondary"
+                        disabled={!quickInput.trim()}
+                        onClick={() => {
+                          const text = quickInput.trim();
+                          if (!text) return;
+                          setQuickInput("");
+                          onAskMetis({ prompt: text, hostId: effectiveHostId });
+                        }}
+                        data-testid="work-quick-capture-metis"
+                      >
+                        <Send size={11} aria-hidden="true" />
+                        <span>问 Metis</span>
+                      </button>
+                    )}
                   </section>
 
                   {/* Pending Attention Items */}
@@ -1594,19 +1599,21 @@ export function WorkLedgerView({
                                   >
                                     {isExpanded ? "收起卡片" : "详情"}
                                   </button>
-                                  <button
-                                    type="button"
-                                    className="work-btn work-btn-xs work-btn-secondary"
-                                    onClick={() =>
-                                      onAskMetis({
-                                        work: node.work,
-                                        hostId: effectiveHostId,
-                                      })
-                                    }
-                                    data-testid={`ledger-ask-${node.work.id}`}
-                                  >
-                                    问 Metis
-                                  </button>
+                                  {onAskMetis && (
+                                    <button
+                                      type="button"
+                                      className="work-btn work-btn-xs work-btn-secondary"
+                                      onClick={() =>
+                                        onAskMetis({
+                                          work: node.work,
+                                          hostId: effectiveHostId,
+                                        })
+                                      }
+                                      data-testid={`ledger-ask-${node.work.id}`}
+                                    >
+                                      问 Metis
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                               {isExpanded && (
@@ -1626,12 +1633,15 @@ export function WorkLedgerView({
                                     onOpenL3={(workId, artifactId) =>
                                       setDetailDrawerTarget({ workId, artifactId })
                                     }
-                                    onOpenAsk={(work, quote) =>
-                                      onAskMetis({
-                                        work,
-                                        quote,
-                                        hostId: effectiveHostId,
-                                      })
+                                    onOpenAsk={
+                                      onAskMetis
+                                        ? (work, quote) =>
+                                            onAskMetis({
+                                              work,
+                                              quote,
+                                              hostId: effectiveHostId,
+                                            })
+                                        : undefined
                                     }
                                     onOpenFile={onOpenFile}
                                   />
@@ -1714,10 +1724,14 @@ export function WorkLedgerView({
             setDetailDrawerTarget(null);
             onSelectWorkId(id);
           }}
-          onOpenAsk={(work, quote) => {
-            setDetailDrawerTarget(null);
-            onAskMetis({ work, quote, hostId: effectiveHostId });
-          }}
+          onOpenAsk={
+            onAskMetis
+              ? (work, quote) => {
+                  setDetailDrawerTarget(null);
+                  onAskMetis({ work, quote, hostId: effectiveHostId });
+                }
+              : undefined
+          }
           onOpenFile={onOpenFile}
         />
       )}

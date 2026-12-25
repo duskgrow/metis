@@ -7,7 +7,6 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type {
-  ChiefMessageDto,
   DesktopSnapshot,
   SessionItem,
   ToolCallItem,
@@ -94,11 +93,6 @@ const { BRIDGE_STATUS_LABEL } = await import(
 const { WorkStatusMark, WORK_STATUS_GLYPH } = await import(
   "../renderer/components/WorkStatusMark.tsx"
 );
-const {
-  CHIEF_WORK_STATUS_LABELS,
-  ChiefWorkCard,
-  statusToneForString,
-} = await import("../renderer/components/MetisChiefInlineCards.tsx");
 const { MetisWorkCard } = await import(
   "../renderer/components/ToolCallCards.tsx"
 );
@@ -260,7 +254,7 @@ test("WorkStatusMark renders 8 pairwise-distinct glyphs, status classes, active 
   assert.equal(svgBodies.size, 8, "all 8 Work statuses must render distinct SVG shapes");
 });
 
-test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-utils, MetisChiefInlineCards, ThreadHeader, and ToolCallCards", async () => {
+test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-utils, ThreadHeader, and ToolCallCards", async () => {
   assert.deepEqual(WORK_STATUS_LABEL, {
     shaping: "构想",
     ready: "待开始",
@@ -272,7 +266,6 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
     composted: "已放弃",
   });
   assert.equal(BRIDGE_STATUS_LABEL, WORK_STATUS_LABEL);
-  assert.equal(CHIEF_WORK_STATUS_LABELS, WORK_STATUS_LABEL);
   assert.equal(normalizeWorkStatus("  READY "), "ready");
   assert.equal(normalizeWorkStatus("unknown"), null);
   assert.equal(formatWorkStatusLabel("blocked"), "阻塞");
@@ -458,82 +451,8 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
   assert.equal(drawerHtml.includes("work-status-dot"), false);
 });
 
-test("MetisChiefInlineCards and MetisWorkCard preserve distinct tones for ready, review, blocked, active, and done", async () => {
-  // 1. statusToneForString never collapses ready->idle or blocked/review->approval
-  assert.equal(statusToneForString("ready"), "ready");
-  assert.equal(statusToneForString("  READY  "), "ready");
-  assert.equal(statusToneForString("review"), "review");
-  assert.equal(statusToneForString("blocked"), "danger");
-  assert.equal(statusToneForString("active"), "working");
-  assert.equal(statusToneForString("done"), "online");
-  assert.equal(statusToneForString(" done "), "online");
-  assert.equal(statusToneForString("shaping"), "idle");
-  assert.equal(statusToneForString("superseded"), "idle");
-  assert.equal(statusToneForString("composted"), "idle");
-  // Delegation tones remain intact
-  assert.equal(statusToneForString("waiting_permission"), "approval");
-  assert.equal(statusToneForString("waiting_question"), "approval");
-  assert.equal(statusToneForString("running"), "working");
-  assert.equal(statusToneForString("cancelled"), "idle");
-
-  // 2. ChiefWorkCard renders distinct tone classes, canonical labels, and <WorkStatusMark />
-  const bridge = createMockBridge("normal");
-  const snap: DesktopSnapshot = await bridge.getSnapshot();
-  const cases: ReadonlyArray<{
-    readonly status: WorkStatus;
-    readonly expectedTone: string;
-    readonly expectedGlyph: string;
-  }> = [
-    { status: "ready", expectedTone: "tone-ready", expectedGlyph: "hollow-circle" },
-    { status: "review", expectedTone: "tone-review", expectedGlyph: "eye" },
-    { status: "blocked", expectedTone: "tone-danger", expectedGlyph: "alert-circle" },
-    { status: "active", expectedTone: "tone-working", expectedGlyph: "half-ring" },
-    { status: "done", expectedTone: "tone-online", expectedGlyph: "filled-check" },
-    { status: "shaping", expectedTone: "tone-idle", expectedGlyph: "dashed-circle" },
-  ];
-
-  for (const c of cases) {
-    const msg: ChiefMessageDto = {
-      id: `cm_${c.status}`,
-      threadId: "main",
-      role: "assistant",
-      kind: "work_card",
-      contentMd: `事项 ${c.status}`,
-      meta: {
-        workId: `wrk_missing_${c.status}`,
-        title: `卡片 ${c.status}`,
-        status: c.status,
-      },
-      createdAt: "2026-12-25T09:00:00.000Z",
-    };
-    const html = renderToStaticMarkup(
-      React.createElement(
-        MetisBridgeContext.Provider,
-        { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-        React.createElement(ChiefWorkCard, {
-          msg,
-          snapshot: snap,
-          nodeId: "local",
-          hostOffline: false,
-          onOpenWork: () => {},
-        }),
-      ),
-    );
-    assert.ok(
-      html.includes(`chief-inline-card chief-work-card ${c.expectedTone}`),
-      `ChiefWorkCard(${c.status}) expected ${c.expectedTone}`,
-    );
-    assert.ok(
-      html.includes(`data-work-glyph="${c.expectedGlyph}"`),
-      `ChiefWorkCard(${c.status}) expected glyph ${c.expectedGlyph}`,
-    );
-    assert.ok(
-      html.includes(`>${WORK_STATUS_LABEL[c.status]}<`),
-      `ChiefWorkCard(${c.status}) expected canonical label ${WORK_STATUS_LABEL[c.status]}`,
-    );
-  }
-
-  // 3. MetisWorkCard renders <WorkStatusMark /> + distinct is-work-* tones (never green tool-micro-dot for ready/review/blocked!)
+test("MetisWorkCard preserves distinct tones for ready, review, blocked, active, and done", async () => {
+  // MetisWorkCard renders <WorkStatusMark /> + distinct is-work-* tones (never green tool-micro-dot for ready/review/blocked!)
   const listTool: ToolCallItem = {
     id: "tc_work_list",
     name: "mcp_metis-work_work_query",
@@ -624,9 +543,9 @@ test("CSS contract: tokens.css defines --metis-work-* across all 6 variants with
     fileURLToPath(new URL("../renderer/styles/sidebar.css", import.meta.url)),
     "utf8",
   );
-  const chiefCss = readFileSync(
+  const workOsShellCss = readFileSync(
     fileURLToPath(
-      new URL("../renderer/styles/metis-chief.css", import.meta.url),
+      new URL("../renderer/styles/work-os-shell.css", import.meta.url),
     ),
     "utf8",
   );
@@ -738,8 +657,8 @@ test("CSS contract: tokens.css defines --metis-work-* across all 6 variants with
 
   assert.ok(sidebarCss.includes(".sidebar-work-row.is-done"));
   assert.ok(sidebarCss.includes(".sidebar-done-works-toggle"));
-  assert.ok(chiefCss.includes(".chief-inline-card.tone-ready"));
-  assert.ok(chiefCss.includes(".chief-inline-card.tone-review"));
-  assert.ok(chiefCss.includes(".chief-card-state.tone-ready"));
-  assert.ok(chiefCss.includes(".chief-card-state.tone-review"));
+  assert.ok(workOsShellCss.includes(".metis-summon-orb"));
+  assert.ok(workOsShellCss.includes(".ledger-shell"));
+  assert.ok(workOsShellCss.includes("@keyframes metis-chief-pulse"));
+  assert.ok(workOsShellCss.includes("@media (prefers-reduced-motion: reduce)"));
 });

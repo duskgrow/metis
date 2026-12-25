@@ -154,25 +154,18 @@ describe('Metis 3-layer engine-neutral prompt stack', () => {
     assert.match(roleSection.content, /EXACT_MODEL_OVERLAY/)
   })
 
-  it('Work 1: instructs Chief to use non-blocking fire-and-forget async dispatch (omit wait_ms/wait) in role prompt and DELEGATION_ROSTER', () => {
-    const chiefRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
+  it('Chief v2 retirement: built-in roles exclude chief and orchestrator DELEGATION_ROSTER stays concise', () => {
+    assert.equal(
+      BUILTIN_METIS_ROLES.some((r) => r.id === 'chief'),
+      false,
+    )
     const orchestratorRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
-    const chiefStack = composeMetisPromptStack({
-      role: chiefRole,
-      availableRoles: BUILTIN_METIS_ROLES,
-    })
-    const chiefRoleSection = chiefStack.sections.find((s) => s.id === 'metis-role')!
-    const chiefBoundaries = chiefStack.sections.find((s) => s.id === 'metis-runtime-boundaries')!
-    assert.match(chiefRoleSection.content, /omit `wait_ms` and `wait`/i)
-    assert.match(chiefBoundaries.content, /Chief Non-Blocking Async/)
-    assert.match(chiefBoundaries.content, /wait_ms = 0/)
-    assert.doesNotMatch(chiefBoundaries.content, /up to 120000 ms/)
-
     const orchStack = composeMetisPromptStack({
       role: orchestratorRole,
       availableRoles: BUILTIN_METIS_ROLES,
     })
     const orchBoundaries = orchStack.sections.find((s) => s.id === 'metis-runtime-boundaries')!
     assert.match(orchBoundaries.content, /omit `wait_ms` by default/)
+    assert.doesNotMatch(orchBoundaries.content, /Chief Non-Blocking Async/)
   })
 })

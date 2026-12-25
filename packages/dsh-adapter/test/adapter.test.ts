@@ -8,8 +8,8 @@ import {
   buildIsolatedRuntimeEnv,
   extractProcessLaunchToken,
   initializeMetisDefaultWorkspace,
-  isMetisChiefRootPath,
   isMetisInternalControlPath,
+  isMetisWorkSidecarPath,
   isTransientRemoteStreamError,
   METIS_PROFILE_BUNDLES,
   resolveMetisAcpCwdDir,
@@ -17,9 +17,9 @@ import {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisArtifactsDir,
-  resolveMetisChiefRootDir,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
+  resolveMetisFastModelConfigPath,
   resolveMetisHome,
   resolveMetisHostConfigDir,
   resolveMetisHostHome,
@@ -27,6 +27,7 @@ import {
   resolveMetisTempDir,
   resolveMetisTerminalTmpDir,
   resolveMetisWorkScratchDir,
+  resolveMetisWorkSidecarDir,
   resolveMetisWorktreesDir,
 } from "../dist/index.js";
 
@@ -446,45 +447,99 @@ test("initializeMetisDefaultWorkspace returns unavailable when workspaceRegistry
   assert.equal(result.workspace, undefined);
 });
 
-test("isMetisChiefRootPath and isMetisInternalControlPath isolate internal roots while allowing worktrees", () => {
+test("resolveMetisFastModelConfigPath and resolveMetisWorkSidecarDir resolve lazily without creating directories", (t) => {
+  const scratchRoot = mkdtempSync(join(tmpdir(), "metis-sidecar-fastmodel-test-"));
+  t.after(() => rmSync(scratchRoot, { recursive: true, force: true }));
+  const metisHome = join(scratchRoot, "nonexistent-home");
+  const unnormalized = `  ${join(metisHome, ".", "nested", "..")}  `;
+
+  const fastModelPath = resolveMetisFastModelConfigPath(metisHome);
+  const sidecarDir = resolveMetisWorkSidecarDir(metisHome);
+
+  assert.equal(fastModelPath, join(metisHome, "host", "fast-model.json"));
+  assert.equal(
+    resolveMetisFastModelConfigPath(unnormalized),
+    join(metisHome, "host", "fast-model.json"),
+  );
+  assert.equal(sidecarDir, join(metisHome, "work", "sidecar"));
+  assert.equal(
+    resolveMetisWorkSidecarDir(unnormalized),
+    join(metisHome, "work", "sidecar"),
+  );
+
+  // Lazy guarantee: resolving paths must not touch the filesystem.
+  assert.equal(existsSync(metisHome), false);
+  assert.equal(existsSync(join(metisHome, "host")), false);
+  assert.equal(existsSync(sidecarDir), false);
+
+  const previous = process.env.METIS_HOME;
+  const envHome = join(scratchRoot, "env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+
+  assert.equal(
+    resolveMetisFastModelConfigPath(),
+    join(envHome, "host", "fast-model.json"),
+  );
+  assert.equal(
+    resolveMetisFastModelConfigPath("   "),
+    join(envHome, "host", "fast-model.json"),
+  );
+  assert.equal(resolveMetisWorkSidecarDir(), join(envHome, "work", "sidecar"));
+  assert.equal(resolveMetisWorkSidecarDir("   "), join(envHome, "work", "sidecar"));
+  assert.equal(existsSync(envHome), false);
+});
+
+test("isMetisWorkSidecarPath and isMetisInternalControlPath isolate internal roots while keeping scratch distinct and allowing worktrees", () => {
   const metisHome = resolve("/tmp/metis-internal-paths-test");
-  const chiefDir = resolveMetisChiefRootDir(metisHome);
+  const sidecarDir = resolveMetisWorkSidecarDir(metisHome);
   const scratchDir = resolveMetisWorkScratchDir(metisHome);
   const acpCwdDir = resolveMetisAcpCwdDir(metisHome);
   const acpOverlayDir = resolveMetisAcpOverlayDir(metisHome);
   const worktreeDir = join(resolveMetisWorktreesDir(metisHome), "metis", "feat-x");
   const userRepo = resolve("/tmp/user-projects/metis");
 
-  // Chief root checks
-  assert.equal(isMetisChiefRootPath(chiefDir, metisHome), true);
-  assert.equal(isMetisChiefRootPath(join(chiefDir, "nested"), metisHome), true);
-  assert.equal(isMetisChiefRootPath("/home/remote/.metis/work/chief", metisHome), true);
-  assert.equal(isMetisChiefRootPath(scratchDir, metisHome), false);
-  assert.equal(isMetisChiefRootPath(acpCwdDir, metisHome), false);
-  assert.equal(isMetisChiefRootPath(worktreeDir, metisHome), false);
-  assert.equal(isMetisChiefRootPath(userRepo, metisHome), false);
+  // Sidecar checks (must keep work/scratch distinct!)
+  assert.equal(isMetisWorkSidecarPath(sidecarDir, metisHome), true);
+  assert.equal(isMetisWorkSidecarPath(join(sidecarDir, "nested"), metisHome), true);
+  assert.equal(isMetisWorkSidecarPath("/home/remote/.metis/work/sidecar", metisHome), true);
+  assert.equal(isMetisWorkSidecarPath("C:\\Users\\alice\\.metis\\work\\sidecar", metisHome), true);
+  assert.equal(isMetisWorkSidecarPath(scratchDir, metisHome), false);
+  assert.equal(isMetisWorkSidecarPath("/home/remote/.metis/work/scratch", metisHome), false);
+  assert.equal(isMetisWorkSidecarPath(acpCwdDir, metisHome), false);
+  assert.equal(isMetisWorkSidecarPath(worktreeDir, metisHome), false);
+  assert.equal(isMetisWorkSidecarPath(userRepo, metisHome), false);
+  assert.equal(isMetisWorkSidecarPath("", metisHome), false);
 
-  // Internal control path checks (chief, scratch, acp-cwd, acp-overlay)
-  assert.equal(isMetisInternalControlPath(chiefDir, metisHome), true);
+  // Internal control path checks (sidecar, scratch, acp-cwd, acp-overlay)
+  assert.equal(isMetisInternalControlPath(sidecarDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(sidecarDir, "turn-1"), metisHome), true);
   assert.equal(isMetisInternalControlPath(scratchDir, metisHome), true);
   assert.equal(isMetisInternalControlPath(join(scratchDir, "run-1"), metisHome), true);
   assert.equal(isMetisInternalControlPath(acpCwdDir, metisHome), true);
   assert.equal(isMetisInternalControlPath(acpOverlayDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/sidecar", metisHome), true);
   assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/scratch", metisHome), true);
-  assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\work\\chief", metisHome), true);
+  assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\work\\sidecar", metisHome), true);
   assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\acp-overlay\\role", metisHome), true);
 
   // Dot-segment traversal must NOT bypass worktrees allowlist into internal control roots
   assert.equal(
-    isMetisChiefRootPath("/home/remote/.metis/worktrees/x/../../work/chief", metisHome),
+    isMetisWorkSidecarPath("/home/remote/.metis/worktrees/x/../../work/sidecar", metisHome),
     true,
   );
   assert.equal(
-    isMetisInternalControlPath("/home/remote/.metis/worktrees/x/../../work/chief", metisHome),
+    isMetisInternalControlPath("/home/remote/.metis/worktrees/x/../../work/sidecar", metisHome),
     true,
   );
   assert.equal(
-    isMetisChiefRootPath("C:\\Users\\alice\\.metis\\worktrees\\x\\..\\..\\work\\chief", metisHome),
+    isMetisWorkSidecarPath("C:\\Users\\alice\\.metis\\worktrees\\x\\..\\..\\work\\sidecar", metisHome),
     true,
   );
   assert.equal(

@@ -310,10 +310,20 @@ export type MetisDelegationToolName =
 
 export type MetisConfigToolName = 'config_read' | 'config_propose'
 
+export type MetisWorkToolName = 'work_query' | 'work_mutate' | 'work_recall' | 'work_signal'
+
 export interface MetisDelegationServiceLike {
   callTool(
     ctx: MetisNativeToolCallContext,
     tool: MetisDelegationToolName,
+    args: Record<string, unknown>,
+  ): Promise<MetisNativeToolResult>
+}
+
+export interface MetisWorkServiceLike {
+  callTool(
+    ctx: MetisNativeToolCallContext,
+    tool: MetisWorkToolName,
     args: Record<string, unknown>,
   ): Promise<MetisNativeToolResult>
 }
@@ -346,6 +356,7 @@ export interface MetisSessionPolicyProvider {
   ) => readonly MetisSessionPromptSection[] | undefined
   readonly getDeniedToolNames?: (sessionId: string) => readonly string[] | undefined
   readonly getSessionCapabilities?: (sessionId: string) => readonly string[] | undefined
+  readonly getSessionOrigin?: (sessionId: string) => string | undefined
 }
 
 export interface DshNativeToolOutputDefinitionLike {
@@ -444,6 +455,7 @@ export interface DshAgentContextLike {
   readonly metisSessionPolicy?: MetisSessionPolicyProvider
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
+  readonly metisWorkService?: MetisWorkServiceLike
   get?(serviceName: string): unknown
 }
 
@@ -465,6 +477,7 @@ export interface AgentBaseContextLike {
   readonly metisSessionPolicy?: MetisSessionPolicyProvider
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
+  readonly metisWorkService?: MetisWorkServiceLike
   readonly workingDirectory?: { get?(session: unknown): unknown }
   readonly systemPrompt?: DshSystemPromptServiceLike
   readonly tools?: ToolsServiceLike
@@ -555,6 +568,7 @@ interface ToolScopeLike {
   readonly metisSessionPolicy?: MetisSessionPolicyProvider
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
+  readonly metisWorkService?: MetisWorkServiceLike
   readonly permissionPresets?: PermissionPresetsLike
   readonly tools?: ToolsServiceLike
   get?(serviceName: string): unknown
@@ -683,6 +697,14 @@ function isConfigServiceLike(value: unknown): value is MetisConfigServiceLike {
   )
 }
 
+function isWorkServiceLike(value: unknown): value is MetisWorkServiceLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly callTool?: unknown }).callTool === 'function'
+  )
+}
+
 function isWorkingDirectoryServiceLike(
   value: unknown,
 ): value is { readonly get: (session: unknown) => unknown } {
@@ -765,6 +787,21 @@ function resolveMetisConfigService(
     ctx,
     scope,
     isConfigServiceLike,
+  )
+}
+
+function resolveMetisWorkService(
+  ctx: AgentBaseContextLike,
+  scope?: {
+    readonly metisWorkService?: MetisWorkServiceLike
+    get?(serviceName: string): unknown
+  },
+): MetisWorkServiceLike | undefined {
+  return resolveOptionalService<MetisWorkServiceLike>(
+    'metisWorkService',
+    ctx,
+    scope,
+    isWorkServiceLike,
   )
 }
 
@@ -1139,6 +1176,136 @@ const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = 
   },
 ]
 
+export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[] = [
+  {
+    name: 'work_query',
+    description: 'Read work, list, ready frontier, graph, digest, status, or subs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['show', 'list', 'ready', 'frontier', 'digest', 'graph', 'status', 'subs'],
+        },
+        id: { type: 'string' },
+        status: { type: 'array', items: { type: 'string' } },
+        project: { type: 'string' },
+        limit: { type: 'integer' },
+      },
+      required: ['op'],
+    },
+    concurrencySafe: true,
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const op = nonEmptyTrimmedString(record?.op)
+      return {
+        card: 'generic',
+        kind: 'read',
+        title: op ? `Work query (${op})` : 'Work query',
+      }
+    },
+  },
+  {
+    name: 'work_mutate',
+    description:
+      'Create/update/transition work, edge, supersede, compost, inherit, artifact, mount, or handback.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: [
+            'create',
+            'update',
+            'transition',
+            'edge',
+            'supersede',
+            'compost',
+            'inherit',
+            'artifact',
+            'mount',
+            'handback',
+          ],
+        },
+        id: { type: 'string' },
+        rev: { type: 'integer' },
+        data: { type: 'object' },
+        override: { type: 'object' },
+      },
+      required: ['op'],
+    },
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const op = nonEmptyTrimmedString(record?.op)
+      return {
+        card: 'generic',
+        kind: 'edit',
+        title: op ? `Work mutate (${op})` : 'Work mutate',
+      }
+    },
+  },
+  {
+    name: 'work_recall',
+    description: 'Chain-of-recall: search memory, fetch artifact L1/L2/L3, run, or events.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['search', 'artifact', 'events', 'run'] },
+        id: { type: 'string' },
+        q: { type: 'string' },
+        layer: { type: 'string', enum: ['l1', 'l2', 'l3'] },
+        afterSeq: { type: 'integer' },
+        maxBytes: { type: 'integer' },
+        limit: { type: 'integer' },
+      },
+      required: ['op'],
+    },
+    concurrencySafe: true,
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const op = nonEmptyTrimmedString(record?.op)
+      return {
+        card: 'generic',
+        kind: 'read',
+        title: op ? `Work recall (${op})` : 'Work recall',
+      }
+    },
+  },
+  {
+    name: 'work_signal',
+    description: 'Emit human_action, friction, andon, review_rating, or ack_read signal.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['human_action', 'friction', 'andon', 'review_rating', 'ack_read'],
+        },
+        workId: { type: 'string' },
+        runId: { type: 'string' },
+        summary: { type: 'string' },
+        payload: { type: 'object' },
+      },
+      required: ['op'],
+    },
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const op = nonEmptyTrimmedString(record?.op)
+      return {
+        card: 'generic',
+        kind: 'other',
+        title: op ? `Work signal (${op})` : 'Work signal',
+      }
+    },
+  },
+]
+
+function requiredCapabilityForWorkTool(tool: MetisWorkToolName): 'work.read' | 'work.signal' | 'work.mutate' {
+  if (tool === 'work_mutate') return 'work.mutate'
+  if (tool === 'work_signal') return 'work.signal'
+  return 'work.read'
+}
+
 function buildNativeToolDefinition<TName extends string>(
   spec: NativeToolSpec<TName>,
   ctx: AgentBaseContextLike,
@@ -1436,10 +1603,16 @@ export function decideMetisDshToolPermission(
   tools?: ToolsServiceLike,
 ): MetisDshToolDecision {
   const toolName = typeof execOrName === 'string' ? execOrName : execOrName.name
-  if (stripVendorNamespace(toolName) === METIS_CONFIG_PROPOSE_TOOL) {
+  const strippedToolName = stripVendorNamespace(toolName)
+  if (strippedToolName === METIS_CONFIG_PROPOSE_TOOL) {
     return mode === 'plan' ? 'deny' : 'ask'
   }
   if (!mode || mode === 'full-access') return 'allow'
+  const strippedLower = strippedToolName.toLowerCase()
+  if (METIS_WORK_READ_TOOLS.has(strippedLower)) return 'allow'
+  if (METIS_WORK_WRITE_TOOLS.has(strippedLower)) {
+    return mode === 'plan' ? 'deny' : 'ask'
+  }
 
   const rawInput = typeof execOrName === 'string' ? undefined : extractDshToolInput(execOrName)
   const parsedMcp = parseDshMcpTool(toolName, rawInput)
@@ -1755,6 +1928,28 @@ export function apply(
       scope.on(
         'tools/pre-execute',
         async (exec, next) => {
+          // Unified per-session policy hook (4-state decision engine & RoleSpec).
+          // Enforce sidecar zero-tool isolation BEFORE the outer PTC run_code bypass
+          // so DSH Sidecar can NEVER invoke `run_code` or any other tool.
+          const policyProvider = resolveMetisSessionPolicyProvider(ctx, scope)
+          const sessionId =
+            extractDshSessionId(exec.agent?.session) ??
+            extractDshSessionId(exec.agent)
+          if (
+            sessionId !== undefined &&
+            typeof policyProvider?.getSessionOrigin === 'function' &&
+            policyProvider.getSessionOrigin(sessionId) === 'sidecar'
+          ) {
+            return {
+              kind: 'deny',
+              reason: `sidecar session denies tool "${exec.name}"`,
+              info: {
+                name: 'PermissionDeniedError',
+                code: 'PERMISSION_DENIED',
+              },
+            }
+          }
+
           // The outer PTC run_code transport is not a real side effect itself;
           // its nested tool dispatches pass through this gate individually.
           if (
@@ -1766,12 +1961,6 @@ export function apply(
 
           const canonicalToolName = stripVendorNamespace(exec.name)
           const isConfigPropose = canonicalToolName === METIS_CONFIG_PROPOSE_TOOL
-
-          // Unified per-session policy hook (4-state decision engine & RoleSpec).
-          const policyProvider = resolveMetisSessionPolicyProvider(ctx, scope)
-          const sessionId =
-            extractDshSessionId(exec.agent?.session) ??
-            extractDshSessionId(exec.agent)
           if (
             typeof policyProvider?.evaluateTool === 'function' &&
             sessionId !== undefined
@@ -1945,6 +2134,20 @@ export function apply(
       const policyProvider = resolveMetisSessionPolicyProvider(ctx, agent.ctx)
       const agentTools = resolveAgentToolsService(agent)
 
+      let isSidecarOrigin = false
+      if (typeof policyProvider?.getSessionOrigin === 'function') {
+        try {
+          isSidecarOrigin = policyProvider.getSessionOrigin(sessionId) === 'sidecar'
+        } catch (error) {
+          safeLogWarn(
+            ctx,
+            `[metis-base] failed to query session origin for "${sessionId}": ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          )
+        }
+      }
+
       const deniedSet = new Set<string>()
       let deniedRaw: readonly string[] | undefined
       if (typeof policyProvider?.getDeniedToolNames === 'function') {
@@ -1966,7 +2169,34 @@ export function apply(
         }
       }
 
-      if (
+      if (isSidecarOrigin && typeof agentTools?.restrict === 'function') {
+        const restrictable = resolveRestrictableToolNames(agentTools, agent)
+        const allDenied = new Set<string>(deniedSet)
+        if (restrictable) {
+          for (const name of restrictable) {
+            if (name !== RESERVED_PTC_TRANSPORT_TOOL) {
+              allDenied.add(name)
+            }
+          }
+        }
+        const validDenied = filterRestrictableToolNames(
+          [...allDenied],
+          agentTools,
+          agent,
+        )
+        if (validDenied.length > 0) {
+          try {
+            agentTools.restrict({ deny: validDenied })
+          } catch (error) {
+            safeLogWarn(
+              ctx,
+              `[metis-base] failed to restrict sidecar tools for session "${sessionId}": ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            )
+          }
+        }
+      } else if (
         deniedRaw &&
         deniedRaw.length > 0 &&
         typeof agentTools?.restrict === 'function'
@@ -1990,8 +2220,9 @@ export function apply(
         }
       }
 
-      // Register role-gated native in-process DSH tools for host delegation & config services.
-      if (typeof agentTools?.register === 'function') {
+      // Register role-gated native in-process DSH tools for host delegation, config & work services.
+      // Hard invariant: `origin === 'sidecar'` receives ZERO native tools.
+      if (!isSidecarOrigin && typeof agentTools?.register === 'function') {
         let capabilitySet: ReadonlySet<string> | undefined
         let capabilitiesQueryFailed = false
         if (typeof policyProvider?.getSessionCapabilities === 'function') {
@@ -2065,6 +2296,36 @@ export function apply(
                     agent,
                     (callCtx, tool, args) =>
                       configService.callTool(callCtx, tool, args),
+                  ),
+                )
+              } catch (error) {
+                safeLogWarn(
+                  ctx,
+                  `[metis-base] failed to register native tool "${spec.name}" for session "${sessionId}": ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                )
+              }
+            }
+          }
+
+          const workService = resolveMetisWorkService(ctx, agent.ctx)
+          if (workService !== undefined) {
+            for (const spec of METIS_WORK_TOOL_SPECS) {
+              if (deniedSet.has(spec.name)) continue
+              const requiredCap = requiredCapabilityForWorkTool(spec.name)
+              if (capabilitySet !== undefined && !capabilitySet.has(requiredCap)) {
+                continue
+              }
+              try {
+                agentTools.register(
+                  buildNativeToolDefinition(
+                    spec,
+                    ctx,
+                    sessionId,
+                    agent,
+                    (callCtx, tool, args) =>
+                      workService.callTool(callCtx, tool, args),
                   ),
                 )
               } catch (error) {

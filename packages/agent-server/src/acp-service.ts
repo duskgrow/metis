@@ -13,7 +13,6 @@ import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   deriveCompatPermissionModeFromRole,
   escapeCommandPatternLiteral,
@@ -81,7 +80,11 @@ import {
   type QuotaSnapshotStatus,
   type QuotaSourceKind,
 } from '@metis/protocol'
-import { resolveMetisAcpCwdDir, resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
+import {
+  isMetisWorkSidecarPath,
+  resolveMetisAcpCwdDir,
+  resolveMetisAcpSessionsDir,
+} from '@metis/dsh-adapter'
 import {
   AuthTerminalManager,
   type AuthTerminalSpawnFn,
@@ -156,7 +159,7 @@ import {
 } from './session-event-bus.ts'
 import {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
-  buildWorkMcpServerSpec,
+  isMetisWorkMcpServerName,
   sanitizeHostMcpServerSummary,
   type HostMcpCatalogProvider,
 } from './mcp-catalog.ts'
@@ -1652,20 +1655,27 @@ function isBuiltinMetisMcpSpec(spec: AcpMcpServerSpec): boolean {
   return false
 }
 
-function resolveWorkMcpRoleForSession(
+export function resolveWorkMcpRoleForSession(
   role: MetisRoleSpec | undefined,
   origin?: HostSessionOrigin,
 ): WorkMcpRole {
-  if (origin === 'chief' || role?.id === CHIEF_METIS_ROLE_ID) {
-    return 'router'
+  if (origin === 'sidecar' || !role) {
+    return 'ask'
   }
-  const workRole = role?.runtime?.workRole?.trim().toLowerCase()
+  const hasMutate =
+    role.capabilities.includes('work.mutate') &&
+    role.permissions.defaults?.['work.mutate'] !== 'deny'
+  if (!hasMutate) {
+    // Fail closed to read-only `'ask'` whenever the role does not permit `work.mutate`.
+    return 'ask'
+  }
+  const workRole = role.runtime?.workRole?.trim().toLowerCase()
   if (workRole === 'execute') return 'execute'
   if (workRole === 'worker') return 'worker'
   if (workRole === 'router' || workRole === 'coordinator' || workRole === 'classifier') {
     return 'router'
   }
-  return 'router'
+  return 'execute'
 }
 
 function computeProjectEnvDelta(
@@ -3343,13 +3353,28 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly issuedCapabilityToken: boolean
     readonly attachedBuiltinMcpServers: readonly string[]
   }> {
-    const baseSpecs = params.userSpecs ? [...cloneAcpMcpServerSpecs(params.userSpecs)] : []
+    if (params.origin === 'sidecar') {
+      // Hard zero-tool read-only isolation: never attach any MCP server or run projectEnvResolver.
+      return {
+        specs: undefined,
+        issuedCapabilityToken: false,
+        attachedBuiltinMcpServers: [],
+      }
+    }
+
+    // Close bypass #4: unconditionally strip any externally supplied raw `metis-work`/`metis_work`
+    // spec so `metis-work` is ONLY ever attached through `InternalCapabilityBridge`.
+    const baseSpecs = params.userSpecs
+      ? cloneAcpMcpServerSpecs(params.userSpecs).filter(
+          (spec) => !isMetisWorkMcpServerName(spec.name),
+        )
+      : []
     const hasExternalStdio = baseSpecs.some(
       (spec) => spec.transport !== 'http' && !isBuiltinMetisMcpSpec(spec),
     )
 
     let effectiveSpecs: AcpMcpServerSpec[] = baseSpecs
-    if (hasExternalStdio && this.projectEnvResolver && params.origin !== 'chief') {
+    if (hasExternalStdio && this.projectEnvResolver) {
       try {
         const resolved = await this.projectEnvResolver.resolveProjectEnv({
           cwd: params.cwd,
@@ -3374,40 +3399,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     let issuedCapabilityToken = false
     const attachedBuiltinSet = new Set<string>()
-    for (const spec of effectiveSpecs) {
-      const lower = spec.name.trim().toLowerCase()
-      if (lower === 'metis-work' || lower === 'metis_work') {
-        attachedBuiltinSet.add('metis-work')
-      }
-    }
     const effectiveRole = params.resolvedRole ?? this.roleRegistry?.getRole(DEFAULT_METIS_ROLE_ID)
-    if (
-      !attachedBuiltinSet.has('metis-work') &&
+    const attachWork =
+      this.internalCapabilityBridge !== undefined &&
       params.capabilities?.supportsStdioMcp !== false &&
       shouldAttachMetisWork(effectiveRole, params.origin)
-    ) {
-      const workMcpRole = resolveWorkMcpRoleForSession(effectiveRole, params.origin)
-      const workSpec = buildWorkMcpServerSpec({
-        metisHome: this.metisHome,
-        role: workMcpRole,
-      })
-      effectiveSpecs = [
-        ...effectiveSpecs,
-        {
-          transport: 'stdio',
-          name: workSpec.name,
-          command: workSpec.command,
-          ...(workSpec.args ? { args: [...workSpec.args] } : {}),
-          ...(workSpec.env ? { env: [...workSpec.env] } : {}),
-          estimatedSchemaBytes: workSpec.estimatedSchemaBytes,
-        },
-      ]
-      attachedBuiltinSet.add('metis-work')
-    }
+
     const capabilityBridgeActive =
       this.terminalBackend === 'metis-mcp' ||
       this.delegationBackend === 'metis-mcp' ||
-      this.metisConfigService !== undefined
+      this.metisConfigService !== undefined ||
+      attachWork
     if (
       capabilityBridgeActive &&
       this.internalCapabilityBridge &&
@@ -3452,6 +3454,26 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (canMessage) allowedCapabilities.push('agents.message')
       }
       if (attachConfig) allowedCapabilities.push('metis.config')
+      if (attachWork && effectiveRole) {
+        if (
+          effectiveRole.capabilities.includes('work.read') &&
+          effectiveRole.permissions.defaults?.['work.read'] !== 'deny'
+        ) {
+          allowedCapabilities.push('work.read')
+        }
+        if (
+          effectiveRole.capabilities.includes('work.signal') &&
+          effectiveRole.permissions.defaults?.['work.signal'] !== 'deny'
+        ) {
+          allowedCapabilities.push('work.signal')
+        }
+        if (
+          effectiveRole.capabilities.includes('work.mutate') &&
+          effectiveRole.permissions.defaults?.['work.mutate'] !== 'deny'
+        ) {
+          allowedCapabilities.push('work.mutate')
+        }
+      }
 
       if (allowedCapabilities.length > 0) {
         let preferredOrigin: string | undefined
@@ -3471,11 +3493,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         issuedCapabilityToken = true
 
         const capabilitySpecs: AcpMcpServerSpec[] = []
-        const appendServer = (server: InternalCapabilityServerName): void => {
+        const appendServer = (
+          server: InternalCapabilityServerName,
+          extraEnv?: Readonly<Record<string, string>>,
+          workRole?: WorkMcpRole,
+        ): void => {
           const cfg = buildCapabilityMcpServerConfig({
             server,
             baseUrl,
             token: issued.token,
+            ...(extraEnv ? { extraEnv } : {}),
           })
           capabilitySpecs.push({
             transport: 'stdio',
@@ -3483,7 +3510,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             command: cfg.command,
             args: [...cfg.args],
             env: Object.entries(cfg.env).map(([name, value]) => ({ name, value })),
-            estimatedSchemaBytes: getCapabilityMcpToolsByteSize(server),
+            estimatedSchemaBytes:
+              server === 'metis-work'
+                ? getCapabilityMcpToolsByteSize('metis-work', workRole ?? 'ask')
+                : getCapabilityMcpToolsByteSize(server),
           })
           attachedBuiltinSet.add(server)
         }
@@ -3491,6 +3521,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (attachSearch) appendServer('metis-search')
         if (attachAgents) appendServer('metis-agents')
         if (attachConfig) appendServer('metis-config')
+        if (attachWork) {
+          const workMcpRole = resolveWorkMcpRoleForSession(effectiveRole, params.origin)
+          appendServer('metis-work', { METIS_WORK_MCP_ROLE: workMcpRole }, workMcpRole)
+        }
 
         const builtinNames = new Set(capabilitySpecs.map((s) => s.name))
         effectiveSpecs = [
@@ -5273,10 +5307,22 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!driver) {
       throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${params.driverId}`)
     }
+    const resolvedCwd = expandHostCwd(params.cwd)
+    const isSidecar =
+      params.origin === 'sidecar' || isMetisWorkSidecarPath(resolvedCwd, this.metisHome)
+    const effectiveOrigin: HostSessionOrigin | undefined = isSidecar ? 'sidecar' : params.origin
+
     const rawRoleId = optStr(params.roleId)
     let canonicalRoleId: string | undefined
     let resolvedRole: MetisRoleSpec | undefined
-    if (rawRoleId) {
+    if (isSidecar) {
+      if (this.roleRegistry) {
+        resolvedRole = this.roleRegistry.getRole('explorer')
+        canonicalRoleId = resolvedRole?.id ?? 'explorer'
+      } else {
+        canonicalRoleId = 'explorer'
+      }
+    } else if (rawRoleId) {
       if (!isValidRoleId(rawRoleId)) {
         throw new AcpServiceError(400, 'INVALID_REQUEST', `Invalid roleId: ${rawRoleId}`)
       }
@@ -5289,17 +5335,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         canonicalRoleId = resolvedRole.id
       }
     } else if (this.roleRegistry) {
-      const fallbackRoleId =
-        params.origin === 'chief' ? CHIEF_METIS_ROLE_ID : DEFAULT_METIS_ROLE_ID
-      resolvedRole = this.roleRegistry.getRole(fallbackRoleId)
+      resolvedRole = this.roleRegistry.getRole(DEFAULT_METIS_ROLE_ID)
       if (resolvedRole) {
         canonicalRoleId = resolvedRole.id
       }
     }
+    const effectiveOnAsk = isSidecar ? 'deny' : params.onAsk
     const delegationContext = resolvedRole
       ? this.resolveDelegationContextForSession({
           role: resolvedRole,
-          ...(params.origin ? { origin: params.origin } : {}),
+          ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
           ...(optStr(params.parentSessionId)
             ? { parentSessionId: optStr(params.parentSessionId) }
             : {}),
@@ -5326,7 +5371,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const sessionKey = `acp-${driver.id}-${randomUUID()}`
     const env = await this.getRuntimeEnv()
 
-    const resolvedCwd = expandHostCwd(params.cwd)
     const normalizedAdditionalDirs = normalizeAdditionalDirectories(
       params.additionalDirectories,
       resolvedCwd,
@@ -5336,7 +5380,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     let persistedMcpServerNames: readonly string[] | undefined
     let retainedInlineMcpServers: readonly AcpMcpServerSpec[] | undefined
 
-    if (params.mcpServerNames !== undefined) {
+    if (isSidecar) {
+      // Hard zero-tool isolation for sidecar sessions: never attach user or default MCP servers.
+      resolvedMcpSpecs = undefined
+      persistedMcpServerNames = undefined
+      retainedInlineMcpServers = undefined
+    } else if (params.mcpServerNames !== undefined) {
       const requestedNames = normalizeMcpServerNames(params.mcpServerNames)
       if (requestedNames.length > 0) {
         const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(requestedNames)
@@ -5347,13 +5396,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
     } else if (params.mcpServers !== undefined) {
-      const cloned = cloneAcpMcpServerSpecs(params.mcpServers)
+      const cloned = cloneAcpMcpServerSpecs(params.mcpServers).filter(
+        (spec) => !isMetisWorkMcpServerName(spec.name),
+      )
       const filtered = filterMcpSpecsByCapabilities(cloned, cachedCaps)
       if (filtered.length > 0) {
         resolvedMcpSpecs = filtered
         retainedInlineMcpServers = cloneAcpMcpServerSpecs(filtered)
       }
-    } else if (params.origin !== 'chief') {
+    } else {
       const defaultNames = normalizeMcpServerNames(
         this.config.engines[driver.id]?.defaultMcpServerNames,
       )
@@ -5375,7 +5426,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       userSpecs: resolvedMcpSpecs,
       capabilities: cachedCaps,
       resolvedRole,
-      ...(params.origin ? { origin: params.origin } : {}),
+      ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
       ...(remainingDelegationDepth !== undefined ? { remainingDelegationDepth } : {}),
     })
     const launchMcpSpecs = preparedMcp.specs
@@ -5421,7 +5472,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ? { attachedMcpServers: attachedMcpNames }
           : {}),
         ...(systemPromptAppend ? { extraSystemPromptAppend: systemPromptAppend } : {}),
-        ...(params.origin ? { origin: params.origin } : {}),
+        ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
         platform: this.platform,
       })
       openExtraArgs = compiledAgyRole.extraArgs
@@ -5489,9 +5540,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
 
       const meta = deriveConfigMetadata(created.configOptions)
-      const initialPermissionMode: HostPermissionMode = resolvedRole
-        ? deriveCompatPermissionModeFromRole(resolvedRole)
-        : 'default'
+      const initialPermissionMode: HostPermissionMode = isSidecar
+        ? 'plan'
+        : resolvedRole
+          ? deriveCompatPermissionModeFromRole(resolvedRole)
+          : 'default'
 
       const tracked: TrackedSession = {
         sessionId: sessionKey,
@@ -5506,8 +5559,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         driverSessionId: created.sessionId,
         permissionMode: initialPermissionMode,
         ...(canonicalRoleId ? { roleId: canonicalRoleId } : {}),
-        ...(params.onAsk ? { onAsk: params.onAsk } : {}),
-        ...(params.origin ? { origin: params.origin } : {}),
+        ...(effectiveOnAsk ? { onAsk: effectiveOnAsk } : {}),
+        ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
         ...(optStr(params.parentSessionId)
           ? { parentSessionId: optStr(params.parentSessionId) }
           : {}),
@@ -5566,12 +5619,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         latestTerminalOutputs: new Map(),
       }
       this.trackedSessions.set(sessionKey, tracked)
-      if (canonicalRoleId && this.sessionPolicyRegistry) {
+      if ((canonicalRoleId || params.origin === 'sidecar') && this.sessionPolicyRegistry) {
         this.sessionPolicyRegistry.bindSessionRole(sessionKey, {
-          roleId: canonicalRoleId,
+          ...(canonicalRoleId ? { roleId: canonicalRoleId } : {}),
           cwd: resolvedCwd,
           engine: `acp:${driver.id}`,
-          ...(params.onAsk ? { onAsk: params.onAsk } : {}),
+          ...(effectiveOnAsk ? { onAsk: effectiveOnAsk } : {}),
           ...(params.origin ? { origin: params.origin } : {}),
           ...(optStr(params.parentSessionId)
             ? { parentSessionId: optStr(params.parentSessionId) }
@@ -9935,27 +9988,35 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       // If none of the specific scopes above matched, leave evalGrantMatch undefined
       // so respondPermission({ rememberSession: true }) will NOT record an unscoped blanket grant.
-      const evalResult =
-        this.sessionPolicyRegistry?.evaluateSessionTool(sessionKey, evalReq) ??
-        evaluateAcpRolePermission({
-          role: boundRole,
-          req: effectiveReq,
-          cwd: tracked.cwd,
-          ...mcpParseOpts,
-          ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
-          ...(tracked.onAsk ? { onAskOverride: tracked.onAsk } : {}),
-        }).result
-      decision = evalResult.effectiveDecision
-      evalReason = evalResult.reason
-      // When sessionPolicyRegistry is absent, fall back to legacy in-memory grants for non-strict `ask`.
-      if (
-        !this.sessionPolicyRegistry &&
-        decision === 'ask' &&
-        grantKey &&
-        this.hasSessionPermissionGrant(tracked, grantKey)
-      ) {
-        decision = 'allow'
+      if (tracked.origin === 'sidecar') {
+        decision = 'deny'
+        evalReason = 'Sidecar session operates in strict zero-tool read-only mode'
+      } else {
+        const evalResult =
+          this.sessionPolicyRegistry?.evaluateSessionTool(sessionKey, evalReq) ??
+          evaluateAcpRolePermission({
+            role: boundRole,
+            req: effectiveReq,
+            cwd: tracked.cwd,
+            ...mcpParseOpts,
+            ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
+            ...(tracked.onAsk ? { onAskOverride: tracked.onAsk } : {}),
+          }).result
+        decision = evalResult.effectiveDecision
+        evalReason = evalResult.reason
+        // When sessionPolicyRegistry is absent, fall back to legacy in-memory grants for non-strict `ask`.
+        if (
+          !this.sessionPolicyRegistry &&
+          decision === 'ask' &&
+          grantKey &&
+          this.hasSessionPermissionGrant(tracked, grantKey)
+        ) {
+          decision = 'allow'
+        }
       }
+    } else if (tracked.origin === 'sidecar') {
+      decision = 'deny'
+      evalReason = 'Sidecar session operates in strict zero-tool read-only mode'
     } else {
       decision = decideAcpPermission(this.resolvePermissionMode(tracked), actionClass)
       if (decision === 'ask' && grantKey && this.hasSessionPermissionGrant(tracked, grantKey)) {
@@ -10989,7 +11050,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const driverName =
       optStr(raw.driverName) ?? this.getDriver(driverId)?.displayName ?? driverId
     const origin: HostSessionOrigin | undefined =
-      raw.origin === 'subagent' || raw.origin === 'chief' ? raw.origin : undefined
+      raw.origin === 'subagent' || raw.origin === 'sidecar' ? raw.origin : undefined
     const parentSessionId = optStr(raw.parentSessionId)
     const subagentMode =
       parsePersistedSubagentMode(raw.subagentMode) ?? (origin === 'subagent' ? 'one-shot' : undefined)
@@ -11297,11 +11358,11 @@ export function createAcpFetchHandler(
       if (pathname === ACP_ROUTES.sessions && method === 'GET') {
         await service.ensurePersistedSessionsLoaded()
         await service.refreshAgySubagents()
-        const includeChief = url.searchParams.get('includeChief') === '1'
+        const includeSidecar = url.searchParams.get('includeSidecar') === '1'
         const rawSessions = service.listSessions()
-        const sessions = includeChief
+        const sessions = includeSidecar
           ? rawSessions
-          : rawSessions.filter((s) => s.origin !== 'chief')
+          : rawSessions.filter((s) => s.origin !== 'sidecar')
         return jsonResponse({ sessions })
       }
 

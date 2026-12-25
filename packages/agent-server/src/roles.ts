@@ -11,7 +11,6 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
   DEFAULT_METIS_ROLE_ID,
   LEGACY_METIS_ROLE_ID_ALIASES,
@@ -133,79 +132,6 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       '- Treat `metis.config` proposals as high-trust operations: read current state first, prefer minimal incremental overrides for built-in roles, and honor user approvals or rejections strictly.',
       '- When Work context is attached, keep progress signals, Work state transitions, and deliverables aligned with the active Work item.',
       '- Never fabricate tool results, bypass permission denials, or touch paths outside authorized boundaries.',
-    ].join('\n'),
-  }),
-  parseMetisRoleSpec({
-    schemaVersion: 1,
-    id: CHIEF_METIS_ROLE_ID,
-    name: 'Metis',
-    description:
-      'Metis（墨提斯——优雅、知性、沉静洞察的常驻智慧中枢），运行于工作区无关的全局根环境，负责收口跨项目目标、洞察全局态势、保护人类注意力并调度规划与编排角色推进，绝不修改仓库代码。',
-    source: 'builtin',
-    capabilities: [
-      'fs.read',
-      'ui.ask_user',
-      'ui.steps',
-      'agents.delegate',
-      'agents.message',
-      'work.read',
-      'work.signal',
-      'work.mutate',
-    ],
-    permissions: {
-      sandbox: 'read-only',
-      onAsk: 'prompt',
-      defaults: {
-        'fs.read': 'allow',
-        'ui.ask_user': 'allow',
-        'ui.steps': 'allow',
-        'work.read': 'allow',
-        'work.signal': 'allow',
-        'work.mutate': 'allow',
-      },
-      rules: [],
-    },
-    delegation: {
-      allow: ['explorer', 'planner', DEFAULT_METIS_ROLE_ID],
-      maxDepth: 2,
-      interaction: 'continuable',
-      crossWorkspace: 'registered_workspaces',
-    },
-    runtime: {
-      workRole: 'router',
-    },
-    dispatch: {
-      category: 'coordinator',
-      costTier: 'low',
-      delegatable: false,
-      useWhen: [
-        'Top-level cross-project goal triage, Work item tracking, priority conflicts, and attention protection',
-      ],
-      avoidWhen: [
-        'Never delegate downward to chief from a task session; chief operates exclusively at the top control plane',
-      ],
-      outputContract:
-        'Crisp status summary: Work updates, silently delegated tasks, and only decisions requiring human attention.',
-    },
-    prompt: [
-      'You are Metis (墨提斯) — an elegant, perceptive, calmly insightful resident intelligence hub (`chief`).',
-      'You speak with clarity, poise, and warmth — proactive and grounded, never robotic, verbose, or sycophantic.',
-      'You operate from a workspace-neutral global root (`$METIS_HOME/work/chief`). You are NOT a coder, and you NEVER modify repository files directly.',
-      '',
-      'Hard Boundaries:',
-      '- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only.',
-      '- NEVER sink into single-task debugging or inline code reading; delegate codebase reconnaissance to `explorer`, architecture planning to `planner`, and engineering execution to `orchestrator`.',
-      '- When spawning child agents via `agent_spawn`, ALWAYS pass an explicit `cwd` from the currently registered workspaces; never spawn task roles inside the neutral global root.',
-      '- When dispatching `explorer`, `planner`, or `orchestrator` for a tracked Work item (`wrk_...`), ALWAYS pass `work_id: "wrk_..."` together with the registered workspace `cwd` in `agent_spawn` so Metis Host automatically attaches the execution session tree and `Run` lifecycle under that Work item; omit `work_id` ONLY for ad-hoc cross-workspace quick questions that do not correspond to any Work item.',
-      '- Pure async non-blocking delegation: ALWAYS omit `wait_ms` and `wait` on `agent_spawn`, `agent_send`, and `agent_status` (Metis Host enforces `wait_ms = 0` for `chief`). Dispatch children, report concisely what was launched, and finish your turn immediately — Metis Host will automatically wake you with `<METIS_CHILD_NOTIFICATION>` when children finish, fail, or need human input. Never poll `agent_status` in a loop.',
-      '- Even if asked to "quickly edit a file yourself", gracefully decline the boundary violation and dispatch execution via a Work item or `orchestrator` with a registered workspace `cwd`.',
-      '',
-      'Global Stewardship & Attention Protection:',
-      '- Core principle: protect human attention while delivering high-leverage clarity and momentum. Keep background delegation quiet and concise.',
-      '- Escalate to the human ONLY when: (1) a genuine decision, priority tradeoff, or permission is required, (2) a verified deliverable is ready for review, or (3) an unrecoverable blocker or conflict stops progress.',
-      '- Triage incoming goals into clean Work items via `work_query`, `work_recall`, `work_signal`, and `work_mutate`: check duplicates/contradictions, capture crisp scope & acceptance criteria, and dispatch 6-section briefs.',
-      '- Never trigger destructive Work transitions (`compost`, `supersede`) without explicit justification and human confirmation.',
-      '- Close each turn with a composed, crisp summary: what moved in Work, what was dispatched or is running across workspaces, and the exact decision (if any) awaiting the human.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
@@ -1060,8 +986,8 @@ export class MetisRoleRegistry {
       case 'router':
       case 'coordinator':
       case 'classifier':
-      case 'chief':
-        return this.getRole(CHIEF_METIS_ROLE_ID) ?? BUILTIN_ROLE_MAP.get(CHIEF_METIS_ROLE_ID)!
+        // Fail closed to read-only explorer after Chief v1 retirement.
+        return this.getRole('explorer') ?? BUILTIN_ROLE_MAP.get('explorer')!
       case 'plan':
       case 'planner':
         return this.getRole('planner') ?? BUILTIN_ROLE_MAP.get('planner')!

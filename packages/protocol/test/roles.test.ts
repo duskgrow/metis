@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   LEGACY_METIS_ROLE_ID_ALIASES,
   METIS_BUILTIN_CAPABILITIES,
@@ -617,15 +616,14 @@ describe('deriveCompatPermissionModeFromRole', () => {
 })
 
 describe('Canonical role aliases, dispatch metadata, and incremental override patches (ADR 0013)', () => {
-  it('resolves legacy aliases default -> orchestrator and router -> chief transparently', () => {
+  it('resolves legacy alias default -> orchestrator transparently and does not alias router', () => {
     assert.equal(DEFAULT_METIS_ROLE_ID, 'orchestrator')
-    assert.equal(CHIEF_METIS_ROLE_ID, 'chief')
-    assert.deepEqual(LEGACY_METIS_ROLE_ID_ALIASES, { default: 'orchestrator', router: 'chief' })
+    assert.deepEqual(LEGACY_METIS_ROLE_ID_ALIASES, { default: 'orchestrator' })
     assert.equal(isLegacyRoleIdAlias('default'), true)
-    assert.equal(isLegacyRoleIdAlias('router'), true)
+    assert.equal(isLegacyRoleIdAlias('router'), false)
     assert.equal(isLegacyRoleIdAlias('orchestrator'), false)
     assert.equal(resolveCanonicalRoleId('default'), 'orchestrator')
-    assert.equal(resolveCanonicalRoleId('router'), 'chief')
+    assert.equal(resolveCanonicalRoleId('router'), 'router')
     assert.equal(resolveCanonicalRoleId('planner'), 'planner')
   })
 
@@ -636,10 +634,10 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
 
     const role = parseMetisRoleSpec({
       schemaVersion: 1,
-      id: 'chief',
-      name: '工作幕僚',
-      description: '跨任务统筹幕僚',
-      source: 'builtin',
+      id: 'release_lead',
+      name: '发布协调',
+      description: '跨任务统筹协调角色',
+      source: 'user',
       isDefault: false,
       capabilities: ['fs.read', 'work.read', 'work.mutate', 'agents.delegate'],
       permissions: { sandbox: 'read-only', onAsk: 'prompt' },
@@ -652,7 +650,7 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
         avoidWhen: ['Single-file code edit'],
         outputContract: 'Work ledger status and handoff summary',
       },
-      prompt: 'You are Chief.',
+      prompt: 'You coordinate releases across projects.',
     })
     assert.equal(role.dispatch?.delegatable, false)
     assert.equal(role.dispatch?.category, 'coordinator')
@@ -735,11 +733,11 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
   })
 
   it('parses, validates, diffs, merges, and round-trips delegation.crossWorkspace cleanly', () => {
-    const chiefSpec = parseMetisRoleSpec({
+    const coordinatorSpec = parseMetisRoleSpec({
       schemaVersion: 1,
-      id: 'chief',
-      name: 'Metis',
-      description: 'Unified chief companion',
+      id: 'release_lead',
+      name: 'Release Lead',
+      description: 'Cross-workspace release coordinator',
       capabilities: ['fs.read', 'agents.delegate', 'work.read', 'work.mutate'],
       permissions: { sandbox: 'read-only', onAsk: 'prompt' },
       delegation: {
@@ -747,18 +745,18 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
         maxDepth: 2,
         crossWorkspace: 'registered_workspaces',
       },
-      prompt: 'You are Metis.',
+      prompt: 'Coordinate work cleanly.',
     })
-    assert.equal(chiefSpec.delegation?.crossWorkspace, 'registered_workspaces')
-    const md = serializeRoleMarkdown(chiefSpec)
+    assert.equal(coordinatorSpec.delegation?.crossWorkspace, 'registered_workspaces')
+    const md = serializeRoleMarkdown(coordinatorSpec)
     assert.equal(md.includes('crossWorkspace: registered_workspaces'), true)
-    const parsed = parseRoleMarkdown(md, 'chief')
+    const parsed = parseRoleMarkdown(md, 'release_lead')
     assert.equal(parsed.delegation?.crossWorkspace, 'registered_workspaces')
 
     assert.throws(
       () =>
         parseMetisRoleSpec({
-          ...chiefSpec,
+          ...coordinatorSpec,
           delegation: {
             allow: ['explorer'],
             crossWorkspace: 'anywhere' as never,

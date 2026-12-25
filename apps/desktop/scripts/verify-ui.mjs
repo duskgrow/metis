@@ -16,8 +16,8 @@ const FIXTURES = [
   { name: 'approval' },
   { name: 'question' },
   { name: 'offline' },
-  // Simulates Electron's initial empty snapshot hydrating into the live Metis Chief stage.
-  { name: 'hydrating', readySelector: '[data-chief-surface="true"][data-presentation="stage"]' },
+  // Simulates Electron's initial empty snapshot hydrating into the live WorkLedgerView landing page.
+  { name: 'hydrating', readySelector: '[data-testid="work-ledger-view"]' },
 ]
 const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
@@ -121,8 +121,8 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
     await page.waitForSelector('[data-testid="global-statusbar"]', { timeout: 10000 })
 
-    // 0. Startup lands directly on Metis Chief stage with unified Sidebar pinned nav (+ quick-new menu)
-    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 5000 })
+    // 0. Startup lands directly on WorkLedgerView with unified Sidebar pinned nav (+ quick-new menu)
+    await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 5000 })
     const quickNewBtn = page.locator('[data-testid="sidebar-quick-new"]')
     await quickNewBtn.click()
     const quickNewMenu = page.locator('[data-testid="sidebar-quick-new-menu"]')
@@ -224,8 +224,8 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await settings.locator('.settings-nav-item', { hasText: '角色与权限' }).click()
     await settings.locator('[data-testid="settings-roles-tab"]').waitFor({ state: 'visible', timeout: 5000 })
     const roleCardCount = await settings.locator('[data-testid^="settings-role-card-"]').count()
-    if (roleCardCount !== 6) assertions.push(`expected 6 built-in roles on 角色与权限 tab, got ${roleCardCount}`)
-    for (const rid of ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer']) {
+    if (roleCardCount !== 5) assertions.push(`expected 5 built-in roles on 角色与权限 tab, got ${roleCardCount}`)
+    for (const rid of ['orchestrator', 'planner', 'worker', 'explorer', 'reviewer']) {
       await settings.locator(`[data-testid="settings-role-card-${rid}"]`).waitFor({ state: 'visible', timeout: 5000 })
     }
     const rolesOverflow = await page.evaluate(() => {
@@ -332,7 +332,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
   ]
   page.on('pageerror', onErr); page.on('console', onCon)
   try {
-    // 1. Metis Chief stage renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
+    // 1. WorkLedgerView default landing renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
     for (const [theme, vp] of [
       ['dark', { name: '1440x900', width: 1440, height: 900 }],
       ['light', { name: '1440x900', width: 1440, height: 900 }],
@@ -340,19 +340,21 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
       await page.goto(`${baseUrl}/?fixture=normal&theme=${theme}`, { waitUntil: 'networkidle' })
-      const metisNav = page.locator('[data-testid="sidebar-nav-metis"]')
-      const metisText = (await metisNav.textContent()) ?? ''
-      if (!metisText.includes('Metis')) assertions.push(`sidebar-nav-metis expected Metis label, got: ${metisText}`)
       const workTab = page.locator('[data-testid="sidebar-tab-work"]')
       const tabText = (await workTab.textContent()) ?? ''
       if (!tabText.includes('事项账本')) assertions.push(`sidebar-tab-work expected 事项账本 label, got: ${tabText}`)
 
-      await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.locator('[data-testid="chief-work-card"]').first().waitFor({ state: 'visible', timeout: 5000 })
-      await page.locator('[data-testid="chief-delegation-card"]').first().waitFor({ state: 'visible', timeout: 5000 })
-      await page.locator('[data-testid="chief-delegation-timer"]').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+      const deadButtons = await page.evaluate(() => ({
+        orbCount: document.querySelectorAll('[data-testid="topbar-metis-orb"]').length,
+        askBtnCount: document.querySelectorAll('[data-testid="ledger-ask-metis-btn"], [data-testid="work-quick-capture-metis"]').length,
+      }))
+      if (deadButtons.orbCount > 0 || deadButtons.askBtnCount > 0) {
+        assertions.push(`interim phases 1-3 must hide dead Metis Chief triggers at ${theme}/${vp.name}: ${JSON.stringify(deadButtons)}`)
+      }
       const check = await page.evaluate((banned) => {
-        const text = document.querySelector('[data-chief-surface="true"]')?.textContent ?? ''
+        const text = document.querySelector('[data-testid="work-ledger-view"]')?.textContent ?? ''
         const matchesTerm = (term) => {
           if (/^[A-Za-z0-9_]+$/.test(term)) {
             const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -365,87 +367,16 @@ async function verifyWorkViewSmoke(page, baseUrl) {
           jargon: banned.filter(matchesTerm),
         }
       }, BANNED_JARGON)
-      if (check.overflow) assertions.push(`metis-chief-stage horizontal overflow at ${theme}/${vp.name}`)
-      if (check.jargon.length > 0) assertions.push(`metis-chief-stage leaked banned copy at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
-      const file = join(SNAPSHOT_DIR, `chief-stage-${theme}-${vp.name}.png`)
+      if (check.overflow) assertions.push(`work-ledger-view horizontal overflow at ${theme}/${vp.name}`)
+      if (check.jargon.length > 0) assertions.push(`work-ledger-view leaked banned copy at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
+      const file = join(SNAPSHOT_DIR, `work-ledger-${theme}-${vp.name}.png`)
       await page.screenshot({ path: file }); captured.push(file)
-
-      // Open Memory Popover in stage mode at 1440x900 (dark & light)
-      if (vp.name === '1440x900') {
-        const memTrigger = page.locator('[data-testid="chief-memory-trigger"]')
-        await memTrigger.click()
-        const memPop = page.locator('[data-testid="chief-memory-popover"]')
-        await memPop.waitFor({ state: 'visible', timeout: 5000 })
-        const memCheck = await page.evaluate((banned) => {
-          const el = document.querySelector('[data-testid="chief-memory-popover"]')
-          const text = el?.textContent ?? ''
-          const rect = el?.getBoundingClientRect()
-          return {
-            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-            clippedRight: Boolean(rect && rect.right > window.innerWidth + 1),
-            clippedLeft: Boolean(rect && rect.left < -1),
-            jargon: banned.filter((term) => (/^[A-Za-z0-9_]+$/.test(term) ? new RegExp(`(?<![A-Za-z0-9_])${term}(?![A-Za-z0-9_])`).test(text) : text.includes(term))),
-          }
-        }, BANNED_JARGON)
-        if (memCheck.overflow || memCheck.clippedRight || memCheck.clippedLeft) assertions.push(`chief-memory-popover overflow at ${theme}/${vp.name}: ${JSON.stringify(memCheck)}`)
-        if (memCheck.jargon.length > 0) assertions.push(`chief-memory-popover leaked banned copy at ${theme}: ${memCheck.jargon.join(', ')}`)
-        const memFile = join(SNAPSHOT_DIR, `chief-memory-${theme}-${vp.name}.png`)
-        await page.screenshot({ path: memFile }); captured.push(memFile)
-        if (theme === 'dark') {
-          const prefInput = memPop.locator('[data-testid="chief-memory-pref-input"]')
-          await prefInput.fill('偏好验证前先汇报影响范围')
-          await memPop.locator('[data-testid="chief-memory-pref-add"]').click()
-          await memPop.locator('[data-testid="chief-memory-prefs-list"]', { hasText: '偏好验证前先汇报影响范围' }).waitFor({ state: 'visible', timeout: 5000 })
-        }
-        await page.keyboard.press('Escape')
-        await memPop.waitFor({ state: 'hidden', timeout: 5000 })
-      }
     }
 
-    // 2. Active session -> Mod+J summon drawer over session with passive foreground viewport context pill -> Esc layered close
+    // 2. WorkLedgerView quick capture + graph tab + WorkItemHomeView + session -> Mod+J quick capture return
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
-    await page.locator('[data-chief-surface="true"][data-presentation="hidden"]').waitFor({ state: 'attached', timeout: 5000 })
-
-    const summonOrb = page.locator('[data-testid="topbar-metis-orb"]')
-    await summonOrb.click()
-    const drawer = page.locator('[data-chief-surface="true"][data-presentation="drawer"]')
-    await drawer.waitFor({ state: 'visible', timeout: 5000 })
-    await drawer.locator('[data-testid="chief-viewport-pill"]').waitFor({ state: 'visible', timeout: 5000 })
-    const drawerFile = join(SNAPSHOT_DIR, 'chief-drawer-dark-1440x900.png')
-    await page.screenshot({ path: drawerFile }); captured.push(drawerFile)
-
-    // Open memory popover inside drawer -> Esc closes popover first while keeping drawer open
-    await drawer.locator('[data-testid="chief-memory-trigger"]').click()
-    const drawerMemPop = drawer.locator('[data-testid="chief-memory-popover"]')
-    await drawerMemPop.waitFor({ state: 'visible', timeout: 5000 })
-    const drawerMemCheck = await page.evaluate(() => {
-      const pop = document.querySelector('[data-testid="chief-memory-popover"]')?.getBoundingClientRect()
-      const dr = document.querySelector('[data-chief-surface="true"][data-presentation="drawer"]')?.getBoundingClientRect()
-      return {
-        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-        outsideDrawer: Boolean(pop && dr && (pop.left < dr.left - 1 || pop.right > dr.right + 1)),
-      }
-    })
-    if (drawerMemCheck.overflow || drawerMemCheck.outsideDrawer) assertions.push(`drawer memory popover layout issue: ${JSON.stringify(drawerMemCheck)}`)
-    const drawerMemFile = join(SNAPSHOT_DIR, 'chief-memory-drawer-dark-1440x900.png')
-    await page.screenshot({ path: drawerMemFile }); captured.push(drawerMemFile)
-    await page.keyboard.press('Escape')
-    await drawerMemPop.waitFor({ state: 'hidden', timeout: 5000 })
-    await drawer.waitFor({ state: 'visible', timeout: 5000 })
-
-    // Layered Esc: close drawer (blur composer if focused)
-    await page.keyboard.press('Escape')
-    if (await drawer.isVisible()) await page.keyboard.press('Escape')
-    await drawer.waitFor({ state: 'hidden', timeout: 5000 })
-
-    // 3. WorkLedgerView (on-demand via sidebar) + quick capture + graph tab + WorkItemHomeView + 问 Metis drawer
-    await page.locator('[data-testid="sidebar-tab-work"]').click()
     await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
-    await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
-    const ledgerFile = join(SNAPSHOT_DIR, 'work-ledger-dark-1440x900.png')
-    await page.screenshot({ path: ledgerFile }); captured.push(ledgerFile)
 
     const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
     await quickInput.fill('记一个无需代码目录的新想法')
@@ -459,36 +390,21 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.locator('[data-testid="bridge-work-node-wrk_bridge_desktop"]').click()
     const home = page.locator('[data-testid="work-item-home-view"]')
     await home.waitFor({ state: 'visible', timeout: 5000 })
-    await home.locator('[data-testid="work-home-ask-metis"]').click()
-    await page.locator('[data-chief-surface="true"][data-presentation="drawer"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="chief-drawer-close-btn"]').click()
+    const homeAskCount = await home.locator('[data-testid="work-home-ask-metis"]').count()
+    if (homeAskCount > 0) assertions.push(`WorkItemHomeView rendered dead ask-metis button in Phase 1: count=${homeAskCount}`)
 
-    // 4. Approval & Question fixtures render risk-tiered inline approval_card synced with backend
-    await page.goto(`${baseUrl}/?fixture=approval&theme=dark`, { waitUntil: 'networkidle' })
-    const apCard = page.locator('[data-testid="chief-approval-card"][data-risk-level="destructive"]')
-    await apCard.waitFor({ state: 'visible', timeout: 10000 })
-    await apCard.locator('[data-testid="chief-high-risk-hint"]').waitFor({ state: 'visible', timeout: 5000 })
-    const apFile = join(SNAPSHOT_DIR, 'chief-approval-dark-1440x900.png')
-    await page.screenshot({ path: apFile }); captured.push(apFile)
-    await apCard.locator('[data-testid="chief-approval-allow"]').click()
-    const stillPending = await apCard.getAttribute('data-resolved')
-    if (stillPending !== 'false') assertions.push(`destructive inline approval resolved on single click: ${stillPending}`)
+    // Navigate to a session and verify Mod+J routes back to WorkLedgerView and focuses quick capture
+    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const modKey = process.platform === 'darwin' ? 'Meta' : 'Control'
+    await page.keyboard.press(`${modKey}+j`)
+    await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 5000 })
 
-    await page.goto(`${baseUrl}/?fixture=question&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="chief-approval-card"][data-card-subtype="question"]').waitFor({ state: 'visible', timeout: 10000 })
-    await page.locator('[data-testid="chief-question-option"]').first().waitFor({ state: 'visible', timeout: 5000 })
-
-    // 5. Empty fixture shows calm Metis welcome intro (zero fake history)
-    await page.goto(`${baseUrl}/?fixture=empty&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="chief-empty-state"]').waitFor({ state: 'visible', timeout: 10000 })
-
-    // 5. Offline fixture keeps remote host cached state read-only without crashing
-    await page.goto(`${baseUrl}/?fixture=offline&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
-
-    // 6. Hydrating fixture transitions cleanly into Metis Chief stage
-    await page.goto(`${baseUrl}/?fixture=hydrating&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
+    // 3. Empty / Offline / Hydrating / Approval / Question fixtures land cleanly on WorkLedgerView
+    for (const fx of ['empty', 'offline', 'hydrating', 'approval', 'question']) {
+      await page.goto(`${baseUrl}/?fixture=${fx}&theme=dark`, { waitUntil: 'networkidle' })
+      await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
+    }
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
   return { pageErrors, consoleErrors, assertions, captured }
 }

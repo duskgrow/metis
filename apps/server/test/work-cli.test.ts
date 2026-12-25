@@ -5,17 +5,34 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import {
+  AuthorizedDeviceStore,
+  METIS_WORK_ROUTES,
+} from "@metis/protocol";
+import {
+  MetisWorkService,
+  createAuthExchangeHandler,
+  createWorkFetchHandler,
+} from "@metis/agent-server";
 import { safeRemoveTree } from "../../../scripts/safe-rm.mjs";
 import {
   extractWorkHomeOption,
   runMetisCli,
   type CliIo,
 } from "../dist/cli.js";
+import {
+  cliDeviceCredentialPath,
+  ensureCliDeviceCredential,
+} from "../dist/launcher.js";
+import { writeServerPresence } from "../dist/presence.js";
 
 interface CapturedCli {
   readonly io: CliIo;
@@ -873,6 +890,319 @@ test("metis work CLI supports lens, checkin, and evolve --propose end-to-end", a
     assert.equal(evolveSecond.payload.data.createdWorks.length, 0);
     assert.deepEqual(evolveSecond.payload.data.skippedPatterns, ["supersede_churn:ops"]);
   } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("Phase 1 P1-C: ensureCliDeviceCredential creates 0o600 cli-device.json without desktop-config.json, metis work forwards mutations over signed HTTP when online, fails closed on online auth errors, and falls back to SQLite only when offline", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-work-cli-online-auth-"));
+  const metisHome = join(tempDir, "metis-home");
+  const devicesFile = join(metisHome, "authorized_devices.json");
+  const workService = new MetisWorkService({ metisHome });
+  const workFetchHandler = createWorkFetchHandler(workService);
+
+  // 1. Provision local CLI credential with ZERO desktop-config.json dependency
+  assert.equal(existsSync(join(metisHome, "desktop-config.json")), false);
+  const cred1 = ensureCliDeviceCredential(metisHome, devicesFile);
+  const cred2 = ensureCliDeviceCredential(metisHome, devicesFile);
+  assert.equal(cred1.deviceId, cred2.deviceId);
+  assert.equal(cred1.publicKeyPem, cred2.publicKeyPem);
+  assert.equal(existsSync(cliDeviceCredentialPath(metisHome)), true);
+  assert.equal(existsSync(join(metisHome, "desktop-config.json")), false);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(cliDeviceCredentialPath(metisHome)).mode & 0o777, 0o600);
+  }
+  const store = new AuthorizedDeviceStore(devicesFile);
+  assert.ok(store.findActive(cred1.deviceId), "cli-device.json must be registered in AuthorizedDeviceStore");
+
+  // 2. Spin up a real loopback HTTP host with /metis/health, /metis/auth/exchange, and /api/metis/work/*
+  const issuedCookie = "metis_local_cli_session=valid-owner-token";
+  const authExchange = createAuthExchangeHandler({
+    store,
+    connection: {
+      authenticatedUrl: (base: string) => `${base}?token=test-launch-token`,
+      authorizeIndex: (_req, res) => {
+        res.writeHead(403);
+        res.end("forbidden");
+      },
+      authorizeConnect: (_req, res) => {
+        res.writeHead(302, {
+          "set-cookie": `${issuedCookie}; Path=/; HttpOnly`,
+          location: "./api/remote.mux",
+        });
+        res.end();
+      },
+    } as never,
+  });
+
+  const httpRequests: string[] = [];
+  const server = createServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    httpRequests.push(`${req.method} ${reqUrl.pathname}`);
+
+    if (reqUrl.pathname === "/metis/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (reqUrl.pathname === "/metis/auth/exchange") {
+      await authExchange(req, res);
+      return;
+    }
+    if (reqUrl.pathname.startsWith("/api/metis/work/")) {
+      if (req.headers.cookie !== issuedCookie) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const fetchRes = await workFetchHandler(
+        new Request(`http://127.0.0.1${reqUrl.pathname}${reqUrl.search}`, {
+          method: req.method ?? "GET",
+          headers: { "content-type": "application/json" },
+          ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}),
+        }),
+      );
+      const headers: Record<string, string> = {};
+      fetchRes.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      res.writeHead(fetchRes.status, headers);
+      res.end(await fetchRes.text());
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const boundPort = addr.port;
+
+  try {
+    writeServerPresence(metisHome, {
+      nodeId: "cli-test-host",
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: boundPort,
+      kind: "persistent",
+      ownerDeviceId: null,
+      hubUrl: null,
+      version: "0.0.0-test",
+      startedAt: new Date().toISOString(),
+    });
+
+    // 3. Online host: `metis work add --json` authenticates via /metis/auth/exchange and writes via HTTP -> broadcasts on WorkHostEventBus!
+    const cap = createCapturedCli({ METIS_HOME: metisHome }, tempDir);
+    const addCode = await runMetisCli(
+      ["work", "add", "Online signed CLI task", "--project", "metis", "--status", "ready", "--json"],
+      cap.io,
+    );
+    assert.equal(addCode, 0, `unexpected CLI errors: ${cap.errors.join("\n")}`);
+    assert.ok(httpRequests.includes("GET /metis/health"));
+    assert.ok(httpRequests.includes("POST /metis/auth/exchange"));
+    assert.ok(httpRequests.includes(`POST ${METIS_WORK_ROUTES.items}`));
+    const parsedAdd = JSON.parse(cap.logs.at(-1) ?? "{}") as {
+      ok: boolean;
+      data: { work: { id: string; title: string } };
+    };
+    assert.equal(parsedAdd.ok, true);
+    assert.equal(parsedAdd.data.work.title, "Online signed CLI task");
+
+    // Verify WorkHostEventBus broadcasted the real-time event!
+    const streamRes = await workService.waitStream({ afterSeq: 0, waitMs: 0 });
+    assert.ok(
+      streamRes.events.some(
+        (ev) => ev.kind === "work_upserted" && ev.workId === parsedAdd.data.work.id,
+      ),
+      "online CLI mutation must broadcast work_upserted on host WorkHostEventBus",
+    );
+
+    // 3b. P0-3: Round-trip edge (add & --remove), mount, unmount, checkin (default & --skip),
+    //     compost, supersede, and evolve --propose over live signed HTTP with zero SQLite bypass!
+    const runOnlineJson = async <T = unknown>(
+      args: readonly string[],
+      expectedRoute: string,
+    ): Promise<T> => {
+      cap.reset();
+      const beforeCount = httpRequests.length;
+      const code = await runMetisCli(["work", ...args, "--json"], cap.io);
+      assert.equal(
+        code,
+        0,
+        `expected exit 0 for online \`metis work ${args.join(" ")}\`, errors: ${cap.errors.join("\n")}`,
+      );
+      const newRequests = httpRequests.slice(beforeCount);
+      assert.ok(
+        newRequests.includes(`POST ${expectedRoute}`),
+        `expected signed HTTP POST ${expectedRoute} for \`metis work ${args.join(" ")}\`, got: ${JSON.stringify(newRequests)}`,
+      );
+      const parsed = JSON.parse(cap.logs.at(-1) ?? "{}") as { ok: boolean; data: T };
+      assert.equal(parsed.ok, true);
+      return parsed.data;
+    };
+
+    const mountTargetDir = join(tempDir, "online-mount-folder");
+    mkdirSync(mountTargetDir, { recursive: true });
+    writeFileSync(join(mountTargetDir, "README.md"), "# Online Mount\n", "utf8");
+
+    const workAId = parsedAdd.data.work.id;
+    const workB = await runOnlineJson<{ work: { id: string } }>(
+      ["add", "Online target task", "--project", "metis", "--status", "ready", "--no-dedup"],
+      METIS_WORK_ROUTES.items,
+    );
+    const workBId = workB.work.id;
+
+    // edge add & edge --remove
+    const edgeAdded = await runOnlineJson<{ edge: { fromId: string; toId: string; kind: string } }>(
+      ["edge", workAId, "blocks", workBId, "--reason", "Depends on A"],
+      METIS_WORK_ROUTES.edges,
+    );
+    assert.equal(edgeAdded.edge.fromId, workAId);
+    assert.equal(edgeAdded.edge.toId, workBId);
+    assert.equal(edgeAdded.edge.kind, "blocks");
+
+    const edgeRemoved = await runOnlineJson<{ removed?: boolean }>(
+      ["edge", workAId, "blocks", workBId, "--remove"],
+      METIS_WORK_ROUTES.edges,
+    );
+    assert.equal(edgeRemoved.removed, true);
+
+    // mount & unmount
+    const mountedOnline = await runOnlineJson<{
+      mount: { driver: string; rootPath: string };
+      work: { workspaceMountId: string | null };
+    }>(["mount", workAId, "folder", "online-mount-folder"], METIS_WORK_ROUTES.mount);
+    assert.equal(mountedOnline.mount.driver, "folder");
+    assert.equal(mountedOnline.mount.rootPath, mountTargetDir);
+    assert.ok(mountedOnline.work.workspaceMountId);
+
+    const unmountedOnline = await runOnlineJson<{
+      work: { workspaceMountId: string | null };
+    }>(["unmount", workAId], METIS_WORK_ROUTES.mount);
+    assert.equal(unmountedOnline.work.workspaceMountId, null);
+
+    // checkin default ('completed') & --skip ('skipped') with --note (NO positional outcome!)
+    const habitOnline = await runOnlineJson<{ work: { id: string } }>(
+      [
+        "add",
+        "Online daily stretch",
+        "--cadence",
+        "recurring",
+        "--status",
+        "ready",
+        "--project",
+        "health",
+        "--no-dedup",
+      ],
+      METIS_WORK_ROUTES.items,
+    );
+    const habitId = habitOnline.work.id;
+
+    const checkinCompleted = await runOnlineJson<{
+      outcome: string;
+      currentStreak: number;
+      bestStreak: number;
+    }>(["checkin", habitId, "--note", "Completed online"], METIS_WORK_ROUTES.checkin);
+    assert.equal(checkinCompleted.outcome, "completed");
+    assert.equal(checkinCompleted.currentStreak, 1);
+    assert.equal(checkinCompleted.bestStreak, 1);
+
+    const checkinSkipped = await runOnlineJson<{
+      outcome: string;
+      currentStreak: number;
+      bestStreak: number;
+    }>(["checkin", habitId, "--skip", "--note", "Skipped online"], METIS_WORK_ROUTES.checkin);
+    assert.equal(checkinSkipped.outcome, "skipped");
+    assert.equal(checkinSkipped.currentStreak, 0);
+    assert.equal(checkinSkipped.bestStreak, 1);
+
+    // compost over signed HTTP
+    const compostTarget = await runOnlineJson<{ work: { id: string } }>(
+      ["add", "Online compost target", "--project", "metis", "--status", "ready", "--no-dedup"],
+      METIS_WORK_ROUTES.items,
+    );
+    const compostedOnline = await runOnlineJson<{ work: { id: string; status: string } }>(
+      ["compost", compostTarget.work.id, "--reason", "Archived online"],
+      METIS_WORK_ROUTES.action,
+    );
+    assert.equal(compostedOnline.work.status, "composted");
+
+    // supersede x2 + evolve --propose over signed HTTP
+    const ev1 = await runOnlineJson<{ work: { id: string } }>(
+      ["add", "Online deploy v1", "--project", "ops", "--status", "ready", "--no-dedup"],
+      METIS_WORK_ROUTES.items,
+    );
+    const ev2 = await runOnlineJson<{ work: { id: string } }>(
+      ["add", "Online deploy v2", "--project", "ops", "--status", "ready", "--no-dedup"],
+      METIS_WORK_ROUTES.items,
+    );
+    const ev3 = await runOnlineJson<{ work: { id: string } }>(
+      ["add", "Online deploy v3", "--project", "ops", "--status", "ready", "--no-dedup"],
+      METIS_WORK_ROUTES.items,
+    );
+    const sup1 = await runOnlineJson<{ work: { id: string; status: string } }>(
+      ["supersede", ev1.work.id, ev2.work.id, "--reason", "v2 online"],
+      METIS_WORK_ROUTES.action,
+    );
+    assert.equal(sup1.work.status, "superseded");
+    const sup2 = await runOnlineJson<{ work: { id: string; status: string } }>(
+      ["supersede", ev2.work.id, ev3.work.id, "--reason", "v3 online"],
+      METIS_WORK_ROUTES.action,
+    );
+    assert.equal(sup2.work.status, "superseded");
+
+    const evolvedOnline = await runOnlineJson<{
+      clusters: Array<{ patternKey: string }>;
+      createdWorks: Array<{ id: string; status: string }>;
+    }>(["evolve", "--propose", "--window-days", "30", "--min", "2"], METIS_WORK_ROUTES.evolve);
+    assert.ok(evolvedOnline.clusters.some((c) => c.patternKey === "supersede_churn:ops"));
+    assert.equal(evolvedOnline.createdWorks.length, 1);
+
+    // 4. Online host with revoked/missing cli-device.json: MUST fail closed (exit 1) and NEVER silently write to SQLite!
+    unlinkSync(cliDeviceCredentialPath(metisHome));
+    cap.reset();
+    const failedAuthCode = await runMetisCli(
+      ["work", "add", "Should not bypass to SQLite", "--json"],
+      cap.io,
+    );
+    assert.equal(failedAuthCode, 1);
+    assert.match(cap.errors.join("\n"), /cli-device\.json|credential/i);
+    assert.equal(
+      workService
+        .getKernel()
+        .listWorks({ limit: 50 })
+        .some((w) => w.title === "Should not bypass to SQLite"),
+      false,
+      "online auth failure must NEVER silently fall back to direct SQLite",
+    );
+
+    // 5. Offline host (dead PID / closed server): cleanly falls back to direct SQLite
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    cap.reset();
+    const offlineCode = await runMetisCli(
+      ["work", "add", "Offline fallback task", "--status", "ready", "--json"],
+      {
+        ...cap.io,
+        isPidAlive: () => false,
+      },
+    );
+    assert.equal(offlineCode, 0, `unexpected offline fallback error: ${cap.errors.join("\n")}`);
+    const parsedOffline = JSON.parse(cap.logs.at(-1) ?? "{}") as {
+      ok: boolean;
+      data: { work: { title: string } };
+    };
+    assert.equal(parsedOffline.ok, true);
+    assert.equal(parsedOffline.data.work.title, "Offline fallback task");
+  } finally {
+    if (server.listening) {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+    await workService.dispose();
     safeRemoveTree(tempDir);
   }
 });

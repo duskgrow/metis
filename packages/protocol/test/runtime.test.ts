@@ -10,6 +10,7 @@ import {
   HOST_PERMISSION_MODES,
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_CONFIG_OPTION_TYPES,
+  HOST_SESSION_ORIGINS,
   HOST_SESSION_STATES,
   METIS_ARTIFACT_KINDS,
   METIS_ARTIFACT_SOURCES,
@@ -39,6 +40,7 @@ import {
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
+  parseHostSessionOrigin,
   parseHostSessionState,
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
@@ -155,7 +157,11 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 29)
+    assert.deepEqual(HOST_SESSION_ORIGINS, ['user', 'subagent', 'sidecar'])
+    assert.equal(parseHostSessionOrigin('sidecar'), 'sidecar')
+    assert.equal(parseHostSessionOrigin(' SUBAGENT '), 'subagent')
+    assert.equal(parseHostSessionOrigin('chief'), undefined)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 31)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -163,6 +169,8 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       roles: '/api/metis/runtime/roles',
       permissionsBaseline: '/api/metis/runtime/permissions',
       envSettings: '/api/metis/runtime/env-settings',
+      fastModel: '/api/metis/runtime/fast-model',
+      fastSlots: '/api/metis/runtime/fast-slots',
       engineAuthStatus: '/api/metis/runtime/auth/status',
       engineAuthenticate: '/api/metis/runtime/auth/login',
       engineLogout: '/api/metis/runtime/auth/logout',

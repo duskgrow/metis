@@ -426,8 +426,7 @@ export function WorkItemHomeView({
         !s.archived &&
         !s.isDraft &&
         s.origin !== "subagent" &&
-        s.origin !== "chief" &&
-        !s.delegatedByChief &&
+        s.origin !== "sidecar" &&
         s.hostId === nodeId &&
         !boundSet.has(s.id),
     );

@@ -1,18 +1,25 @@
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  WORK_MCP_ROLES,
+  getWorkMcpToolDefinitions,
+  type WorkMcpRole,
+} from '@metis/work-core'
 
 export type CapabilityMcpServerKind =
   | 'metis-terminal'
   | 'metis-search'
   | 'metis-agents'
   | 'metis-config'
+  | 'metis-work'
 
 export const CAPABILITY_MCP_PROTOCOL_VERSION = '2024-11-05'
 export const MAX_TERMINAL_TOOLS_SCHEMA_BYTES = 2_200
 export const MAX_SEARCH_TOOLS_SCHEMA_BYTES = 1_400
 export const MAX_AGENTS_TOOLS_SCHEMA_BYTES = 2_000
 export const MAX_CONFIG_TOOLS_SCHEMA_BYTES = 1_100
+export const MAX_WORK_TOOLS_SCHEMA_BYTES = 2_560
 export const MAX_CAPABILITY_TOOL_OUTPUT_BYTES = 9_200
 export const DEFAULT_MAX_SHIM_LINE_BYTES = 1024 * 1024
 
@@ -48,6 +55,7 @@ export interface CapabilityMcpShimDispatcherOptions {
   readonly server: CapabilityMcpServerKind
   readonly baseUrl: string
   readonly token: string
+  readonly workRole?: WorkMcpRole
   readonly maxOutputBytes?: number
   readonly fetchImpl?: typeof fetch
 }
@@ -287,9 +295,21 @@ const CONFIG_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
 
 const TRUNCATION_SUFFIX = '\n...[truncated]'
 
+const VALID_WORK_MCP_ROLE_SET: ReadonlySet<string> = new Set<string>(WORK_MCP_ROLES)
+
+export function parseWorkMcpRoleEnv(raw: string | undefined): WorkMcpRole {
+  const trimmed = raw?.trim().toLowerCase()
+  if (trimmed && VALID_WORK_MCP_ROLE_SET.has(trimmed)) {
+    return trimmed as WorkMcpRole
+  }
+  // Fail closed to read-only `'ask'` when missing or unrecognized.
+  return 'ask'
+}
+
 /** Return the compact MCP tool definitions for a built-in capability MCP server. */
 export function getCapabilityMcpTools(
   server: CapabilityMcpServerKind,
+  workRole: WorkMcpRole = 'execute',
 ): readonly CapabilityMcpToolDefinition[] {
   switch (server) {
     case 'metis-terminal':
@@ -300,12 +320,17 @@ export function getCapabilityMcpTools(
       return AGENTS_MCP_TOOLS
     case 'metis-config':
       return CONFIG_MCP_TOOLS
+    case 'metis-work':
+      return getWorkMcpToolDefinitions(workRole) as unknown as readonly CapabilityMcpToolDefinition[]
   }
 }
 
 /** Measure exact UTF-8 JSON byte length of the exported tool schema array. */
-export function getCapabilityMcpToolsByteSize(server: CapabilityMcpServerKind): number {
-  return Buffer.byteLength(JSON.stringify(getCapabilityMcpTools(server)), 'utf8')
+export function getCapabilityMcpToolsByteSize(
+  server: CapabilityMcpServerKind,
+  workRole: WorkMcpRole = 'execute',
+): number {
+  return Buffer.byteLength(JSON.stringify(getCapabilityMcpTools(server, workRole)), 'utf8')
 }
 
 function truncateUtf8Safe(text: string, maxBytes: number): string {
@@ -418,10 +443,11 @@ export function parseCapabilityMcpShimArgs(
     rawServer !== 'metis-terminal' &&
     rawServer !== 'metis-search' &&
     rawServer !== 'metis-agents' &&
-    rawServer !== 'metis-config'
+    rawServer !== 'metis-config' &&
+    rawServer !== 'metis-work'
   ) {
     throw new Error(
-      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal', 'metis-search', 'metis-agents', or 'metis-config'`,
+      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal', 'metis-search', 'metis-agents', 'metis-config', or 'metis-work'`,
     )
   }
   return { server: rawServer }
@@ -437,6 +463,8 @@ function endpointSubpathForServer(server: CapabilityMcpServerKind): string {
       return 'agents'
     case 'metis-config':
       return 'config'
+    case 'metis-work':
+      return 'work'
   }
 }
 
@@ -444,6 +472,7 @@ export function createCapabilityMcpShimDispatcher(
   options: CapabilityMcpShimDispatcherOptions,
 ): CapabilityMcpShimDispatcher {
   const server = options.server
+  const workRole: WorkMcpRole = options.workRole ?? 'ask'
   const normalizedBaseUrl = options.baseUrl.replace(/\/+$/, '')
   const endpoint = `${normalizedBaseUrl}/${endpointSubpathForServer(server)}/call`
   const token = options.token
@@ -637,7 +666,7 @@ export function createCapabilityMcpShimDispatcher(
 
       case 'tools/list':
         return resultResponse(id, {
-          tools: getCapabilityMcpTools(server),
+          tools: getCapabilityMcpTools(server, workRole),
         })
 
       case 'tools/call':
@@ -910,10 +939,12 @@ export async function runCapabilityMcpShimCli(
   }
 
   try {
+    const workRole = parseWorkMcpRoleEnv(env.METIS_WORK_MCP_ROLE)
     const dispatcher = createCapabilityMcpShimDispatcher({
       server: parsedArgs.server,
       baseUrl,
       token,
+      ...(parsedArgs.server === 'metis-work' ? { workRole } : {}),
       fetchImpl: deps.fetchImpl,
     })
     await serveCapabilityMcpStdio({

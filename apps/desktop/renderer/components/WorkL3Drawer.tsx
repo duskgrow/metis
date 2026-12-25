@@ -44,7 +44,7 @@ interface WorkL3DrawerProps {
   initialArtifactId?: WorkArtifactId;
   onClose: () => void;
   onSelectWork: (workId: WorkId) => void;
-  onOpenAsk: (work: WorkRecordDto, quote?: WorkAskQuoteContextDto) => void;
+  onOpenAsk?: (work: WorkRecordDto, quote?: WorkAskQuoteContextDto) => void;
   onInheritHeritage?: (sourceWorkId: WorkId, targetWorkId: WorkId | "__new__") => Promise<void>;
   onOpenFile?: (target: ParsedFileReference) => void;
 }
@@ -293,7 +293,7 @@ export function WorkL3Drawer({
           </div>
 
           <div className="work-drawer-head-actions">
-            {detail && (
+            {detail && onOpenAsk && (
               <button
                 type="button"
                 className="work-btn work-btn-sm work-btn-secondary"
@@ -652,7 +652,7 @@ export function WorkL3Drawer({
           )}
         </div>
 
-        {selectionPop && detail && (
+        {selectionPop && detail && onOpenAsk && (
           <SelectionPopover
             rect={selectionPop.rect}
             boundsRect={readerRef.current?.getBoundingClientRect() ?? null}

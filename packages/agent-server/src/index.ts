@@ -4,7 +4,6 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AuthorizedDeviceStore,
-  METIS_CHIEF_ROUTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
   type NodeHealthSnapshot,
@@ -111,6 +110,7 @@ import {
   createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
   createInternalTerminalCapabilityHandler,
+  createInternalWorkCapabilityHandler,
   isHttpLoopbackOrigin,
   isLoopbackRemoteAddress,
   resolveCapabilityMcpShimEntrypoint,
@@ -133,8 +133,10 @@ import {
   type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
   type InternalTerminalCapabilityHandler,
+  type InternalWorkCapabilityHandler,
   type IssueCapabilityTokenInput,
   type IssuedCapabilityToken,
+  type MetisWorkToolCallerLike,
   type RecordApprovalTicketInput,
 } from "./internal-capability-bridge.ts";
 import {
@@ -145,11 +147,13 @@ import {
   MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
+  MAX_WORK_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
   formatCapabilityToolOutput,
   getCapabilityMcpTools,
   getCapabilityMcpToolsByteSize,
   parseCapabilityMcpShimArgs,
+  parseWorkMcpRoleEnv,
   runCapabilityMcpShimCli,
   serveCapabilityMcpStdio,
   type CapabilityMcpServerKind,
@@ -271,6 +275,7 @@ import {
   deriveModelCatalogFromConfigOptions,
   normalizeAcpDriverId,
   redactSensitiveElicitationContent,
+  resolveWorkMcpRoleForSession,
   toHostEngineCapabilities,
   toPublicAuthMethods,
   type AcpArtifactUpdateSessionEvent,
@@ -327,7 +332,7 @@ import {
   createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
-  isChiefBackingSummary,
+  isSidecarSessionSummary,
   mapDshPresetToHostPermissionMode,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
@@ -423,14 +428,12 @@ import {
 import {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
   METIS_WORK_MCP_SERVER_NAME,
-  buildWorkMcpBuiltinServer,
-  buildWorkMcpServerSpec,
+  buildWorkMcpCatalogSummary,
   createHostMcpCatalogProvider,
   estimateMcpToolSchemasBytes,
+  isMetisWorkMcpServerName,
   normalizeHostMcpTransport,
-  resolveWorkMcpStdioEntryPath,
   sanitizeHostMcpServerSummary,
-  type BuildWorkMcpServerSpecOptions,
   type CreateHostMcpCatalogProviderOptions,
   type DshMcpKeyValueMapOrPairsLike,
   type DshMcpManagerLike,
@@ -442,6 +445,8 @@ import {
   type DshSettingsNamespaceLike,
   type DshToolSchemaLike,
   type DshToolsRegistryLike,
+  type HostBuiltinMcpCatalogEntry,
+  type HostBuiltinMcpDisplaySpec,
   type HostBuiltinMcpServerSpec,
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
@@ -456,67 +461,38 @@ import {
   type MetisHostRuntimeLike,
 } from "./work-executor-driver.ts";
 import {
+  DEFAULT_SIDECAR_COALESCE_MS,
+  DEFAULT_SIDECAR_HUB_CAPACITY,
+  DEFAULT_WORK_EVENT_BUS_CAPACITY,
+  MAX_STREAM_EVENTS_LIMIT,
+  MAX_STREAM_WAIT_MS,
+  SidecarStreamHub,
+  WorkHostEventBus,
+  type PublishWorkStreamEventInput,
+  type SidecarActiveTurn,
+  type SidecarStreamHubOptions,
+  type WaitWorkStreamEventsOptions,
+  type WorkHostEventBusOptions,
+} from "./work-event-bus.ts";
+import {
+  MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES,
   MAX_WORK_HTTP_BODY_BYTES,
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
+  OWNER_UNDO_GRACE_WINDOW_MS,
   WorkHttpError,
   attachDelegationWorkLifecycleSync,
   buildWorkMermaidGraph,
   createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  sanitizeViewportSnippet,
   type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
+  type MetisWorkWorkspaceGitServiceLike,
   type WorkRouteDef,
 } from "./work-http.ts";
-import {
-  CHIEF_BOOT_CONTEXT_MAX_BYTES,
-  CHIEF_LIVE_STATE_MAX_BYTES,
-  compileChiefBootContext,
-  compileChiefLiveStatePrefix,
-  hashWorkspaceCatalog,
-  type ChiefRecentTurn,
-  type ChiefWorkDeltaEvent,
-  type ChiefWorkSummary,
-  type ChiefWorkspaceSummary,
-  type CompileChiefBootContextInput,
-  type CompileChiefLiveStatePrefixInput,
-} from "./chief-context.ts";
-import {
-  CHIEF_HARD_ROLLOVER_WATERMARK,
-  CHIEF_SOFT_ROLLOVER_WATERMARK,
-  ChiefServiceError,
-  MetisChiefService,
-  type ChiefAppendCardInput,
-  type ChiefDelegationServiceLike,
-  type ChiefHostRuntimeLike,
-  type ChiefMemorySummarizer,
-  type ChiefMemorySummaryInput,
-  type ChiefProactiveWakeupInput,
-  type ChiefServiceStatus,
-  type ChiefSessionPolicyRegistryLike,
-  type ChiefWorkServiceLike,
-  type MetisChiefServiceOptions,
-} from "./chief-service.ts";
-import {
-  DEFAULT_CHIEF_BATCH_COALESCE_MS,
-  DEFAULT_CHIEF_CHILD_COALESCE_MS,
-  DEFAULT_CHIEF_HYGIENE_INTERVAL_MS,
-  MetisChiefLoop,
-  type ChiefL3AlertInput,
-  type ChiefLoopDelegationLike,
-  type ChiefLoopServiceLike,
-  type ChiefLoopWorkServiceLike,
-  type ChiefRouterBatchItemLike,
-  type MetisChiefLoopOptions,
-} from "./chief-loop.ts";
-import {
-  MAX_CHIEF_HTTP_BODY_BYTES,
-  METIS_CHIEF_ROUTE_DEFS,
-  createChiefHttpFetchHandler,
-  type ChiefRouteDef,
-} from "./chief-http.ts";
 import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
@@ -629,64 +605,40 @@ import {
 
 export {
   AuthorizedDeviceStore,
-  METIS_CHIEF_ROUTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
 } from "@metis/protocol";
 export {
-  CHIEF_BOOT_CONTEXT_MAX_BYTES,
-  CHIEF_HARD_ROLLOVER_WATERMARK,
-  CHIEF_LIVE_STATE_MAX_BYTES,
-  CHIEF_SOFT_ROLLOVER_WATERMARK,
-  ChiefServiceError,
-  DEFAULT_CHIEF_BATCH_COALESCE_MS,
-  DEFAULT_CHIEF_CHILD_COALESCE_MS,
-  DEFAULT_CHIEF_HYGIENE_INTERVAL_MS,
-  MAX_CHIEF_HTTP_BODY_BYTES,
-  METIS_CHIEF_ROUTE_DEFS,
-  MetisChiefLoop,
-  MetisChiefService,
-  compileChiefBootContext,
-  compileChiefLiveStatePrefix,
-  createChiefHttpFetchHandler,
-  hashWorkspaceCatalog,
-  type ChiefAppendCardInput,
-  type ChiefDelegationServiceLike,
-  type ChiefHostRuntimeLike,
-  type ChiefL3AlertInput,
-  type ChiefLoopDelegationLike,
-  type ChiefLoopServiceLike,
-  type ChiefLoopWorkServiceLike,
-  type ChiefMemorySummarizer,
-  type ChiefMemorySummaryInput,
-  type ChiefProactiveWakeupInput,
-  type ChiefRecentTurn,
-  type ChiefRouteDef,
-  type ChiefRouterBatchItemLike,
-  type ChiefServiceStatus,
-  type ChiefSessionPolicyRegistryLike,
-  type ChiefWorkDeltaEvent,
-  type ChiefWorkServiceLike,
-  type ChiefWorkSummary,
-  type ChiefWorkspaceSummary,
-  type CompileChiefBootContextInput,
-  type CompileChiefLiveStatePrefixInput,
-  type MetisChiefLoopOptions,
-  type MetisChiefServiceOptions,
+  DEFAULT_SIDECAR_COALESCE_MS,
+  DEFAULT_SIDECAR_HUB_CAPACITY,
+  DEFAULT_WORK_EVENT_BUS_CAPACITY,
+  MAX_STREAM_EVENTS_LIMIT,
+  MAX_STREAM_WAIT_MS,
+  SidecarStreamHub,
+  WorkHostEventBus,
+  type PublishWorkStreamEventInput,
+  type SidecarActiveTurn,
+  type SidecarStreamHubOptions,
+  type WaitWorkStreamEventsOptions,
+  type WorkHostEventBusOptions,
 };
 export {
+  MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES,
   MAX_WORK_HTTP_BODY_BYTES,
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
+  OWNER_UNDO_GRACE_WINDOW_MS,
   WorkHttpError,
   attachDelegationWorkLifecycleSync,
   buildWorkMermaidGraph,
   createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  sanitizeViewportSnippet,
   type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
+  type MetisWorkWorkspaceGitServiceLike,
   type WorkRouteDef,
 };
 export {
@@ -699,7 +651,7 @@ export {
   createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
-  isChiefBackingSummary,
+  isSidecarSessionSummary,
   mapDshPresetToHostPermissionMode,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
@@ -880,6 +832,7 @@ export {
   createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
   createInternalTerminalCapabilityHandler,
+  createInternalWorkCapabilityHandler,
   isHttpLoopbackOrigin,
   isLoopbackRemoteAddress,
   resolveCapabilityMcpShimEntrypoint,
@@ -902,8 +855,10 @@ export {
   type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
   type InternalTerminalCapabilityHandler,
+  type InternalWorkCapabilityHandler,
   type IssueCapabilityTokenInput,
   type IssuedCapabilityToken,
+  type MetisWorkToolCallerLike,
   type RecordApprovalTicketInput,
 };
 export {
@@ -914,11 +869,13 @@ export {
   MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
+  MAX_WORK_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
   formatCapabilityToolOutput,
   getCapabilityMcpTools,
   getCapabilityMcpToolsByteSize,
   parseCapabilityMcpShimArgs,
+  parseWorkMcpRoleEnv,
   runCapabilityMcpShimCli,
   serveCapabilityMcpStdio,
   type CapabilityMcpServerKind,
@@ -1054,6 +1011,7 @@ export {
   deriveModelCatalogFromConfigOptions,
   normalizeAcpDriverId,
   redactSensitiveElicitationContent,
+  resolveWorkMcpRoleForSession,
   toHostEngineCapabilities,
   toPublicAuthMethods,
   type AcpArtifactUpdateSessionEvent,
@@ -1101,14 +1059,12 @@ export {
 export {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
   METIS_WORK_MCP_SERVER_NAME,
-  buildWorkMcpBuiltinServer,
-  buildWorkMcpServerSpec,
+  buildWorkMcpCatalogSummary,
   createHostMcpCatalogProvider,
   estimateMcpToolSchemasBytes,
+  isMetisWorkMcpServerName,
   normalizeHostMcpTransport,
-  resolveWorkMcpStdioEntryPath,
   sanitizeHostMcpServerSummary,
-  type BuildWorkMcpServerSpecOptions,
   type CreateHostMcpCatalogProviderOptions,
   type DshMcpKeyValueMapOrPairsLike,
   type DshMcpManagerLike,
@@ -1120,6 +1076,8 @@ export {
   type DshSettingsNamespaceLike,
   type DshToolSchemaLike,
   type DshToolsRegistryLike,
+  type HostBuiltinMcpCatalogEntry,
+  type HostBuiltinMcpDisplaySpec,
   type HostBuiltinMcpServerSpec,
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
@@ -1395,46 +1353,6 @@ async function bridgeNodeRequestToFetch(
   }
 }
 
-function isAlreadyRegisteredMcpError(error: unknown): boolean {
-  if (error && typeof error === "object") {
-    const code = (error as { readonly code?: unknown }).code;
-    if (typeof code === "string") {
-      const normCode = code.toLowerCase();
-      if (
-        normCode.includes("already") ||
-        normCode.includes("duplicate") ||
-        normCode.includes("exists") ||
-        normCode === "eexist"
-      ) {
-        return true;
-      }
-    }
-  }
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : "";
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("already registered") ||
-    lower.includes("already exists") ||
-    lower.includes("duplicate")
-  );
-}
-
-function hasMcpServerInViews(views: unknown, serverName: string): boolean {
-  if (!Array.isArray(views)) return false;
-  return views.some(
-    (view) =>
-      view !== null &&
-      typeof view === "object" &&
-      typeof (view as { readonly name?: unknown }).name === "string" &&
-      (view as { readonly name: string }).name.trim() === serverName,
-  );
-}
-
 function provideHostService(
   ctx: Record<string, any>,
   serviceName: string,
@@ -1504,104 +1422,12 @@ export function apply(
   );
 
   const sessionEventBus = new SessionEventBus();
-  const workMcpBuiltin = buildWorkMcpBuiltinServer({ metisHome });
-  if (typeof ctx.inject === "function") {
-    ctx.inject(["mcpManager"], (mcpCtx: Record<string, any>) => {
-      const mcpManager = mcpCtx.mcpManager as DshMcpManagerLike | undefined;
-      if (typeof mcpManager?.register !== "function") return;
-      const spec = workMcpBuiltin.spec;
-      if (spec.transport === "http") return;
-
-      const serversSource = mcpManager.config?.servers;
-      let configuredServers: Readonly<Record<string, unknown>> | undefined;
-      if (
-        serversSource &&
-        typeof serversSource === "object" &&
-        "get" in serversSource &&
-        typeof serversSource.get === "function"
-      ) {
-        try {
-          configuredServers = serversSource.get() as
-            | Readonly<Record<string, unknown>>
-            | undefined;
-        } catch {
-          configuredServers = undefined;
-        }
-      } else {
-        configuredServers = serversSource as
-          | Readonly<Record<string, unknown>>
-          | undefined;
-      }
-      if (
-        configuredServers &&
-        typeof configuredServers === "object" &&
-        Object.prototype.hasOwnProperty.call(configuredServers, spec.name)
-      ) {
-        return;
-      }
-
-      const registerWorkMcp = (): void => {
-        const envRecord: Record<string, string> = {};
-        for (const pair of spec.env ?? []) {
-          envRecord[pair.name] = pair.value;
-        }
-        let dispose: (() => void) | void;
-        try {
-          dispose = mcpManager.register!(spec.name, {
-            transport: "stdio",
-            command: spec.command,
-            args: spec.args ? [...spec.args] : [],
-            env: envRecord,
-          });
-        } catch (error) {
-          if (isAlreadyRegisteredMcpError(error)) {
-            return;
-          }
-          throw error;
-        }
-        if (typeof dispose === "function") {
-          if (typeof mcpCtx.effect === "function") {
-            mcpCtx.effect(() => dispose);
-          } else if (typeof ctx.effect === "function") {
-            ctx.effect(() => dispose);
-          }
-        }
-      };
-
-      if (typeof mcpManager.list === "function") {
-        let listResult: unknown;
-        try {
-          listResult = mcpManager.list();
-        } catch {
-          listResult = undefined;
-        }
-        if (
-          listResult !== null &&
-          typeof listResult === "object" &&
-          "then" in listResult &&
-          typeof (listResult as PromiseLike<unknown>).then === "function"
-        ) {
-          void Promise.resolve(listResult)
-            .then((views) => {
-              if (!hasMcpServerInViews(views, spec.name)) {
-                registerWorkMcp();
-              }
-            })
-            .catch(() => {
-              // Ignore async list/register errors during lazy startup hook.
-            });
-          return;
-        }
-        if (hasMcpServerInViews(listResult, spec.name)) {
-          return;
-        }
-      }
-
-      registerWorkMcp();
-    });
-  }
+  // Bypass #1 closed: metis-work is NEVER registered as a direct-SQLite stdio
+  // MCP subprocess on DSH `mcpManager`. DSH receives Work tools in-process via
+  // `@metis/agent-base` (`metisWorkService`), while ACP sessions receive Work
+  // tools exclusively through `InternalCapabilityBridge` shim.
   const mcpCatalogProvider = createHostMcpCatalogProvider(ctx, {
-    builtinServers: [workMcpBuiltin],
+    builtinServers: [buildWorkMcpCatalogSummary()],
   });
   const roleRegistry = new MetisRoleRegistry({
     rolesDir: resolveMetisRolesDir(metisHome),
@@ -1775,23 +1601,6 @@ export function apply(
   }
 
   let workServiceRef: MetisWorkService | undefined;
-  const getKnownChiefBackingSessionIds = (): ReadonlySet<string> => {
-    const ids = new Set<string>();
-    const kernel = workServiceRef?.getKernelIfOpen();
-    if (!kernel) return ids;
-    const thread = kernel.getChiefThread("main");
-    if (thread?.activeSessionId) {
-      ids.add(thread.activeSessionId);
-    }
-    const rollovers = kernel.listChiefRollovers({ threadId: "main", limit: 1_000 });
-    for (const record of rollovers) {
-      if (record.fromSessionId) ids.add(record.fromSessionId);
-      if (record.toSessionId) ids.add(record.toSessionId);
-    }
-    return ids;
-  };
-  const isKnownChiefBackingSessionId = (sessionId: string): boolean =>
-    getKnownChiefBackingSessionIds().has(sessionId);
 
   const hostRuntime = new MetisHostRuntime(
     [
@@ -1818,8 +1627,6 @@ export function apply(
       internalCapabilityBridge,
       fileArtifactStore,
       metisHome,
-      isKnownChiefBackingSessionId,
-      getKnownChiefBackingSessionIds,
     },
   );
   const listRegisteredWorkspacePaths = (): readonly string[] => {
@@ -1987,6 +1794,8 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.sessionEvents, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.sessionAttachment, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.sessionArtifacts, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.fastModel, methods: ["GET", "PUT"] },
+    { path: METIS_RUNTIME_ROUTES.fastSlots, methods: ["POST"] },
   ];
 
   if (typeof ctx.connection?.fetch?.register === "function") {
@@ -2038,9 +1847,14 @@ export function apply(
     }
   }
 
+  const workspaceGitService = new WorkspaceGitService({ metisHome });
   const workService = new MetisWorkService({
     metisHome,
     hostRuntime,
+    workspaceGitService,
+    roleRegistry,
+    sessionPolicyRegistry,
+    listRegisteredWorkspaces: listRegisteredWorkspacePaths,
     onDshSessionPolicy: (sessionId, policy) => {
       sessionPolicyRegistry.setDshWorkPolicy(sessionId, policy);
     },
@@ -2052,31 +1866,14 @@ export function apply(
     },
   });
   workServiceRef = workService;
+  internalCapabilityBridge.setWorkHandler(
+    createInternalWorkCapabilityHandler(workService),
+  );
+  provideHostService(ctx, "metisWorkService", workService);
   const workFetchHandler = createWorkFetchHandler(workService);
-
-  const chiefService = new MetisChiefService({
-    metisHome,
-    hostRuntime,
-    workService,
-    delegationService: metisDelegationService,
-    sessionPolicyRegistry,
-    roleRegistry,
-    eventBus: sessionEventBus,
-    listRegisteredWorkspaces: listRegisteredWorkspacePaths,
-  });
-  const chiefLoop = new MetisChiefLoop({
-    chiefService,
-    delegationService: metisDelegationService,
-    workService,
-    wakeOnChildCompletion: false,
-  });
-  const chiefFetchHandler = createChiefHttpFetchHandler(chiefService);
-  provideHostService(ctx, "metisChiefService", chiefService);
 
   ctx.effect?.(() => () => {
     detachDelegationWorkLifecycleSync();
-    chiefLoop.dispose();
-    chiefService.dispose();
     void workService.dispose();
   });
 
@@ -2087,14 +1884,6 @@ export function apply(
         methods: [...def.methods],
         requestBody: "buffered",
         fetch: workFetchHandler,
-      });
-    }
-    for (const def of METIS_CHIEF_ROUTE_DEFS) {
-      ctx.connection.fetch.register({
-        path: def.path,
-        methods: [...def.methods],
-        requestBody: "buffered",
-        fetch: chiefFetchHandler,
       });
     }
   } else if (
@@ -2131,41 +1920,6 @@ export function apply(
               def.path,
               workFetchHandler,
               MAX_WORK_HTTP_BODY_BYTES,
-            );
-          },
-        }),
-      );
-    }
-    for (const def of METIS_CHIEF_ROUTE_DEFS) {
-      ctx.effect?.(() =>
-        ctx.webServer.register({
-          kind: "exact",
-          path: def.path,
-          handler: async (
-            req: IncomingMessage,
-            res: ServerResponse,
-          ): Promise<void> => {
-            const admission = ctx.connection.admit(req);
-            if ("rejection" in admission) {
-              res.writeHead(admission.rejection, {
-                "cache-control": "no-store",
-              });
-              res.end(
-                admission.rejection === 401 ? "unauthorized" : "forbidden",
-              );
-              return;
-            }
-            if (admission.peer?.principal?.kind !== "owner") {
-              res.writeHead(403, { "cache-control": "no-store" });
-              res.end("forbidden");
-              return;
-            }
-            await bridgeNodeRequestToFetch(
-              req,
-              res,
-              def.path,
-              chiefFetchHandler,
-              MAX_CHIEF_HTTP_BODY_BYTES,
             );
           },
         }),
@@ -2283,7 +2037,6 @@ export function apply(
     }
   }
 
-  const workspaceGitService = new WorkspaceGitService({ metisHome });
   const workspaceGitFetchHandler =
     createWorkspaceGitFetchHandler(workspaceGitService);
   const workspaceGitRouteDefs: ReadonlyArray<{

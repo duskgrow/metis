@@ -2387,30 +2387,6 @@ export function createElectronSessionActions(
       queuedMap[sessionId] = next;
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) target.queuedCount = next.length;
-      const matchedChiefNodeIds: Array<{
-        readonly chiefNodeId: string;
-        readonly prevQueued: readonly QueuedMessageItem[];
-      }> = [];
-      if (state.chiefByNode) {
-        for (const [chiefNodeId, entry] of Object.entries(state.chiefByNode)) {
-          if (
-            (entry.thread?.activeSessionId === sessionId ||
-              `chief:${chiefNodeId}` === sessionId) &&
-            entry.queuedMessages
-          ) {
-            matchedChiefNodeIds.push({
-              chiefNodeId,
-              prevQueued: entry.queuedMessages,
-            });
-            state.chiefByNode[chiefNodeId] = {
-              ...entry,
-              queuedMessages: entry.queuedMessages.filter(
-                (item) => item.id !== itemId,
-              ),
-            };
-          }
-        }
-      }
       emit();
 
       if (itemId.startsWith("opt-")) return;
@@ -2437,17 +2413,6 @@ export function createElectronSessionActions(
         }
         queuedMap[sessionId] = prev;
         if (target) target.queuedCount = prev.length;
-        if (state.chiefByNode) {
-          for (const { chiefNodeId, prevQueued } of matchedChiefNodeIds) {
-            const cur = state.chiefByNode[chiefNodeId];
-            if (cur) {
-              state.chiefByNode[chiefNodeId] = {
-                ...cur,
-                queuedMessages: prevQueued,
-              };
-            }
-          }
-        }
         recordError(res, "移除排队消息失败");
       }
     },

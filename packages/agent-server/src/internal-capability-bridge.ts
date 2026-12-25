@@ -44,11 +44,15 @@ export type InternalCapabilityScope =
   | 'agents.delegate'
   | 'agents.message'
   | 'metis.config'
+  | 'work.read'
+  | 'work.signal'
+  | 'work.mutate'
 export type InternalCapabilityServerName =
   | 'metis-terminal'
   | 'metis-search'
   | 'metis-agents'
   | 'metis-config'
+  | 'metis-work'
 
 export interface CapabilityTokenBinding {
   readonly tokenId: string
@@ -128,6 +132,16 @@ export interface InternalConfigCapabilityHandler {
   }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
 }
 
+export interface InternalWorkCapabilityHandler {
+  callTool(input: {
+    readonly sessionId: string
+    readonly cwd: string
+    readonly tool: string
+    readonly arguments: Record<string, unknown>
+    readonly meta?: Record<string, unknown>
+  }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
+}
+
 export type CapabilityAuthResult =
   | { readonly ok: true; readonly binding: CapabilityTokenBinding }
   | { readonly ok: false; readonly status: 401 | 403; readonly error: string }
@@ -137,6 +151,7 @@ export interface InternalCapabilityBridgeOptions {
   readonly searchHandler?: InternalSearchCapabilityHandler
   readonly agentsHandler?: InternalAgentsCapabilityHandler
   readonly configHandler?: InternalConfigCapabilityHandler
+  readonly workHandler?: InternalWorkCapabilityHandler
   readonly authorizeToolCall?: CapabilityAuthorizer
   readonly maxBodyBytes?: number
   readonly now?: () => number
@@ -149,6 +164,7 @@ export interface BuildCapabilityMcpServerConfigInput {
   readonly token: string
   readonly nodePath?: string
   readonly shimPath?: string
+  readonly extraEnv?: Readonly<Record<string, string>>
 }
 
 export interface CapabilityMcpServerConfig {
@@ -196,6 +212,9 @@ const VALID_SCOPES: ReadonlySet<string> = new Set<InternalCapabilityScope>([
   'agents.delegate',
   'agents.message',
   'metis.config',
+  'work.read',
+  'work.signal',
+  'work.mutate',
 ])
 
 const UNSAFE_JSON_KEYS: ReadonlySet<string> = new Set([
@@ -435,6 +454,20 @@ function matchCapabilityRoute(rawUrl: string | undefined): MatchedCapabilityRout
   if (subpath === '/config/call') {
     return { requiredAnyScopes: ['metis.config'], server: 'metis-config' }
   }
+  if (subpath === '/work/call') {
+    return {
+      requiredAnyScopes: ['work.read', 'work.signal', 'work.mutate'],
+      server: 'metis-work',
+    }
+  }
+  return undefined
+}
+
+function requiredScopeForWorkTool(tool: string): InternalCapabilityScope | undefined {
+  const normalized = tool.trim().toLowerCase()
+  if (normalized === 'work_query' || normalized === 'work_recall') return 'work.read'
+  if (normalized === 'work_signal') return 'work.signal'
+  if (normalized === 'work_mutate') return 'work.mutate'
   return undefined
 }
 
@@ -543,14 +576,27 @@ export function buildCapabilityMcpServerConfig(
     throw new Error('Invalid capability bridge token')
   }
   const shimPath = input.shimPath ?? resolveCapabilityMcpShimEntrypoint()
+  const env: Record<string, string> = {}
+  if (input.extraEnv) {
+    for (const [key, value] of Object.entries(input.extraEnv)) {
+      if (
+        !key ||
+        key.includes('\0') ||
+        typeof value !== 'string' ||
+        value.includes('\0')
+      ) {
+        continue
+      }
+      env[key] = value
+    }
+  }
+  env.METIS_CAPABILITY_URL = baseUrl
+  env.METIS_CAPABILITY_TOKEN = token
   return {
     name: input.server,
     command: input.nodePath ?? process.execPath,
     args: [shimPath, '--server', input.server],
-    env: {
-      METIS_CAPABILITY_URL: baseUrl,
-      METIS_CAPABILITY_TOKEN: token,
-    },
+    env,
   }
 }
 
@@ -564,6 +610,7 @@ export class InternalCapabilityBridge {
   private searchHandler: InternalSearchCapabilityHandler | undefined
   private agentsHandler: InternalAgentsCapabilityHandler | undefined
   private configHandler: InternalConfigCapabilityHandler | undefined
+  private workHandler: InternalWorkCapabilityHandler | undefined
   private authorizeToolCall: CapabilityAuthorizer | undefined
   private readonly maxBodyBytes: number
   private readonly now: () => number
@@ -583,6 +630,7 @@ export class InternalCapabilityBridge {
     this.searchHandler = options.searchHandler
     this.agentsHandler = options.agentsHandler
     this.configHandler = options.configHandler
+    this.workHandler = options.workHandler
     this.authorizeToolCall = options.authorizeToolCall
     this.maxBodyBytes =
       typeof options.maxBodyBytes === 'number' &&
@@ -608,6 +656,10 @@ export class InternalCapabilityBridge {
 
   setConfigHandler(handler: InternalConfigCapabilityHandler | undefined): void {
     this.configHandler = handler
+  }
+
+  setWorkHandler(handler: InternalWorkCapabilityHandler | undefined): void {
+    this.workHandler = handler
   }
 
   setAuthorizeToolCall(authorizer: CapabilityAuthorizer | undefined): void {
@@ -922,6 +974,26 @@ export class InternalCapabilityBridge {
     }
     const tool = rawBody.tool.trim()
 
+    if (route.server === 'metis-work') {
+      const requiredWorkScope = requiredScopeForWorkTool(tool)
+      if (!requiredWorkScope) {
+        sendJsonResponse(res, 400, {
+          ok: false,
+          isError: true,
+          error: `Unknown metis-work tool: ${tool}`,
+        })
+        return
+      }
+      if (!auth.binding.allowedCapabilities.has(requiredWorkScope)) {
+        sendJsonResponse(res, 403, {
+          ok: false,
+          isError: true,
+          error: `Capability token lacks required scope '${requiredWorkScope}' for tool '${tool}'`,
+        })
+        return
+      }
+    }
+
     const rawArgs = rawBody.arguments === undefined ? {} : rawBody.arguments
     if (!isPlainObject(rawArgs)) {
       sendJsonResponse(res, 400, {
@@ -992,7 +1064,9 @@ export class InternalCapabilityBridge {
           ? this.searchHandler
           : route.server === 'metis-agents'
             ? this.agentsHandler
-            : this.configHandler
+            : route.server === 'metis-config'
+              ? this.configHandler
+              : this.workHandler
     if (!handler) {
       sendJsonResponse(res, 503, {
         ok: false,
@@ -1425,6 +1499,48 @@ export function createInternalAgentsCapabilityHandler(
         return {
           result: {
             error: `Unknown metis-agents tool: ${input.tool}`,
+            code: 'INVALID_INPUT',
+          },
+          isError: true,
+        }
+      }
+      return service.callTool(
+        { sessionId: input.sessionId, cwd: input.cwd },
+        tool,
+        args,
+      )
+    },
+  }
+}
+
+export interface MetisWorkToolCallerLike {
+  callTool(
+    ctx: { readonly sessionId: string; readonly cwd?: string },
+    tool: 'work_query' | 'work_mutate' | 'work_recall' | 'work_signal',
+    args: Record<string, unknown>,
+  ): Promise<{ readonly result: unknown; readonly isError?: boolean }>
+}
+
+/**
+ * Adapt `MetisWorkService` to `InternalWorkCapabilityHandler` for the
+ * loopback `metis-work` MCP bridge.
+ */
+export function createInternalWorkCapabilityHandler(
+  service: MetisWorkToolCallerLike,
+): InternalWorkCapabilityHandler {
+  return {
+    async callTool(input) {
+      const tool = input.tool.trim().toLowerCase()
+      const args = stripMcpSyntheticInputKeys(input.arguments) ?? {}
+      if (
+        tool !== 'work_query' &&
+        tool !== 'work_mutate' &&
+        tool !== 'work_recall' &&
+        tool !== 'work_signal'
+      ) {
+        return {
+          result: {
+            error: `Unknown metis-work tool: ${input.tool}`,
             code: 'INVALID_INPUT',
           },
           isError: true,

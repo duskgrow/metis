@@ -647,11 +647,11 @@ test("Renderer strict diff approval card, approval payload normalization, and Se
     ),
   );
   assert.ok(rolesHtml.includes("任务编排"));
-  assert.ok(rolesHtml.includes("Metis"));
   assert.ok(rolesHtml.includes("架构规划"));
   assert.ok(rolesHtml.includes("执行子代理"));
   assert.ok(rolesHtml.includes("探索调研员"));
   assert.ok(rolesHtml.includes("对抗审查顾问"));
+  assert.equal(rolesHtml.includes('data-testid="settings-role-card-chief"'), false);
   assert.equal(rolesHtml.includes("生图专员"), false);
   assert.equal(rolesHtml.includes("image-gen"), false);
   assert.ok(rolesHtml.includes("全局权限基线"));
@@ -840,10 +840,10 @@ test("M1: SettingsRolesTab preserves unedited match predicates, hidden role fiel
   assert.equal(savedEditedAllow.delegation?.interaction, "continuable");
 });
 
-test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in roles", () => {
+test("M2: DEFAULT_MOCK_ROLES matches the 5 canonical backend-agnostic built-in roles", () => {
   assert.deepEqual(
     DEFAULT_MOCK_ROLES.map((r) => r.id),
-    ["orchestrator", "chief", "planner", "worker", "explorer", "reviewer"],
+    ["orchestrator", "planner", "worker", "explorer", "reviewer"],
   );
   for (const role of DEFAULT_MOCK_ROLES) {
     parseMetisRoleSpec(role);
@@ -868,15 +868,6 @@ test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in r
   assert.deepEqual(defaultRole.delegation?.allow, ["*"]);
   assert.equal(defaultRole.delegation?.allowedSubagents, undefined);
   assert.equal(defaultRole.delegation?.maxDepth, 2);
-
-  const chiefRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "chief")!;
-  assert.equal(chiefRole.permissions.sandbox, "read-only");
-  assert.deepEqual(chiefRole.delegation?.allow, [
-    "explorer",
-    "planner",
-    "orchestrator",
-  ]);
-  assert.equal(chiefRole.dispatch?.delegatable, false);
 
   const plannerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
   assert.equal(plannerRole.permissions.sandbox, "read-only");
@@ -1558,24 +1549,24 @@ test("Role default model applies on New Session, setDraftRole, saveRole, hydrati
   assert.equal(snapAfterRoleSwitch.draftSession?.provider, claude.provider);
   assert.equal(snapAfterRoleSwitch.draftSession?.model, claude.id);
 
-  // 6. createMaterializedSession (used by CoPilotDock) also respects target role preset when explicit model omitted
+  // 6. createMaterializedSession also respects target role preset when explicit model omitted
   await bridge.saveRole!("local", {
     patch: {
       schemaVersion: 1,
-      id: "chief",
+      id: "explorer",
       extendsBuiltin: true,
       runtime: { preferredModel: codex.id, effort: "low" },
     },
   });
-  const chiefSid = await bridge.createMaterializedSession?.("local", "metis", {
-    roleId: "chief",
+  const explorerSid = await bridge.createMaterializedSession?.("local", "metis", {
+    roleId: "explorer",
   });
-  assert.ok(chiefSid);
-  const snapAfterChief = await bridge.getSnapshot();
-  const chiefSession = snapAfterChief.sessions.find((s) => s.id === chiefSid);
-  assert.equal(chiefSession?.provider, codex.provider);
-  assert.equal(chiefSession?.model, codex.id);
-  assert.equal(chiefSession?.effort, "low");
+  assert.ok(explorerSid);
+  const snapAfterExplorer = await bridge.getSnapshot();
+  const explorerSession = snapAfterExplorer.sessions.find((s) => s.id === explorerSid);
+  assert.equal(explorerSession?.provider, codex.provider);
+  assert.equal(explorerSession?.model, codex.id);
+  assert.equal(explorerSession?.effort, "low");
 
   // 7. Duplicate bare model IDs across providers disambiguate cleanly & custom/unprobed ACP models work with engineAffinity
   const dupCatalog = [

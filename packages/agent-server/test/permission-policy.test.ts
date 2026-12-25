@@ -733,7 +733,6 @@ test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspac
 
 test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict baseline and fail-closed unknown targets', () => {
   const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
-  const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
   const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
   const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
   const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
@@ -837,7 +836,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
   assert.equal(readDefault.request.configOp, 'read')
   assert.equal(readDefault.result.effectiveDecision, 'allow')
 
-  for (const nonConfigRole of [routerRole, plannerRole, workerRole, explorerRole, reviewerRole, imageGenRole]) {
+  for (const nonConfigRole of [plannerRole, workerRole, explorerRole, reviewerRole, imageGenRole]) {
     assert.equal(
       evaluateAcpRolePermission({
         role: nonConfigRole,
@@ -929,10 +928,10 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
     )
   }
 
-  // Router allows ['explorer'] only, denies fs.write and terminal.exec, allows normal work_mutate
+  // Planner allows ['explorer', 'reviewer'], denies worker delegation and terminal.exec
   assert.equal(
     evaluateAcpRolePermission({
-      role: routerRole,
+      role: plannerRole,
       req: {
         toolName: 'metis-agents/agent_spawn',
         raw: { toolCall: { rawInput: { role: 'explorer', prompt: 'Inspect repo' } } },
@@ -943,7 +942,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
   )
   assert.equal(
     evaluateAcpRolePermission({
-      role: routerRole,
+      role: plannerRole,
       req: {
         toolName: 'metis-agents/agent_spawn',
         raw: { toolCall: { rawInput: { role: 'worker', prompt: 'Blocked' } } },
@@ -954,7 +953,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
   )
   assert.equal(
     evaluateRolePermissionWithBuiltinSemantics({
-      role: routerRole,
+      role: explorerRole,
       request: { capability: 'fs.write', path: 'docs/guide.md', inWorkspace: true },
       globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
     }).effectiveDecision,
@@ -962,7 +961,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
   )
   assert.equal(
     evaluateRolePermissionWithBuiltinSemantics({
-      role: routerRole,
+      role: explorerRole,
       request: { capability: 'terminal.exec', command: 'ls' },
       globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
     }).effectiveDecision,

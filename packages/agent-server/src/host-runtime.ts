@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { isMetisChiefRootPath, isMetisInternalControlPath } from '@metis/dsh-adapter'
+import { existsSync, mkdirSync } from 'node:fs'
+import {
+  isMetisInternalControlPath,
+  isMetisWorkSidecarPath,
+  resolveMetisWorkSidecarDir,
+} from '@metis/dsh-adapter'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   MAX_METIS_PROMPT_CONTENT_PARTS,
   METIS_RUNTIME_ROUTES,
+  createDefaultFastModelConfig,
   deriveCompatPermissionModeFromRole,
   formatMetisInlineContextPart,
   isValidMetisCapabilityId,
@@ -910,7 +915,6 @@ export interface AcpSessionViewLike {
   readonly lastTelemetry?: AcpTurnTelemetryLike
   readonly pendingPermissions?: readonly AcpPendingPermissionLike[]
   readonly origin?: HostSessionOrigin
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: string
   readonly subagentLabel?: string
@@ -1030,7 +1034,7 @@ export interface AcpEngineServiceLike {
     readonly roleId?: string
     readonly model?: string
     readonly onAsk?: MetisOnAskPolicy
-    readonly origin?: 'subagent' | 'chief'
+    readonly origin?: 'subagent' | 'sidecar'
     readonly parentSessionId?: string
     readonly subagentMode?: 'one-shot' | 'continuable' | 'unknown'
     readonly subagentLabel?: string
@@ -2629,7 +2633,7 @@ export function createDshEngineRuntime(
   const dshMcpCatalogProvider =
     options.mcpCatalogProvider ?? createHostMcpCatalogProvider(ctx as HostMcpContextLike)
   const effectiveMetisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
-  const dshChiefOverlayOpts: ChiefIsolationOverlayOptions = {
+  const dshSidecarOverlayOpts: SidecarIsolationOverlayOptions = {
     ...(effectiveMetisHome ? { metisHome: effectiveMetisHome } : {}),
   }
   const syntheticArtifactUpdates = new Map<
@@ -2862,10 +2866,10 @@ export function createDshEngineRuntime(
         : undefined
     const permissionMode = mapDshPresetToHostPermissionMode(preset)
     const origin: HostSessionOrigin =
-      header?.origin === 'subagent' || header?.origin === 'chief'
+      header?.origin === 'subagent' || header?.origin === 'sidecar'
         ? header.origin
-        : !header?.parentSession && cwd && isMetisChiefRootPath(cwd, effectiveMetisHome)
-          ? 'chief'
+        : !header?.parentSession && cwd && isMetisWorkSidecarPath(cwd, effectiveMetisHome)
+          ? 'sidecar'
           : 'user'
     const lastSeq =
       typeof session?.seq === 'number' && Number.isFinite(session.seq)
@@ -2913,8 +2917,8 @@ export function createDshEngineRuntime(
         const liveModel = live?.model?.current?.()
         const cwd = item.cwd ?? liveSession?.header?.cwd ?? ''
         const origin: HostSessionOrigin =
-          item.origin === 'chief' || liveSession?.header?.origin === 'chief'
-            ? 'chief'
+          item.origin === 'sidecar' || liveSession?.header?.origin === 'sidecar'
+            ? 'sidecar'
             : item.origin === 'subagent' ||
                 liveSession?.header?.origin === 'subagent' ||
                 isRecord(item.projections?.values?.subagent)
@@ -2922,8 +2926,8 @@ export function createDshEngineRuntime(
               : !item.parentSessionId &&
                   !liveSession?.header?.parentSession &&
                   cwd &&
-                  isMetisChiefRootPath(cwd, effectiveMetisHome)
-                ? 'chief'
+                  isMetisWorkSidecarPath(cwd, effectiveMetisHome)
+                ? 'sidecar'
                 : 'user'
         const rawSubMode = parseSubagentMode(item.subagentMode)
         const proj = extractDshProjectionMetadata(item.projections?.values, {
@@ -3348,7 +3352,7 @@ export function createDshEngineRuntime(
             options.sessionPolicyRegistry,
             options.roleRegistry,
             undefined,
-            dshChiefOverlayOpts,
+            dshSidecarOverlayOpts,
           )
         : undefined
       eventBus?.notify(req.sessionId)
@@ -3436,7 +3440,7 @@ export function createDshEngineRuntime(
           options.sessionPolicyRegistry,
           options.roleRegistry,
           undefined,
-          dshChiefOverlayOpts,
+          dshSidecarOverlayOpts,
         ),
       )
     },
@@ -3449,7 +3453,7 @@ export function createDshEngineRuntime(
             options.sessionPolicyRegistry,
             options.roleRegistry,
             undefined,
-            dshChiefOverlayOpts,
+            dshSidecarOverlayOpts,
           )
         : undefined
     },
@@ -3464,10 +3468,31 @@ export function createDshEngineRuntime(
       const rawCwd = optStr(req.cwd)
       const requestedSessionId = optStr(req.sessionId)
       const agentPreset = optStr(req.agentPreset)
+      const reqParentSessionId = optStr(req.parentSessionId)
+      const reqSubagentLabel = optStr(req.subagentLabel)
+      const reqSubagentName = optStr(req.subagentName)
+      const reqSystemPromptAppend = optStr(req.systemPromptAppend)
+      const reqWorkContext = optStr(req.workContext)
+      const isSidecar =
+        req.origin === 'sidecar' ||
+        Boolean(rawCwd && isMetisWorkSidecarPath(rawCwd, effectiveMetisHome))
+      if (isSidecar && reqParentSessionId !== undefined) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', 'sidecar 会话不能指定 parentSessionId')
+      }
+      const isDelegatedChild =
+        !isSidecar && (req.origin === 'subagent' || reqParentSessionId !== undefined)
+
       const rawRoleId = optStr(req.roleId)
       let requestedRoleId: string | undefined
       let resolvedRole: MetisRoleSpec | undefined
-      if (rawRoleId) {
+      if (isSidecar) {
+        if (options.roleRegistry) {
+          resolvedRole = options.roleRegistry.getRole('explorer')
+          requestedRoleId = resolvedRole?.id ?? 'explorer'
+        } else {
+          requestedRoleId = 'explorer'
+        }
+      } else if (rawRoleId) {
         if (!isValidRoleId(rawRoleId)) {
           throw new HostRuntimeError(400, 'BAD_REQUEST', `无效的角色标识：${rawRoleId}`)
         }
@@ -3488,24 +3513,10 @@ export function createDshEngineRuntime(
         }
       }
 
-      const reqParentSessionId = optStr(req.parentSessionId)
-      const reqSubagentLabel = optStr(req.subagentLabel)
-      const reqSubagentName = optStr(req.subagentName)
-      const reqSystemPromptAppend = optStr(req.systemPromptAppend)
-      const reqWorkContext = optStr(req.workContext)
-      const isDelegatedChild = req.origin === 'subagent' || reqParentSessionId !== undefined
-      const isChief =
-        req.origin === 'chief' ||
-        (!isDelegatedChild &&
-          (requestedRoleId === CHIEF_METIS_ROLE_ID ||
-            Boolean(rawCwd && isMetisChiefRootPath(rawCwd, effectiveMetisHome))))
-      if (isChief && reqParentSessionId !== undefined) {
-        throw new HostRuntimeError(400, 'BAD_REQUEST', 'chief 会话不能指定 parentSessionId')
-      }
       const isInternalControlCwd = Boolean(
         rawCwd && isMetisInternalControlPath(rawCwd, effectiveMetisHome),
       )
-      const workspaceId = isChief || isInternalControlCwd ? undefined : rawWorkspaceId
+      const workspaceId = isSidecar || isInternalControlCwd ? undefined : rawWorkspaceId
       const cwd = workspaceId ? undefined : rawCwd
 
       let created: DshSessionCreateValueLike
@@ -3525,10 +3536,10 @@ export function createDshEngineRuntime(
       const liveCwd = optStr(readLiveAgentSession(liveAgent)?.header?.cwd)
       let boundCwd = liveCwd ?? cwd
 
-      // Best-effort cleanup if DSH auto-registered an internal control path (e.g. work/chief or
+      // Best-effort cleanup if DSH auto-registered an internal control path (e.g. work/sidecar or
       // work/scratch) into its workspaceRegistry when creating this session.
       if (
-        isChief ||
+        isSidecar ||
         isInternalControlCwd ||
         (boundCwd && isMetisInternalControlPath(boundCwd, effectiveMetisHome))
       ) {
@@ -3575,7 +3586,7 @@ export function createDshEngineRuntime(
       if (
         (requestedRoleId ||
           isDelegatedChild ||
-          isChief ||
+          isSidecar ||
           reqSystemPromptAppend ||
           reqWorkContext) &&
         options.sessionPolicyRegistry
@@ -3584,18 +3595,19 @@ export function createDshEngineRuntime(
           ...(requestedRoleId ? { roleId: requestedRoleId } : {}),
           ...(boundCwd ? { cwd: boundCwd } : {}),
           engine: 'dsh',
-          ...(req.onAsk ? { onAsk: req.onAsk } : {}),
-          ...(isChief
+          ...(isSidecar
             ? {
-                origin: 'chief' as const,
+                onAsk: 'deny' as const,
+                origin: 'sidecar' as const,
                 dshWorkPolicy: {
-                  allowedMcpVerbs: ['work_query', 'work_recall', 'work_signal', 'work_mutate'],
+                  allowedMcpVerbs: [],
                   allowWorkspaceWrite: false,
                 },
               }
-            : isDelegatedChild
-              ? { origin: 'subagent' as const }
-              : {}),
+            : {
+                ...(req.onAsk ? { onAsk: req.onAsk } : {}),
+                ...(isDelegatedChild ? { origin: 'subagent' as const } : {}),
+              }),
           ...(reqParentSessionId ? { parentSessionId: reqParentSessionId } : {}),
           ...(req.subagentMode ? { subagentMode: req.subagentMode } : {}),
           ...(reqSubagentLabel ? { subagentLabel: reqSubagentLabel } : {}),
@@ -3752,7 +3764,9 @@ export function createDshEngineRuntime(
               : undefined
         pinAgentModelSelection(liveAgent, initialSelection)
       }
-      const effectivePermissionMode = clampPermissionModeForRole(req.permissionMode, resolvedRole)
+      const effectivePermissionMode = isSidecar
+        ? 'plan'
+        : clampPermissionModeForRole(req.permissionMode, resolvedRole)
       if (effectivePermissionMode) {
         await setDshPermissionMode(sessionId, effectivePermissionMode)
       }
@@ -3776,7 +3790,7 @@ export function createDshEngineRuntime(
             options.sessionPolicyRegistry,
             options.roleRegistry,
             undefined,
-            dshChiefOverlayOpts,
+            dshSidecarOverlayOpts,
           )
         : undefined
       return {
@@ -4125,7 +4139,7 @@ export function createDshEngineRuntime(
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
                 undefined,
-                dshChiefOverlayOpts,
+                dshSidecarOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4158,7 +4172,7 @@ export function createDshEngineRuntime(
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
                 undefined,
-                dshChiefOverlayOpts,
+                dshSidecarOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4190,7 +4204,7 @@ export function createDshEngineRuntime(
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
                 undefined,
-                dshChiefOverlayOpts,
+                dshSidecarOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4215,7 +4229,7 @@ export function createDshEngineRuntime(
                 options.sessionPolicyRegistry,
                 options.roleRegistry,
                 undefined,
-                dshChiefOverlayOpts,
+                dshSidecarOverlayOpts,
               )
             : undefined
           eventBus?.notify(req.sessionId)
@@ -4301,7 +4315,7 @@ export function createDshEngineRuntime(
             options.sessionPolicyRegistry,
             options.roleRegistry,
             undefined,
-            dshChiefOverlayOpts,
+            dshSidecarOverlayOpts,
           )
         : undefined
       const enrichedSummary: HostSessionSummary | undefined = summary
@@ -4461,7 +4475,7 @@ export function createDshEngineRuntime(
             options.sessionPolicyRegistry,
             options.roleRegistry,
             undefined,
-            dshChiefOverlayOpts,
+            dshSidecarOverlayOpts,
           )
         : undefined
       const address = resolveDshEventsAddress(query.sessionId, summary, liveSession)
@@ -5358,7 +5372,7 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
       ? 'approval'
       : mapAcpTrackedStateToHostState(session.state, archived)
   const origin: HostSessionOrigin =
-    session.origin === 'subagent' || session.origin === 'chief' ? session.origin : 'user'
+    session.origin === 'subagent' || session.origin === 'sidecar' ? session.origin : 'user'
   const subagentMode = parseSubagentMode(session.subagentMode)
   const engineId = `acp:${session.driverId}`
   const engineDisplayName = optStr(session.driverName)
@@ -5423,7 +5437,6 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
     ...(usage ? { usage } : {}),
     ...(lastTelemetry ? { lastTelemetry } : {}),
     origin,
-    ...(session.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(session.subagentLabel ? { subagentLabel: session.subagentLabel } : {}),
@@ -6532,9 +6545,9 @@ export function createAcpEngineRuntime(
         const active =
           driverSessions.find(
             (session) =>
-              !session.archived && session.origin !== 'subagent' && session.origin !== 'chief',
+              !session.archived && session.origin !== 'subagent' && session.origin !== 'sidecar',
           ) ??
-          driverSessions.find((session) => !session.archived && session.origin !== 'chief') ??
+          driverSessions.find((session) => !session.archived && session.origin !== 'sidecar') ??
           driverSessions[0]
         if (!active) return []
         return normalizeAcpCommands(active.availableCommands)
@@ -6880,12 +6893,8 @@ export interface MetisHostRuntimeOptions {
   readonly fileArtifactStore?: MetisFileArtifactStore
   /** Optional Phase 2C delegation service notified to forget deleted sessions. */
   readonly delegationService?: HostDelegationServiceLike
-  /** Optional Metis state root (`METIS_HOME`) used for Chief root path isolation. */
+  /** Optional Metis state root (`METIS_HOME`) used for internal control-path & sidecar isolation. */
   readonly metisHome?: string
-  /** Optional zero-side-effect ledger check (uses getKernelIfOpen; NEVER cold-opens SQLite). */
-  readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
-  /** Optional single-query snapshot of known Chief backing session IDs (eliminates N+1 queries in listSessions). */
-  readonly getKnownChiefBackingSessionIds?: () => ReadonlySet<string>
 }
 
 function mapRoleSandboxToDshPermissionMode(role: MetisRoleSpec): HostPermissionMode {
@@ -6952,21 +6961,21 @@ function reconcileLiveDshAgentDeniedTools(
   sessionPolicyRegistry: MetisSessionPolicyRegistry,
 ): void {
   const provider = sessionPolicyRegistry.asAgentBaseProvider()
+  const isSidecar = provider.getSessionOrigin?.(sessionId) === 'sidecar'
   const deniedRaw = provider.getDeniedToolNames(sessionId)
-  if (!deniedRaw || deniedRaw.length === 0) return
+  if (!isSidecar && (!deniedRaw || deniedRaw.length === 0)) return
 
   const agentTools = resolveDshAgentTools(agent)
   if (typeof agentTools?.restrict !== 'function') return
 
   const candidates: string[] = []
   const seen = new Set<string>()
-  for (const raw of deniedRaw) {
+  for (const raw of deniedRaw ?? []) {
     const trimmed = raw.trim()
     if (!trimmed || trimmed === 'run_code' || seen.has(trimmed)) continue
     seen.add(trimmed)
     candidates.push(trimmed)
   }
-  if (candidates.length === 0) return
 
   let restrictable: ReadonlySet<string> | undefined
   if (typeof agentTools.view === 'function') {
@@ -7014,6 +7023,16 @@ function reconcileLiveDshAgentDeniedTools(
       // Ignore.
     }
   }
+
+  if (isSidecar && restrictable) {
+    for (const name of restrictable) {
+      if (name !== 'run_code' && !seen.has(name)) {
+        seen.add(name)
+        candidates.push(name)
+      }
+    }
+  }
+  if (candidates.length === 0) return
 
   const validDenied = restrictable
     ? candidates.filter((name) => restrictable.has(name))
@@ -7108,25 +7127,23 @@ function mergeSubagentChildrenLists(
   return [...byId.values()]
 }
 
-export interface ChiefIsolationOverlayOptions {
+export interface SidecarIsolationOverlayOptions {
   readonly metisHome?: string
-  readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
 }
 
 /**
- * Four-layer defense-in-depth predicate determining whether a session is a Layer 1
- * Metis Chief backing session that must never leak into user session lists.
+ * Defense-in-depth predicate determining whether a session is an ephemeral
+ * read-only `sidecar` session that must never leak into user session lists.
  */
-export function isChiefBackingSummary(
+export function isSidecarSessionSummary(
   summary: HostSessionSummary,
   opts?: {
     readonly binding?: SessionPolicyBinding
     readonly metisHome?: string
-    readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
   },
 ): boolean {
   const binding = opts?.binding
-  if (summary.origin === 'chief' || binding?.origin === 'chief') {
+  if (summary.origin === 'sidecar' || binding?.origin === 'sidecar') {
     return true
   }
   const isSubagent =
@@ -7137,14 +7154,8 @@ export function isChiefBackingSummary(
   if (isSubagent) {
     return false
   }
-  if (summary.roleId === CHIEF_METIS_ROLE_ID || binding?.roleId === CHIEF_METIS_ROLE_ID) {
-    return true
-  }
   const candidateCwd = optStr(summary.cwd) ?? optStr(binding?.cwd)
-  if (candidateCwd && isMetisChiefRootPath(candidateCwd, opts?.metisHome)) {
-    return true
-  }
-  if (opts?.isKnownChiefBackingSessionId?.(summary.sessionId) === true) {
+  if (candidateCwd && isMetisWorkSidecarPath(candidateCwd, opts?.metisHome)) {
     return true
   }
   return false
@@ -7155,7 +7166,7 @@ function overlaySessionPolicySummary(
   sessionPolicyRegistry?: MetisSessionPolicyRegistry,
   roleRegistry?: MetisRoleRegistry,
   extraArtifacts?: readonly MetisSessionArtifact[],
-  chiefIsolationOpts?: ChiefIsolationOverlayOptions,
+  sidecarIsolationOpts?: SidecarIsolationOverlayOptions,
 ): HostSessionSummary {
   const binding = sessionPolicyRegistry?.getSessionBinding(summary.sessionId)
   const grants = sessionPolicyRegistry?.listGrants(summary.sessionId) ?? []
@@ -7169,21 +7180,16 @@ function overlaySessionPolicySummary(
       : grants.length > 0
         ? grants
         : undefined
-  const isChiefBacking = isChiefBackingSummary(summary, {
+  const isSidecar = isSidecarSessionSummary(summary, {
     binding,
-    metisHome: chiefIsolationOpts?.metisHome ?? sessionPolicyRegistry?.metisHome,
-    isKnownChiefBackingSessionId: chiefIsolationOpts?.isKnownChiefBackingSessionId,
+    metisHome: sidecarIsolationOpts?.metisHome ?? sessionPolicyRegistry?.metisHome,
   })
   const origin: HostSessionOrigin | undefined =
     summary.origin === 'subagent' || binding?.origin === 'subagent'
       ? 'subagent'
-      : isChiefBacking
-        ? 'chief'
+      : isSidecar
+        ? 'sidecar'
         : summary.origin
-  const delegatedByChief =
-    summary.delegatedByChief === true || binding?.delegatedByChief === true
-      ? true
-      : undefined
   const parentSessionId = binding?.parentSessionId ?? summary.parentSessionId
   const subagentMode = summary.subagentMode ?? binding?.subagentMode
   const subagentLabel = summary.subagentLabel ?? binding?.subagentLabel
@@ -7208,7 +7214,6 @@ function overlaySessionPolicySummary(
     onAsk === summary.onAsk &&
     effectiveGrants === summary.sessionGrants &&
     origin === summary.origin &&
-    delegatedByChief === summary.delegatedByChief &&
     parentSessionId === summary.parentSessionId &&
     subagentMode === summary.subagentMode &&
     subagentLabel === summary.subagentLabel &&
@@ -7227,7 +7232,6 @@ function overlaySessionPolicySummary(
     ...(onAsk ? { onAsk } : {}),
     ...(effectiveGrants ? { sessionGrants: effectiveGrants } : {}),
     ...(origin ? { origin } : {}),
-    ...(delegatedByChief ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
@@ -7251,8 +7255,6 @@ export class MetisHostRuntime {
   private readonly internalCapabilityBridge?: InternalCapabilityBridge
   private readonly fileArtifactStore?: MetisFileArtifactStore
   private readonly metisHome?: string
-  private readonly isKnownChiefBackingSessionId?: (sessionId: string) => boolean
-  private readonly getKnownChiefBackingSessionIds?: () => ReadonlySet<string>
   private delegationService?: HostDelegationServiceLike
 
   constructor(
@@ -7275,20 +7277,63 @@ export class MetisHostRuntime {
     this.internalCapabilityBridge = options.internalCapabilityBridge
     this.fileArtifactStore = options.fileArtifactStore
     this.metisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
-    this.isKnownChiefBackingSessionId = options.isKnownChiefBackingSessionId
-    this.getKnownChiefBackingSessionIds = options.getKnownChiefBackingSessionIds
     this.delegationService = options.delegationService
   }
 
-  private getChiefIsolationOverlayOptions(): ChiefIsolationOverlayOptions {
-    const knownIds = this.getKnownChiefBackingSessionIds?.()
-    const check = knownIds
-      ? (sessionId: string) => knownIds.has(sessionId)
-      : this.isKnownChiefBackingSessionId
+  private getSidecarIsolationOverlayOptions(): SidecarIsolationOverlayOptions {
     return {
       ...(this.metisHome ? { metisHome: this.metisHome } : {}),
-      ...(check ? { isKnownChiefBackingSessionId: check } : {}),
     }
+  }
+
+  /**
+   * Lazily sweep stale ephemeral `origin === 'sidecar'` sessions from previous runs.
+   * Zero-side-effect invariant: returns immediately without touching disk or waking
+   * runtimes if neither `$METIS_HOME/work/sidecar` nor persisted session metadata exists.
+   */
+  async sweepStaleSidecarSessions(): Promise<number> {
+    const sidecarDirExists =
+      this.metisHome !== undefined && existsSync(resolveMetisWorkSidecarDir(this.metisHome))
+    const hasPersistedMeta = this.sessionPolicyRegistry?.hasPersistedMetaFile() === true
+    if (!sidecarDirExists && !hasPersistedMeta) {
+      return 0
+    }
+    const ids = new Set<string>(this.sessionPolicyRegistry?.listSidecarSessionIds() ?? [])
+    if (sidecarDirExists) {
+      try {
+        const listed = await this.listSessions({ includeSidecar: true })
+        for (const summary of listed.sessions) {
+          if (summary.origin === 'sidecar') {
+            ids.add(summary.sessionId)
+          }
+        }
+      } catch {
+        // Best-effort sweep only.
+      }
+    }
+    let swept = 0
+    for (const sessionId of ids) {
+      try {
+        await this.deleteSession({ sessionId, force: true })
+        this.sessionPolicyRegistry?.unbindSession(sessionId)
+        swept += 1
+      } catch {
+        // Built-in DSH runtime rejects hard delete (`UNSUPPORTED_OPERATION`); fall back to
+        // archiving with `stopActivity: true` and unbinding persisted session metadata.
+        let archived = false
+        try {
+          await this.archiveSession({ sessionId, stopActivity: true })
+          archived = true
+        } catch {
+          // Best-effort archive fallback only.
+        }
+        this.sessionPolicyRegistry?.unbindSession(sessionId)
+        if (archived) {
+          swept += 1
+        }
+      }
+    }
+    return swept
   }
 
   setDelegationService(delegationService: HostDelegationServiceLike | undefined): void {
@@ -7716,15 +7761,15 @@ export class MetisHostRuntime {
   }
 
   async listSessions(opts?: {
-    readonly includeChief?: boolean
+    readonly includeSidecar?: boolean
   }): Promise<HostSessionsListResponse> {
-    const includeChief = opts?.includeChief === true
+    const includeSidecar = opts?.includeSidecar === true
     const chunks = await Promise.all(this.runtimes.map((runtime) => runtime.listSessions()))
     const rawSummaries: HostSessionSummary[] = []
     for (const chunk of chunks) {
       rawSummaries.push(...chunk)
     }
-    const chiefOverlayOpts = this.getChiefIsolationOverlayOptions()
+    const sidecarOverlayOpts = this.getSidecarIsolationOverlayOptions()
     const overlaid = await Promise.all(
       rawSummaries.map(async (summary) => {
         const extraArtifacts = this.fileArtifactStore
@@ -7735,15 +7780,13 @@ export class MetisHostRuntime {
           this.sessionPolicyRegistry,
           this.roleRegistry,
           extraArtifacts,
-          chiefOverlayOpts,
+          sidecarOverlayOpts,
         )
       }),
     )
-    // `overlaySessionPolicySummary` already evaluated `isChiefBackingSummary` with
-    // the per-call snapshot and normalized Chief backing sessions to `origin: 'chief'`.
-    const sessions = includeChief
+    const sessions = includeSidecar
       ? overlaid
-      : overlaid.filter((summary) => summary.origin !== 'chief')
+      : overlaid.filter((summary) => summary.origin !== 'sidecar')
     sessions.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0))
     return { sessions }
   }
@@ -7767,14 +7810,20 @@ export class MetisHostRuntime {
       this.sessionPolicyRegistry,
       this.roleRegistry,
       extraArtifacts,
-      this.getChiefIsolationOverlayOptions(),
+      this.getSidecarIsolationOverlayOptions(),
     )
   }
 
   async createSession(req: HostCreateSessionRequest = {}): Promise<HostCreateSessionResponse> {
+    const rawCwd = optStr(req.cwd)
+    const isSidecar =
+      req.origin === 'sidecar' ||
+      Boolean(rawCwd && isMetisWorkSidecarPath(rawCwd, this.metisHome))
     const rawRoleId = optStr(req.roleId)
     let roleId: string | undefined
-    if (rawRoleId) {
+    if (isSidecar) {
+      roleId = this.roleRegistry?.getRole('explorer')?.id ?? 'explorer'
+    } else if (rawRoleId) {
       if (!isValidRoleId(rawRoleId)) {
         throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid roleId: ${rawRoleId}`)
       }
@@ -7789,17 +7838,37 @@ export class MetisHostRuntime {
         roleId = canonicalRoleId
       }
     } else if (this.roleRegistry) {
-      const defaultRoleId =
-        req.origin === 'chief' ? CHIEF_METIS_ROLE_ID : DEFAULT_METIS_ROLE_ID
-      roleId = this.roleRegistry.getRole(defaultRoleId)?.id ?? defaultRoleId
+      roleId = this.roleRegistry.getRole(DEFAULT_METIS_ROLE_ID)?.id ?? DEFAULT_METIS_ROLE_ID
     }
-    const effectiveReq: HostCreateSessionRequest =
-      roleId && roleId !== req.roleId ? { ...req, roleId } : req
+    let sidecarCwd: string | undefined
+    if (isSidecar) {
+      const targetSidecarDir = resolveMetisWorkSidecarDir(this.metisHome)
+      mkdirSync(targetSidecarDir, { recursive: true, mode: 0o700 })
+      sidecarCwd = targetSidecarDir
+    }
+    const effectiveReq: HostCreateSessionRequest = isSidecar
+      ? {
+          ...req,
+          origin: 'sidecar',
+          cwd: sidecarCwd,
+          workspaceId: undefined,
+          roleId,
+          permissionMode: 'plan',
+          onAsk: 'deny',
+          mcpServers: [],
+          mcpServerNames: [],
+        }
+      : roleId && roleId !== req.roleId
+        ? { ...req, roleId }
+        : req
     const parentSessionId = optStr(effectiveReq.parentSessionId)
-    const isChief = effectiveReq.origin === 'chief'
     const isDelegatedChild = effectiveReq.origin === 'subagent' || parentSessionId !== undefined
-    if (isChief && parentSessionId !== undefined) {
-      throw new HostRuntimeError(400, 'BAD_REQUEST', 'chief session cannot have a parentSessionId')
+    if (isSidecar && parentSessionId !== undefined) {
+      throw new HostRuntimeError(
+        400,
+        'BAD_REQUEST',
+        'sidecar session cannot have a parentSessionId',
+      )
     }
     const runtime = this.resolveRuntimeForProvider(effectiveReq.provider)
     const created = await runtime.createSession(effectiveReq)
@@ -7816,15 +7885,12 @@ export class MetisHostRuntime {
         const parentBinding = parentSessionId
           ? this.sessionPolicyRegistry.getSessionBinding(parentSessionId)
           : undefined
-        const delegatedByChief =
-          parentBinding?.origin === 'chief' || parentBinding?.roleId === CHIEF_METIS_ROLE_ID
         this.sessionPolicyRegistry.recordDelegatedChildMeta({
           sessionId: created.sessionId,
           roleId: roleId ?? created.session?.roleId ?? DEFAULT_METIS_ROLE_ID,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(effectiveEngine ? { engine: effectiveEngine } : {}),
           origin: 'subagent',
-          ...(delegatedByChief ? { delegatedByChief: true } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
           ...(effectiveReq.subagentMode ? { subagentMode: effectiveReq.subagentMode } : {}),
           ...(optStr(effectiveReq.subagentLabel)
@@ -7850,29 +7916,39 @@ export class MetisHostRuntime {
         if (parentSessionId) {
           this.getEventBus()?.notify(parentSessionId)
         }
-      } else if (roleId || isChief) {
+      } else if (roleId || isSidecar) {
         const existingBinding = this.sessionPolicyRegistry.getSessionBinding(created.sessionId)
         if (!existingBinding) {
           this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
             ...(roleId ? { roleId } : {}),
             ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
             ...(effectiveEngine ? { engine: effectiveEngine } : {}),
-            ...(effectiveReq.onAsk ? { onAsk: effectiveReq.onAsk } : {}),
-            ...(isChief ? { origin: 'chief' as const } : {}),
+            ...(isSidecar
+              ? {
+                  onAsk: 'deny' as const,
+                  origin: 'sidecar' as const,
+                  dshWorkPolicy: {
+                    allowedMcpVerbs: [],
+                    allowWorkspaceWrite: false,
+                  },
+                }
+              : effectiveReq.onAsk
+                ? { onAsk: effectiveReq.onAsk }
+                : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
             ...(workContext ? { workContext } : {}),
           })
         } else if (
           (effectiveCwd && !existingBinding.cwd) ||
           (effectiveEngine && !existingBinding.engine) ||
-          (isChief && existingBinding.origin !== 'chief') ||
+          (isSidecar && existingBinding.origin !== 'sidecar') ||
           systemPromptAppend ||
           workContext
         ) {
           this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
             ...(effectiveCwd && !existingBinding.cwd ? { cwd: effectiveCwd } : {}),
             ...(effectiveEngine && !existingBinding.engine ? { engine: effectiveEngine } : {}),
-            ...(isChief && existingBinding.origin !== 'chief' ? { origin: 'chief' as const } : {}),
+            ...(isSidecar ? { origin: 'sidecar' as const, onAsk: 'deny' as const } : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
             ...(workContext ? { workContext } : {}),
           })
@@ -7887,7 +7963,7 @@ export class MetisHostRuntime {
           this.sessionPolicyRegistry,
           this.roleRegistry,
           undefined,
-          this.getChiefIsolationOverlayOptions(),
+          this.getSidecarIsolationOverlayOptions(),
         ),
       }
     }
@@ -8144,7 +8220,7 @@ export class MetisHostRuntime {
             this.sessionPolicyRegistry,
             this.roleRegistry,
             extraArtifacts,
-            this.getChiefIsolationOverlayOptions(),
+            this.getSidecarIsolationOverlayOptions(),
           )
         : undefined
       const overlaid =
@@ -9287,6 +9363,39 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.fastModel && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          config: createDefaultFastModelConfig(),
+          status: {
+            decision: { tier: 'off', configured: false },
+            ask: { tier: 'engine_reuse', configured: true },
+          },
+        })
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.fastModel && method === 'PUT') {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'ERR_FAST_MODEL_UNAVAILABLE',
+            error: 'Fast model configuration write is not yet enabled on this host',
+          },
+          503,
+        )
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.fastSlots && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'ERR_FAST_MODEL_UNAVAILABLE',
+            error: 'Fast slot suggestion service is not yet enabled on this host',
+          },
+          503,
+        )
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.sessionGrants && method === 'GET') {
         const sessionId = optStr(url.searchParams.get('sessionId'))
         if (!sessionId) {
@@ -9486,10 +9595,10 @@ export function createHostRuntimeFetchHandler(
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.sessions && method === 'GET') {
-        const rawIncludeChief = url.searchParams.get('includeChief')
-        const includeChief = rawIncludeChief === '1' || rawIncludeChief === 'true'
+        const rawIncludeSidecar = url.searchParams.get('includeSidecar')
+        const includeSidecar = rawIncludeSidecar === '1' || rawIncludeSidecar === 'true'
         const result = await hostRuntime.listSessions(
-          includeChief ? { includeChief: true } : undefined,
+          includeSidecar ? { includeSidecar: true } : undefined,
         )
         return jsonResponse(result)
       }
@@ -9574,26 +9683,26 @@ export function createHostRuntimeFetchHandler(
         const isWorktree = typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined
         const mainRepoRoot = optStr(body.mainRepoRoot)
         const branch = optStr(body.branch)
-        let origin: 'chief' | undefined
+        let origin: 'sidecar' | undefined
         if (body.origin !== undefined) {
-          if (body.origin !== 'chief') {
+          if (body.origin !== 'sidecar') {
             return jsonResponse(
               {
                 ok: false,
                 code: 'BAD_REQUEST',
-                error: 'Invalid origin (only "chief" is supported when creating a session)',
+                error: 'Invalid origin (only "sidecar" is supported when creating a session)',
               },
               400,
             )
           }
-          origin = 'chief'
+          origin = 'sidecar'
         }
-        if (origin === 'chief' && (body.cwd !== undefined || body.workspaceId !== undefined)) {
+        if (origin === 'sidecar' && (body.cwd !== undefined || body.workspaceId !== undefined)) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Chief sessions operate in a neutral root and do not accept cwd or workspaceId',
+              error: 'Sidecar sessions operate in an isolated root and do not accept cwd or workspaceId',
             },
             400,
           )

@@ -1,6 +1,5 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AcpMcpServerSpec } from '@metis/acp-runtime'
 import type {
   HostCreateSessionRequest,
   HostCreateSessionResponse,
@@ -29,10 +28,6 @@ import type {
   RunKind,
   WorkMcpRole,
 } from '@metis/work-core'
-import {
-  buildWorkMcpServerSpec,
-  type BuildWorkMcpServerSpecOptions,
-} from './mcp-catalog.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 
 /**
@@ -79,9 +74,6 @@ export interface MetisHostExecutorDriverOptions {
   ) => MetisHostExecutorTarget
   readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
   readonly supportedTiers?: readonly ModelTier[]
-  readonly buildWorkMcpSpec?: (options: BuildWorkMcpServerSpecOptions) => AcpMcpServerSpec
-  readonly nodeExecPath?: string
-  readonly workMcpEntryPath?: string
   readonly fallbackScratchDir?: string
   readonly ensureDir?: (dir: string) => void
   readonly pollWaitMs?: number
@@ -250,11 +242,6 @@ export class MetisHostExecutorDriver implements ExecutorPort {
     runKind: RunKind,
   ) => MetisHostExecutorTarget
   private readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
-  private readonly buildWorkMcpSpecFn: (
-    options: BuildWorkMcpServerSpecOptions,
-  ) => AcpMcpServerSpec
-  private readonly nodeExecPath?: string
-  private readonly workMcpEntryPath?: string
   private readonly fallbackScratchDir: string
   private readonly ensureDir: (dir: string) => void
   private readonly pollWaitMs: number
@@ -284,9 +271,6 @@ export class MetisHostExecutorDriver implements ExecutorPort {
         provider: this.defaultProvider,
       }))
     this.resolveRoleId = options.resolveRoleId
-    this.buildWorkMcpSpecFn = options.buildWorkMcpSpec ?? buildWorkMcpServerSpec
-    this.nodeExecPath = options.nodeExecPath
-    this.workMcpEntryPath = options.workMcpEntryPath
     this.fallbackScratchDir =
       options.fallbackScratchDir ?? join(options.metisHome, 'work', 'scratch')
     this.ensureDir =
@@ -350,17 +334,6 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       ? (target.writePermissionMode ?? 'auto-edit')
       : 'plan'
 
-    const workMcpSpec = this.buildWorkMcpSpecFn({
-      metisHome: this.metisHome,
-      role: mcpRole,
-      ...(req.workId ? { workId: req.workId } : {}),
-      ...(this.nodeExecPath ? { nodeExecPath: this.nodeExecPath } : {}),
-      ...(this.workMcpEntryPath ? { entryScriptPath: this.workMcpEntryPath } : {}),
-      ...(req.mcpStdioArgs && req.mcpStdioArgs.length > 0
-        ? { extraArgs: req.mcpStdioArgs }
-        : {}),
-    })
-
     const title = req.workId
       ? `Work ${req.workId} (${req.bootContext.runKind})`
       : `Work ${req.bootContext.runKind} (${req.runId})`
@@ -368,6 +341,9 @@ export class MetisHostExecutorDriver implements ExecutorPort {
     const resolvedRoleId = this.resolveRoleId?.(req.bootContext.runKind, req.role)?.trim()
     const systemBrief = req.bootContext.systemBrief.trim()
 
+    // Background Work runs receive `metis-work` exclusively via host-side
+    // in-process DSH tools (`agent-base`) or ACP `InternalCapabilityBridge` shim
+    // — NEVER via raw `@metis/work-core/mcp-stdio` direct-SQLite subprocesses.
     const created = await this.hostRuntime.createSession({
       provider,
       cwd,
@@ -377,7 +353,6 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       ...(systemBrief.length > 0 ? { workContext: systemBrief } : {}),
       ...(target.model ? { model: target.model } : {}),
       ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
-      mcpServers: [workMcpSpec],
     })
     const sessionId = created.sessionId
     this.completedTearDowns.delete(req.runId)

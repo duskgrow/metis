@@ -9,14 +9,7 @@
  * - Every route in `METIS_WORK_ROUTES` is an exact static path (no `:id` params)
  */
 
-import type {
-  HostPromptDeliveryMode,
-  HostQuestionItem,
-  HostQueuedMessageItem,
-  MetisPromptAttachment,
-  MetisPromptContentPart,
-  MetisPromptResourceLink,
-} from './runtime.js'
+import type { HostQuestionItem } from './runtime.js'
 
 // ---------------------------------------------------------------------------
 // Canonical Exact-Path HTTP Routes
@@ -46,24 +39,18 @@ export const METIS_WORK_ROUTES = {
   bind: '/api/metis/work/bind',
   coordinator: '/api/metis/work/coordinator',
   packs: '/api/metis/work/packs',
+  stream: '/api/metis/work/stream',
+  dispatch: '/api/metis/work/dispatch',
+  triage: '/api/metis/work/triage',
+  sidecarThreads: '/api/metis/work/sidecar/threads',
+  sidecarThread: '/api/metis/work/sidecar/thread',
+  sidecarAsk: '/api/metis/work/sidecar/ask',
+  sidecarCancel: '/api/metis/work/sidecar/cancel',
+  sidecarEvents: '/api/metis/work/sidecar/events',
+  sidecarPromote: '/api/metis/work/sidecar/promote',
 } as const
 
 export const METIS_WORKSPACE_FILE_ROUTE = '/api/metis/workspace-file' as const
-
-/** Canonical static exact-path HTTP routes for Metis Chief (unified continuous companion). */
-export const METIS_CHIEF_ROUTES = {
-  state: '/api/metis/chief/state',
-  timeline: '/api/metis/chief/timeline',
-  send: '/api/metis/chief/send',
-  config: '/api/metis/chief/config',
-  cancel: '/api/metis/chief/cancel',
-  events: '/api/metis/chief/events',
-  memory: '/api/metis/chief/memory',
-  rollover: '/api/metis/chief/rollover',
-} as const
-
-export type MetisChiefRouteKey = keyof typeof METIS_CHIEF_ROUTES
-export type MetisChiefRoutePath = (typeof METIS_CHIEF_ROUTES)[MetisChiefRouteKey]
 
 export type MetisWorkRouteKey = keyof typeof METIS_WORK_ROUTES
 export type MetisWorkRoutePath = (typeof METIS_WORK_ROUTES)[MetisWorkRouteKey]
@@ -362,6 +349,7 @@ export const WORK_ERROR_CODES = [
   'ERR_MCP_INVALID_REQUEST',
   'ERR_CHANNEL_FAILED',
   'INTENTIONAL_FRICTION_REQUIRED',
+  'FAST_ASK_DISABLED',
   'EXECUTOR_UNAVAILABLE',
   'PAYLOAD_TOO_LARGE',
   'METHOD_NOT_ALLOWED',
@@ -775,6 +763,15 @@ export interface WorkListResponse {
   readonly total: number
 }
 
+export const WORK_INTAKE_MODES = ['standard', 'fast_capture'] as const
+export type WorkIntakeMode = (typeof WORK_INTAKE_MODES)[number]
+
+export function parseWorkIntakeMode(value: unknown): WorkIntakeMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_INTAKE_MODES.find((mode) => mode === normalized)
+}
+
 // 3. POST /api/metis/work/items
 export interface WorkCreateRequest {
   readonly title: string
@@ -799,6 +796,8 @@ export interface WorkCreateRequest {
   readonly actor?: string
   readonly override?: WorkGuardOverrideDto
   readonly skipDedup?: boolean
+  readonly intakeMode?: WorkIntakeMode
+  readonly clientRequestId?: string
 }
 
 export interface WorkCreateResponse {
@@ -812,6 +811,7 @@ export interface WorkCreateResponse {
   readonly artifact?: WorkArtifactDto
   readonly duplicateOf?: WorkId
   readonly conflictWith?: WorkRecordDto
+  readonly clientRequestId?: string
 }
 
 // 4. GET /api/metis/work/item
@@ -896,6 +896,11 @@ export interface WorkActionRequest {
   readonly override?: WorkGuardOverrideDto
   readonly frictionAck?: WorkFrictionAckDto
   readonly checkedItems?: readonly string[]
+  /**
+   * When `true` on an owner-authenticated request within the undo grace window for a
+   * freshly captured `shaping` item with zero runs, permits friction-free undo composting.
+   */
+  readonly skipFrictionWithinUndoGrace?: boolean
   /** Target status for `transition` (or optional override for `approve` / `reopen` / `redirect`). */
   readonly toStatus?: WorkStatus
   /** Target work ID for `supersede` (replacement work), `inherit` (source work), or `resolve_conflict` (peer work). */
@@ -1604,280 +1609,337 @@ export interface WorkspaceFileConflictResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Metis Chief (Unified Continuous Companion) DTOs
+// Work OS v2 Control Plane: Stream, Side-Dispatch, Triage & Sidecar Ask DTOs
 // ---------------------------------------------------------------------------
 
-export const CHIEF_MESSAGE_KINDS = [
-  'user',
-  'assistant',
-  'system_notice',
-  'phase_divider',
-  'work_card',
-  'delegation_card',
-  'approval_card',
-  'rollover_marker',
+// 23. GET /api/metis/work/stream
+export const WORK_STREAM_EVENT_KINDS = [
+  'work_upserted',
+  'work_triage_suggested',
+  'decision_queue_updated',
+  'run_updated',
+  'edge_updated',
+  'binding_updated',
+  'pack_updated',
+  'resync_required',
 ] as const
 
-export type ChiefMessageKind = (typeof CHIEF_MESSAGE_KINDS)[number]
+export type WorkStreamEventKind = (typeof WORK_STREAM_EVENT_KINDS)[number]
 
-export const CHIEF_MESSAGE_ROLES = ['user', 'assistant', 'system'] as const
-export type ChiefMessageRole = (typeof CHIEF_MESSAGE_ROLES)[number]
+export function parseWorkStreamEventKind(value: unknown): WorkStreamEventKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_STREAM_EVENT_KINDS.find((kind) => kind === normalized)
+}
 
-export const CHIEF_ROLLOVER_REASONS = [
-  'initial',
-  'watermark',
-  'engine_switch',
-  'model_switch',
-  'recovery',
-  'manual',
+export interface WorkStreamQuery {
+  readonly afterSeq?: number
+  readonly waitMs?: number
+  readonly limit?: number
+  readonly projectKey?: string
+}
+
+export interface WorkStreamEventDto {
+  readonly streamSeq: number
+  readonly kind: WorkStreamEventKind
+  readonly ts: string
+  readonly workId?: WorkId | null
+  readonly runId?: WorkRunId | null
+  readonly sessionId?: string | null
+  readonly projectKey?: string | null
+  readonly work?: WorkRecordDto
+  readonly payload?: Readonly<Record<string, unknown>>
+}
+
+export interface WorkStreamResponse {
+  readonly ok: true
+  readonly events: readonly WorkStreamEventDto[]
+  readonly latestStreamSeq: number
+  readonly resyncRequired?: boolean
+}
+
+// 24. POST /api/metis/work/dispatch
+export const WORK_DISPATCH_ROLE_IDS = ['orchestrator', 'planner', 'explorer'] as const
+
+export type WorkDispatchRoleId = (typeof WORK_DISPATCH_ROLE_IDS)[number]
+
+export function parseWorkDispatchRoleId(value: unknown): WorkDispatchRoleId | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_DISPATCH_ROLE_IDS.find((roleId) => roleId === normalized)
+}
+
+export interface WorkDispatchRequest {
+  readonly title: string
+  readonly prompt?: string
+  readonly summary?: string
+  readonly livingSpec?: string
+  readonly workId?: WorkId
+  readonly projectKey?: string | null
+  readonly cwd: string
+  readonly roleId?: WorkDispatchRoleId
+  readonly createWorktree?: boolean
+  readonly worktreeBranch?: string
+  readonly baseBranch?: string
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly acceptance?: readonly string[]
+  readonly clientRequestId?: string
+  readonly actor?: string
+}
+
+export interface WorkDispatchResponse {
+  readonly ok: true
+  readonly work: WorkRecordDto
+  readonly run: WorkRunDto
+  readonly sessionId: string
+  readonly cwd: string
+  readonly card?: WorkGlassBoxCardDto
+  readonly mount?: WorkMountDto | null
+  readonly worktreeCreated?: boolean
+  readonly clientRequestId?: string
+}
+
+// 25. POST /api/metis/work/triage
+export const WORK_INTAKE_TRIAGE_STATES = [
+  'pending',
+  'triaged',
+  'suggested_merge',
+  'suggested_conflict',
+  'dismissed',
+  'applied',
 ] as const
 
-export type ChiefRolloverReason = (typeof CHIEF_ROLLOVER_REASONS)[number]
+export type WorkIntakeTriageState = (typeof WORK_INTAKE_TRIAGE_STATES)[number]
 
-export interface ChiefMemoryDecision {
-  readonly workId?: string
-  readonly summary: string
-  readonly decidedAt: string
+export function parseWorkIntakeTriageState(value: unknown): WorkIntakeTriageState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_INTAKE_TRIAGE_STATES.find((state) => state === normalized)
 }
 
-export interface ChiefMemoryOpenThread {
-  readonly topic: string
-  readonly workId?: string
-  readonly childSessionId?: string
-  readonly workspace?: string
-  readonly status: string
+export interface WorkIntakeTriageMetadataDto {
+  readonly state: WorkIntakeTriageState
+  readonly decision?: 'distinct' | 'duplicate' | 'contradicts'
+  readonly candidateWorkId?: WorkId
+  readonly candidateTitle?: string
+  readonly suggestedProjectKey?: string | null
+  readonly confidence?: number
+  readonly summary?: string
+  readonly proposedOptions?: readonly string[]
+  readonly updatedAt: string
 }
 
-export interface ChiefMemorySnapshot {
-  readonly schemaVersion: 1
-  readonly userPreferences: readonly string[]
-  readonly activeDecisions: readonly ChiefMemoryDecision[]
-  readonly openThreads: readonly ChiefMemoryOpenThread[]
-  readonly recentRolloverDigest: string
-  readonly legacyCoordinatorRefs?: Readonly<Record<string, string>>
+export const WORK_TRIAGE_ACTIONS = [
+  'accept_merge',
+  'accept_conflict',
+  'dismiss',
+  'assign_project',
+  'promote_ready',
+  'reclassify',
+] as const
+
+export type WorkTriageAction = (typeof WORK_TRIAGE_ACTIONS)[number]
+
+export function parseWorkTriageAction(value: unknown): WorkTriageAction | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_TRIAGE_ACTIONS.find((action) => action === normalized)
 }
 
-export interface ChiefViewportHint {
+export interface WorkTriageRequest {
+  readonly workId?: WorkId
+  readonly id?: WorkId
+  readonly action: WorkTriageAction
+  readonly targetWorkId?: WorkId
+  readonly projectKey?: string | null
+  readonly note?: string
+  readonly expectedRevision?: number
+  readonly actor?: string
+}
+
+export interface WorkTriageResponse {
+  readonly ok: true
+  readonly action: WorkTriageAction
+  readonly work: WorkRecordDto
+  readonly targetWork?: WorkRecordDto
+  readonly edge?: WorkEdgeDto
+  readonly card?: WorkGlassBoxCardDto
+  readonly triage?: WorkIntakeTriageMetadataDto | null
+}
+
+// 26–31. Sidecar Ask (/api/metis/work/sidecar/{threads,thread,ask,cancel,events,promote})
+export const SIDECAR_MESSAGE_ROLES = ['user', 'assistant'] as const
+
+export type SidecarMessageRole = (typeof SIDECAR_MESSAGE_ROLES)[number]
+
+export function parseSidecarMessageRole(value: unknown): SidecarMessageRole | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return SIDECAR_MESSAGE_ROLES.find((role) => role === normalized)
+}
+
+export const SIDECAR_EVENT_KINDS = ['delta', 'completed', 'cancelled', 'error'] as const
+
+export type SidecarEventKind = (typeof SIDECAR_EVENT_KINDS)[number]
+
+export function parseSidecarEventKind(value: unknown): SidecarEventKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return SIDECAR_EVENT_KINDS.find((kind) => kind === normalized)
+}
+
+export interface SidecarViewportHintDto {
   readonly hostId?: string
   readonly workspace?: string
-  readonly path?: string
+  readonly cwd?: string
   readonly branch?: string
   readonly sessionId?: string
   readonly sessionTitle?: string
-  readonly workId?: string
+  readonly workId?: WorkId
   readonly workTitle?: string
   readonly activeFile?: string
+  readonly selectionLabel?: string
+  /** Optional bounded passive excerpt (sanitized and capped at 4,096 B server-side). */
+  readonly snippet?: string
 }
 
-export interface ChiefThreadDto {
+export interface SidecarThreadDto {
   readonly id: string
-  readonly activeSessionId: string | null
-  readonly activeEngine: string | null
-  readonly activeProvider: string | null
-  readonly activeModel: string | null
-  readonly activeEffort: string | null
-  readonly memorySnapshot: ChiefMemorySnapshot
-  readonly memoryUpdatedAt: string | null
-  readonly memoryCoveredSeq: number
-  readonly contextWatermark: number
-  readonly rolloverCount: number
-  readonly lastWorkEventSeq: number
-  readonly lastWsCatalogHash: string
-  readonly revision: number
+  readonly title: string
+  readonly modelLabel: string | null
+  readonly viewport: SidecarViewportHintDto | null
+  readonly promotedWorkId: WorkId | null
+  readonly messageCount: number
   readonly createdAt: string
   readonly updatedAt: string
 }
 
-export interface ChiefMessageDto {
+export interface SidecarMessageDto {
   readonly seq: number
   readonly id: string
   readonly threadId: string
-  readonly kind: ChiefMessageKind
-  readonly role: ChiefMessageRole
-  readonly backingSessionId: string | null
-  readonly backingEventSeq: number | null
-  readonly turnId: string | null
+  readonly role: SidecarMessageRole
   readonly contentMd: string
-  readonly blocks: readonly unknown[]
   readonly meta: Readonly<Record<string, unknown>>
   readonly createdAt: string
 }
 
-export interface ChiefRolloverDto {
-  readonly id: string
-  readonly threadId: string
-  readonly fromSessionId: string | null
-  readonly toSessionId: string
-  readonly fromEngine: string | null
-  readonly toEngine: string | null
-  readonly fromModel: string | null
-  readonly toModel: string | null
-  readonly reason: ChiefRolloverReason
-  readonly watermarkAtRollover: number
-  readonly summaryArtifactId: string | null
-  readonly memorySnapshot: ChiefMemorySnapshot
-  readonly tailMessageSeq: number
-  readonly createdAt: string
+// 26. GET /api/metis/work/sidecar/threads
+export interface SidecarThreadsQuery {
+  readonly limit?: number
+  readonly includePromoted?: boolean
 }
 
-export interface ChiefDelegationSummaryDto {
-  readonly childSessionId: string
-  readonly roleId: string
-  readonly roleName?: string
-  readonly title?: string
-  readonly workspace?: string
-  readonly cwd?: string
-  readonly workId?: string
-  readonly status: string
-  readonly startedAtMs?: number
-  readonly lastActivityMs?: number
-  readonly summary?: string
-}
-
-export interface ChiefLiveTurnDto {
-  readonly turnId: string
-  readonly status: 'running' | 'rolling_over' | 'awaiting_approval'
-  readonly contentMd: string
-  readonly thinking?: string
-  readonly blocks: readonly unknown[]
-  readonly startedAt: string
-  readonly updatedAt: string
-}
-
-export interface ChiefStateResponse {
+export interface SidecarThreadsResponse {
   readonly ok: true
-  readonly supported: true
-  readonly thread: ChiefThreadDto
-  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
-  readonly activeDelegations: readonly ChiefDelegationSummaryDto[]
-  readonly pendingAttentionCount: number
-  readonly latestSeq: number
-  readonly queuedMessages?: readonly HostQueuedMessageItem[]
-  readonly recentRollovers?: readonly ChiefRolloverDto[]
+  readonly threads: readonly SidecarThreadDto[]
+  readonly total: number
 }
 
-export interface ChiefTimelineQuery {
-  readonly beforeSeq?: number
-  readonly afterSeq?: number
+// 27. GET|DELETE /api/metis/work/sidecar/thread
+export interface SidecarThreadQuery {
+  readonly id?: string
+  readonly threadId?: string
   readonly limit?: number
 }
 
-export interface ChiefTimelineResponse {
+export interface SidecarThreadDetailResponse {
+  readonly ok: true
+  readonly thread: SidecarThreadDto
+  readonly messages: readonly SidecarMessageDto[]
+  readonly activeTurnId?: string | null
+}
+
+export interface SidecarThreadDeleteRequest {
+  readonly id?: string
+  readonly threadId?: string
+}
+
+export interface SidecarThreadDeleteResponse {
   readonly ok: true
   readonly threadId: string
-  readonly messages: readonly ChiefMessageDto[]
-  readonly hasMoreBefore: boolean
-  readonly latestSeq: number
-  readonly liveTurn?: ChiefLiveTurnDto | null
-  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
+  readonly deleted: boolean
 }
 
-export interface ChiefSendRequest {
-  readonly text: string
-  readonly contentParts?: readonly MetisPromptContentPart[]
-  readonly attachments?: readonly MetisPromptAttachment[]
-  readonly resourceLinks?: readonly MetisPromptResourceLink[]
-  readonly mode?: HostPromptDeliveryMode
-  readonly viewportHint?: ChiefViewportHint | null
-  readonly idempotencyKey?: string
+// 28. POST /api/metis/work/sidecar/ask (202 Accepted)
+export interface SidecarAskRequest {
+  readonly threadId?: string
+  readonly question: string
+  readonly title?: string
+  readonly viewportHint?: SidecarViewportHintDto | null
+  readonly includeViewport?: boolean
+  readonly clientRequestId?: string
 }
 
-export interface ChiefSendResponse {
+export interface SidecarAskResponse {
   readonly ok: true
-  readonly message: ChiefMessageDto
+  readonly thread: SidecarThreadDto
+  readonly userMessage: SidecarMessageDto
   readonly turnId: string
-  readonly rolledOver?: boolean
-  readonly queued?: boolean
-  readonly queueItemId?: string
+  readonly assistantMessageId: string
+  readonly accepted?: true
 }
 
-export interface ChiefConfigRequest {
-  readonly provider?: string
-  readonly model?: string
-  readonly effort?: string
+// 29. POST /api/metis/work/sidecar/cancel
+export interface SidecarCancelRequest {
+  readonly threadId: string
+  readonly turnId?: string
 }
 
-export interface ChiefConfigResponse {
+export interface SidecarCancelResponse {
   readonly ok: true
-  readonly thread: ChiefThreadDto
-  readonly rolledOver: boolean
-  readonly pendingRollover: boolean
-}
-
-export interface ChiefCancelRequest {
-  readonly childSessionId?: string
-}
-
-export interface ChiefCancelResponse {
-  readonly ok: true
+  readonly threadId: string
+  readonly turnId?: string
   readonly cancelled: boolean
-  readonly target: 'chief' | 'child'
-  readonly sessionId?: string
 }
 
-export interface ChiefEventsQuery {
+// 30. GET /api/metis/work/sidecar/events
+export interface SidecarEventsQuery {
+  readonly threadId?: string
+  readonly turnId?: string
   readonly afterSeq?: number
   readonly waitMs?: number
 }
 
-export type ChiefEventKind =
-  | 'message_appended'
-  | 'message_updated'
-  | 'live_turn_delta'
-  | 'live_turn_cleared'
-  | 'state_changed'
-  | 'rollover_started'
-  | 'rollover_completed'
-  | 'delegation_updated'
-
-export interface ChiefEventDto {
-  readonly eventSeq: number
-  readonly kind: ChiefEventKind
-  readonly timestamp: string
-  readonly message?: ChiefMessageDto
-  readonly liveTurn?: ChiefLiveTurnDto | null
-  readonly thread?: ChiefThreadDto
-  readonly rollover?: ChiefRolloverDto
-  readonly status?: 'idle' | 'running' | 'rolling_over' | 'error'
-  readonly pendingAttentionCount?: number
-  readonly activeDelegations?: readonly ChiefDelegationSummaryDto[]
-  readonly queuedMessages?: readonly HostQueuedMessageItem[]
+export interface SidecarEventDto {
+  readonly seq: number
+  readonly kind: SidecarEventKind
+  readonly threadId: string
+  readonly turnId: string
+  readonly messageId?: string
+  readonly delta?: string
+  readonly contentMd?: string
+  readonly message?: SidecarMessageDto
+  readonly modelLabel?: string
+  readonly error?: string
+  readonly errorCode?: string
+  readonly ts: string
 }
 
-export interface ChiefEventsResponse {
+export interface SidecarEventsResponse {
   readonly ok: true
-  readonly events: readonly ChiefEventDto[]
-  readonly latestEventSeq: number
-  readonly latestMessageSeq: number
-  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
+  readonly events: readonly SidecarEventDto[]
+  readonly latestSeq: number
+  readonly activeTurnId?: string | null
 }
 
-export interface ChiefMemoryGetResponse {
+// 31. POST /api/metis/work/sidecar/promote
+export interface SidecarPromoteRequest {
+  readonly threadId: string
+  readonly title?: string
+  readonly summary?: string
+  readonly projectKey?: string | null
+  readonly livingSpec?: string
+  readonly acceptance?: readonly string[]
+  readonly actor?: string
+}
+
+export interface SidecarPromoteResponse {
   readonly ok: true
-  readonly memorySnapshot: ChiefMemorySnapshot
-  readonly memoryUpdatedAt: string | null
-  readonly memoryCoveredSeq: number
-}
-
-export interface ChiefMemoryUpdateRequest {
-  readonly action: 'replace' | 'add_preference' | 'remove_preference' | 'remove_decision' | 'remove_thread' | 'clear_digest'
-  readonly snapshot?: ChiefMemorySnapshot
-  readonly preference?: string
-  readonly index?: number
-}
-
-export interface ChiefMemoryUpdateResponse {
-  readonly ok: true
-  readonly memorySnapshot: ChiefMemorySnapshot
-  readonly memoryUpdatedAt: string
-}
-
-export interface ChiefRolloverRequest {
-  readonly reason?: ChiefRolloverReason
-}
-
-export interface ChiefRolloverResponse {
-  readonly ok: true
-  readonly rollover: ChiefRolloverDto
-  readonly thread: ChiefThreadDto
+  readonly thread: SidecarThreadDto
+  readonly work: WorkRecordDto
+  readonly artifact: WorkArtifactDto
+  readonly card?: WorkGlassBoxCardDto
 }

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  FAST_MODEL_TIERS,
+  FastModelValidationError,
   HOST_AUTH_TERMINAL_STATES,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
@@ -87,6 +89,9 @@ describe('client-core runtime re-exports', () => {
     assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
     assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
     assert.equal(METIS_RUNTIME_ROUTES.envSettings, '/api/metis/runtime/env-settings')
+    assert.equal(METIS_RUNTIME_ROUTES.fastModel, '/api/metis/runtime/fast-model')
+    assert.equal(METIS_RUNTIME_ROUTES.fastSlots, '/api/metis/runtime/fast-slots')
+    assert.deepEqual(FAST_MODEL_TIERS, ['off', 'local', 'fast_cloud', 'engine_reuse'])
     assert.equal(METIS_RUNTIME_ROUTES.sessionGrants, '/api/metis/sessions/grants')
     assert.equal(METIS_ENV_SETTINGS_SCHEMA_VERSION, 1)
     assert.deepEqual(METIS_SHELL_DIALECTS, ['posix', 'fish', 'pwsh', 'cmd'])
@@ -4273,5 +4278,104 @@ describe('Wave 2C-1A runtime client delegation, artifact provenance, and strict 
       /systemPromptAppend/u,
     )
     assert.equal(calls.length, callCount)
+  })
+})
+
+describe('FastModel runtime client methods and sidecar origin support', () => {
+  it('supports getFastModelConfig, saveFastModelConfig, suggestFastSlots, and sidecar origin while rejecting plaintext secrets', async () => {
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path === METIS_RUNTIME_ROUTES.fastModel) {
+        return {
+          ok: true,
+          config: {
+            schemaVersion: 1,
+            sharedProfile: {
+              baseUrl: 'https://api.example.com/v1',
+              model: 'gpt-4o-mini',
+              apiKeyEnvVar: 'OPENAI_API_KEY',
+            },
+            decision: { tier: 'fast_cloud' },
+            ask: { tier: 'engine_reuse' },
+          },
+          status: {
+            decision: { tier: 'fast_cloud', configured: true, effectiveLabel: 'gpt-4o-mini' },
+            ask: { tier: 'engine_reuse', configured: true, effectiveLabel: 'Host Engine' },
+          },
+          availableCredentialRefs: ['provider:openai'],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.fastSlots) {
+        return {
+          ok: true,
+          enabled: true,
+          latencyMs: 85,
+          suggestion: {
+            projectKey: 'metis',
+            suggestedRoleId: 'orchestrator',
+            confidence: 0.88,
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions) {
+        return {
+          ok: true,
+          sessionId: 'sess-sidecar-1',
+          session: {
+            sessionId: 'sess-sidecar-1',
+            engineId: 'dsh',
+            protocol: 'dsh',
+            cwd: '/tmp/.metis/work/sidecar',
+            state: 'idle',
+            archived: false,
+            origin: 'sidecar',
+            capabilities: {},
+          },
+        }
+      }
+      return { ok: true }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const fetched = await client.getFastModelConfig()
+    assert.equal(fetched.ok, true)
+    assert.equal(fetched.config.decision.tier, 'fast_cloud')
+    assert.equal(fetched.config.ask.tier, 'engine_reuse')
+    assert.deepEqual(fetched.availableCredentialRefs, ['provider:openai'])
+
+    const saved = await client.saveFastModelConfig({
+      decision: { tier: 'off' },
+      ask: { tier: 'engine_reuse' },
+    })
+    assert.equal(saved.ok, true)
+    assert.equal(calls[1]?.path, METIS_RUNTIME_ROUTES.fastModel)
+    assert.equal(calls[1]?.init?.method, 'PUT')
+
+    const slotsController = new AbortController()
+    const slots = await client.suggestFastSlots(
+      { text: 'Investigate SSE jitter', currentIntent: 'capture' },
+      { signal: slotsController.signal },
+    )
+    assert.equal(slots.enabled, true)
+    assert.equal(slots.suggestion?.projectKey, 'metis')
+    assert.equal(calls[2]?.path, METIS_RUNTIME_ROUTES.fastSlots)
+    assert.equal(calls[2]?.init?.signal, slotsController.signal)
+
+    const sidecarCreated = await client.createSession({
+      cwd: '/tmp/.metis/work/sidecar',
+      origin: 'sidecar',
+    })
+    assert.equal(sidecarCreated.session?.origin, 'sidecar')
+
+    const callCountBeforeReject = calls.length
+    await assert.rejects(
+      () =>
+        client.saveFastModelConfig({
+          sharedProfile: { apiKey: 'sk-1234567890abcdef' } as never,
+        }),
+      (err: unknown) =>
+        err instanceof FastModelValidationError && err.code === 'ERR_PLAINTEXT_SECRET_FORBIDDEN',
+    )
+    assert.equal(calls.length, callCountBeforeReject)
   })
 })

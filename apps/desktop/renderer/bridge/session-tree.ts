@@ -1,18 +1,21 @@
-import { isInternalMetisChiefCwd } from "./path-utils";
+import {
+  isInternalMetisControlCwd,
+  isInternalMetisSidecarCwd,
+} from "./path-utils";
 import type { SessionItem, WorkHostSnapshotState } from "./types";
 
-export function isChiefBackingSessionItem(
+export function isHiddenInternalSessionItem(
   session:
-    | Pick<SessionItem, "origin" | "roleId" | "cwd" | "parentSessionId">
+    | Pick<SessionItem, "origin" | "cwd" | "parentSessionId">
     | null
     | undefined,
 ): boolean {
   if (!session) return false;
-  if (session.origin === "chief") return true;
+  if (session.origin === "sidecar") return true;
   if (session.origin === "subagent" || Boolean(session.parentSessionId?.trim())) {
     return false;
   }
-  return session.roleId === "chief" || isInternalMetisChiefCwd(session.cwd);
+  return isInternalMetisControlCwd(session.cwd);
 }
 
 export function buildWorkBindingsByHostMap(
@@ -30,18 +33,18 @@ export function buildWorkBindingsByHostMap(
 }
 
 /**
- * Four-layer session visibility predicate for Workspace Sidebar & ArchiveView:
- * - Layer 1 (Chief backing session): strictly hidden.
- * - Layer 2 (Work-bound delegation / execution): visible under Work tree.
- * - Layer 3 (Unbound Chief delegation, Option A): strictly contained in MetisChiefSurface.
- * - Layer 4 (Human workspace conversation + local subagents): visible.
+ * Session visibility predicate for Workspace Sidebar & ArchiveView:
+ * - Sidecar Ask sessions (`origin === 'sidecar'` or `work/sidecar`) are strictly hidden.
+ * - Unbound internal control-directory sessions (`work/scratch`, `acp-cwd`, `acp-overlay`)
+ *   are hidden, while formal zero-workspace Work Runs bound to a Work remain visible.
+ * - All user conversations, Work-bound sessions, and local subagents remain visible.
  */
 export function isSidebarSessionVisible(
   session: SessionItem,
   allSessionsById: ReadonlyMap<string, SessionItem>,
   bindingsByHost?: ReadonlyMap<string, Readonly<Record<string, string>>>,
 ): boolean {
-  if (isChiefBackingSessionItem(session)) {
+  if (session.origin === "sidecar" || isInternalMetisSidecarCwd(session.cwd)) {
     return false;
   }
 
@@ -53,14 +56,17 @@ export function isSidebarSessionVisible(
     if (visited.has(parentId)) break;
     visited.add(parentId);
     const parent = allSessionsById.get(parentId);
-    if (!parent || parent.hostId !== root.hostId || isChiefBackingSessionItem(parent)) {
+    if (!parent || parent.hostId !== root.hostId) {
       break;
+    }
+    if (parent.origin === "sidecar" || isInternalMetisSidecarCwd(parent.cwd)) {
+      return false;
     }
     root = parent;
     hops += 1;
   }
 
-  if (root.delegatedByChief === true || session.delegatedByChief === true) {
+  if (isHiddenInternalSessionItem(root)) {
     const hostBindings = bindingsByHost?.get(root.hostId);
     if (
       hostBindings &&
@@ -294,7 +300,7 @@ export function filterTopLevelArchivedSessions(
 ): TopLevelArchivedResult {
   const scoped = sessions.filter(
     (s) =>
-      !isChiefBackingSessionItem(s) &&
+      !isHiddenInternalSessionItem(s) &&
       (!hostFilter || hostFilter === "all" || s.hostId === hostFilter),
   );
   const archivedScoped = scoped.filter((s) => s.archived);
@@ -334,7 +340,7 @@ export function computeRootWorkspaceSessionStats(
   matchesTarget: (session: SessionItem) => boolean,
 ): RootWorkspaceSessionStats {
   const matched = allSessions.filter(
-    (s) => !s.isDraft && !isChiefBackingSessionItem(s) && matchesTarget(s),
+    (s) => !s.isDraft && !isHiddenInternalSessionItem(s) && matchesTarget(s),
   );
   const matchedIds = new Set(matched.map((s) => s.id));
   const activeIdleSessions: SessionItem[] = [];

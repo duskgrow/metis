@@ -65,7 +65,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 29)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 31)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
@@ -99,15 +99,22 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionEvents), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArtifacts), ['GET'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastModel), ['GET', 'PUT'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastSlots), ['POST'])
 
-    // Verify all 22 exact static Metis Work OS routes are registered
+    // Verify all 31 exact static Metis Work OS routes are registered (and zero Chief v1 routes)
     for (const path of Object.values(METIS_WORK_ROUTES)) {
       assert.ok(
         registered.has(path),
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 22)
+    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 31)
+    assert.equal(
+      [...registered.keys()].some((path) => path.includes('/api/metis/chief')),
+      false,
+      'Chief v1 routes must be completely retired',
+    )
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.digest), ['GET'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.items), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.item), ['GET'])
@@ -130,10 +137,20 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.bind), ['POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.coordinator), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.packs), ['GET', 'POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.stream), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.dispatch), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.triage), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarAsk), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarCancel), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarEvents), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarPromote), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarThreads), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarThread), ['GET', 'DELETE'])
     assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
-    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite or Phase 2A/2B dirs
+    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite, work/sidecar, or Phase 2A/2B dirs
     assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+    assert.equal(existsSync(join(dir, 'work', 'sidecar')), false)
     assert.equal(existsSync(join(dir, 'roles')), false)
     assert.equal(existsSync(join(dir, 'acp-overlay')), false)
     assert.equal(existsSync(join(dir, 'runtime', 'agy-policies')), false)
@@ -159,6 +176,8 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.equal(typeof (ctx as Record<string, unknown>).metisTerminalService, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisDelegationService, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisConfigService, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisWorkService, 'object')
+    assert.equal((ctx as Record<string, unknown>).metisChiefService, undefined)
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME
@@ -204,6 +223,8 @@ test('apply registers metisEnvResolver, metisTerminalService, metisDelegationSer
     assert.equal(typeof provided.get('metisTerminalService'), 'object')
     assert.equal(typeof provided.get('metisDelegationService'), 'object')
     assert.equal(typeof provided.get('metisConfigService'), 'object')
+    assert.equal(typeof provided.get('metisWorkService'), 'object')
+    assert.equal(provided.get('metisChiefService'), undefined)
     assert.equal(
       webServerRoutes.some((r) => r.path === INTERNAL_CAPABILITIES_BASE_PATH),
       false,

@@ -17,13 +17,14 @@ import {
 } from './helpers.ts'
 
 describe('Ledger: SQLite WAL, read-only preflight, immutability, CAS & CJK search', () => {
-  it('initializes schema v1 in WAL mode with all 8 tables and 2 FTS5 virtual tables', (t) => {
+  it('initializes schema v3 in WAL mode with all core + sidecar tables and 2 FTS5 virtual tables', (t) => {
     const cleanup = createLifoCleanup(t)
     const dataDir = createTempDir(cleanup)
     const clock = createTestClock()
     const store = new WorkStore({ dataDir, clock })
     cleanup.add(() => store.close())
 
+    assert.equal(SCHEMA_VERSION, 3)
     assert.equal(store.getSchemaVersion(), SCHEMA_VERSION)
     const modeRow = store.get<{ journal_mode: string }>('PRAGMA journal_mode;')
     assert.equal(modeRow?.journal_mode?.toLowerCase(), 'wal')
@@ -44,6 +45,8 @@ describe('Ledger: SQLite WAL, read-only preflight, immutability, CAS & CJK searc
       'events',
       'outbox',
       'subscriptions',
+      'sidecar_threads',
+      'sidecar_messages',
       'works_fts',
       'artifacts_fts',
     ]) {

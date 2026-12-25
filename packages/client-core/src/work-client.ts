@@ -2,11 +2,29 @@ import {
   METIS_WORK_ROUTES,
   METIS_WORKSPACE_FILE_ROUTE,
   WORK_CAPABILITY_PACK_IDS,
+  WORK_DISPATCH_ROLE_IDS,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
+  WORK_TRIAGE_ACTIONS,
   parseCapabilityPackId,
+  parseWorkDispatchRoleId,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
+  parseWorkTriageAction,
+  type SidecarAskRequest,
+  type SidecarAskResponse,
+  type SidecarCancelRequest,
+  type SidecarCancelResponse,
+  type SidecarEventsQuery,
+  type SidecarEventsResponse,
+  type SidecarPromoteRequest,
+  type SidecarPromoteResponse,
+  type SidecarThreadDeleteRequest,
+  type SidecarThreadDeleteResponse,
+  type SidecarThreadDetailResponse,
+  type SidecarThreadQuery,
+  type SidecarThreadsQuery,
+  type SidecarThreadsResponse,
   type WorkActionRequest,
   type WorkActionResponse,
   type WorkArtifactId,
@@ -28,6 +46,8 @@ import {
   type WorkDetailResponse,
   type WorkDigestQuery,
   type WorkDigestResponse,
+  type WorkDispatchRequest,
+  type WorkDispatchResponse,
   type WorkEdgeMutateRequest,
   type WorkEdgeMutateResponse,
   type WorkErrorResponse,
@@ -57,12 +77,21 @@ import {
   type WorkRunId,
   type WorkSessionBindRequest,
   type WorkSessionBindResponse,
+  type WorkStreamQuery,
+  type WorkStreamResponse,
+  type WorkTriageRequest,
+  type WorkTriageResponse,
   type WorkspaceFileWriteRequest,
   type WorkspaceFileWriteResponse,
   type WorkUpdateRequest,
   type WorkUpdateResponse,
 } from '@metis/protocol'
 import type { RuntimeJsonTransport } from './runtime-client.js'
+
+/** Optional request options accepted by long-poll / cancellable Work HTTP client methods. */
+export interface WorkRequestOptions {
+  readonly signal?: AbortSignal
+}
 
 /** Typed error thrown when a Metis Work HTTP endpoint returns `{ ok: false, ... }`. */
 export class MetisWorkClientError extends Error {
@@ -117,6 +146,21 @@ export interface MetisWorkClient {
   setCoordinator(req: WorkCoordinatorRequest): Promise<WorkCoordinatorResponse>
   listPacks(): Promise<WorkPacksResponse>
   mutatePack(req: WorkPacksMutateRequest): Promise<WorkPacksResponse>
+  getStream(query?: WorkStreamQuery, opts?: WorkRequestOptions): Promise<WorkStreamResponse>
+  dispatch(req: WorkDispatchRequest): Promise<WorkDispatchResponse>
+  triage(req: WorkTriageRequest): Promise<WorkTriageResponse>
+  listSidecarThreads(query?: SidecarThreadsQuery): Promise<SidecarThreadsResponse>
+  getSidecarThread(query: SidecarThreadQuery | string): Promise<SidecarThreadDetailResponse>
+  deleteSidecarThread(
+    query: SidecarThreadDeleteRequest | string,
+  ): Promise<SidecarThreadDeleteResponse>
+  askSidecar(req: SidecarAskRequest, opts?: WorkRequestOptions): Promise<SidecarAskResponse>
+  cancelSidecar(req: SidecarCancelRequest): Promise<SidecarCancelResponse>
+  getSidecarEvents(
+    query?: SidecarEventsQuery,
+    opts?: WorkRequestOptions,
+  ): Promise<SidecarEventsResponse>
+  promoteSidecar(req: SidecarPromoteRequest): Promise<SidecarPromoteResponse>
   writeWorkspaceFile(req: WorkspaceFileWriteRequest): Promise<WorkspaceFileWriteResponse>
 }
 
@@ -155,12 +199,17 @@ function appendQuery(basePath: string, params: URLSearchParams): string {
   return qs.length > 0 ? `${basePath}?${qs}` : basePath
 }
 
-function jsonPostInit(body: unknown): RequestInit {
+function jsonPostInit(body: unknown, opts?: WorkRequestOptions): RequestInit {
   return {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
   }
+}
+
+function getInit(opts?: WorkRequestOptions): RequestInit | undefined {
+  return opts?.signal !== undefined ? { signal: opts.signal } : undefined
 }
 
 function jsonPutInit(body: unknown): RequestInit {
@@ -358,6 +407,60 @@ export function buildWorkCoordinatorPath(query?: WorkCoordinatorQuery): string {
   const scopeKey = nonEmptyString(query?.scopeKey)
   if (scopeKey) params.set('scopeKey', scopeKey)
   return appendQuery(METIS_WORK_ROUTES.coordinator, params)
+}
+
+export function buildWorkStreamPath(query?: WorkStreamQuery): string {
+  const params = new URLSearchParams()
+  const afterSeq = nonNegativeInt(query?.afterSeq)
+  if (afterSeq !== undefined) params.set('afterSeq', String(afterSeq))
+  const waitMs = nonNegativeInt(query?.waitMs)
+  if (waitMs !== undefined) params.set('waitMs', String(waitMs))
+  const limit = positiveInt(query?.limit)
+  if (limit !== undefined) params.set('limit', String(limit))
+  const projectKey = nonEmptyString(query?.projectKey)
+  if (projectKey) params.set('projectKey', projectKey)
+  return appendQuery(METIS_WORK_ROUTES.stream, params)
+}
+
+export function buildSidecarThreadsPath(query?: SidecarThreadsQuery): string {
+  const params = new URLSearchParams()
+  const limit = positiveInt(query?.limit)
+  if (limit !== undefined) params.set('limit', String(limit))
+  if (typeof query?.includePromoted === 'boolean') {
+    params.set('includePromoted', query.includePromoted ? '1' : '0')
+  }
+  return appendQuery(METIS_WORK_ROUTES.sidecarThreads, params)
+}
+
+export function buildSidecarThreadPath(
+  query: SidecarThreadQuery | SidecarThreadDeleteRequest | string,
+  operation = 'getSidecarThread',
+): string {
+  const id = requireNonEmptyField(
+    typeof query === 'string' ? query : (query.id ?? query.threadId),
+    'id',
+    operation,
+  )
+  const params = new URLSearchParams()
+  params.set('id', id)
+  if (typeof query !== 'string' && 'limit' in query) {
+    const limit = positiveInt(query.limit)
+    if (limit !== undefined) params.set('limit', String(limit))
+  }
+  return appendQuery(METIS_WORK_ROUTES.sidecarThread, params)
+}
+
+export function buildSidecarEventsPath(query?: SidecarEventsQuery): string {
+  const params = new URLSearchParams()
+  const threadId = nonEmptyString(query?.threadId)
+  if (threadId) params.set('threadId', threadId)
+  const turnId = nonEmptyString(query?.turnId)
+  if (turnId) params.set('turnId', turnId)
+  const afterSeq = nonNegativeInt(query?.afterSeq)
+  if (afterSeq !== undefined) params.set('afterSeq', String(afterSeq))
+  const waitMs = nonNegativeInt(query?.waitMs)
+  if (waitMs !== undefined) params.set('waitMs', String(waitMs))
+  return appendQuery(METIS_WORK_ROUTES.sidecarEvents, params)
 }
 
 /**
@@ -599,6 +702,121 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
         jsonPostInit({ action: req.action, packId }),
       )
       return assertWorkOkResponse<WorkPacksResponse>(raw, 'mutatePack')
+    },
+
+    async getStream(
+      query?: WorkStreamQuery,
+      opts?: WorkRequestOptions,
+    ): Promise<WorkStreamResponse> {
+      const path = buildWorkStreamPath(query)
+      const init = getInit(opts)
+      const raw =
+        init !== undefined ? await transport.fetchJson(path, init) : await transport.fetchJson(path)
+      return assertWorkOkResponse<WorkStreamResponse>(raw, 'getStream')
+    },
+
+    async dispatch(req: WorkDispatchRequest): Promise<WorkDispatchResponse> {
+      const title = requireNonEmptyField(req.title, 'title', 'dispatch')
+      const cwd = requireNonEmptyField(req.cwd, 'cwd', 'dispatch')
+      let roleId = req.roleId
+      if (roleId !== undefined) {
+        const parsed = parseWorkDispatchRoleId(roleId)
+        if (!parsed) {
+          throw new Error(
+            `metis-work-client: dispatch requires roleId to be one of ${WORK_DISPATCH_ROLE_IDS.join(' | ')}`,
+          )
+        }
+        roleId = parsed
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.dispatch,
+        jsonPostInit({
+          ...req,
+          title,
+          cwd,
+          ...(roleId !== undefined ? { roleId } : {}),
+        }),
+      )
+      return assertWorkOkResponse<WorkDispatchResponse>(raw, 'dispatch')
+    },
+
+    async triage(req: WorkTriageRequest): Promise<WorkTriageResponse> {
+      const workId = requireNonEmptyField(req.workId ?? req.id, 'workId', 'triage') as WorkId
+      const rawAction = requireNonEmptyField(req.action, 'action', 'triage')
+      const action = parseWorkTriageAction(rawAction)
+      if (!action) {
+        throw new Error(
+          `metis-work-client: triage requires action to be one of ${WORK_TRIAGE_ACTIONS.join(' | ')}`,
+        )
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.triage,
+        jsonPostInit({ ...req, workId, action }),
+      )
+      return assertWorkOkResponse<WorkTriageResponse>(raw, 'triage')
+    },
+
+    async listSidecarThreads(query?: SidecarThreadsQuery): Promise<SidecarThreadsResponse> {
+      const raw = await transport.fetchJson(buildSidecarThreadsPath(query))
+      return assertWorkOkResponse<SidecarThreadsResponse>(raw, 'listSidecarThreads')
+    },
+
+    async getSidecarThread(
+      query: SidecarThreadQuery | string,
+    ): Promise<SidecarThreadDetailResponse> {
+      const raw = await transport.fetchJson(buildSidecarThreadPath(query, 'getSidecarThread'))
+      return assertWorkOkResponse<SidecarThreadDetailResponse>(raw, 'getSidecarThread')
+    },
+
+    async deleteSidecarThread(
+      query: SidecarThreadDeleteRequest | string,
+    ): Promise<SidecarThreadDeleteResponse> {
+      const raw = await transport.fetchJson(
+        buildSidecarThreadPath(query, 'deleteSidecarThread'),
+        { method: 'DELETE' },
+      )
+      return assertWorkOkResponse<SidecarThreadDeleteResponse>(raw, 'deleteSidecarThread')
+    },
+
+    async askSidecar(
+      req: SidecarAskRequest,
+      opts?: WorkRequestOptions,
+    ): Promise<SidecarAskResponse> {
+      const question = requireNonEmptyField(req.question, 'question', 'askSidecar')
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.sidecarAsk,
+        jsonPostInit({ ...req, question }, opts),
+      )
+      return assertWorkOkResponse<SidecarAskResponse>(raw, 'askSidecar')
+    },
+
+    async cancelSidecar(req: SidecarCancelRequest): Promise<SidecarCancelResponse> {
+      const threadId = requireNonEmptyField(req.threadId, 'threadId', 'cancelSidecar')
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.sidecarCancel,
+        jsonPostInit({ ...req, threadId }),
+      )
+      return assertWorkOkResponse<SidecarCancelResponse>(raw, 'cancelSidecar')
+    },
+
+    async getSidecarEvents(
+      query?: SidecarEventsQuery,
+      opts?: WorkRequestOptions,
+    ): Promise<SidecarEventsResponse> {
+      const path = buildSidecarEventsPath(query)
+      const init = getInit(opts)
+      const raw =
+        init !== undefined ? await transport.fetchJson(path, init) : await transport.fetchJson(path)
+      return assertWorkOkResponse<SidecarEventsResponse>(raw, 'getSidecarEvents')
+    },
+
+    async promoteSidecar(req: SidecarPromoteRequest): Promise<SidecarPromoteResponse> {
+      const threadId = requireNonEmptyField(req.threadId, 'threadId', 'promoteSidecar')
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.sidecarPromote,
+        jsonPostInit({ ...req, threadId }),
+      )
+      return assertWorkOkResponse<SidecarPromoteResponse>(raw, 'promoteSidecar')
     },
 
     async writeWorkspaceFile(req: WorkspaceFileWriteRequest): Promise<WorkspaceFileWriteResponse> {

@@ -127,24 +127,20 @@ export function parseMetisCrossWorkspaceDelegationPolicy(
 /** Canonical built-in default role ID for standard interactive sessions. */
 export const DEFAULT_METIS_ROLE_ID = 'orchestrator'
 
-/** Canonical built-in Super-Agent role ID for Work OS cross-task coordination. */
-export const CHIEF_METIS_ROLE_ID = 'chief'
-
 /** Transparent legacy role ID aliases mapped to canonical built-in role IDs. */
 export const LEGACY_METIS_ROLE_ID_ALIASES: Readonly<Record<string, string>> = {
   default: DEFAULT_METIS_ROLE_ID,
-  router: CHIEF_METIS_ROLE_ID,
 }
 
-/** Check whether `id` is a legacy role ID alias (`default` or `router`). */
+/** Check whether `id` is a legacy role ID alias (`default`). */
 export function isLegacyRoleIdAlias(id: string): boolean {
   const trimmed = id.trim()
   return Object.prototype.hasOwnProperty.call(LEGACY_METIS_ROLE_ID_ALIASES, trimmed)
 }
 
 /**
- * Resolve a role ID through legacy built-in aliases (`default` -> `orchestrator`,
- * `router` -> `chief`). Non-alias IDs are returned trimmed as-is.
+ * Resolve a role ID through legacy built-in aliases (`default` -> `orchestrator`).
+ * Non-alias IDs are returned trimmed as-is.
  */
 export function resolveCanonicalRoleId(id: string): string {
   const trimmed = id.trim()
@@ -186,7 +182,7 @@ export function parseMetisRoleCostTier(value: unknown): MetisRoleCostTier | unde
 export interface MetisRoleDispatchMetadata {
   readonly category?: MetisRoleDispatchCategory
   readonly costTier?: MetisRoleCostTier
-  /** When `false`, prevents other roles from delegating to this role as a child subagent (e.g. top-level `chief`). */
+  /** When `false`, prevents other roles from delegating to this role as a child subagent. */
   readonly delegatable?: boolean
   readonly useWhen?: readonly string[]
   readonly avoidWhen?: readonly string[]

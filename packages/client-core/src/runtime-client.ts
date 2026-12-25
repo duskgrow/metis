@@ -5,6 +5,11 @@ import {
   formatMetisInlineContextPart,
   isValidMetisCapabilityId,
   isValidRoleId,
+  parseFastModelConfig,
+  parseFastModelConfigUpdateRequest,
+  parseFastModelTier,
+  parseFastSlotsRequest,
+  parseFastSlotsResponse,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -42,6 +47,12 @@ import {
   parseQuotaSnapshotStatus,
   parseQuotaSourceKind,
   sanitizeExternalElicitationUrl,
+  type FastModelConfigDto,
+  type FastModelConfigResponse,
+  type FastModelConfigUpdateRequest,
+  type FastModelSlotStatusDto,
+  type FastSlotsRequest,
+  type FastSlotsResponse,
   type HostAuthTerminalCancelRequest,
   type HostAuthTerminalPollQuery,
   type HostAuthTerminalResponse,
@@ -189,6 +200,12 @@ export interface MetisRuntimeClient {
     patch: MetisUpdateEnvSettingsRequest,
     options?: { readonly cwd?: string },
   ): Promise<MetisEnvSettingsResponse>
+  getFastModelConfig(): Promise<FastModelConfigResponse>
+  saveFastModelConfig(config: FastModelConfigUpdateRequest): Promise<FastModelConfigResponse>
+  suggestFastSlots(
+    req: FastSlotsRequest,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<FastSlotsResponse>
   listSessionGrants(
     sessionId: string,
   ): Promise<{ sessionId: string; grants: MetisSessionGrant[] }>
@@ -254,7 +271,11 @@ const SLASH_COMMAND_OUTCOMES: ReadonlySet<string> = new Set<SlashCommandOutcome>
   'error',
 ])
 
-const SESSION_ORIGINS: ReadonlySet<string> = new Set<HostSessionOrigin>(['user', 'subagent'])
+const SESSION_ORIGINS: ReadonlySet<string> = new Set<HostSessionOrigin>([
+  'user',
+  'subagent',
+  'sidecar',
+])
 
 const SESSION_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMode>([
   'one-shot',
@@ -592,6 +613,59 @@ function parseStrictEnvSettingsResponse(
     shell,
     direnv,
     ...(cwd !== undefined ? { cwd } : {}),
+  }
+}
+
+function normalizeFastModelSlotStatus(raw: unknown): FastModelSlotStatusDto | undefined {
+  if (!isRecord(raw)) return undefined
+  const tier = parseFastModelTier(raw.tier)
+  if (!tier) return undefined
+  const configured = typeof raw.configured === 'boolean' ? raw.configured : false
+  const effectiveLabel = nonEmptyString(raw.effectiveLabel)
+  const warning = nonEmptyString(raw.warning)
+  return {
+    tier,
+    configured,
+    ...(effectiveLabel !== undefined ? { effectiveLabel } : {}),
+    ...(warning !== undefined ? { warning } : {}),
+  }
+}
+
+function parseStrictFastModelConfigResponse(
+  raw: unknown,
+  operation: string,
+): FastModelConfigResponse {
+  assertNotErrorResponse(raw, operation)
+  if (!isRecord(raw)) {
+    throw new Error(`metis-client: ${operation} response must be an object`)
+  }
+  if (raw.config === undefined) {
+    throw new Error(`metis-client: ${operation} response missing config`)
+  }
+  let config: FastModelConfigDto
+  try {
+    config = parseFastModelConfig(raw.config)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`metis-client: ${operation} invalid fast-model config: ${detail}`)
+  }
+
+  let status: FastModelConfigResponse['status']
+  if (isRecord(raw.status)) {
+    const decisionStatus = normalizeFastModelSlotStatus(raw.status.decision)
+    const askStatus = normalizeFastModelSlotStatus(raw.status.ask)
+    if (decisionStatus && askStatus) {
+      status = { decision: decisionStatus, ask: askStatus }
+    }
+  }
+
+  const availableCredentialRefs = normalizeUniqueStringList(raw.availableCredentialRefs)
+
+  return {
+    ok: true,
+    config,
+    ...(status !== undefined ? { status } : {}),
+    ...(availableCredentialRefs !== undefined ? { availableCredentialRefs } : {}),
   }
 }
 
@@ -3016,6 +3090,36 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       return parseStrictEnvSettingsResponse(raw, 'saveEnvSettings')
     },
 
+    async getFastModelConfig(): Promise<FastModelConfigResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.fastModel)
+      return parseStrictFastModelConfigResponse(raw, 'getFastModelConfig')
+    },
+
+    async saveFastModelConfig(
+      config: FastModelConfigUpdateRequest,
+    ): Promise<FastModelConfigResponse> {
+      const normalized = parseFastModelConfigUpdateRequest(config)
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.fastModel,
+        jsonPutInit(normalized),
+      )
+      return parseStrictFastModelConfigResponse(raw, 'saveFastModelConfig')
+    },
+
+    async suggestFastSlots(
+      req: FastSlotsRequest,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<FastSlotsResponse> {
+      const normalized = parseFastSlotsRequest(req)
+      const init: RequestInit = {
+        ...jsonPostInit(normalized),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      }
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.fastSlots, init)
+      assertNotErrorResponse(raw, 'suggestFastSlots')
+      return parseFastSlotsResponse(raw)
+    },
+
     async listSessionGrants(
       sessionId: string,
     ): Promise<{ sessionId: string; grants: MetisSessionGrant[] }> {
@@ -3297,7 +3401,7 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       if (req.mainRepoRoot !== undefined) payload.mainRepoRoot = req.mainRepoRoot
       if (req.branch !== undefined) payload.branch = req.branch
       if (req.origin !== undefined) {
-        if (req.origin !== 'subagent') {
+        if (req.origin !== 'subagent' && req.origin !== 'sidecar') {
           throw new Error(`metis-client: invalid session origin "${String(req.origin)}"`)
         }
         payload.origin = req.origin

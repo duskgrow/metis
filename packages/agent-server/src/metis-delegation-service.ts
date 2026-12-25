@@ -1,9 +1,8 @@
 import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, parse as parsePath, relative, resolve, sep } from 'node:path'
-import { resolveMetisChiefRootDir } from '@metis/dsh-adapter'
+import { isMetisInternalControlPath } from '@metis/dsh-adapter'
 import {
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   evaluateMetisPermission,
   isValidRoleId,
@@ -147,7 +146,6 @@ export interface DelegationSessionMeta {
   readonly cwd?: string
   readonly engine?: string
   readonly origin?: HostSessionOrigin
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -2247,23 +2245,6 @@ export class MetisDelegationService {
     )
   }
 
-  private async isChiefCaller(
-    ctx: MetisDelegationNativeToolCallContext,
-    resolvedMeta?: DelegationSessionMeta,
-  ): Promise<boolean> {
-    const meta = resolvedMeta ?? this.getSessionMeta(ctx.sessionId)
-    if (meta?.origin === 'chief') return true
-    if (meta?.roleId && resolveCanonicalRoleId(meta.roleId) === CHIEF_METIS_ROLE_ID) {
-      return true
-    }
-    if (meta?.origin !== undefined) return false
-    const summary = await this.hostRuntime.getSessionSummary(ctx.sessionId).catch(() => null)
-    if (!summary) return false
-    if (summary.origin === 'chief') return true
-    const roleId = optTrimmedStr(summary.roleId)
-    return roleId !== undefined && resolveCanonicalRoleId(roleId) === CHIEF_METIS_ROLE_ID
-  }
-
   private async resolveCallerMeta(
     ctx: MetisDelegationNativeToolCallContext,
   ): Promise<
@@ -2346,7 +2327,7 @@ export class MetisDelegationService {
           roleId: recoveredRoleId ? resolveCanonicalRoleId(recoveredRoleId) : DEFAULT_METIS_ROLE_ID,
           ...(recoveredCwd !== undefined ? { cwd: recoveredCwd } : {}),
           ...(recoveredEngine !== undefined ? { engine: recoveredEngine } : {}),
-          ...(summary.origin === 'chief' ? { origin: 'chief' as const } : {}),
+          ...(summary.origin === 'sidecar' ? { origin: 'sidecar' as const } : {}),
           ...(recoveredParentId !== undefined ? { parentSessionId: recoveredParentId } : {}),
           delegationDepth:
             typeof summary.delegationDepth === 'number' &&
@@ -2676,15 +2657,12 @@ export class MetisDelegationService {
           error: `Unable to resolve canonical METIS_HOME "${this.metisHome}" (fail-closed)`,
         }
       }
-      const chiefRootRaw = resolveMetisChiefRootDir(this.metisHome)
-      const canonicalChiefRoot =
-        resolveCanonicalPath(expandHostCwd(chiefRootRaw, this.homeDir)) ?? resolve(chiefRootRaw)
       const effectiveHomeDir = this.homeDir ?? homedir()
       const canonicalHomeDir =
         resolveCanonicalPath(expandHostCwd(effectiveHomeDir, this.homeDir)) ??
         resolve(effectiveHomeDir)
 
-      // 1. Reject omitted cwd when caller is in the neutral chief root or inside $METIS_HOME.
+      // 1. Reject omitted cwd when caller is in an internal control path or inside $METIS_HOME.
       let candidateCwdRaw: string
       if (requestedCwd === undefined) {
         const callerResolved = callerCwd
@@ -2693,7 +2671,7 @@ export class MetisDelegationService {
           : undefined
         const inNeutralRoot =
           !callerResolved ||
-          isEqualOrInsideDir(canonicalChiefRoot, callerResolved) ||
+          isMetisInternalControlPath(callerResolved, this.metisHome) ||
           isEqualOrInsideDir(canonicalMetisHome, callerResolved)
         if (inNeutralRoot) {
           const validWorkspaces = this.resolveValidRegisteredWorkspaces(
@@ -2706,7 +2684,7 @@ export class MetisDelegationService {
               : 'No registered workspaces are currently configured.'
           return {
             ok: false,
-            error: `Cross-workspace delegation requires an explicit registered cwd when spawning from chief neutral root. ${hint}`,
+            error: `Cross-workspace delegation requires an explicit registered cwd when spawning from an internal root. ${hint}`,
           }
         }
         // Non-neutral callerCwd must still pass Steps 2-5 blacklist/whitelist validation.
@@ -3345,7 +3323,6 @@ export class MetisDelegationService {
     let callerCwd: string | undefined
     let allowOutsideWorkspace = false
     let resolvedTargetRoleId = targetRoleId
-    let callerIsChief = false
     let boundWorkId: string | undefined
     let boundRunId: string | undefined
 
@@ -3359,7 +3336,12 @@ export class MetisDelegationService {
         }
       }
       const callerMeta = callerMetaRes.meta
-      callerIsChief = await this.isChiefCaller(ctx, callerMeta)
+      if (callerMeta.origin === 'sidecar') {
+        return {
+          isError: true,
+          result: { error: 'Sidecar sessions cannot delegate subagents' },
+        }
+      }
 
       const callerRole = this.roleRegistry.getRole(callerMeta.roleId)
       if (!callerRole) {
@@ -3676,15 +3658,12 @@ export class MetisDelegationService {
         }
       }
 
-      const delegatedByChief =
-        callerMeta.origin === 'chief' || callerRole.id === CHIEF_METIS_ROLE_ID
       const childMeta: DelegationSessionMeta = {
         sessionId: childSessionId,
         roleId: targetRole.id,
         ...(cwdResolution.cwd !== undefined ? { cwd: cwdResolution.cwd } : {}),
         ...(childEngine !== 'unknown' ? { engine: childEngine } : {}),
         origin: 'subagent',
-        ...(delegatedByChief ? { delegatedByChief: true } : {}),
         parentSessionId: ctx.sessionId,
         subagentMode,
         subagentLabel: title ?? targetRole.name,
@@ -3779,13 +3758,9 @@ export class MetisDelegationService {
       this.releaseInFlightSpawn(ctx.sessionId)
     }
 
-    const chiefWaitClamped = callerIsChief && (wait || softWaitCheck.waitMs > 0)
-    const effectiveWait = callerIsChief ? false : wait
-    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
     const spawnedRecord = this.trackedChildren.get(childSessionId)
-    if (chiefWaitClamped && spawnedRecord) {
-      spawnedRecord.notifyOnComplete = true
-    }
+    const effectiveWait = wait
+    const effectiveWaitMs = softWaitCheck.waitMs
     const workReceiptExtra = boundWorkId
       ? {
           work_id: boundWorkId,
@@ -3803,12 +3778,6 @@ export class MetisDelegationService {
           status: 'running',
           mode,
           ...(workReceiptExtra ?? {}),
-          ...(chiefWaitClamped
-            ? {
-                wait_clamped_to_zero: true,
-                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); Metis Host will automatically notify you when the child finishes or needs attention.',
-              }
-            : {}),
         },
       }
     }
@@ -4120,14 +4089,8 @@ export class MetisDelegationService {
       record,
     )
 
-    const callerIsChief =
-      wait || softWaitCheck.waitMs > 0 ? await this.isChiefCaller(ctx) : false
-    const chiefWaitClamped = callerIsChief && (wait || softWaitCheck.waitMs > 0)
-    const effectiveWait = callerIsChief ? false : wait
-    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
-    if (chiefWaitClamped) {
-      record.notifyOnComplete = true
-    }
+    const effectiveWait = wait
+    const effectiveWaitMs = softWaitCheck.waitMs
 
     if (!effectiveWait && effectiveWaitMs === 0) {
       void this.inspectChildForWakeup(childSessionId)
@@ -4139,12 +4102,6 @@ export class MetisDelegationService {
           engine: childEngine,
           status: 'running',
           mode: 'continuable',
-          ...(chiefWaitClamped
-            ? {
-                wait_clamped_to_zero: true,
-                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); Metis Host will automatically notify you when the child finishes or needs attention.',
-              }
-            : {}),
         },
       }
     }
@@ -4368,8 +4325,7 @@ export class MetisDelegationService {
       }
     }
 
-    const callerIsChief = softWaitCheck.waitMs > 0 ? await this.isChiefCaller(ctx) : false
-    const effectiveWaitMs = callerIsChief ? 0 : softWaitCheck.waitMs
+    const effectiveWaitMs = softWaitCheck.waitMs
 
     if (childSessionId !== undefined) {
       const childMeta = this.getSessionMeta(childSessionId)
@@ -4500,12 +4456,6 @@ export class MetisDelegationService {
           state,
           ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
           ...(summary?.title !== undefined ? { title: summary.title } : {}),
-          ...(callerIsChief && softWaitCheck.waitMs > 0
-            ? {
-                wait_clamped_to_zero: true,
-                note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); returned immediate snapshot.',
-              }
-            : {}),
         },
       })
 
@@ -4656,13 +4606,6 @@ export class MetisDelegationService {
         }
       })
 
-    const chiefClampExtra =
-      callerIsChief && softWaitCheck.waitMs > 0
-        ? {
-            wait_clamped_to_zero: true,
-            note: 'Chief sessions enforce non-blocking async delegation (wait_ms=0); returned immediate snapshot.',
-          }
-        : undefined
     const included: typeof items = []
     let truncated = false
     for (const item of items) {
@@ -4671,7 +4614,6 @@ export class MetisDelegationService {
         children: included,
         total: items.length,
         truncated: truncated || included.length < items.length,
-        ...(chiefClampExtra ?? {}),
       }
       if (jsonBytes(candidate) > this.maxJsonBytes) {
         included.pop()
@@ -4688,7 +4630,6 @@ export class MetisDelegationService {
         children: included,
         total: items.length,
         truncated,
-        ...(chiefClampExtra ?? {}),
       },
     }
   }
@@ -4787,6 +4728,16 @@ export class MetisDelegationService {
       return {
         isError: true,
         result: { error: 'Tool arguments must not contain NUL bytes' },
+      }
+    }
+
+    const callerMeta = this.sessionMetaStore.getSessionMeta(ctx.sessionId)
+    if (callerMeta?.origin === 'sidecar') {
+      return {
+        isError: true,
+        result: {
+          error: 'Sidecar Ask sessions are strictly toolless and cannot invoke delegation tools',
+        },
       }
     }
 

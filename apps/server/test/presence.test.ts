@@ -87,6 +87,7 @@ test("presence file is written on listen with correct fields and no temp residue
     assert.deepEqual(readPresence(metisHome), {
       nodeId: "test-node",
       pid: 4321,
+      host: "127.0.0.1",
       port: 4790,
       kind: "private",
       ownerDeviceId: "dev-1",
@@ -115,6 +116,7 @@ test(
       writeServerPresence(metisHome, {
         nodeId: "test-node",
         pid: 4321,
+        host: "127.0.0.1",
         port: 4790,
         kind: "private",
         ownerDeviceId: "dev-1",
@@ -214,6 +216,7 @@ test("stale presence is overwritten atomically once the origin becomes available
     writeServerPresence(metisHome, {
       nodeId: "stale-node",
       pid: 1,
+      host: "127.0.0.1",
       port: 1111,
       kind: "persistent",
       ownerDeviceId: null,
@@ -245,6 +248,7 @@ test("stale presence is overwritten atomically once the origin becomes available
     assert.ok(polls >= 3, "presence must wait for the listener to bind");
     const presence = readPresence(metisHome);
     assert.equal(presence.nodeId, "fresh-node");
+    assert.equal(presence.host, "127.0.0.1");
     assert.equal(presence.port, 5200, "actual bound port must be recorded");
     assert.equal(presence.kind, "persistent");
     assert.equal(presence.version, METIS_VERSION);

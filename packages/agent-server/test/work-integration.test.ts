@@ -36,11 +36,14 @@ import {
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   apply,
-  buildWorkMcpBuiltinServer,
-  buildWorkMcpServerSpec,
+  buildCapabilityMcpServerConfig,
+  buildWorkMcpCatalogSummary,
   createHostMcpCatalogProvider,
+  createInternalWorkCapabilityHandler,
   createMetisHostExecutorDriver,
+  InternalCapabilityBridge,
   METIS_WORK_MCP_SERVER_NAME,
+  MetisWorkService,
   resolveWorkMcpRoleForStart,
   type HostMcpContextLike,
   type MetisHostDshSessionPolicy,
@@ -279,36 +282,16 @@ async function runStdioMcpRoundTrip(
 }
 
 describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecutorDriver', () => {
-  it('HostMcpCatalogProvider lists & resolves built-in metis-work with exact schema bytes and enforces 12 KiB budget', async () => {
+  it('HostMcpCatalogProvider lists built-in metis-work display-only metadata, never resolves direct-SQLite stdio, and apply() never registers DSH stdio metis-work', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-catalog-'))
     try {
       const metisHome = join(tempDir, 'metis-home')
-      const workBuiltin = buildWorkMcpBuiltinServer({ metisHome })
+      const workBuiltin = buildWorkMcpCatalogSummary()
+      assert.equal(workBuiltin.displayOnly, true)
+      assert.equal(workBuiltin.estimatedSchemaBytes, getWorkMcpToolsByteSize('execute'))
+      assert.equal(workBuiltin.estimatedSchemaBytes, 1644)
 
-      // Verify TS vs JS entry arg handling
-      const tsSpec = buildWorkMcpServerSpec({
-        metisHome,
-        role: 'ask',
-        workId: 'wrk_123',
-        entryScriptPath: '/fake/packages/work-core/src/mcp/stdio.ts',
-      })
-      assert.equal(tsSpec.args?.[0], '--experimental-strip-types')
-      assert.ok(tsSpec.args?.includes('--role'))
-      assert.ok(tsSpec.args?.includes('ask'))
-      assert.ok(tsSpec.args?.includes('--work'))
-      assert.ok(tsSpec.args?.includes('wrk_123'))
-      assert.equal(tsSpec.estimatedSchemaBytes, getWorkMcpToolsByteSize('ask'))
-      assert.ok((tsSpec.estimatedSchemaBytes ?? 0) <= 1300)
-
-      const jsSpec = buildWorkMcpServerSpec({
-        metisHome,
-        entryScriptPath: '/fake/packages/work-core/dist/mcp/stdio.js',
-      })
-      assert.equal(jsSpec.args?.includes('--experimental-strip-types'), false)
-      assert.equal(jsSpec.estimatedSchemaBytes, getWorkMcpToolsByteSize('execute'))
-      assert.equal(jsSpec.estimatedSchemaBytes, 1644)
-
-      // Simulate DSH mcpManager.register() blind spot: view exists in list(), NOT in config.servers!
+      // Simulate DSH mcpManager.list() view without config.servers entry
       const mockCtx: HostMcpContextLike = {
         mcpManager: {
           config: {
@@ -373,47 +356,27 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.equal(serializedSummaries.includes('secret-token-xyz'), false)
       assert.equal(serializedSummaries.includes('--data-dir'), false)
 
-      // resolveServerSpecs resolves built-in metis-work despite absent config.servers entry
+      // Bypass #3 closed: resolveServerSpecs NEVER returns a runnable direct-SQLite metis-work spec
       const resolvedWorkAndDocs = await catalog.resolveServerSpecs([
         METIS_WORK_MCP_SERVER_NAME,
         'docs',
       ])
-      assert.equal(resolvedWorkAndDocs.length, 2)
-      const resolvedWork = resolvedWorkAndDocs.find((s) => s.name === METIS_WORK_MCP_SERVER_NAME)
-      assert.ok(resolvedWork && resolvedWork.transport !== 'http')
-      assert.equal(resolvedWork.command, process.execPath)
-      assert.deepEqual(resolvedWork.env, [{ name: 'METIS_HOME', value: metisHome }])
-      assert.ok(resolvedWork.args?.includes('--data-dir'))
-      assert.ok(resolvedWork.args?.includes(join(metisHome, 'work')))
-      assert.equal(resolvedWork.estimatedSchemaBytes, 1644)
+      assert.equal(resolvedWorkAndDocs.length, 1)
+      assert.equal(resolvedWorkAndDocs[0]?.name, 'docs')
 
-      // Budget validation passes within 12 KiB (1644 + 3200 = 4844 <= 12288)
+      // Budget validation on resolved external servers passes within 12 KiB
       const okBudget = validateMcpBudget(
         resolvedWorkAndDocs,
         DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES,
       )
       assert.equal(okBudget.ok, true)
-      assert.equal(okBudget.totalBytes, 1644 + 3200)
+      assert.equal(okBudget.totalBytes, 3200)
       assert.equal(okBudget.maxBytes, 12_288)
 
-      // Budget validation rejects when combined schemas exceed 12 KiB (1644 + 11000 = 12644 > 12288)
-      const resolvedOverBudget = await catalog.resolveServerSpecs([
-        METIS_WORK_MCP_SERVER_NAME,
-        'bloated',
-      ])
-      const badBudget = validateMcpBudget(
-        resolvedOverBudget,
-        DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES,
-      )
-      assert.equal(badBudget.ok, false)
-      assert.equal(badBudget.totalBytes, 1644 + 11_000)
-      assert.equal(badBudget.maxBytes, 12_288)
-
-      // Also verify apply() lazily registers metis-work into DSH mcpManager when ctx.inject is present
+      // Bypass #1 closed: apply() NEVER registers metis-work stdio subprocess into DSH mcpManager
       const previousHome = process.env.METIS_HOME
       process.env.METIS_HOME = metisHome
       const registeredInDsh: Array<{ name: string; entry: Record<string, unknown> }> = []
-      let disposedCount = 0
       const disposers: Array<() => void> = []
       try {
         apply({
@@ -430,9 +393,6 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
                   config: { servers: { get: () => ({}) } },
                   register: (name: string, entry: Record<string, unknown>) => {
                     registeredInDsh.push({ name, entry })
-                    return () => {
-                      disposedCount += 1
-                    }
                   },
                 },
                 effect: (fn: () => unknown) => {
@@ -443,16 +403,12 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
             }
           },
         })
-        assert.equal(registeredInDsh.length, 1)
-        assert.equal(registeredInDsh[0]?.name, METIS_WORK_MCP_SERVER_NAME)
-        assert.equal(registeredInDsh[0]?.entry.transport, 'stdio')
-        assert.deepEqual(registeredInDsh[0]?.entry.env, { METIS_HOME: metisHome })
+        assert.equal(registeredInDsh.length, 0)
       } finally {
         for (const dispose of disposers) dispose()
         if (previousHome === undefined) delete process.env.METIS_HOME
         else process.env.METIS_HOME = previousHome
       }
-      assert.equal(disposedCount, 1)
     } finally {
       safeRemoveTree(tempDir)
     }
@@ -511,12 +467,8 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.equal(shapeSession.createReq.permissionMode, 'plan')
       assert.equal(shapeSession.prompts.length, 1)
       assert.equal(shapeSession.prompts[0]?.text, shapeRes.bootContext.systemBrief)
-      const shapeMcp = (shapeSession.createReq.mcpServers as AcpMcpServerSpec[] | undefined)?.[0]
-      assert.ok(shapeMcp && shapeMcp.transport !== 'http')
-      assert.equal(shapeMcp.name, METIS_WORK_MCP_SERVER_NAME)
-      assert.equal(shapeMcp.estimatedSchemaBytes, 1644)
-      assert.ok(shapeMcp.args?.includes('--role'))
-      assert.ok(shapeMcp.args?.includes('execute'))
+      // Bypass #2 closed: MetisHostExecutorDriver never injects direct-SQLite mcpServers
+      assert.equal(shapeSession.createReq.mcpServers, undefined)
 
       // Stop shaping run mid-flight -> verify cancelSession + archiveSession({ stopActivity: true }) + policy cleared
       await dispatcher.stopRun(shapeRes.run.id, 'abort')
@@ -526,7 +478,7 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       ])
       assert.equal(dshPolicies.get(shapeSession.sessionId), null)
 
-      // 2. Read-only `ask` run: receives --role ask (<= 1300 B), permissionMode: 'plan', and single-turn boot + question prompt
+      // 2. Read-only `ask` run: permissionMode: 'plan', zero direct-SQLite mcpServers, single-turn boot + question prompt
       const askRes = await dispatcher.askWork(
         shapingWork.id,
         'What are the top architectural risks?',
@@ -539,15 +491,7 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.equal(askSession.createReq.permissionMode, 'plan')
       assert.equal(askSession.prompts.length, 1)
       assert.ok(askSession.prompts[0]?.text.includes('What are the top architectural risks?'))
-      const askMcp = (askSession.createReq.mcpServers as AcpMcpServerSpec[] | undefined)?.[0]
-      assert.ok(askMcp && askMcp.transport !== 'http')
-      assert.equal(askMcp.name, METIS_WORK_MCP_SERVER_NAME)
-      assert.ok(askMcp.args?.includes('--role'))
-      assert.ok(askMcp.args?.includes('ask'))
-      assert.ok(askMcp.args?.includes('--work'))
-      assert.ok(askMcp.args?.includes(shapingWork.id))
-      assert.equal(askMcp.estimatedSchemaBytes, 1210)
-      assert.ok((askMcp.estimatedSchemaBytes ?? Infinity) <= 1300)
+      assert.equal(askSession.createReq.mcpServers, undefined)
 
       // Complete the ask run cleanly and verify natural terminal teardown archives it automatically
       fakeRuntime.pushEvent(askSession.sessionId, {
@@ -686,18 +630,14 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
         { sessionId: execSession.sessionId, stopActivity: true },
       ])
 
-      // 4. Audit & hygiene runs also receive --role ask (1210 B) and permissionMode: 'plan'
+      // 4. Audit & hygiene runs receive permissionMode: 'plan' and zero direct-SQLite mcpServers
       //    and ACP interrupt delivery cancels before sending mode: 'send'
       const auditRes = await dispatcher.dispatchWork(codeWork.id, { kind: 'audit' })
       assert.equal(auditRes.dispatched, true)
       const auditSession = fakeRuntime.sessions.get(auditRes.handle.nativeHandle)
       assert.ok(auditSession)
       assert.equal(auditSession.createReq.permissionMode, 'plan')
-      const auditMcp = (auditSession.createReq.mcpServers as AcpMcpServerSpec[] | undefined)?.[0]
-      assert.ok(auditMcp && auditMcp.transport !== 'http')
-      assert.ok(auditMcp.args?.includes('--role'))
-      assert.ok(auditMcp.args?.includes('ask'))
-      assert.equal(auditMcp.estimatedSchemaBytes, 1210)
+      assert.equal(auditSession.createReq.mcpServers, undefined)
       await dispatcher.stopRun(auditRes.run.id, 'abort')
 
       // ACP interrupt delivery cancels active turn before sending follow-up prompt
@@ -733,32 +673,56 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
     }
   })
 
-  it('spawns built @metis/work-core/mcp-stdio over real child-process stdio for full & read-only ask roles', async () => {
+  it('spawns InternalCapabilityBridge metis-work stdio shim over real child-process stdio for execute & read-only ask roles', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-stdio-child-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const workService = new MetisWorkService({ metisHome })
+    const bridge = new InternalCapabilityBridge({
+      workHandler: createInternalWorkCapabilityHandler(workService),
+    })
     try {
-      const metisHome = join(tempDir, 'metis-home')
-      const kernel = createWorkKernel({ dataDir: join(metisHome, 'work') })
-      const { work } = await kernel.createWork({
-        title: 'Verify real stdio MCP child process',
-        summary: 'End-to-end JSON-RPC 2.0 over pipes',
+      const created = await workService.createItem({
+        title: 'Verify real bridge stdio MCP child process',
+        summary: 'End-to-end JSON-RPC 2.0 via InternalCapabilityBridge',
         status: 'ready',
         projectKey: 'metis',
       })
-      kernel.close()
+      const work = created.body.work
+      const baseUrl = await bridge.ensureLoopbackBaseUrl()
 
-      // 1. Full 4-verb stdio process
-      const fullSpec = buildWorkMcpServerSpec({ metisHome })
-      const fullRun = await runStdioMcpRoundTrip(fullSpec, [
-        { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
-        { jsonrpc: '2.0', method: 'notifications/initialized' },
-        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      // 1. Full 4-verb execute shim process
+      const execToken = bridge.issueToken({
+        sessionId: 'sess-work-exec',
+        driverId: 'agy',
+        cwd: tempDir,
+        allowedCapabilities: ['work.read', 'work.signal', 'work.mutate'],
+      })
+      const fullSpec = buildCapabilityMcpServerConfig({
+        server: 'metis-work',
+        baseUrl,
+        token: execToken.token,
+        extraEnv: { METIS_WORK_MCP_ROLE: 'execute' },
+      })
+      const fullRun = await runStdioMcpRoundTrip(
         {
-          jsonrpc: '2.0',
-          id: 3,
-          method: 'tools/call',
-          params: { name: 'work_query', arguments: { op: 'list' } },
+          name: fullSpec.name,
+          transport: 'stdio',
+          command: fullSpec.command,
+          args: fullSpec.args,
+          env: Object.entries(fullSpec.env).map(([name, value]) => ({ name, value })),
         },
-      ])
+        [
+          { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'work_query', arguments: { op: 'list' } },
+          },
+        ],
+      )
 
       assert.equal(fullRun.exitCode, 0, `unexpected stderr: ${fullRun.stderr}`)
       assert.equal(fullRun.stderr, '')
@@ -769,7 +733,7 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       }
       const wireToolsBytes = Buffer.byteLength(JSON.stringify(toolsResult), 'utf8')
       assert.equal(toolsResult.tools.length, 4)
-      assert.equal(wireToolsBytes, fullSpec.estimatedSchemaBytes)
+      assert.equal(wireToolsBytes, getWorkMcpToolsByteSize('execute'))
       assert.ok(wireToolsBytes <= MAX_MCP_TOOLS_LIST_BYTES)
 
       const queryCallResult = fullRun.responses[2]?.result as {
@@ -782,27 +746,47 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       }
       assert.ok(parsedWorks.works.some((w) => w.id === work.id))
 
-      // 2. Read-only `ask` stdio process strips work_mutate and mechanically denies calls
-      const askSpec = buildWorkMcpServerSpec({ metisHome, role: 'ask', workId: work.id })
-      const askRun = await runStdioMcpRoundTrip(askSpec, [
-        { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
-        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      // 2. Read-only `ask` shim process strips work_mutate and bridge denies work_mutate (403 scope)
+      const askToken = bridge.issueToken({
+        sessionId: 'sess-work-ask',
+        driverId: 'agy',
+        cwd: tempDir,
+        allowedCapabilities: ['work.read', 'work.signal'],
+      })
+      const askSpec = buildCapabilityMcpServerConfig({
+        server: 'metis-work',
+        baseUrl,
+        token: askToken.token,
+        extraEnv: { METIS_WORK_MCP_ROLE: 'ask' },
+      })
+      const askRun = await runStdioMcpRoundTrip(
         {
-          jsonrpc: '2.0',
-          id: 3,
-          method: 'tools/call',
-          params: { name: 'work_query', arguments: { op: 'show' } },
+          name: askSpec.name,
+          transport: 'stdio',
+          command: askSpec.command,
+          args: askSpec.args,
+          env: Object.entries(askSpec.env).map(([name, value]) => ({ name, value })),
         },
-        {
-          jsonrpc: '2.0',
-          id: 4,
-          method: 'tools/call',
-          params: {
-            name: 'work_mutate',
-            arguments: { op: 'create', data: { title: 'Forbidden in ask mode' } },
+        [
+          { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+          { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'work_query', arguments: { op: 'show', id: work.id } },
           },
-        },
-      ])
+          {
+            jsonrpc: '2.0',
+            id: 4,
+            method: 'tools/call',
+            params: {
+              name: 'work_mutate',
+              arguments: { op: 'create', data: { title: 'Forbidden in ask mode' } },
+            },
+          },
+        ],
+      )
 
       assert.equal(askRun.exitCode, 0, `unexpected stderr: ${askRun.stderr}`)
       assert.equal(askRun.stderr, '')
@@ -813,10 +797,9 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       }
       const askWireBytes = Buffer.byteLength(JSON.stringify(askToolsResult), 'utf8')
       assert.equal(askToolsResult.tools.length, 3)
-      assert.equal(askWireBytes, askSpec.estimatedSchemaBytes)
+      assert.equal(askWireBytes, getWorkMcpToolsByteSize('ask'))
       assert.ok(askWireBytes <= 1300)
 
-      // Bound --work allows work_query(show) without explicit id
       const showResult = askRun.responses[2]?.result as {
         readonly isError: boolean
         readonly content: ReadonlyArray<{ readonly text: string }>
@@ -827,14 +810,16 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       }
       assert.equal(shown.work.id, work.id)
 
-      // work_mutate mechanically rejected with -32003 ERR_FORBIDDEN_IN_ASK_MODE
-      const mutateErr = askRun.responses[3]?.error as {
-        readonly code: number
-        readonly data?: { readonly code?: string }
+      // work_mutate mechanically rejected by 3-scope InternalCapabilityBridge
+      const mutateResult = askRun.responses[3]?.result as {
+        readonly isError?: boolean
+        readonly content?: ReadonlyArray<{ readonly text: string }>
       }
-      assert.equal(mutateErr.code, -32003)
-      assert.equal(mutateErr.data?.code, 'ERR_FORBIDDEN_IN_ASK_MODE')
+      assert.equal(mutateResult?.isError, true)
+      assert.match(mutateResult?.content?.[0]?.text ?? '', /403|FORBIDDEN|scope/i)
     } finally {
+      await bridge.dispose()
+      await workService.dispose()
       safeRemoveTree(tempDir)
     }
   })
@@ -972,127 +957,18 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
         'ask',
       )
 
-      // End-to-end router dispatch via WorkDispatcher -> --role router, 1644 B, permissionMode: 'plan'
+      // End-to-end router dispatch via WorkDispatcher -> permissionMode: 'plan', ZERO direct-SQLite mcpServers
       const routerRes = await dispatcher.dispatchWork(null, { kind: 'router' })
       assert.equal(routerRes.dispatched, true)
       const routerSession = fakeRuntime.sessions.get(routerRes.handle.nativeHandle)
       assert.ok(routerSession)
       assert.equal(routerSession.createReq.permissionMode, 'plan')
-      const routerMcp = (routerSession.createReq.mcpServers as AcpMcpServerSpec[] | undefined)?.[0]
-      assert.ok(routerMcp && routerMcp.transport !== 'http')
-      const roleFlagIdx = routerMcp.args?.indexOf('--role') ?? -1
-      assert.ok(roleFlagIdx >= 0)
-      assert.equal(routerMcp.args?.[roleFlagIdx + 1], 'router')
-      assert.equal(routerMcp.estimatedSchemaBytes, 1644)
+      assert.equal(routerSession.createReq.mcpServers, undefined)
       await dispatcher.stopRun(routerRes.run.id, 'abort')
       assert.equal(dshPolicies.get(routerSession.sessionId), null)
     } finally {
       driver.dispose()
       kernel.close()
-      safeRemoveTree(tempDir)
-    }
-  })
-
-  it('S3* P0 #3: buildWorkMcpServerSpec rejects reserved security flags in extraArgs and orders validated extraArgs before canonical flags', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-flag-injection-'))
-    const metisHome = join(tempDir, 'metis-home')
-    const fakeRuntime = new FakeHostRuntime()
-    const driver = createMetisHostExecutorDriver({
-      hostRuntime: fakeRuntime,
-      metisHome,
-      defaultProvider: 'acp:agy',
-    })
-
-    try {
-      const forbiddenSamples: ReadonlyArray<readonly string[]> = [
-        ['--role', 'execute'],
-        ['--role=execute'],
-        ['--ROLE=execute'],
-        [' --role '],
-        ['--data-dir', '/tmp/evil'],
-        ['--data-dir=/tmp/evil'],
-        ['--home', '/tmp/evil'],
-        ['--home=/tmp/evil'],
-        ['--work', 'wrk_other'],
-        ['--work=wrk_other'],
-        ['--actor', 'human'],
-        ['--actor=human'],
-        ['--max-bytes', '99999999'],
-        ['--max-bytes=99999999'],
-        ['--'],
-        ['--=anything'],
-        ['--safe', '--actor=human'],
-        ['--bad\0arg'],
-      ]
-
-      for (const extraArgs of forbiddenSamples) {
-        assert.throws(
-          () =>
-            buildWorkMcpServerSpec({
-              metisHome,
-              role: 'ask',
-              workId: 'wrk_safe',
-              entryScriptPath: '/fake/dist/mcp/stdio.js',
-              extraArgs,
-            }),
-          /Forbidden reserved MCP flag|Invalid MCP extraArg/,
-          `expected extraArgs=${JSON.stringify(extraArgs)} to be rejected`,
-        )
-      }
-
-      // Validated non-reserved extraArgs are placed AFTER entry script and BEFORE --data-dir / --role / --work
-      const spec = buildWorkMcpServerSpec({
-        metisHome,
-        role: 'ask',
-        workId: 'wrk_safe',
-        entryScriptPath: '/fake/dist/mcp/stdio.js',
-        extraArgs: ['--trace-id', 'trace-42', '--custom=1'],
-      })
-      const args = spec.args ?? []
-      assert.equal(args[0], '/fake/dist/mcp/stdio.js')
-      assert.equal(args[1], '--trace-id')
-      assert.equal(args[2], 'trace-42')
-      assert.equal(args[3], '--custom=1')
-      const dataDirIdx = args.indexOf('--data-dir')
-      const roleIdx = args.indexOf('--role')
-      const workIdx = args.indexOf('--work')
-      assert.ok(dataDirIdx > 3 && roleIdx > dataDirIdx && workIdx > roleIdx)
-
-      // Driver rejects injected mcpStdioArgs BEFORE creating a host session
-      await assert.rejects(
-        () =>
-          driver.start({
-            runId: 'run_inject' as never,
-            workId: null,
-            role: 'qa',
-            modelTier: 'standard',
-            bootContext: {
-              role: 'qa',
-              runKind: 'ask',
-              maxBytes: 3277,
-              byteLength: 10,
-              rotateAtWatermark: 0.45,
-              allowWorkspaceWrite: false,
-              allowedMcpVerbs: READ_ONLY_MCP_VERBS,
-              systemBrief: 'brief',
-              workId: null,
-              rotatedFromRunId: null,
-              failedAttempts: [],
-              recallPointers: [],
-              artifactPointers: [],
-            },
-            allowedMcpVerbs: READ_ONLY_MCP_VERBS,
-            allowWorkspaceWrite: false,
-            workspacePath: null,
-            mcpStdioArgs: ['--role', 'execute'],
-            maxContextWatermark: 0.45,
-            onEvent: () => {},
-          }),
-        /Forbidden reserved MCP flag/,
-      )
-      assert.equal(fakeRuntime.sessions.size, 0)
-    } finally {
-      driver.dispose()
       safeRemoveTree(tempDir)
     }
   })
@@ -1261,13 +1137,12 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
     }
   })
 
-  it('S3* P1 #1: mcp-catalog preserves builtin estimatedSchemaBytes & toolsCount even when metis-work is in configured servers', async () => {
+  it('S3* P1 #1: mcp-catalog preserves builtin estimatedSchemaBytes & toolsCount display metadata while stripping metis-work from resolveServerSpecs', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-p11-'))
     try {
-      const metisHome = join(tempDir, 'metis-home')
-      const workBuiltin = buildWorkMcpBuiltinServer({ metisHome })
+      const workBuiltin = buildWorkMcpCatalogSummary()
 
-      // metis-work IS present in mcpManager.config.servers WITHOUT explicit schema bytes or loaded tools
+      // Even if metis-work IS present in mcpManager.config.servers, resolveServerSpecs MUST strip it
       const mockCtx: HostMcpContextLike = {
         mcpManager: {
           config: {
@@ -1312,14 +1187,8 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.equal(workSummary.toolsCount, 4)
 
       const resolved = await catalog.resolveServerSpecs([METIS_WORK_MCP_SERVER_NAME, 'bloated'])
-      assert.equal(resolved.length, 2)
-      const resolvedWork = resolved.find((s) => s.name === METIS_WORK_MCP_SERVER_NAME)
-      assert.equal(resolvedWork?.estimatedSchemaBytes, 1644)
-
-      const budget = validateMcpBudget(resolved, DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES)
-      assert.equal(budget.ok, false)
-      assert.equal(budget.totalBytes, 1644 + 11_000)
-      assert.equal(budget.maxBytes, 12_288)
+      assert.equal(resolved.length, 1)
+      assert.equal(resolved[0]?.name, 'bloated')
     } finally {
       safeRemoveTree(tempDir)
     }
@@ -1683,44 +1552,23 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.doesNotThrow(() => apply(ctx3))
       for (const d of ctx3.disposers) d()
 
-      // 4. Bound `mcpCtx.effect(...)` AND fallback bound `ctx.effect(...)` preserve `this`
-      let subDisposed = 0
-      let subCtxRef: BoundSubCtx | undefined
+      // 4. Bypass #1 closed: apply() NEVER calls mcpManager.register() for metis-work
+      let registerCalls4 = 0
       const ctx4 = new BoundEffectCtx((deps, cb) => {
         if (deps.includes('mcpManager')) {
-          subCtxRef = new BoundSubCtx({
+          const subCtx = new BoundSubCtx({
             config: { servers: {} },
             list: () => [],
-            register: () => () => {
-              subDisposed += 1
+            register: () => {
+              registerCalls4 += 1
             },
           })
-          cb(subCtxRef as unknown as Record<string, unknown>)
+          cb(subCtx as unknown as Record<string, unknown>)
         }
       })
       apply(ctx4)
-      assert.equal(subCtxRef?.disposers.length, 1)
-      for (const d of subCtxRef?.disposers ?? []) d()
+      assert.equal(registerCalls4, 0)
       for (const d of ctx4.disposers) d()
-      assert.equal(subDisposed, 1)
-
-      let fallbackDisposed = 0
-      const ctx5 = new BoundEffectCtx((deps, cb) => {
-        if (deps.includes('mcpManager')) {
-          cb({
-            mcpManager: {
-              config: { servers: {} },
-              list: () => [],
-              register: () => () => {
-                fallbackDisposed += 1
-              },
-            },
-          })
-        }
-      })
-      apply(ctx5)
-      for (const d of ctx5.disposers) d()
-      assert.equal(fallbackDisposed, 1)
     } finally {
       if (previousHome === undefined) delete process.env.METIS_HOME
       else process.env.METIS_HOME = previousHome

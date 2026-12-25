@@ -154,7 +154,7 @@ describe('MetisConfigService', () => {
       }
       assert.equal(rolesPayload.target, 'roles')
       const ids = rolesPayload.roles.map((r) => r.id)
-      for (const builtinId of ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer']) {
+      for (const builtinId of ['orchestrator', 'planner', 'worker', 'explorer', 'reviewer']) {
         assert.ok(ids.includes(builtinId), `expected built-in role ${builtinId}`)
         const entry = rolesPayload.roles.find((r) => r.id === builtinId)
         assert.equal(entry?.builtin, true)
@@ -248,7 +248,7 @@ describe('MetisConfigService', () => {
       const { service } = createHarness(root)
 
       // Reject deleting unmodified built-in roles
-      for (const builtinId of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
+      for (const builtinId of ['default', 'planner', 'worker', 'explorer', 'reviewer']) {
         const delBuiltin = service.previewPropose({
           target: 'role',
           action: 'delete',

@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { isMetisChiefRootPath } from '@metis/dsh-adapter'
+import { isMetisWorkSidecarPath } from '@metis/dsh-adapter'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
-  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   parseMcpToolCall,
   parseMetisOnAskPolicy,
@@ -43,7 +42,6 @@ export interface PersistedSessionMetaEntry {
   readonly cwd?: string
   readonly engine?: string
   readonly origin?: HostSessionOrigin
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -69,7 +67,6 @@ export interface SessionPolicyBinding {
   readonly cwd?: string
   readonly engine?: string
   readonly origin?: HostSessionOrigin
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -91,7 +88,6 @@ export interface BindSessionRoleInput {
   readonly cwd?: string
   readonly engine?: string
   readonly origin?: HostSessionOrigin
-  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -144,6 +140,7 @@ export interface AgentBaseSessionPolicyProviderLike {
   ) => readonly { readonly id: string; readonly content: string }[] | undefined
   readonly getDeniedToolNames: (sessionId: string) => readonly string[] | undefined
   readonly getSessionCapabilities: (sessionId: string) => readonly string[] | undefined
+  readonly getSessionOrigin?: (sessionId: string) => HostSessionOrigin | undefined
 }
 
 export interface MetisSessionPolicyRegistryOptions {
@@ -692,18 +689,17 @@ export class MetisSessionPolicyRegistry {
         const cwd = optStr(rawEntry.cwd)
         const engine = optStr(rawEntry.engine)
         const parentSessionId = optStr(rawEntry.parentSessionId)
-        const inferredChief =
-          (roleId === CHIEF_METIS_ROLE_ID ||
-            (cwd !== undefined && isMetisChiefRootPath(cwd, this.metisHome))) &&
+        const inferredSidecar =
+          cwd !== undefined &&
+          isMetisWorkSidecarPath(cwd, this.metisHome) &&
           !parentSessionId &&
           rawEntry.origin !== 'subagent'
         const origin: HostSessionOrigin | undefined =
           rawEntry.origin === 'subagent'
             ? 'subagent'
-            : rawEntry.origin === 'chief' || inferredChief
-              ? 'chief'
+            : rawEntry.origin === 'sidecar' || inferredSidecar
+              ? 'sidecar'
               : undefined
-        const delegatedByChief = rawEntry.delegatedByChief === true ? true : undefined
         const subagentMode = parseSubagentModeField(rawEntry.subagentMode)
         const subagentLabel = optStr(rawEntry.subagentLabel)
         const subagentName = optStr(rawEntry.subagentName)
@@ -740,7 +736,6 @@ export class MetisSessionPolicyRegistry {
           !dshWorkPolicy &&
           !origin &&
           !parentSessionId &&
-          !delegatedByChief &&
           !workId
         ) {
           continue
@@ -752,7 +747,6 @@ export class MetisSessionPolicyRegistry {
           ...(cwd ? { cwd } : {}),
           ...(engine ? { engine } : {}),
           ...(origin ? { origin } : {}),
-          ...(delegatedByChief ? { delegatedByChief: true } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
           ...(subagentMode ? { subagentMode } : {}),
           ...(subagentLabel ? { subagentLabel } : {}),
@@ -782,7 +776,6 @@ export class MetisSessionPolicyRegistry {
         ...(binding.cwd ? { cwd: binding.cwd } : {}),
         ...(binding.engine ? { engine: binding.engine } : {}),
         ...(binding.origin ? { origin: binding.origin } : {}),
-        ...(binding.delegatedByChief ? { delegatedByChief: true } : {}),
         ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
         ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
         ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
@@ -826,8 +819,6 @@ export class MetisSessionPolicyRegistry {
     const cwd = input.cwd !== undefined ? optStr(input.cwd) : existing?.cwd
     const engine = input.engine !== undefined ? optStr(input.engine) : existing?.engine
     const origin = input.origin !== undefined ? input.origin : existing?.origin
-    const delegatedByChief =
-      input.delegatedByChief !== undefined ? input.delegatedByChief : existing?.delegatedByChief
     const parentSessionId =
       input.parentSessionId !== undefined
         ? optStr(input.parentSessionId)
@@ -887,7 +878,6 @@ export class MetisSessionPolicyRegistry {
       ...(cwd ? { cwd } : {}),
       ...(engine ? { engine } : {}),
       ...(origin ? { origin } : {}),
-      ...(delegatedByChief ? { delegatedByChief: true } : {}),
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(subagentMode ? { subagentMode } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
@@ -944,7 +934,6 @@ export class MetisSessionPolicyRegistry {
       ...(binding.cwd ? { cwd: binding.cwd } : {}),
       ...(binding.engine ? { engine: binding.engine } : {}),
       ...(binding.origin ? { origin: binding.origin } : {}),
-      ...(binding.delegatedByChief ? { delegatedByChief: true } : {}),
       ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
       ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
       ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
@@ -1085,19 +1074,12 @@ export class MetisSessionPolicyRegistry {
       : undefined
     const delegatedFromEngine =
       optStr(meta.delegatedFromEngine) ?? optStr(parentBinding?.engine)
-    const delegatedByChief =
-      meta.delegatedByChief === true ||
-      parentBinding?.origin === 'chief' ||
-      parentBinding?.roleId === CHIEF_METIS_ROLE_ID
-        ? true
-        : undefined
     this.bindSessionRole(sessionId, {
       roleId: meta.roleId,
       delegatedRoleId: meta.roleId,
       ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}),
       ...(meta.engine !== undefined ? { engine: meta.engine } : {}),
       origin: meta.origin ?? 'subagent',
-      ...(delegatedByChief ? { delegatedByChief: true } : {}),
       ...(meta.parentSessionId !== undefined ? { parentSessionId: meta.parentSessionId } : {}),
       ...(meta.subagentMode !== undefined ? { subagentMode: meta.subagentMode } : {}),
       ...(meta.subagentLabel !== undefined ? { subagentLabel: meta.subagentLabel } : {}),
@@ -1111,6 +1093,35 @@ export class MetisSessionPolicyRegistry {
   getSessionBinding(sessionId: string): SessionPolicyBinding | undefined {
     this.ensureLoaded()
     return this.bindings.get(sessionId)
+  }
+
+  hasPersistedMetaFile(): boolean {
+    return existsSync(this.metaFilePath)
+  }
+
+  listSidecarSessionIds(): readonly string[] {
+    if (!this.loadedFromDisk && !existsSync(this.metaFilePath)) {
+      return []
+    }
+    this.ensureLoaded()
+    const ids: string[] = []
+    for (const [sessionId, binding] of this.bindings.entries()) {
+      if (
+        binding.origin === 'sidecar' ||
+        (binding.cwd !== undefined && isMetisWorkSidecarPath(binding.cwd, this.metisHome))
+      ) {
+        ids.push(sessionId)
+      }
+    }
+    return ids
+  }
+
+  isSidecarBinding(binding: SessionPolicyBinding | undefined): boolean {
+    if (!binding) return false
+    return (
+      binding.origin === 'sidecar' ||
+      (binding.cwd !== undefined && isMetisWorkSidecarPath(binding.cwd, this.metisHome))
+    )
   }
 
   getSessionRole(sessionId: string): MetisRoleSpec | undefined {
@@ -1216,6 +1227,14 @@ export class MetisSessionPolicyRegistry {
     evalReq: MetisPermissionEvalRequest,
   ): MetisPermissionEvaluationResult | undefined {
     const binding = this.getSessionBinding(sessionId)
+    if (this.isSidecarBinding(binding)) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: 'Sidecar session operates in strict zero-tool read-only mode',
+      }
+    }
     if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
       return undefined
     }
@@ -1647,6 +1666,47 @@ export class MetisSessionPolicyRegistry {
       }
     }
 
+    if (toolName === 'work_query' || toolName === 'work_recall') {
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'work.read',
+            mcpServer: 'metis-work',
+            mcpTool: toolName,
+          },
+        ],
+      }
+    }
+
+    if (toolName === 'work_signal') {
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'work.signal',
+            mcpServer: 'metis-work',
+            mcpTool: 'work_signal',
+          },
+        ],
+      }
+    }
+
+    if (toolName === 'work_mutate') {
+      const workOp = pickStrField(args, ['op'])
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'work.mutate',
+            mcpServer: 'metis-work',
+            mcpTool: 'work_mutate',
+            ...(workOp ? { workOp } : {}),
+          },
+        ],
+      }
+    }
+
     if (DSH_DELEGATE_TOOLS.has(toolName)) {
       const targetRole = pickStrField(args, ['role', 'roleId', 'agent', 'type', 'TypeName'])
       return {
@@ -1671,6 +1731,12 @@ export class MetisSessionPolicyRegistry {
     return {
       evaluateTool: (sessionId, exec) => {
         const binding = this.getSessionBinding(sessionId)
+        if (this.isSidecarBinding(binding)) {
+          return {
+            decision: 'deny',
+            reason: 'Sidecar session operates in strict zero-tool read-only mode',
+          }
+        }
         if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
           return undefined
         }
@@ -1761,6 +1827,43 @@ export class MetisSessionPolicyRegistry {
 
       getDeniedToolNames: (sessionId) => {
         const binding = this.getSessionBinding(sessionId)
+        if (this.isSidecarBinding(binding)) {
+          return [
+            ...new Set([
+              ...DSH_FS_READ_TOOLS,
+              ...DSH_SEARCH_TOOLS,
+              ...DSH_FS_WRITE_TOOLS,
+              ...DSH_WRITE_DENY_LIST,
+              ...DSH_SHELL_TOOLS,
+              ...DSH_TERMINAL_DENY_LIST,
+              ...DSH_DELEGATE_TOOLS,
+              ...DSH_MESSAGE_TOOLS,
+              ...DSH_DELEGATION_DENY_LIST,
+              ...METIS_DELEGATION_TOOL_NAMES,
+              ...METIS_CONFIG_TOOL_NAMES,
+              ...DSH_WEB_TOOLS,
+              ...DSH_WEB_DENY_LIST,
+              ...DSH_UI_ASK_TOOLS,
+              ...DSH_UI_STEPS_TOOLS,
+              'generate_image',
+              'work_query',
+              'work_recall',
+              'work_signal',
+              'work_mutate',
+              'mcp__metis-work__work_query',
+              'mcp__metis-work__work_recall',
+              'mcp__metis-work__work_signal',
+              'mcp__metis-work__work_mutate',
+              'mcp__metis-config__config_read',
+              'mcp__metis-config__config_propose',
+              'mcp__metis-agents__agent_spawn',
+              'mcp__metis-agents__agent_send',
+              'mcp__metis-agents__agent_status',
+              'mcp__metis-agents__agent_cancel',
+              'mcp__*',
+            ]),
+          ]
+        }
         if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
           return undefined
         }
@@ -1820,12 +1923,25 @@ export class MetisSessionPolicyRegistry {
         if (!capSet.has('web.search')) {
           for (const t of DSH_WEB_DENY_LIST) denied.add(t)
         }
+        if (!capSet.has('work.read')) {
+          denied.add('work_query')
+          denied.add('work_recall')
+        }
+        if (!capSet.has('work.signal')) {
+          denied.add('work_signal')
+        }
+        if (!capSet.has('work.mutate')) {
+          denied.add('work_mutate')
+        }
 
         return denied.size > 0 ? [...denied] : undefined
       },
 
       getSessionCapabilities: (sessionId) => {
         const binding = this.getSessionBinding(sessionId)
+        if (this.isSidecarBinding(binding)) {
+          return []
+        }
         if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
           return undefined
         }
@@ -1836,6 +1952,14 @@ export class MetisSessionPolicyRegistry {
             : undefined
         if (!role) return []
         return [...role.capabilities]
+      },
+
+      getSessionOrigin: (sessionId) => {
+        const binding = this.getSessionBinding(sessionId)
+        if (this.isSidecarBinding(binding)) {
+          return 'sidecar'
+        }
+        return binding?.origin
       },
     }
   }

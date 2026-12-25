@@ -295,14 +295,11 @@ export function SidebarRow({
           : ""
       : "") ||
     "";
-  const isDelegatedByChief = session.delegatedByChief === true;
   const showMetaOnLine2 =
     groupBy === "status"
       ? true
       : !inWorktreeSubnode && (isWorktree || Boolean(branchLabel));
-  const showLine2 =
-    !isSubagentChildRow &&
-    (showMetaOnLine2 || hasSubagents || isDelegatedByChief);
+  const showLine2 = !isSubagentChildRow && (showMetaOnLine2 || hasSubagents);
   const line2Text =
     groupBy === "status"
       ? isDraft
@@ -626,15 +623,6 @@ export function SidebarRow({
                   </span>
                 )}
               </>
-            )}
-            {isDelegatedByChief && (
-              <span
-                className="session-delegated-tag"
-                title="由 Metis 委派创建"
-                data-testid="sidebar-row-delegated-tag"
-              >
-                Metis 委派
-              </span>
             )}
           </div>
         )}

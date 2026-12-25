@@ -101,16 +101,13 @@ import {
 } from './scheduler/frontier.ts'
 import {
   type AnchorVerifier,
-  type AppendChiefMessageInput,
+  type AppendSidecarMessageInput,
   type Artifact,
   type ArtifactId,
-  type ChiefMessageId,
-  type ChiefMessageRecord,
-  type ChiefRolloverRecord,
-  type ChiefThreadRecord,
   type Clock,
   createDefaultIdGen,
   createNodeProcessRunner,
+  type CreateSidecarThreadInput,
   createSystemClock,
   type DigestSummary,
   type EdgeKind,
@@ -123,28 +120,29 @@ import {
   type IntakeClassifier,
   isActiveWorkStatus,
   isTerminalWorkStatus,
-  type ListChiefMessagesQuery,
-  type ListChiefMessagesResult,
+  type ListSidecarThreadsFilter,
   type MountId,
   type OutboxItem,
   type OutboxStatus,
   type ParentProgressRollup,
   type ProcessRunner,
+  type PromoteSidecarToWorkInput,
+  type PromoteSidecarToWorkResult,
   type ReadyFrontierEntry,
-  type RecallChiefMessagesQuery,
-  type RecordChiefRolloverInput,
-  type RecordChiefRolloverResult,
   type ReviewBackpressureStatus,
   type RiskLevel,
   type Run,
   type RunId,
   type RunKind,
   type RunStatus,
-  type ScoredChiefMessageHit,
+  type SidecarMessage,
+  type SidecarMessageId,
+  type SidecarThread,
+  type SidecarThreadId,
+  type SidecarThreadWithMessages,
   type Subscription,
   type SubscriptionMode,
-  type UpdateChiefMessageInput,
-  type UpdateChiefThreadInput,
+  type UpdateSidecarMessageContentInput,
   type Work,
   type WorkEdge,
   type WorkEvent,
@@ -1063,50 +1061,39 @@ export class WorkKernel {
   }
 
   // --------------------------------------------------------------------------
-  // Unified Chief Thread, Timeline Messages & Rollovers (Schema v2)
+  // Bounded Sidecar Ask Threads & Messages (Schema v3)
   // --------------------------------------------------------------------------
 
-  getChiefThread(threadId?: string): ChiefThreadRecord | null {
-    return this.repo.getChiefThread(threadId)
+  listSidecarThreads(filter?: ListSidecarThreadsFilter): SidecarThread[] {
+    return this.repo.listSidecarThreads(filter)
   }
 
-  getOrCreateChiefThread(threadId?: string): ChiefThreadRecord {
-    return this.repo.getOrCreateChiefThread(threadId)
+  getSidecarThread(threadId: SidecarThreadId): SidecarThreadWithMessages | null {
+    return this.repo.getSidecarThread(threadId)
   }
 
-  updateChiefThread(threadId: string, patch: UpdateChiefThreadInput): ChiefThreadRecord {
-    return this.repo.updateChiefThread(threadId, patch)
+  createSidecarThread(input: CreateSidecarThreadInput): SidecarThread {
+    return this.repo.createSidecarThread(input)
   }
 
-  appendChiefMessage(input: AppendChiefMessageInput): ChiefMessageRecord {
-    return this.repo.appendChiefMessage(input)
+  appendSidecarMessage(input: AppendSidecarMessageInput): SidecarMessage {
+    return this.repo.appendSidecarMessage(input)
   }
 
-  updateChiefMessage(id: ChiefMessageId, patch: UpdateChiefMessageInput): ChiefMessageRecord {
-    return this.repo.updateChiefMessage(id, patch)
+  updateSidecarMessageContent(
+    id: SidecarMessageId,
+    contentOrPatch: string | UpdateSidecarMessageContentInput,
+    opts?: { readonly meta?: Readonly<Record<string, unknown>> },
+  ): SidecarMessage {
+    return this.repo.updateSidecarMessageContent(id, contentOrPatch, opts)
   }
 
-  getMaxChiefBackingEventSeq(backingSessionId: string, threadId?: string): number {
-    return this.repo.getMaxChiefBackingEventSeq(backingSessionId, threadId)
+  deleteSidecarThread(threadId: SidecarThreadId): boolean {
+    return this.repo.deleteSidecarThread(threadId)
   }
 
-  listChiefMessages(query?: ListChiefMessagesQuery): ListChiefMessagesResult {
-    return this.repo.listChiefMessages(query)
-  }
-
-  recallChiefMessages(query: RecallChiefMessagesQuery): ScoredChiefMessageHit[] {
-    return this.repo.recallChiefMessages(query)
-  }
-
-  recordChiefRollover(input: RecordChiefRolloverInput): RecordChiefRolloverResult {
-    return this.repo.recordChiefRollover(input)
-  }
-
-  listChiefRollovers(opts?: {
-    readonly threadId?: string
-    readonly limit?: number
-  }): ChiefRolloverRecord[] {
-    return this.repo.listChiefRollovers(opts)
+  promoteSidecarToWork(input: PromoteSidecarToWorkInput): PromoteSidecarToWorkResult {
+    return this.repo.promoteSidecarToWork(input)
   }
 
   listCapabilityPacks(): CapabilityPackState[] {

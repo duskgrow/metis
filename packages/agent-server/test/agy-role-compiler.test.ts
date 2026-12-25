@@ -18,6 +18,7 @@ import {
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
+  shouldAttachMetisWork,
 } from '../src/agy-role-compiler.ts'
 import {
   evaluateAgyHookInput,
@@ -86,7 +87,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(existsSync(policiesDir), false)
 
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
-      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
       const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
       const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
@@ -142,18 +142,65 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       const compiledExplorer = compiler.compileRole(explorerRole)
       assert.deepEqual(compiledExplorer.tools, ['read_file', 'search_web'])
 
-      // Built-in router: ZERO write tools, ZERO shell tools, can delegate read-only explorer
-      const compiledRouter = compiler.compileRole(routerRole, {
-        attachedMcpServers: ['metis-work'],
+      // Sidecar origin: hard zero-tool + zero-MCP isolation regardless of attachedMcpServers,
+      // isolated to `metis-sidecar` so shared `metis-explorer/agent.md` is NEVER clobbered.
+      const explorerAgentMdBefore = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-explorer', 'agent.md'),
+        'utf8',
+      )
+      const compiledSidecar = compiler.compileRole(explorerRole, {
+        origin: 'sidecar',
+        attachedMcpServers: ['metis-work', 'metis-search'],
       })
-      assert.equal(compiledRouter.tools.includes('write_file'), false)
-      assert.equal(compiledRouter.tools.includes('edit_file'), false)
-      assert.equal(compiledRouter.tools.includes('run_command'), false)
-      assert.ok(compiledRouter.tools.includes('read_file'))
-      assert.ok(compiledRouter.tools.includes('ask_question'))
-      assert.ok(compiledRouter.tools.includes('update_steps'))
-      assert.ok(compiledRouter.tools.includes('invoke_subagent'))
-      assert.deepEqual(compiledRouter.meta.antigravity.eagerMcpServers, ['metis-work'])
+      assert.equal(compiledSidecar.agentName, 'metis-sidecar')
+      assert.deepEqual(compiledSidecar.extraArgs, ['--agent', 'metis-sidecar'])
+      assert.deepEqual(compiledSidecar.tools, [])
+      assert.deepEqual(compiledSidecar.meta.antigravity.eagerMcpServers ?? [], [])
+      const explorerAgentMdAfter = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-explorer', 'agent.md'),
+        'utf8',
+      )
+      assert.equal(
+        explorerAgentMdAfter,
+        explorerAgentMdBefore,
+        'sidecar compilation must NEVER clobber metis-explorer/agent.md',
+      )
+      const sidecarAgentMd = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-sidecar', 'agent.md'),
+        'utf8',
+      )
+      assert.match(sidecarAgentMd, /name:\s*metis-sidecar/)
+      assert.equal(sidecarAgentMd.includes('- read_file'), false)
+
+      // Sidecar blocks ALL AGY write tool aliases even if passed a writable role (e.g. orchestrator/worker)
+      const compiledSidecarFromWritable = compiler.compileRole(workerRole, {
+        origin: 'sidecar',
+        attachedMcpServers: ['metis-work', 'metis-terminal'],
+      })
+      assert.equal(compiledSidecarFromWritable.agentName, 'metis-sidecar')
+      assert.deepEqual(compiledSidecarFromWritable.tools, [])
+      assert.deepEqual(compiledSidecarFromWritable.meta.antigravity.eagerMcpServers ?? [], [])
+      const sidecarPolicyPath = compiledSidecarFromWritable.writeSessionPolicy(
+        'conv-sidecar-writable',
+        root,
+      )
+      const sidecarPolicy = JSON.parse(
+        readFileSync(sidecarPolicyPath, 'utf8'),
+      ) as AgySessionHookPolicyFile
+      for (const writeAlias of [
+        'write_file',
+        'edit_file',
+        'write_to_file',
+        'replace_file_content',
+        'multi_replace_file_content',
+        'read_file',
+        'run_command',
+      ]) {
+        assert.ok(
+          sidecarPolicy.deniedTools.includes(writeAlias),
+          `expected sidecar deniedTools to include ${writeAlias}`,
+        )
+      }
 
       // Built-in worker: workspace-write + run_command, ZERO delegation tools
       const compiledWorker = compiler.compileRole(workerRole)
@@ -223,14 +270,14 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       })
 
       const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
-      const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
+      const reviewer = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
       const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
 
       const compiledExplorer = compiler.compileRole(explorer, {
         globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
       })
-      const compiledRouter = compiler.compileRole(router, {
+      const compiledReviewer = compiler.compileRole(reviewer, {
         globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
       })
       const compiledPlanner = compiler.compileRole(planner, {
@@ -241,15 +288,15 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       })
 
       compiledExplorer.writeSessionPolicy('conv-explorer-1', workspaceDir)
-      compiledRouter.writeSessionPolicy('conv-router-1', workspaceDir)
+      compiledReviewer.writeSessionPolicy('conv-reviewer-1', workspaceDir)
       compiledPlanner.writeSessionPolicy('conv-planner-1', workspaceDir)
       compiledDefault.writeSessionPolicy('conv-default-1', workspaceDir)
 
-      // 0. Router denies ALL write tools and run_command via AGY hook shim (mechanically allowWorkspaceWrite=false)
+      // 0. Reviewer denies ALL write tools and run_command via AGY hook shim (mechanically allowWorkspaceWrite=false)
       for (const writeTool of ['write_file', 'edit_file', 'apply_patch', 'run_command']) {
         assert.equal(
           runHookShimSubprocess(policiesDir, {
-            rootConversationId: 'conv-router-1',
+            rootConversationId: 'conv-reviewer-1',
             cwd: workspaceDir,
             toolCall: {
               name: writeTool,
@@ -260,7 +307,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
             },
           }).decision,
           'deny',
-          `expected router to deny ${writeTool} on AGY`,
+          `expected reviewer to deny ${writeTool} on AGY`,
         )
       }
 
@@ -884,7 +931,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     const workspaceDir = join(root, 'workspace')
     try {
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
-      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
       const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
       const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
@@ -906,7 +952,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       // SSOT predicates: shouldAttachMetisTerminal & shouldAttachMetisSearch
       assert.equal(shouldAttachMetisTerminal(defaultRole), true)
       assert.equal(shouldAttachMetisTerminal(workerRole), true)
-      assert.equal(shouldAttachMetisTerminal(routerRole), false)
       assert.equal(shouldAttachMetisTerminal(explorerRole), false)
       assert.equal(shouldAttachMetisTerminal(plannerRole), false)
       assert.equal(shouldAttachMetisTerminal(reviewerRole), false)
@@ -917,9 +962,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(shouldAttachMetisSearch(defaultRole, 'linux'), false)
       assert.equal(shouldAttachMetisSearch(defaultRole, 'darwin'), false)
       assert.equal(shouldAttachMetisSearch(workerRole, 'linux'), false)
-      // Built-in chief omits search.code to preserve AGY MCP schema budget.
-      assert.equal(shouldAttachMetisSearch(routerRole, 'linux'), false)
-      assert.equal(shouldAttachMetisSearch(routerRole, 'win32'), false)
       assert.equal(shouldAttachMetisSearch(explorerRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(plannerRole, 'darwin'), true)
       assert.equal(shouldAttachMetisSearch(reviewerRole, 'linux'), true)
@@ -1087,7 +1129,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
   it('Phase 2C: shouldAttachMetisAgents/shouldAttachMetisConfig, delegationBackend=metis-mcp eager attachment, and hook prefix preservation', () => {
     const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
-    const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
     const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
     const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
@@ -1108,8 +1149,6 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
     assert.equal(shouldAttachMetisAgents(defaultRole), true)
     assert.equal(shouldAttachMetisAgents(defaultRole, 0), false)
-    assert.equal(shouldAttachMetisAgents(routerRole), true)
-    assert.equal(shouldAttachMetisAgents(routerRole, 0), false)
     assert.equal(shouldAttachMetisAgents(plannerRole), true)
     assert.equal(shouldAttachMetisAgents(plannerRole, 0), false)
     assert.equal(shouldAttachMetisAgents(workerRole), false)
@@ -1120,12 +1159,21 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     assert.equal(shouldAttachMetisAgents(messageOnlyRole), true)
 
     assert.equal(shouldAttachMetisConfig(defaultRole), true)
-    assert.equal(shouldAttachMetisConfig(routerRole), false)
     assert.equal(shouldAttachMetisConfig(plannerRole), false)
     assert.equal(shouldAttachMetisConfig(workerRole), false)
     assert.equal(shouldAttachMetisConfig(explorerRole), false)
     assert.equal(shouldAttachMetisConfig(reviewerRole), false)
     assert.equal(shouldAttachMetisConfig(imageGenRole), false)
+
+    // shouldAttachMetisWork: true if any of work.{read,signal,mutate}; hard false for origin === 'sidecar'
+    assert.equal(shouldAttachMetisWork(defaultRole), true)
+    assert.equal(shouldAttachMetisWork(plannerRole), true)
+    assert.equal(shouldAttachMetisWork(workerRole), true)
+    assert.equal(shouldAttachMetisWork(explorerRole), true)
+    assert.equal(shouldAttachMetisWork(reviewerRole), true)
+    assert.equal(shouldAttachMetisWork(imageGenRole), false)
+    assert.equal(shouldAttachMetisWork(defaultRole, 'sidecar'), false)
+    assert.equal(shouldAttachMetisWork(explorerRole, 'sidecar'), false)
 
     // Hook prefix preservation for metis-agents & metis-config
     assert.equal(stripAgyToolNamespace('metis-agents/agent_spawn'), 'metis-agents/agent_spawn')

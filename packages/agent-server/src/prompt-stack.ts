@@ -1,4 +1,4 @@
-import { CHIEF_METIS_ROLE_ID, resolveCanonicalRoleId, type MetisRoleSpec } from '@metis/protocol'
+import { resolveCanonicalRoleId, type MetisRoleSpec } from '@metis/protocol'
 
 export type ModelPromptTrait = 'gemini' | 'gpt' | 'claude' | 'generic'
 
@@ -377,21 +377,12 @@ function buildLayer2BRuntimeBoundaries(
           `(${delegatable.length - visible.length} additional roles omitted for budget; inspect via config_read if available.)`,
         )
       }
-      const isChiefRole = resolveCanonicalRoleId(role.id) === CHIEF_METIS_ROLE_ID
-      if (isChiefRole) {
-        rosterLines.push(
-          'Dispatch Rules (Chief Non-Blocking Async):',
-          '- Fire-and-forget ONLY: ALWAYS omit `wait_ms` and `wait` on `agent_spawn`, `agent_send`, and `agent_status` (server enforces `wait_ms = 0` for `chief`, `notify_on_complete: true` by default). Pass `mode: "continuable"` only when follow-up via `agent_send` is expected; always pass a concise 6-field brief: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context.',
-          '- Never block waiting for children and never busy-poll `agent_status` in a loop. Fan out tasks asynchronously, give the human a crisp status update, and end your turn immediately — Metis Host will automatically wake you with a `<METIS_CHILD_NOTIFICATION>` whenever child agents complete, fail, or require attention.',
-        )
-      } else {
-        rosterLines.push(
-          'Dispatch Rules:',
-          '- `agent_spawn` / `agent_send` default to async (`notify_on_complete: true`, omit `wait_ms` by default) and `mode: "one_shot"` (pass `mode: "continuable"` for follow-up via `agent_send`; pass `output_path` to mirror child file artifacts). Always pass a concise 6-field brief: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context.',
-          '- Optional in-turn join: only pass `wait_ms` (soft non-cancelling wait, up to 120000 ms) on `agent_spawn`/`agent_send`, or fan out in parallel then block on `agent_status({ wait_ms })` / `agent_status({ child_session_id, wait_ms, offset })` when you genuinely need the result in the same turn. Reserve `wait: true` + `timeout_ms` for hard-timeout cancellation. Never busy-poll in a loop with `wait_ms: 0`.',
-          '- Completion discipline: never claim completion or push/report done while a required child (`reviewer`, `worker`, `explorer`) is still `running`. For true long-running background tasks, tell the human it is running in the background and stop your turn — Metis Host will automatically wake you with a `<METIS_CHILD_NOTIFICATION>` when background children finish or need approval.',
-        )
-      }
+      rosterLines.push(
+        'Dispatch Rules:',
+        '- `agent_spawn` / `agent_send` default to async (`notify_on_complete: true`, omit `wait_ms` by default) and `mode: "one_shot"` (pass `mode: "continuable"` for follow-up via `agent_send`; pass `output_path` to mirror child file artifacts). Always pass a concise 6-field brief: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context.',
+        '- Optional in-turn join: only pass `wait_ms` (soft non-cancelling wait, up to 120000 ms) on `agent_spawn`/`agent_send`, or fan out in parallel then block on `agent_status({ wait_ms })` / `agent_status({ child_session_id, wait_ms, offset })` when you genuinely need the result in the same turn. Reserve `wait: true` + `timeout_ms` for hard-timeout cancellation. Never busy-poll in a loop with `wait_ms: 0`.',
+        '- Completion discipline: never claim completion or push/report done while a required child (`reviewer`, `worker`, `explorer`) is still `running`. For true long-running background tasks, tell the human it is running in the background and stop your turn — Metis Host will automatically wake you with a `<METIS_CHILD_NOTIFICATION>` when background children finish or need approval.',
+      )
       rosterLines.push('</DELEGATION_ROSTER>')
       blocks.push(rosterLines.join('\n'))
     }

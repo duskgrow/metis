@@ -1,22 +1,10 @@
 import type {
   BridgePendingInteractionDto,
   CapabilityPackDto,
-  ChiefCancelRequest,
-  ChiefCancelResponse,
-  ChiefConfigRequest,
-  ChiefConfigResponse,
-  ChiefEventsQuery,
-  ChiefEventsResponse,
-  ChiefMemoryGetResponse,
-  ChiefMemoryUpdateRequest,
-  ChiefMemoryUpdateResponse,
-  ChiefRolloverRequest,
-  ChiefRolloverResponse,
-  ChiefSendRequest,
-  ChiefSendResponse,
-  ChiefStateResponse,
-  ChiefTimelineQuery,
-  ChiefTimelineResponse,
+  FastModelConfigResponse,
+  FastModelConfigUpdateRequest,
+  FastSlotsRequest,
+  FastSlotsResponse,
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
   HostEngineAuthStatusResponse,
@@ -47,6 +35,22 @@ import type {
   MetisSessionGrant,
   MetisShellSetting,
   MetisUpdateEnvSettingsRequest,
+  SidecarAskRequest,
+  SidecarAskResponse,
+  SidecarCancelRequest,
+  SidecarCancelResponse,
+  SidecarEventDto,
+  SidecarEventsQuery,
+  SidecarEventsResponse,
+  SidecarPromoteRequest,
+  SidecarPromoteResponse,
+  SidecarThreadDeleteRequest,
+  SidecarThreadDeleteResponse,
+  SidecarThreadDetailResponse,
+  SidecarThreadDto,
+  SidecarThreadQuery,
+  SidecarThreadsQuery,
+  SidecarThreadsResponse,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
   WorkActionRequest,
@@ -74,6 +78,8 @@ import type {
   WorkDetailResponse,
   WorkDigestQuery,
   WorkDigestResponse,
+  WorkDispatchRequest,
+  WorkDispatchResponse,
   WorkEdgeDto,
   WorkEdgeMutateRequest,
   WorkEdgeMutateResponse,
@@ -112,6 +118,11 @@ import type {
   WorkSessionBindRequest,
   WorkSessionBindResponse,
   WorkStatus,
+  WorkStreamEventDto,
+  WorkStreamQuery,
+  WorkStreamResponse,
+  WorkTriageRequest,
+  WorkTriageResponse,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkspaceFileWriteResponse,
@@ -226,6 +237,9 @@ export const METIS_IPC_CHANNELS = {
   runtimePermissionsSave: "metis:runtime:permissionsSave",
   runtimeEnvSettingsGet: "metis:runtime:envSettingsGet",
   runtimeEnvSettingsSave: "metis:runtime:envSettingsSave",
+  runtimeGetFastModel: "metis:runtime:getFastModel",
+  runtimeSaveFastModel: "metis:runtime:saveFastModel",
+  runtimeSuggestFastSlots: "metis:runtime:suggestFastSlots",
   runtimeSessionGrantsList: "metis:runtime:sessionGrantsList",
   runtimeSessionGrantAdd: "metis:runtime:sessionGrantAdd",
   runtimeSessionGrantRevoke: "metis:runtime:sessionGrantRevoke",
@@ -321,16 +335,16 @@ export const METIS_IPC_CHANNELS = {
   workBind: "metis:work:bind",
   workCoordinator: "metis:work:coordinator",
   workPacks: "metis:work:packs",
-
-  chiefState: "metis:chief:state",
-  chiefTimeline: "metis:chief:timeline",
-  chiefSend: "metis:chief:send",
-  chiefConfig: "metis:chief:config",
-  chiefCancel: "metis:chief:cancel",
-  chiefEvents: "metis:chief:events",
-  chiefMemoryGet: "metis:chief:memoryGet",
-  chiefMemoryUpdate: "metis:chief:memoryUpdate",
-  chiefRollover: "metis:chief:rollover",
+  workStream: "metis:work:stream",
+  workDispatch: "metis:work:dispatch",
+  workTriage: "metis:work:triage",
+  workSidecarThreads: "metis:work:sidecarThreads",
+  workSidecarThreadGet: "metis:work:sidecarThreadGet",
+  workSidecarThreadDelete: "metis:work:sidecarThreadDelete",
+  workSidecarAsk: "metis:work:sidecarAsk",
+  workSidecarCancel: "metis:work:sidecarCancel",
+  workSidecarEvents: "metis:work:sidecarEvents",
+  workSidecarPromote: "metis:work:sidecarPromote",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -680,6 +694,15 @@ export interface RuntimeEnvSettingsSaveRequest
   readonly direnv?: { readonly enabled?: MetisDirenvMode };
   readonly cwd?: string;
 }
+export type RuntimeFastModelGetRequest = NodeScopedRequest;
+export interface RuntimeFastModelSaveRequest
+  extends NodeScopedRequest,
+    FastModelConfigUpdateRequest {
+  readonly config?: FastModelConfigUpdateRequest;
+}
+export interface RuntimeFastSlotsSuggestRequest
+  extends NodeScopedRequest,
+    FastSlotsRequest {}
 export type RuntimeSessionGrantsListRequest = SessionScopedRequest;
 export interface RuntimeSessionGrantAddRequest extends SessionScopedRequest {
   readonly grant: Omit<MetisSessionGrant, "id" | "createdAt"> & {
@@ -1204,6 +1227,27 @@ export type WorkPacksIpcResponse =
       readonly installedPacks: readonly CapabilityPackDto[];
     });
 
+export type WorkStreamIpcResponse =
+  | (WorkStreamResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly events: readonly WorkStreamEventDto[];
+      readonly latestStreamSeq: number;
+    });
+
+export type WorkSidecarThreadsIpcResponse =
+  | (SidecarThreadsResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly threads: readonly SidecarThreadDto[];
+      readonly total: number;
+    });
+
+export type WorkSidecarEventsIpcResponse =
+  | (SidecarEventsResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly events: readonly SidecarEventDto[];
+      readonly latestSeq: number;
+    });
+
 export interface WorkDigestIpcRequest extends NodeScopedRequest, WorkDigestQuery {}
 export interface WorkListIpcRequest extends NodeScopedRequest, WorkListQuery {}
 export interface WorkGetIpcRequest extends NodeScopedRequest, WorkItemQuery {}
@@ -1239,45 +1283,36 @@ export type WorkCoordinatorIpcRequest =
 export type WorkPacksIpcRequest =
   | (NodeScopedRequest & { readonly action?: "list" })
   | (NodeScopedRequest & WorkPacksMutateRequest);
-
-export interface ChiefUnsupportedPayload {
-  readonly supported: false;
-}
-
-export type ChiefStateIpcResponse = ChiefStateResponse | ChiefUnsupportedPayload;
-export type ChiefTimelineIpcResponse =
-  | (ChiefTimelineResponse & { readonly supported?: true })
-  | ChiefUnsupportedPayload;
-export type ChiefEventsIpcResponse =
-  | (ChiefEventsResponse & { readonly supported?: true })
-  | ChiefUnsupportedPayload;
-export type ChiefMemoryGetIpcResponse =
-  | (ChiefMemoryGetResponse & { readonly supported?: true })
-  | ChiefUnsupportedPayload;
-
-export type ChiefStateIpcRequest = NodeScopedRequest;
-export interface ChiefTimelineIpcRequest
+export interface WorkStreamIpcRequest
   extends NodeScopedRequest,
-    ChiefTimelineQuery {}
-export interface ChiefSendIpcRequest
+    WorkStreamQuery {}
+export interface WorkDispatchIpcRequest
   extends NodeScopedRequest,
-    ChiefSendRequest {}
-export interface ChiefConfigIpcRequest
+    WorkDispatchRequest {}
+export interface WorkTriageIpcRequest
   extends NodeScopedRequest,
-    ChiefConfigRequest {}
-export interface ChiefCancelIpcRequest
+    WorkTriageRequest {}
+export interface WorkSidecarThreadsIpcRequest
   extends NodeScopedRequest,
-    ChiefCancelRequest {}
-export interface ChiefEventsIpcRequest
+    SidecarThreadsQuery {}
+export interface WorkSidecarThreadGetIpcRequest
   extends NodeScopedRequest,
-    ChiefEventsQuery {}
-export type ChiefMemoryGetIpcRequest = NodeScopedRequest;
-export interface ChiefMemoryUpdateIpcRequest
+    SidecarThreadQuery {}
+export interface WorkSidecarThreadDeleteIpcRequest
   extends NodeScopedRequest,
-    ChiefMemoryUpdateRequest {}
-export interface ChiefRolloverIpcRequest
+    SidecarThreadDeleteRequest {}
+export interface WorkSidecarAskIpcRequest
   extends NodeScopedRequest,
-    ChiefRolloverRequest {}
+    SidecarAskRequest {}
+export interface WorkSidecarCancelIpcRequest
+  extends NodeScopedRequest,
+    SidecarCancelRequest {}
+export interface WorkSidecarEventsIpcRequest
+  extends NodeScopedRequest,
+    SidecarEventsQuery {}
+export interface WorkSidecarPromoteIpcRequest
+  extends NodeScopedRequest,
+    SidecarPromoteRequest {}
 
 export interface MetisDesktopBridge {
   readonly platform: string;
@@ -1451,6 +1486,15 @@ export interface MetisDesktopBridge {
     envSettingsSave(
       req: RuntimeEnvSettingsSaveRequest,
     ): Promise<IpcResult<MetisEnvSettingsResponse>>;
+    getFastModel(
+      req: RuntimeFastModelGetRequest,
+    ): Promise<IpcResult<FastModelConfigResponse & { readonly supported?: boolean }>>;
+    saveFastModel(
+      req: RuntimeFastModelSaveRequest,
+    ): Promise<IpcResult<FastModelConfigResponse>>;
+    suggestFastSlots(
+      req: RuntimeFastSlotsSuggestRequest,
+    ): Promise<IpcResult<FastSlotsResponse>>;
     sessionGrantsList(
       req: RuntimeSessionGrantsListRequest,
     ): Promise<
@@ -1620,27 +1664,32 @@ export interface MetisDesktopBridge {
       req: WorkCoordinatorIpcRequest,
     ): Promise<IpcResult<WorkCoordinatorIpcResponse>>;
     packs(req: WorkPacksIpcRequest): Promise<IpcResult<WorkPacksIpcResponse>>;
-  };
-  readonly chief: {
-    state(req: ChiefStateIpcRequest): Promise<IpcResult<ChiefStateIpcResponse>>;
-    timeline(
-      req: ChiefTimelineIpcRequest,
-    ): Promise<IpcResult<ChiefTimelineIpcResponse>>;
-    send(req: ChiefSendIpcRequest): Promise<IpcResult<ChiefSendResponse>>;
-    config(req: ChiefConfigIpcRequest): Promise<IpcResult<ChiefConfigResponse>>;
-    cancel(req: ChiefCancelIpcRequest): Promise<IpcResult<ChiefCancelResponse>>;
-    events(
-      req: ChiefEventsIpcRequest,
-    ): Promise<IpcResult<ChiefEventsIpcResponse>>;
-    memoryGet(
-      req: ChiefMemoryGetIpcRequest,
-    ): Promise<IpcResult<ChiefMemoryGetIpcResponse>>;
-    memoryUpdate(
-      req: ChiefMemoryUpdateIpcRequest,
-    ): Promise<IpcResult<ChiefMemoryUpdateResponse>>;
-    rollover(
-      req: ChiefRolloverIpcRequest,
-    ): Promise<IpcResult<ChiefRolloverResponse>>;
+    stream(req: WorkStreamIpcRequest): Promise<IpcResult<WorkStreamIpcResponse>>;
+    dispatch(
+      req: WorkDispatchIpcRequest,
+    ): Promise<IpcResult<WorkDispatchResponse>>;
+    triage(req: WorkTriageIpcRequest): Promise<IpcResult<WorkTriageResponse>>;
+    sidecarThreads(
+      req: WorkSidecarThreadsIpcRequest,
+    ): Promise<IpcResult<WorkSidecarThreadsIpcResponse>>;
+    sidecarThreadGet(
+      req: WorkSidecarThreadGetIpcRequest,
+    ): Promise<IpcResult<SidecarThreadDetailResponse>>;
+    sidecarThreadDelete(
+      req: WorkSidecarThreadDeleteIpcRequest,
+    ): Promise<IpcResult<SidecarThreadDeleteResponse>>;
+    sidecarAsk(
+      req: WorkSidecarAskIpcRequest,
+    ): Promise<IpcResult<SidecarAskResponse>>;
+    sidecarCancel(
+      req: WorkSidecarCancelIpcRequest,
+    ): Promise<IpcResult<SidecarCancelResponse>>;
+    sidecarEvents(
+      req: WorkSidecarEventsIpcRequest,
+    ): Promise<IpcResult<WorkSidecarEventsIpcResponse>>;
+    sidecarPromote(
+      req: WorkSidecarPromoteIpcRequest,
+    ): Promise<IpcResult<SidecarPromoteResponse>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;
