@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { accessSync, constants as fsConstants } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { inflateSync } from 'node:zlib'
 import {
   resolveUserShell,
@@ -21,6 +21,7 @@ import {
 } from '@metis/protocol'
 import type { EnvSettingsStore } from './env-settings.ts'
 import { expandHostCwd } from './host-runtime-env.ts'
+import { resolveCanonicalPath } from './permission-policy.ts'
 
 export interface DirenvWatchEntry {
   readonly path: string
@@ -73,6 +74,7 @@ export interface ProjectEnvResolverOptions {
   readonly platform?: NodeJS.Platform
   readonly baseHostEnv?: NodeJS.ProcessEnv
   readonly homeDir?: string
+  readonly metisHome?: string
   readonly now?: () => number
   readonly maxCacheEntries?: number
   readonly direnvTimeoutMs?: number
@@ -474,6 +476,7 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
   private readonly platform: NodeJS.Platform
   private readonly baseHostEnv: NodeJS.ProcessEnv
   private readonly homeDir: string
+  private readonly metisHomeDir?: string
   private readonly now: () => number
   private readonly maxCacheEntries: number
   private readonly direnvTimeoutMs: number
@@ -506,6 +509,10 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       getEnvValue(this.baseHostEnv, 'HOME', this.platform)?.trim() ??
       getEnvValue(this.baseHostEnv, 'USERPROFILE', this.platform)?.trim() ??
       homedir()
+    const rawMetisHome = options.metisHome?.trim()
+    this.metisHomeDir = rawMetisHome
+      ? resolve(expandHostCwd(rawMetisHome, this.baseHostEnv))
+      : undefined
     this.now = options.now ?? (() => Date.now())
     this.maxCacheEntries = Math.max(1, options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES)
     this.direnvTimeoutMs = Math.max(500, options.direnvTimeoutMs ?? DEFAULT_DIRENV_TIMEOUT_MS)
@@ -575,7 +582,28 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     return latest
   }
 
+  private isInsideMetisHome(cwd: string): boolean {
+    if (!this.metisHomeDir) return false
+    const canonicalRoot = resolveCanonicalPath(this.metisHomeDir) ?? this.metisHomeDir
+    const canonicalTarget = resolveCanonicalPath(cwd) ?? resolve(cwd)
+    const rootCmp = this.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
+    const targetCmp = this.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget
+    if (rootCmp === targetCmp) return true
+    const rel = relative(rootCmp, targetCmp)
+    if (!rel) return true
+    return (
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !rel.startsWith('../') &&
+      !rel.startsWith('..\\') &&
+      !isAbsolute(rel)
+    )
+  }
+
   private async findNearestEnvrc(cwd: string): Promise<string | undefined> {
+    if (this.isInsideMetisHome(cwd)) {
+      return undefined
+    }
     if (this.findNearestEnvrcHook) {
       return this.findNearestEnvrcHook(cwd)
     }
@@ -966,6 +994,19 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     const { cwd, normalizedCwd } = this.normalizeCwd(options.cwd)
     const cacheKey = this.makeCacheKey(normalizedCwd, cleanBase)
 
+    if (this.isInsideMetisHome(cwd)) {
+      const env = { ...effectiveBaseEnv }
+      delete env.DIRENV_DIFF
+      return {
+        env,
+        shell,
+        warnings: [],
+        watchGeneration: 0,
+        direnvActive: false,
+        direnvBlocked: false,
+      }
+    }
+
     if (settings.direnv.enabled === false) {
       const env = { ...effectiveBaseEnv }
       delete env.DIRENV_DIFF
@@ -1057,6 +1098,9 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     }
 
     const { cwd: resolvedCwd, normalizedCwd } = this.normalizeCwd(cwd)
+    if (this.isInsideMetisHome(resolvedCwd)) {
+      return sinceGeneration > 0
+    }
     const entry = this.findLatestEntryForCwd(normalizedCwd)
     if (!entry) {
       if (sinceGeneration > 0) return true

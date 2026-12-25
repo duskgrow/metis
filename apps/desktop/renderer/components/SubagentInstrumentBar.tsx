@@ -11,6 +11,8 @@ import { useLiveElapsedMs } from "./useLiveElapsedMs";
 export interface SubagentInstrumentBarProps {
   readonly session: SessionItem;
   readonly parentSessionTitle?: string;
+  readonly returnLabel?: string;
+  readonly returnTitle?: string;
   readonly onStopSubagent?: (sessionId: string) => void;
   readonly onReturnToParent?: (parentSessionId: string) => void;
   readonly now?: () => number;
@@ -42,6 +44,8 @@ export function computeSubagentElapsedMs(
 export function SubagentInstrumentBar({
   session,
   parentSessionTitle,
+  returnLabel,
+  returnTitle,
   onStopSubagent,
   onReturnToParent,
   now = Date.now,
@@ -91,7 +95,15 @@ export function SubagentInstrumentBar({
     session.subagentCanCancel !== false &&
     typeof onStopSubagent === "function";
   const parentId = session.parentSessionId?.trim() || "";
-  const canReturn = Boolean(parentId && onReturnToParent);
+  const canReturn = Boolean(onReturnToParent && (parentId || returnLabel));
+  const resolvedReturnLabel = returnLabel ?? "返回主对话";
+  const resolvedReturnTitle =
+    returnTitle ??
+    (parentSessionTitle
+      ? `返回主对话「${parentSessionTitle}」(g p)`
+      : returnLabel
+        ? `${returnLabel} (Ctrl+O)`
+        : "返回主对话 (g p)");
 
   return (
     <div
@@ -159,16 +171,14 @@ export function SubagentInstrumentBar({
             type="button"
             className="subagent-instrument-back-btn"
             onClick={() => onReturnToParent!(parentId)}
-            title={
-              parentSessionTitle
-                ? `返回主对话「${parentSessionTitle}」(g p)`
-                : "返回主对话 (g p)"
-            }
+            title={resolvedReturnTitle}
             data-testid="subagent-instrument-back-btn"
           >
             <ArrowLeft size={11} aria-hidden="true" />
-            <span>返回主对话</span>
-            <kbd className="subagent-instrument-kbd mono">g p</kbd>
+            <span>{resolvedReturnLabel}</span>
+            <kbd className="subagent-instrument-kbd mono">
+              {returnLabel ? "⌃O" : "g p"}
+            </kbd>
           </button>
         )}
       </div>

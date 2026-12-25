@@ -48,6 +48,7 @@ import {
   type HostQuestionOption,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
+  type HostSessionOrigin,
   type HostSessionState,
   type HostSessionUsageSummary,
   type MetisCommandCategory,
@@ -76,7 +77,7 @@ export { classifyMetisToolKind, type ClassifyMetisToolKindInput }
 
 export interface NormalizeAcpEventsContext extends NormalizeAcpQuotaEventContext {
   readonly driverSessionId?: string
-  readonly origin?: 'user' | 'subagent'
+  readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly hasPriorMessages?: boolean
   readonly knownMcpServers?: readonly string[]

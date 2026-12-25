@@ -2,7 +2,7 @@
 
 **Metis Work OS** 是内建在 Metis 多主机套件（Desktop、TUI、Mobile、Server、Hub）中的旗舰级共享能力，统一承接软件工程（Code）、项目规划（Project）、人生管理（Life）与持续学习（Learning）四类长期工作推进。它并非独立分发的产品或外部二进制，而是通过唯一 CLI 入口 `metis work`、极轻本地 MCP 服务与 `/api/metis/work/*` 服务端接口无缝融入 Metis 全端体验。
 
-相关核心架构决策详见 [ADR 0006（单一状态根）](./decisions/0006-single-state-root-metis-home.md)、[ADR 0008（多引擎 ACP 运行时）](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011（统一宿主运行时契约）](./decisions/0011-unified-host-runtime-and-event-contract.md) 与 [ADR 0012（Metis Work OS 微内核架构）](./decisions/0012-metis-work-os-kernel.md)。
+相关核心架构决策详见 [ADR 0006（单一状态根）](./decisions/0006-single-state-root-metis-home.md)、[ADR 0008（多引擎 ACP 运行时）](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011（统一宿主运行时契约）](./decisions/0011-unified-host-runtime-and-event-contract.md)、[ADR 0012（Metis Work OS 微内核架构）](./decisions/0012-metis-work-os-kernel.md)、[ADR 0013（三层角色编排）](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md) 与 [ADR 0014（Metis 统一常驻中枢架构）](./decisions/0014-metis-unified-chief-architecture.md)。
 
 ---
 
@@ -28,13 +28,14 @@ Metis 底层组合的 DeepSeek Harness 运行时与各外部智能体引擎已�
 
 ```text
 $METIS_HOME/work/
-├── ledger.sqlite               # 单一薄真相账本（SQLite WAL + FTS5 trigram）
+├── ledger.sqlite               # 单一薄真相账本（SQLite Schema v2，WAL + FTS5 trigram）
 ├── packs.json                  # 内置能力包安装状态（默认仅启用 code_workspace）
 ├── artifacts/<sha256[0..2]>/<sha256>  # 不可变内容寻址制品仓（CAS）
+├── chief/                      # Metis 统一中枢的工作区中性全局根目录（0o700，零仓库污染）
 └── scratch/                    # 零工作区（shaping / learning / life）执行隔离目录
 ```
 
-- **写事务与跨版本保护**：外层写操作采用 `BEGIN IMMEDIATE`，嵌套调用自动升级为 `SAVEPOINT`；打开既有数据库前先执行只读 `schema_migrations` 预检（`?immutable=1` + 必要时 WAL 感知检查），防止低版本进程误打开并破坏高版本 WAL。
+- **写事务、Schema v2 与跨版本保护**：外层写操作采用 `BEGIN IMMEDIATE`，嵌套调用自动升级为 `SAVEPOINT`；打开既有数据库前先执行只读 `schema_migrations` 预检（`?immutable=1` + 必要时 WAL 感知检查），防止低版本进程误打开并破坏高版本 WAL。Schema v2 在既有账本表基础上新增 `chief_threads`、`chief_messages`（附 `chief_messages_fts`）、`chief_rollovers` 三张统一中枢表，并内置零损 v1→v2 迁移以保留既有协调器引用（详见 [ADR 0014](./decisions/0014-metis-unified-chief-architecture.md)）。
 - **中英文全量召回**：全文检索对 `>= 3` 字符词元走 FTS5 `trigram` + BM25 排序，对 `< 3` 字符短词（例如中文二字词 `"学习"`、`"内存"`）自动回退参数化转义 `LIKE` 检索，避免 trigram 短词静默漏召。
 
 ### 2.2 `@metis/work-core` 零依赖隔离边界
@@ -106,18 +107,20 @@ $METIS_HOME/work/
 
 ---
 
-## 5. 服务端 HTTP 契约、统一 CLI 与 Desktop 控制室
+## 5. 服务端 HTTP 契约、统一 CLI 与 Desktop 统一协作界面
 
 ### 5.1 同构协议与精确路径 HTTP API
 
-- **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，可直接被 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 复用 `RuntimeJsonTransport`。
-- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），全部 22 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
+- **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，可直接被 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 与统一中枢客户端 `chief-client.ts`，复用 `RuntimeJsonTransport`。
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 或 `/api/metis/chief/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库）；全部 22 条 `METIS_WORK_ROUTES` 与 8 条 `METIS_CHIEF_ROUTES` 精确静态路由均走既有双注册通道并强制 `owner` 鉴权。
+
+#### A. Work OS 账本路由（`METIS_WORK_ROUTES`，22 条）
 
 | 方法与精确路径 | 职责 |
 | --- | --- |
-| `GET /api/metis/work/bridge` | 返回控制室聚合快照：运行态统计、6 槽统一待处理交互（事项分歧/待确认 + 实时会话权限/提问/表单）、依赖事项簇、独立事项、对话关联映射、工作幕僚会话与已启用能力包 |
+| `GET /api/metis/work/bridge` | 返回事项账本聚合快照：运行态统计、6 槽统一待处理交互（事项分歧/待确认 + 实时会话权限/提问/表单）、依赖事项簇、独立事项、对话关联映射、协调器兼容映射与已启用能力包 |
 | `POST /api/metis/work/bind` | 绑定或解绑真实 Metis 对话与目标事项（零迁移复用 `subscriptions` 表，并自动同步 Prompt Stack Layer 3 `workContext`） |
-| `GET / POST /api/metis/work/coordinator` | 查询或切换全局 / 空间级工作幕僚绑定的真实宿主会话（支持一键轮换干净窗口，并自动同步控制室态势上下文） |
+| `GET / POST /api/metis/work/coordinator` | **兼容弃用**：保留给老版本客户端/脚本读取或更新历史协调器引用；新端统一迁移至 `/api/metis/chief/*`（[ADR 0014](./decisions/0014-metis-unified-chief-architecture.md)） |
 | `GET / POST /api/metis/work/packs` | 查询或按需启停内置能力包（`code_workspace` / `spaced_review` / `recurring_habits`），原子落盘至 `$METIS_HOME/work/packs.json` |
 | `GET /api/metis/work/digest` | 获取摘要、状态计数、审阅背压、就绪队列、冲突/待确认卡片、活跃 `Run` 与并发槽状态 |
 | `GET /api/metis/work/items` | 按状态、项目、节律、Lens、陈旧标记或关键词筛选工作项，默认附带预编译决策卡 |
@@ -135,23 +138,39 @@ $METIS_HOME/work/
 | `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与到期归档清理 |
 | `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护） |
 | `GET /api/metis/work/recall` | 跨工作与文档的 FTS5 + 短词 `LIKE` 全量召回 |
-| `GET /api/metis/work/lens` | 投影零表用户态视角（`?kind=learning\|life\|evolution`，可选 `windowDays`、`minOccurrences`） |
+| `GET /api/metis/work/lens` | 投影零表用户态透镜（`?kind=learning\|life\|evolution`，可选 `windowDays`、`minOccurrences`） |
 | `POST /api/metis/work/checkin` | 记录 `recurring` 周期习惯打卡（`completed` / 温和 `skipped`，零逾期积压） |
 | `POST /api/metis/work/evolve` | 汇总近期流程摩擦模式并可选幂等派生改进事项（`propose: true`） |
 
-- **工作区文件原地自修改（`PUT /api/metis/workspace-file`）**：桌面端文件面板支持直接编辑并保存工作区文本文件；服务端复用路径逃逸、符号链接 containment 与 `.git/` 禁写校验，强制 `2 MiB` UTF-8 硬上限与二进制拒写（Desktop 原地编辑器另设 `1 MiB` 软上限以保持流畅编辑体验），支持 `expectedMtimeMs` / `expectedSha256` 并发冲突保护（外部磁盘变更时返回 HTTP `409 FILE_CONFLICT`），保存后原子替换并立即刷新改动对比视图。
-- **明确的 404 语义隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持控制室路由（无业务错误码的 404 → 诚实降级提示）」与「目标条目不存在」。
+#### B. Metis 统一中枢路由（`METIS_CHIEF_ROUTES`，8 条）
 
-### 5.2 统一 `metis work` CLI 与 Desktop 控制室界面
+全部中枢路由强制 `2 MiB` JSON 请求体上限与 `Cache-Control: no-store`：
+
+| 方法与精确路径 | 职责 |
+| --- | --- |
+| `GET /api/metis/chief/state` | 返回单例中枢线程状态（`supported: true`、活跃底层会话与引擎/模型/水位、运行状态、在途委派摘要、待处理计数与最近轮换记录） |
+| `GET /api/metis/chief/timeline` | 按 `beforeSeq` / `afterSeq` / `limit` 分页读取 `chief_messages` 永久统一时间线（含各类内联卡片与 `rollover_marker`） |
+| `POST /api/metis/chief/send` | 发送用户消息（支持 `contentParts`、附件、引用链接、`queue`/`steer`、幂等键与可选被动 `viewportHint`；严禁传入 `cwd` / `workspaceId`） |
+| `POST /api/metis/chief/config` | 切换中枢目标提供商、模型或推理力度；变更引擎时触发静默 `engine_switch` 轮换（运行中则待当前轮次收尾后衔接） |
+| `POST /api/metis/chief/cancel` | 中断中枢当前运行轮次或指定委派子会话（`childSessionId`） |
+| `GET /api/metis/chief/events` | 按 `afterSeq` 与 `waitMs`（最长 `25 s`）长轮询中枢流式增量、卡片更新、轮换与注意力事件 |
+| `GET / POST /api/metis/chief/memory` | 读取或维护结构化记忆快照（支持 `replace`、`add_preference`、`remove_preference`、`remove_decision`、`remove_thread`、`clear_digest`） |
+| `POST /api/metis/chief/rollover` | 主动触发无感上下文轮换（`reason` 支持 `manual` / `recovery` 等），原子完成在途子任务 `reparentActiveChildren` 迁移 |
+
+- **工作区文件原地自修改（`PUT /api/metis/workspace-file`）**：桌面端文件面板支持直接编辑并保存工作区文本文件；服务端复用路径逃逸、符号链接 containment 与 `.git/` 禁写校验，强制 `2 MiB` UTF-8 硬上限与二进制拒写（Desktop 原地编辑器另设 `1 MiB` 软上限以保持流畅编辑体验），支持 `expectedMtimeMs` / `expectedSha256` 并发冲突保护（外部磁盘变更时返回 HTTP `409 FILE_CONFLICT`），保存后原子替换并立即刷新改动对比视图。
+- **明确的 404 与老节点降级隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持该路由」与「目标条目不存在」；对于中枢路由，老节点返回 `supported: false` 或 `CHIEF_UNSUPPORTED` / `UNSUPPORTED` / `UNSUPPORTED_METHOD` 时，Desktop 诚实降级为不支持提示态而不死循环重试。
+
+### 5.2 统一 `metis work` CLI 与 Desktop 统一协作界面
 
 - **唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work 能力（`apps/server/src/cli.ts`），本地节点在线时可走鉴权 HTTP API，离线或运行 `metis work mcp` 时直接操作 `$METIS_HOME/work/ledger.sqlite`。
-- **控制室 + 工作幕僚（全局 / 空间级）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，左侧态势甲板展示实时运行统计、6 槽统一「需要你处理」卡片（事项分歧/确认与实时对话审批/提问/表单统一收口，支持展开原因与影响及高危清单确认）、跨空间依赖事项簇、独立推进事项与稀疏 SVG 因果关系图；右侧可停靠可折叠的**工作幕僚（默认角色 `chief`，详见 [ADR 0013](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md)）**绑定真实宿主会话（自动挂载 `metis-work` 本地 MCP 并同步控制室态势上下文），支持在「全局幕僚」与各工作区「空间幕僚」间切换，并可一键刷新干净上下文窗口或放大至完整对话页。
+- **单实例 Metis 统一中枢（`MetisChiefSurface`：`stage | drawer | hidden`）**：每主机收敛为单一连续的 **Metis**（角色 `chief`，工作区中性根 `$METIS_HOME/work/chief`，详见 [ADR 0013](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md)、[ADR 0014](./decisions/0014-metis-unified-chief-architecture.md)）。Desktop 以单一挂载实例在 **主舞台（`g m`）** 与 **随叫随到抽屉（`Mod+J`，支持在输入框与终端内直呼）** 间切换：时间线经 `MetisChiefInlineCards`（`ChiefWorkCard` / `ChiefDelegationCard` / `ChiefApprovalCard`）直接承载实时内联卡片与 `rollover_marker`，配合 `Mod+Shift+C` 可切换的被动前台视野提示（`当前视野：...`）以及可控的**记忆玻璃箱弹层（`MetisChiefMemoryPopover`）**（查看、增删偏好/决定/未完线程与清理 digest）。
+- **按需事项账本（`WorkLedgerView`，`g w`）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，提供 **`总览`、`关系图`、`透镜`** 三页签，集中呈现运行态统计、统一待处理交互、跨空间依赖事项簇、独立推进事项与稀疏 SVG 因果图；顶部与事项内建「问 Metis」快捷入口，将深度追问统一回流至 `MetisChiefSurface`，彻底收敛不再维护多套割裂的追问抽屉或分立作用域侧栏。
 - **四层零黑箱下钻（空间 → 事项主页 → 真实对话 → 透明子代理）**：
-  1. **空间层**：侧栏「按项目」视图按空间聚合事项与未绑定目录事项，空间标题栏提供快捷入口直达该空间幕僚，未关联事项的普通会话收纳在可折叠「独立对话」分组中；
+  1. **空间层**：侧栏「按项目」视图按空间聚合事项与未绑定目录事项，未关联事项的普通会话收纳在可折叠「独立对话」分组中；`origin: 'chief'` 内部支撑会话自动隐藏不污染列表，由 Metis 委派的子会话携带 `delegatedByChief` 溯源标记；
   2. **事项主页（`WorkItemHomeView`）**：点击任意事项固定进入事项主页（绝不跳过主页直跳首条对话），集中呈现可原地编辑并支持「保存并锁定」的方案说明（锁定后助手无法覆盖，随时可解除）、延迟关联本地目录、子项清单、关联对话与产出文档；
   3. **真实对话（`ConversationPane`）**：在事项主页或侧栏发起绑定对话（按事项状态自动预选推荐角色：`shaping` → `planner`、`review` → `reviewer`、其余 → `orchestrator`，草稿对话在首次发送物化后自动完成 `sessionId ↔ workId` 绑定），顶部线程栏展示可点击事项面包屑或一键「关联到事项」；
-  4. **透明子代理（`SubagentInstrumentBar`）**：从侧栏 Active Peek、控制室卡片或工具调用时间线点击任意子代理，均直接复用完整对话流呈现思考与工具轨迹，顶部仪表条实时展示子代理角色、模型、运行计时、Token/费用与中断/返回主对话操作。
-- **内置能力包（按需启停，未来插件化）**：支持从控制室顶栏或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
+  4. **透明子代理（`SubagentInstrumentBar`）**：从侧栏 Active Peek、中枢 `delegation_card`、账本卡片或工具调用时间线点击任意子代理，均直接复用完整对话流呈现思考与工具轨迹，顶部仪表条实时展示子代理角色、模型、运行计时、Token/费用与中断/返回主对话操作。
+- **内置能力包（按需启停，未来插件化）**：支持从事项账本或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
   - 关闭**代码工作区**后，侧栏与对话区自动隐藏「文件」「变更」面板标签与底部「终端」入口（保留「文档/产物」视图），适配纯知识整理或非编程工作流；
   - 开启**间隔复习**或**周期习惯**后，对应事项主页即时呈现复习评分条（忘了 / 有点难 / 记住了 / 很熟）或每日打卡条（今天完成 / 今天跳过），保持主界面零冗余噪音。
 
@@ -170,5 +189,5 @@ $METIS_HOME/work/
 微内核与窄驱动口设计允许在不修改核心表结构与状态机的前提下持续演进：
 
 - **重型外部 VCS 与富 Diff 驱动**：在 `WorkspacePort` 之后按需插拔基于 `$METIS_HOME/work/shadows/` 隔离影子快照的 SVN + `rbt` / Review Board 驱动或高级 Turn Diff 驱动；
-- **自定义用户态 Lens**：遵循三大内置 Lens 的零表投影范式，直接基于 `cadence`、`traits` 与因果事件日志扩展新的领域视角；
+- **自定义用户态 Lens**：遵循三大内置 Lens 的零表投影范式，直接基于 `cadence`、`traits` 与因果事件日志扩展新的领域透镜；
 - **多端渠道与独立记忆后端**：在内置 `WebhookChannelDriver` 基础上通过 `ChannelPort` 接入更多 TUI / Mobile / IM 轻审批流，并在需要跨设备语义检索时无痛替换 `MemoryPort`。

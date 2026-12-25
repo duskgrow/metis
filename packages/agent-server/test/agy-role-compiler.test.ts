@@ -917,7 +917,9 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(shouldAttachMetisSearch(defaultRole, 'linux'), false)
       assert.equal(shouldAttachMetisSearch(defaultRole, 'darwin'), false)
       assert.equal(shouldAttachMetisSearch(workerRole, 'linux'), false)
-      assert.equal(shouldAttachMetisSearch(routerRole, 'linux'), true)
+      // Built-in chief omits search.code to preserve AGY MCP schema budget.
+      assert.equal(shouldAttachMetisSearch(routerRole, 'linux'), false)
+      assert.equal(shouldAttachMetisSearch(routerRole, 'win32'), false)
       assert.equal(shouldAttachMetisSearch(explorerRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(plannerRole, 'darwin'), true)
       assert.equal(shouldAttachMetisSearch(reviewerRole, 'linux'), true)

@@ -326,7 +326,7 @@ export function parseHostSessionState(value: unknown): HostSessionState | undefi
   return HOST_SESSION_STATES.find((state) => state === normalized)
 }
 
-export type HostSessionOrigin = 'user' | 'subagent'
+export type HostSessionOrigin = 'user' | 'subagent' | 'chief'
 
 export type HostSessionSubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
 
@@ -439,6 +439,8 @@ export interface HostSessionSummary {
   readonly usage?: HostSessionUsageSummary
   readonly lastTelemetry?: HostSessionTelemetrySummary
   readonly origin?: HostSessionOrigin
+  /** Derived metadata: true when this child session was delegated by Metis chief (`origin: 'chief'`). */
+  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -482,7 +484,7 @@ export interface HostCreateSessionRequest {
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
   readonly branch?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'chief'
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string

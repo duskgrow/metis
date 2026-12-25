@@ -327,6 +327,16 @@
   gap: 6px;
   width: 100%;
 }
+.st-row-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.st-field-warn {
+  font-size: 11.5px;
+  color: var(--metis-status-degraded);
+}
 .st-error {
   font-size: 11.5px;
   color: var(--metis-status-danger);

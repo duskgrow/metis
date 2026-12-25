@@ -288,6 +288,8 @@ export interface ConversationPaneProps {
   linkedWork?: WorkRecordDto | null;
   onOpenWorkHome?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
+  returnedFromChief?: boolean;
+  onReturnToMetis?: () => void;
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
@@ -1387,6 +1389,8 @@ export function ConversationPane({
   linkedWork,
   onOpenWorkHome,
   onOpenBridge,
+  returnedFromChief = false,
+  onReturnToMetis,
   availableWorks,
   onBindToWork,
   onUnbindFromWork,
@@ -3170,7 +3174,7 @@ export function ConversationPane({
             : undefined
         }
       />
-      {isSubagent && (
+      {(isSubagent || (returnedFromChief && onReturnToMetis)) && (
         <SubagentInstrumentBar
           session={session}
           parentSessionTitle={
@@ -3179,8 +3183,15 @@ export function ConversationPane({
                   ?.title
               : undefined
           }
+          returnLabel={returnedFromChief && onReturnToMetis ? "返回 Metis" : undefined}
           onStopSubagent={(id) => onStopRun(id)}
-          onReturnToParent={(parentId) => navigateToSession(parentId)}
+          onReturnToParent={(parentId) => {
+            if (returnedFromChief && onReturnToMetis) {
+              onReturnToMetis();
+            } else {
+              navigateToSession(parentId);
+            }
+          }}
         />
       )}
       {hostOffline && (

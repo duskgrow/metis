@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   ACTIVE_WORK_STATUSES,
@@ -125,6 +126,7 @@ import {
   type ExecutorStartRequest,
   type IdGen,
   type IntakeClassifier,
+  type RouterBatchItem,
   type RunId,
   type RunKind,
   type SubscriptionMode,
@@ -132,6 +134,7 @@ import {
   type WorkEdge,
   type WorkEvent,
   type WorkId as KernelWorkId,
+  type WorkspaceMount,
 } from '@metis/work-core'
 import { HostRuntimeError } from './host-runtime.ts'
 import { expandHostCwd } from './host-runtime-env.ts'
@@ -840,6 +843,8 @@ export class MetisWorkService {
   private activeAskProvider: string | null = null
   private readonly qaOutputByRunId = new Map<string, QaOutputEntry>()
   private readonly trackedActiveRunIds = new Set<RunId>()
+  private readonly routerBatchListeners = new Set<(item: RouterBatchItem) => void>()
+  private lastNotifiedRouterBatchSeq = 0
   private disposed = false
 
   constructor(options: MetisWorkServiceOptions) {
@@ -852,6 +857,98 @@ export class MetisWorkService {
   /** Returns true only after the SQLite ledger has been lazily opened. */
   isOpen(): boolean {
     return this.kernel !== null
+  }
+
+  /** Lazily open and return the underlying `WorkKernel` (used by `MetisChiefService`). */
+  getKernel(): WorkKernel {
+    return this.ensureOpen().kernel
+  }
+
+  /** Return the underlying `WorkKernel` only if already opened (never creates `ledger.sqlite`). */
+  getKernelIfOpen(): WorkKernel | null {
+    return this.disposed ? null : this.kernel
+  }
+
+  /** Return a snapshot of queued router batch items without eagerly opening SQLite. */
+  getRouterBatchQueue(): readonly RouterBatchItem[] {
+    if (this.disposed || !this.dispatcher) return []
+    return this.dispatcher.getRouterBatchQueue()
+  }
+
+  /** Drain and return queued router batch items without eagerly opening SQLite. */
+  drainRouterBatchQueue(): RouterBatchItem[] {
+    if (this.disposed || !this.dispatcher) return []
+    return this.dispatcher.drainRouterBatchQueue()
+  }
+
+  /** Subscribe to newly enqueued `WorkDispatcher` router batch / handback items. */
+  onRouterBatchItem(listener: (item: RouterBatchItem) => void): () => void {
+    if (this.disposed) return () => {}
+    this.routerBatchListeners.add(listener)
+    return () => {
+      this.routerBatchListeners.delete(listener)
+    }
+  }
+
+  private emitNewRouterBatchItems(
+    dispatcher: WorkDispatcher,
+    fallbackHandback?: Omit<RouterBatchItem, 'receivedAt' | 'source'> & {
+      readonly fallbackSource: 'handback'
+    },
+  ): void {
+    if (this.disposed || this.routerBatchListeners.size === 0) return
+    const queued = dispatcher.drainRouterBatchQueue()
+    let sawFallback = false
+    for (const item of queued) {
+      if (item.eventSeq <= this.lastNotifiedRouterBatchSeq) continue
+      this.lastNotifiedRouterBatchSeq = item.eventSeq
+      if (fallbackHandback && item.eventSeq === fallbackHandback.eventSeq) {
+        sawFallback = true
+      }
+      for (const listener of [...this.routerBatchListeners]) {
+        try {
+          listener(item)
+        } catch {
+          // Never allow observer errors to disrupt Work dispatcher execution.
+        }
+      }
+    }
+    if (
+      fallbackHandback &&
+      !sawFallback &&
+      fallbackHandback.eventSeq > this.lastNotifiedRouterBatchSeq
+    ) {
+      this.lastNotifiedRouterBatchSeq = fallbackHandback.eventSeq
+      const synthesized: RouterBatchItem = {
+        source: 'handback',
+        channelId: fallbackHandback.channelId,
+        threadKey: fallbackHandback.threadKey,
+        actor: fallbackHandback.actor,
+        text: fallbackHandback.text,
+        eventSeq: fallbackHandback.eventSeq,
+        receivedAt: (this.options.clock?.nowIso?.() ?? new Date().toISOString()),
+        ...(fallbackHandback.fromRunId !== undefined ? { fromRunId: fallbackHandback.fromRunId } : {}),
+        ...(fallbackHandback.fromWorkId !== undefined ? { fromWorkId: fallbackHandback.fromWorkId } : {}),
+        ...(fallbackHandback.reason !== undefined ? { reason: fallbackHandback.reason } : {}),
+        ...(fallbackHandback.payload !== undefined ? { payload: fallbackHandback.payload } : {}),
+      }
+      for (const listener of [...this.routerBatchListeners]) {
+        try {
+          listener(synthesized)
+        } catch {
+          // Never allow observer errors to disrupt Work dispatcher execution.
+        }
+      }
+    }
+  }
+
+  /** Return persisted workspace mounts without eagerly creating an empty ledger. */
+  listWorkspaceMounts(): readonly WorkspaceMount[] {
+    if (this.disposed) return []
+    if (!this.kernel && !existsSync(join(this.dataDir, 'ledger.sqlite'))) {
+      return []
+    }
+    return this.ensureOpen().kernel.listWorkspaceMounts()
   }
 
   private recordQaOutput(runId: RunId, chunk: string): void {
@@ -912,6 +1009,31 @@ export class MetisWorkService {
       executors,
       defaultExecutorId,
     })
+
+    const originalHandback = dispatcher.handback.bind(dispatcher)
+    dispatcher.handback = async (runId, input) => {
+      const result = await originalHandback(runId, input)
+      this.emitNewRouterBatchItems(dispatcher, {
+        fallbackSource: 'handback',
+        eventSeq: result.eventSeq,
+        channelId: input.channelId ?? 'internal:handback',
+        threadKey: input.threadKey ?? null,
+        actor: input.actor ?? `run:${runId}`,
+        text: input.reason,
+        fromRunId: runId,
+        fromWorkId: result.workId,
+        reason: input.reason,
+        payload: input.payload,
+      })
+      return result
+    }
+
+    const originalRouteInboundEvent = dispatcher.routeInboundEvent.bind(dispatcher)
+    dispatcher.routeInboundEvent = async (signal, opts) => {
+      const result = await originalRouteInboundEvent(signal, opts)
+      this.emitNewRouterBatchItems(dispatcher)
+      return result
+    }
 
     this.kernel = kernel
     this.dispatcher = dispatcher
@@ -1027,6 +1149,7 @@ export class MetisWorkService {
     this.kernel = null
     this.dispatcher = null
     this.qaOutputByRunId.clear()
+    this.routerBatchListeners.clear()
   }
 
   // -------------------------------------------------------------------------

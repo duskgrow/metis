@@ -39,6 +39,11 @@ import {
   type ScopedErrorScope,
 } from "./scoped-error-store";
 import {
+  findRoleSpecById,
+  isMatchingRolePresetSelection,
+  resolveDefaultRoleId,
+} from "./role-preset-utils";
+import {
   emitInfoToast,
   isDraftSessionId,
   pruneWorktreeFromCache,
@@ -2062,6 +2067,23 @@ export function createElectronExtraActions(
         state.draftSession.model = model;
         if (reasoningEffort) state.draftSession.effort = reasoningEffort;
         else if (modelChanged) state.draftSession.effort = undefined;
+        const hostRoles = state.rolesByNode?.[nodeId] ?? [];
+        const draftRole = findRoleSpecById(
+          hostRoles,
+          state.draftSession.roleId ?? resolveDefaultRoleId(hostRoles),
+        );
+        state.draftSession.draftModelOverridden = !isMatchingRolePresetSelection({
+          role: draftRole,
+          models: state.modelCatalogByNode[nodeId] ?? [],
+          activeProvider: provider,
+          activeModel: model,
+          effortByModel: state.effortByModel,
+          selection: {
+            provider,
+            model,
+            effort: state.draftSession.effort,
+          },
+        });
         if (
           state.draftSession.draftAdditionalDirectories &&
           state.draftSession.draftAdditionalDirectories.length > 0

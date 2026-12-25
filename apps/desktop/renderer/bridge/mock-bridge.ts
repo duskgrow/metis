@@ -22,6 +22,7 @@ import {
   DEFAULT_MOCK_ROLES,
   mockCommandsForSession,
 } from "./mock-fixtures";
+import { createMockChiefActions } from "./mock-chief";
 import { createMockWorkActions } from "./mock-work";
 import {
   APPROVAL_LABEL,
@@ -40,6 +41,12 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import {
+  findRoleSpecById,
+  resolveDefaultRoleId,
+  resolveRolePresetSyncTarget,
+  syncDraftSessionWithRolePreset,
+} from "./role-preset-utils";
 import {
   effectiveDraftCwd,
   findSlashCommandDescriptor,
@@ -145,10 +152,12 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
   const worktreesByRepo = buildBaseWorktreesByRepo();
   const extra = createMockExtraActions(state, emit, worktreesByRepo);
   const mockWork = createMockWorkActions(fixture, state, emit);
+  const mockChief = createMockChiefActions(state, emit);
 
   const bridge: RendererBridge = {
     ...extra,
     ...mockWork,
+    ...mockChief,
     async getWorkspaceDiff(nodeId, workspaceId, opts) {
       if (opts?.fingerprintOnly) {
         const scope =
@@ -287,37 +296,63 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
           ? opts.pendingWorkId
           : undefined;
-      const initialRoleId =
-        opts?.roleId?.trim() ||
-        (prevDraft && prevDraft.hostId === host.id ? prevDraft.roleId : undefined);
-      const matchedRole = initialRoleId
-        ? (state.rolesByNode?.[host.id] ?? []).find(
-            (r) => r.id === initialRoleId,
-          )
-        : undefined;
+      const hostRoles = state.rolesByNode?.[host.id] ?? [];
+      const initialRoleId = opts?.roleId?.trim()
+        ? resolveCanonicalRoleId(opts.roleId.trim())
+        : prevDraft && prevDraft.hostId === host.id && prevDraft.roleId?.trim()
+          ? resolveCanonicalRoleId(prevDraft.roleId.trim())
+          : hostRoles.length > 0
+            ? resolveDefaultRoleId(hostRoles)
+            : undefined;
+      const matchedRole = findRoleSpecById(hostRoles, initialRoleId);
+      const resolvedRoleId = matchedRole?.id ?? initialRoleId;
       const initialOnAsk =
         opts?.onAsk ??
         (prevDraft && prevDraft.hostId === host.id ? prevDraft.onAsk : undefined);
+      const sameRoleAsPrevDraft =
+        !opts?.roleId?.trim() ||
+        !prevDraft?.roleId?.trim() ||
+        resolveCanonicalRoleId(opts.roleId.trim()) ===
+          resolveCanonicalRoleId(prevDraft.roleId.trim());
+      const fallbackModel =
+        prevDraft && prevDraft.hostId === host.id && sameRoleAsPrevDraft
+          ? {
+              provider: prevDraft.provider ?? base.provider,
+              model: prevDraft.model ?? base.model,
+              effort: prevDraft.effort ?? base.effort,
+            }
+          : {
+              provider: base.provider,
+              model: base.model,
+              effort: base.effort,
+            };
+      const rolePreset = resolveRolePresetSyncTarget({
+        role: matchedRole,
+        models: state.modelCatalogByNode[host.id] ?? [],
+        activeProvider: fallbackModel.provider ?? state.activeProvider,
+        activeModel: fallbackModel.model,
+        effortByModel: state.effortByModel,
+      });
+      const effectiveModel = rolePreset ?? fallbackModel;
       const draft: SessionItem = {
         ...base,
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         isDraft: true,
+        draftModelOverridden: false,
         ...(pendingWorkId ? { pendingWorkId } : {}),
-        ...(initialRoleId ? { roleId: initialRoleId } : {}),
+        ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
         ...(matchedRole?.name ? { roleName: matchedRole.name } : {}),
         ...(initialOnAsk ? { onAsk: initialOnAsk } : {}),
         title: "新会话",
         updatedLabel: "草稿",
         draftGit,
-        ...(prevDraft && prevDraft.hostId === host.id
-          ? {
-              provider: prevDraft.provider ?? base.provider,
-              model: prevDraft.model ?? base.model,
-              effort: prevDraft.effort ?? base.effort,
-              permissionPreset:
-                prevDraft.permissionPreset ?? base.permissionPreset,
-            }
-          : {}),
+        ...(effectiveModel.provider ? { provider: effectiveModel.provider } : {}),
+        ...(effectiveModel.model ? { model: effectiveModel.model } : {}),
+        ...(effectiveModel.effort ? { effort: effectiveModel.effort } : {}),
+        permissionPreset:
+          prevDraft && prevDraft.hostId === host.id
+            ? (prevDraft.permissionPreset ?? base.permissionPreset)
+            : base.permissionPreset,
       };
       if (prevDraft && prevDraft.id !== draftId) {
         delete state.messagesBySession[prevDraft.id];
@@ -352,21 +387,34 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const selectedEffort = modelSelection?.effort?.trim() || undefined;
       const selectedRoleId = modelSelection?.roleId?.trim() || undefined;
       const selectedOnAsk = modelSelection?.onAsk;
-      const matchedRole = selectedRoleId
-        ? (state.rolesByNode?.[host.id] ?? []).find(
-            (r) => r.id === selectedRoleId,
-          )
-        : undefined;
+      const hostRoles = state.rolesByNode?.[host.id] ?? [];
+      const effectiveRoleIdForPreset = selectedRoleId
+        ? resolveCanonicalRoleId(selectedRoleId)
+        : resolveDefaultRoleId(hostRoles);
+      const matchedRole = findRoleSpecById(hostRoles, effectiveRoleIdForPreset);
+      const rolePreset =
+        !selectedProvider && !selectedModel
+          ? resolveRolePresetSyncTarget({
+              role: matchedRole,
+              models: state.modelCatalogByNode[host.id] ?? [],
+              activeProvider: base.provider ?? state.activeProvider,
+              activeModel: base.model,
+              effortByModel: state.effortByModel,
+            })
+          : null;
+      const defaultProvider = rolePreset?.provider ?? base.provider;
+      const defaultModel = rolePreset?.model ?? base.model;
+      const defaultEffort = rolePreset ? rolePreset.effort : base.effort;
       const providerChanged =
-        selectedProvider !== undefined && selectedProvider !== base.provider;
-      const nextProvider = selectedProvider ?? base.provider;
+        selectedProvider !== undefined && selectedProvider !== defaultProvider;
+      const nextProvider = selectedProvider ?? defaultProvider;
       const nextModel =
-        selectedModel ?? (providerChanged ? undefined : base.model);
+        selectedModel ?? (providerChanged ? undefined : defaultModel);
       const providerOrModelChanged =
         providerChanged ||
-        (selectedModel !== undefined && selectedModel !== base.model);
+        (selectedModel !== undefined && selectedModel !== defaultModel);
       const nextEffort =
-        selectedEffort ?? (providerOrModelChanged ? undefined : base.effort);
+        selectedEffort ?? (providerOrModelChanged ? undefined : defaultEffort);
       const {
         provider: _baseProvider,
         model: _baseModel,
@@ -376,7 +424,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const materialized: SessionItem = {
         ...baseRest,
         id: realId,
-        title: "工作幕僚",
+        title: "Metis",
         updatedLabel: "刚刚",
         updatedAtMs: Date.now(),
         ...(nextProvider ? { provider: nextProvider } : {}),
@@ -422,11 +470,24 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (!state.draftSession || state.draftSession.id !== sessionId) return;
       const trimmed = roleId.trim();
       if (!trimmed) return;
-      const matched = (state.rolesByNode?.[state.draftSession.hostId] ?? []).find(
-        (r) => r.id === trimmed,
-      );
-      state.draftSession.roleId = trimmed;
+      const canonical = resolveCanonicalRoleId(trimmed);
+      const hostRoles = state.rolesByNode?.[state.draftSession.hostId] ?? [];
+      const matched = findRoleSpecById(hostRoles, canonical);
+      state.draftSession.roleId = matched?.id ?? canonical;
       state.draftSession.roleName = matched?.name ?? trimmed;
+      state.draftSession.draftModelOverridden = false;
+      const rolePreset = resolveRolePresetSyncTarget({
+        role: matched,
+        models: state.modelCatalogByNode[state.draftSession.hostId] ?? [],
+        activeProvider: state.draftSession.provider ?? state.activeProvider,
+        activeModel: state.draftSession.model,
+        effortByModel: state.effortByModel,
+      });
+      if (rolePreset) {
+        state.draftSession.provider = rolePreset.provider;
+        state.draftSession.model = rolePreset.model;
+        state.draftSession.effort = rolePreset.effort;
+      }
       emit();
     },
     async renameSession(sessionId, title) {
@@ -1634,6 +1695,10 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         idx >= 0
           ? existing.map((r, i) => (i === idx ? saved : r))
           : [...existing, saved];
+      syncDraftSessionWithRolePreset(state, nodeId, {
+        roleId: saved.id,
+        force: true,
+      });
       emit();
       return { ok: true, role: saved, markdown: "" };
     },
@@ -1656,10 +1721,12 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         state.rolesByNode[nodeId] = existing.map((r) =>
           r.id === roleId ? { ...builtin } : r,
         );
+        syncDraftSessionWithRolePreset(state, nodeId, { roleId, force: true });
         emit();
         return { ok: true, id: roleId, revertedToBuiltin: true };
       }
       state.rolesByNode[nodeId] = existing.filter((r) => r.id !== roleId);
+      syncDraftSessionWithRolePreset(state, nodeId, { force: true });
       emit();
       return { ok: true, id: roleId, revertedToBuiltin: false };
     },

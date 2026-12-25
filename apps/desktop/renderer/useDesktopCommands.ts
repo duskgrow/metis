@@ -3,6 +3,7 @@ import { getExtraSessionConfigOptions } from "@metis/client-core/config-options"
 import { pathBaseName, workspaceGitKey } from "./bridge/path-utils";
 import { resolveSessionQuotaSourceKey } from "./bridge/quota-store";
 import type {
+  CanvasMode,
   DesktopSnapshot,
   ModelCatalogEntry,
   PrimaryTab,
@@ -34,12 +35,19 @@ export interface DesktopCommandBindings {
   activeNodeId: string;
   activeWorkspaceId: string;
   primaryTab: PrimaryTab | "archive";
+  canvasMode?: CanvasMode;
+  chiefDrawerOpen?: boolean;
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
   inspectorTab?: InspectorTab;
   terminalOpen: boolean;
   composerTextareaRef: MutableRefObject<HTMLElement | null>;
+  chiefComposerRef?: MutableRefObject<HTMLElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
+  onToggleChiefDrawer?: () => void;
+  onOpenChiefStage?: () => void;
+  onOpenWorkLedger?: () => void;
+  onToggleViewportContext?: () => void;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
@@ -206,6 +214,13 @@ export function createDesktopCommands(
   } = flags;
   const toggleInspector = (focusOnlyWhenOpen: boolean) => {
     const s = ref.current;
+    if (s.canvasMode && s.canvasMode !== "session") {
+      if (!s.activeSession) return;
+      s.setPrimaryTab("sessions");
+      if (!s.diffPanelOpen) s.setDiffPanelOpen(true);
+      requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+      return;
+    }
     if (!s.diffPanelOpen) {
       s.setDiffPanelOpen(true);
       requestAnimationFrame(() => s.kb.focusRegion("inspector"));
@@ -219,6 +234,13 @@ export function createDesktopCommands(
   };
   const toggleTerminal = (focusOnlyWhenOpen: boolean) => {
     const s = ref.current;
+    if (s.canvasMode && s.canvasMode !== "session") {
+      if (!s.activeSession) return;
+      s.setPrimaryTab("sessions");
+      if (!s.terminalOpen) s.setTerminalOpen(true);
+      requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+      return;
+    }
     if (!s.terminalOpen) {
       s.setTerminalOpen(true);
       requestAnimationFrame(() => s.kb.focusRegion("terminal"));
@@ -231,6 +253,11 @@ export function createDesktopCommands(
   };
   const focusComposer = () => {
     const s = ref.current;
+    if (s.canvasMode === "chief") {
+      if (s.chiefComposerRef?.current) s.chiefComposerRef.current.focus();
+      else requestAnimationFrame(() => s.chiefComposerRef?.current?.focus());
+      return;
+    }
     s.setPrimaryTab("sessions");
     s.kb.focusRegion("composer");
     if (s.composerTextareaRef.current) s.composerTextareaRef.current.focus();
@@ -713,6 +740,20 @@ export function createDesktopCommands(
           window.dispatchEvent(quoteEvent);
           if (quoteEvent.defaultPrevented) return;
           const s = ref.current;
+          if (s.canvasMode === "chief") {
+            const chiefStatus = s.activeNodeId
+              ? s.snapshot.chiefByNode?.[s.activeNodeId]?.status
+              : undefined;
+            if (chiefStatus === "running" || chiefStatus === "rolling_over") {
+              void s.bridge.cancelChief?.(s.activeNodeId);
+              return;
+            }
+            focusComposer();
+            return;
+          }
+          if (s.canvasMode && s.canvasMode !== "session") {
+            return;
+          }
           if (s.activeSession?.status === "running") {
             void s.bridge.stopSession(s.activeSession.id);
             return;
@@ -744,14 +785,57 @@ export function createDesktopCommands(
         },
       },
       {
-        id: "chord.work",
-        title: "前往 Work 视图",
-        chordLabel: "Work",
+        id: "chief.toggle-drawer",
+        title: "唤起 / 收起 Metis 抽屉",
         category: "导航",
-        keywords: ["work", "tasks", "tab", "任务", "视图"],
+        description: "在任意会话或终端中呼出 Metis 协作抽屉",
+        keywords: ["metis", "chief", "drawer", "summon", "墨提斯", "抽屉"],
+        defaultBindings: ["mod+j"],
+        inputSafe: true,
+        terminalSafe: true,
+        run: () => {
+          const s = ref.current;
+          if (s.onToggleChiefDrawer) s.onToggleChiefDrawer();
+          else s.onOpenChiefStage?.();
+        },
+      },
+      {
+        id: "chief.toggle-viewport-context",
+        title: "切换 Metis 前台视野附带",
+        category: "输入",
+        description: "控制唤起 Metis 抽屉时是否自动附带当前工作区或文件上下文",
+        keywords: ["metis", "viewport", "context", "视野", "上下文"],
+        defaultBindings: ["mod+shift+c"],
+        inputSafe: true,
+        terminalSafe: true,
+        run: () => ref.current.onToggleViewportContext?.(),
+      },
+      {
+        id: "chief.open-stage",
+        title: "前往 Metis 主舞台",
+        chordLabel: "Metis",
+        category: "导航",
+        keywords: ["metis", "chief", "home", "stage", "墨提斯", "主舞台"],
+        defaultBindings: ["g m"],
+        when: (ctx) => !ctx.hasOverlay,
+        run: () => {
+          const s = ref.current;
+          if (s.onOpenChiefStage) s.onOpenChiefStage();
+        },
+      },
+      {
+        id: "work.open-ledger",
+        title: "前往事项账本",
+        chordLabel: "事项账本",
+        category: "导航",
+        keywords: ["work", "ledger", "tasks", "事项", "账本"],
         defaultBindings: ["g w"],
         when: (ctx) => !ctx.hasOverlay,
-        run: () => ref.current.setPrimaryTab("work"),
+        run: () => {
+          const s = ref.current;
+          if (s.onOpenWorkLedger) s.onOpenWorkLedger();
+          else s.setPrimaryTab("work");
+        },
       },
       {
         id: "chord.approval",
@@ -774,6 +858,14 @@ export function createDesktopCommands(
         when: (ctx) => !ctx.hasOverlay,
         run: () => {
           const s = ref.current;
+          if (s.canvasMode && s.canvasMode !== "session") {
+            if (!s.activeSession) return;
+            s.setPrimaryTab("sessions");
+            s.setInspectorTab?.("diff");
+            s.setDiffPanelOpen(true);
+            requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+            return;
+          }
           if (
             s.diffPanelOpen &&
             s.inspectorTab === "diff" &&
@@ -810,6 +902,10 @@ export function createDesktopCommands(
         when: (ctx) => !ctx.hasOverlay,
         run: () => {
           const s = ref.current;
+          if (s.canvasMode && s.canvasMode !== "session") {
+            if (!s.activeSession) return;
+            s.setPrimaryTab("sessions");
+          }
           s.setInspectorTab?.("files");
           s.setDiffPanelOpen(true);
           requestAnimationFrame(() => s.kb.focusRegion("inspector"));
@@ -872,6 +968,17 @@ export function createDesktopCommands(
                   (ref.current.activeSession?.artifactCount ?? 0) > 0),
               run: () => {
                 const s = ref.current;
+                if (s.canvasMode && s.canvasMode !== "session") {
+                  if (!s.activeSession) return;
+                  s.setPrimaryTab("sessions");
+                  if (s.activeSession.id) {
+                    s.bridge.markArtifactsRead?.(s.activeSession.id);
+                  }
+                  s.setInspectorTab?.("artifacts");
+                  s.setDiffPanelOpen(true);
+                  requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+                  return;
+                }
                 if (
                   s.diffPanelOpen &&
                   s.inspectorTab === "artifacts" &&
@@ -941,10 +1048,9 @@ export function createDesktopCommands(
       {
         id: "chord.models",
         title: "打开模型设置",
-        chordLabel: "模型",
         category: "视图",
         keywords: ["models", "provider", "settings", "模型", "设置"],
-        defaultBindings: ["g m"],
+        defaultBindings: [],
         when: (ctx) => !ctx.hasOverlay,
         run: () => ref.current.openSettings("models"),
       },

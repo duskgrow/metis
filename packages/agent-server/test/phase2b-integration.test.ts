@@ -423,7 +423,7 @@ describe('Phase 2B full integration wiring', () => {
       assert.ok(names.includes('metis-terminal'))
       assert.ok(names.includes('metis-search'))
       const eager = ((rpc.meta?.antigravity ?? {}) as { eagerMcpServers?: string[] }).eagerMcpServers
-      assert.deepEqual(eager, ['metis-terminal', 'metis-search'])
+      assert.deepEqual(eager, ['metis-work', 'metis-terminal', 'metis-search'])
     } finally {
       await acpService.dispose()
       await bridge.dispose()

@@ -9,28 +9,51 @@ import {
   WorkStore,
 } from './store.ts'
 import {
+  type AppendChiefMessageInput,
   type Artifact,
   type ArtifactFreshness,
   type ArtifactId,
   type ArtifactKind,
   type AutonomyLevel,
   type CadenceState,
+  CHIEF_MESSAGE_KINDS,
+  CHIEF_MESSAGE_ROLES,
+  CHIEF_ROLLOVER_REASONS,
+  type ChiefMessageId,
+  type ChiefMessageKind,
+  type ChiefMessageRecord,
+  type ChiefMessageRole,
+  type ChiefRolloverId,
+  type ChiefRolloverReason,
+  type ChiefRolloverRecord,
+  type ChiefThreadRecord,
+  DEFAULT_CHIEF_MEMORY_SNAPSHOT,
+  DEFAULT_CHIEF_THREAD_ID,
   type EdgeKind,
   type EventId,
   type IdGen,
   isActiveWorkStatus,
+  type ListChiefMessagesQuery,
+  type ListChiefMessagesResult,
   type MountId,
+  normalizeChiefMemorySnapshot,
   type OutboxId,
   type OutboxItem,
   type OutboxStatus,
   type RealityAnchor,
+  type RecallChiefMessagesQuery,
+  type RecordChiefRolloverInput,
+  type RecordChiefRolloverResult,
   type Run,
   type RunId,
   type RunKind,
   type RunStatus,
+  type ScoredChiefMessageHit,
   type Subscription,
   type SubscriptionId,
   type SubscriptionMode,
+  type UpdateChiefMessageInput,
+  type UpdateChiefThreadInput,
   type Work,
   type WorkCadence,
   type WorkEdge,
@@ -324,6 +347,140 @@ function mapSubscriptionRow(row: Record<string, unknown>): Subscription {
     active: Number(row.active ?? 0) === 1,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  }
+}
+
+function normalizeChiefThreadId(raw?: string): string {
+  if (raw === undefined) return DEFAULT_CHIEF_THREAD_ID
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', 'Chief threadId must not be empty')
+  }
+  return trimmed
+}
+
+function assertValidWatermark(value: number, fieldName: string): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `${fieldName} must be a finite number in [0, 1], got ${String(value)}`,
+    )
+  }
+}
+
+function assertNonNegativeInt(value: number, fieldName: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `${fieldName} must be a non-negative integer, got ${String(value)}`,
+    )
+  }
+}
+
+function assertValidChiefMessageKind(kind: string): asserts kind is ChiefMessageKind {
+  if (!(CHIEF_MESSAGE_KINDS as readonly string[]).includes(kind)) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid chief message kind: ${kind}`)
+  }
+}
+
+function assertValidChiefMessageRole(role: string): asserts role is ChiefMessageRole {
+  if (!(CHIEF_MESSAGE_ROLES as readonly string[]).includes(role)) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid chief message role: ${role}`)
+  }
+}
+
+function assertValidChiefRolloverReason(reason: string): asserts reason is ChiefRolloverReason {
+  if (!(CHIEF_ROLLOVER_REASONS as readonly string[]).includes(reason)) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid chief rollover reason: ${reason}`)
+  }
+}
+
+function mapChiefThreadRow(row: Record<string, unknown>): ChiefThreadRecord {
+  return {
+    id: String(row.id),
+    activeSessionId:
+      row.active_session_id === null || row.active_session_id === undefined
+        ? null
+        : String(row.active_session_id),
+    activeEngine:
+      row.active_engine === null || row.active_engine === undefined
+        ? null
+        : String(row.active_engine),
+    activeProvider:
+      row.active_provider === null || row.active_provider === undefined
+        ? null
+        : String(row.active_provider),
+    activeModel:
+      row.active_model === null || row.active_model === undefined
+        ? null
+        : String(row.active_model),
+    activeEffort:
+      row.active_effort === null || row.active_effort === undefined
+        ? null
+        : String(row.active_effort),
+    memorySnapshot: normalizeChiefMemorySnapshot(parseJsonObject(row.memory_snapshot_json)),
+    memoryUpdatedAt:
+      row.memory_updated_at === null || row.memory_updated_at === undefined
+        ? null
+        : String(row.memory_updated_at),
+    memoryCoveredSeq: Number(row.memory_covered_seq ?? 0),
+    contextWatermark: Number(row.context_watermark ?? 0),
+    rolloverCount: Number(row.rollover_count ?? 0),
+    lastWorkEventSeq: Number(row.last_work_event_seq ?? 0),
+    lastWsCatalogHash: String(row.last_ws_catalog_hash ?? ''),
+    revision: Number(row.revision ?? 1),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }
+}
+
+function mapChiefMessageRow(row: Record<string, unknown>): ChiefMessageRecord {
+  return {
+    seq: Number(row.seq),
+    id: String(row.id) as ChiefMessageId,
+    threadId: String(row.thread_id),
+    kind: String(row.kind) as ChiefMessageKind,
+    role: String(row.role) as ChiefMessageRole,
+    backingSessionId:
+      row.backing_session_id === null || row.backing_session_id === undefined
+        ? null
+        : String(row.backing_session_id),
+    backingEventSeq:
+      row.backing_event_seq === null || row.backing_event_seq === undefined
+        ? null
+        : Number(row.backing_event_seq),
+    turnId: row.turn_id === null || row.turn_id === undefined ? null : String(row.turn_id),
+    contentMd: String(row.content_md ?? ''),
+    blocks: parseJsonArray<unknown>(row.blocks_json),
+    meta: parseJsonObject(row.meta_json),
+    createdAt: String(row.created_at),
+  }
+}
+
+function mapChiefRolloverRow(row: Record<string, unknown>): ChiefRolloverRecord {
+  return {
+    id: String(row.id) as ChiefRolloverId,
+    threadId: String(row.thread_id),
+    fromSessionId:
+      row.from_session_id === null || row.from_session_id === undefined
+        ? null
+        : String(row.from_session_id),
+    toSessionId: String(row.to_session_id),
+    fromEngine:
+      row.from_engine === null || row.from_engine === undefined ? null : String(row.from_engine),
+    toEngine: row.to_engine === null || row.to_engine === undefined ? null : String(row.to_engine),
+    fromModel:
+      row.from_model === null || row.from_model === undefined ? null : String(row.from_model),
+    toModel: row.to_model === null || row.to_model === undefined ? null : String(row.to_model),
+    reason: String(row.reason) as ChiefRolloverReason,
+    watermarkAtRollover: Number(row.watermark_at_rollover ?? 0),
+    summaryArtifactId:
+      row.summary_artifact_id === null || row.summary_artifact_id === undefined
+        ? null
+        : (String(row.summary_artifact_id) as ArtifactId),
+    memorySnapshot: normalizeChiefMemorySnapshot(parseJsonObject(row.memory_snapshot_json)),
+    tailMessageSeq: Number(row.tail_message_seq ?? 0),
+    createdAt: String(row.created_at),
   }
 }
 
@@ -1633,5 +1790,543 @@ export class WorkRepo {
       [newRunId, now, oldRunId],
     )
     return res.changes
+  }
+
+  // --------------------------------------------------------------------------
+  // Unified Chief Thread, Timeline Messages & Rollovers (Schema v2)
+  // --------------------------------------------------------------------------
+
+  getChiefThread(threadId: string = DEFAULT_CHIEF_THREAD_ID): ChiefThreadRecord | null {
+    const cleanId = normalizeChiefThreadId(threadId)
+    const row = this.store.get('SELECT * FROM chief_threads WHERE id = ?', [cleanId])
+    return row ? mapChiefThreadRow(row) : null
+  }
+
+  getOrCreateChiefThread(threadId: string = DEFAULT_CHIEF_THREAD_ID): ChiefThreadRecord {
+    const cleanId = normalizeChiefThreadId(threadId)
+    return this.store.transaction(() => {
+      const existing = this.getChiefThread(cleanId)
+      if (existing) return existing
+      const now = this.store.clock.nowIso()
+      this.store.run(
+        `INSERT INTO chief_threads (
+          id, active_session_id, active_engine, active_provider, active_model, active_effort,
+          memory_snapshot_json, memory_updated_at, memory_covered_seq,
+          context_watermark, rollover_count, last_work_event_seq, last_ws_catalog_hash,
+          revision, created_at, updated_at
+        ) VALUES (?, NULL, NULL, NULL, NULL, NULL, ?, NULL, 0, 0.0, 0, 0, '', 1, ?, ?)`,
+        [cleanId, JSON.stringify(DEFAULT_CHIEF_MEMORY_SNAPSHOT), now, now],
+      )
+      return this.getChiefThread(cleanId)!
+    })
+  }
+
+  updateChiefThread(threadId: string, patch: UpdateChiefThreadInput): ChiefThreadRecord {
+    const cleanId = normalizeChiefThreadId(threadId)
+    return this.store.transaction(() => {
+      const current = this.getChiefThread(cleanId)
+      if (!current) {
+        throw new WorkKernelError('ERR_NOT_FOUND', `Chief thread not found: ${cleanId}`, {
+          threadId: cleanId,
+        })
+      }
+      if (patch.expectedRevision !== undefined && current.revision !== patch.expectedRevision) {
+        throw new WorkKernelError(
+          'ERR_CONFLICT',
+          `Revision conflict for chief thread ${cleanId}: expected ${patch.expectedRevision}, found ${current.revision}`,
+          {
+            threadId: cleanId,
+            expectedRevision: patch.expectedRevision,
+            actualRevision: current.revision,
+          },
+        )
+      }
+      if (patch.contextWatermark !== undefined) {
+        assertValidWatermark(patch.contextWatermark, 'contextWatermark')
+      }
+      if (patch.rolloverCount !== undefined) {
+        assertNonNegativeInt(patch.rolloverCount, 'rolloverCount')
+      }
+      if (patch.memoryCoveredSeq !== undefined) {
+        assertNonNegativeInt(patch.memoryCoveredSeq, 'memoryCoveredSeq')
+      }
+      if (patch.lastWorkEventSeq !== undefined) {
+        assertNonNegativeInt(patch.lastWorkEventSeq, 'lastWorkEventSeq')
+      }
+
+      const now = this.store.clock.nowIso()
+      const nextMemorySnapshot =
+        patch.memorySnapshot !== undefined
+          ? normalizeChiefMemorySnapshot(patch.memorySnapshot)
+          : current.memorySnapshot
+      const nextMemoryUpdatedAt =
+        patch.memoryUpdatedAt !== undefined
+          ? patch.memoryUpdatedAt
+          : patch.memorySnapshot !== undefined
+            ? now
+            : current.memoryUpdatedAt
+
+      this.store.run(
+        `UPDATE chief_threads SET
+          active_session_id = ?,
+          active_engine = ?,
+          active_provider = ?,
+          active_model = ?,
+          active_effort = ?,
+          memory_snapshot_json = ?,
+          memory_updated_at = ?,
+          memory_covered_seq = ?,
+          context_watermark = ?,
+          rollover_count = ?,
+          last_work_event_seq = ?,
+          last_ws_catalog_hash = ?,
+          revision = revision + 1,
+          updated_at = ?
+        WHERE id = ?`,
+        [
+          patch.activeSessionId !== undefined ? patch.activeSessionId : current.activeSessionId,
+          patch.activeEngine !== undefined ? patch.activeEngine : current.activeEngine,
+          patch.activeProvider !== undefined ? patch.activeProvider : current.activeProvider,
+          patch.activeModel !== undefined ? patch.activeModel : current.activeModel,
+          patch.activeEffort !== undefined ? patch.activeEffort : current.activeEffort,
+          JSON.stringify(nextMemorySnapshot),
+          nextMemoryUpdatedAt,
+          patch.memoryCoveredSeq ?? current.memoryCoveredSeq,
+          patch.contextWatermark ?? current.contextWatermark,
+          patch.rolloverCount ?? current.rolloverCount,
+          patch.lastWorkEventSeq ?? current.lastWorkEventSeq,
+          patch.lastWsCatalogHash ?? current.lastWsCatalogHash,
+          now,
+          cleanId,
+        ],
+      )
+      return this.getChiefThread(cleanId)!
+    })
+  }
+
+  appendChiefMessage(input: AppendChiefMessageInput): ChiefMessageRecord {
+    assertValidChiefMessageKind(input.kind)
+    assertValidChiefMessageRole(input.role)
+    if (
+      input.backingEventSeq !== undefined &&
+      input.backingEventSeq !== null &&
+      !Number.isSafeInteger(input.backingEventSeq)
+    ) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `backingEventSeq must be an integer, got ${String(input.backingEventSeq)}`,
+      )
+    }
+
+    const threadId = normalizeChiefThreadId(input.threadId)
+    const cleanTurnId =
+      input.turnId !== undefined && input.turnId !== null && input.turnId.trim().length > 0
+        ? input.turnId.trim()
+        : null
+
+    return this.store.transaction(() => {
+      this.getOrCreateChiefThread(threadId)
+
+      if (input.dedupeByTurn === true && cleanTurnId !== null) {
+        const existing = this.store.get(
+          `SELECT * FROM chief_messages
+           WHERE thread_id = ? AND turn_id = ? AND kind = ? AND role = ?
+           ORDER BY seq ASC LIMIT 1`,
+          [threadId, cleanTurnId, input.kind, input.role],
+        )
+        if (existing) return mapChiefMessageRow(existing)
+      }
+
+      const id = this.idGen.next('cmsg') as ChiefMessageId
+      const createdAt = input.createdAt ?? this.store.clock.nowIso()
+      const res = this.store.run(
+        `INSERT INTO chief_messages (
+          id, thread_id, kind, role, backing_session_id, backing_event_seq,
+          turn_id, content_md, blocks_json, meta_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          threadId,
+          input.kind,
+          input.role,
+          input.backingSessionId ?? null,
+          input.backingEventSeq ?? null,
+          cleanTurnId,
+          input.contentMd,
+          JSON.stringify(input.blocks ?? []),
+          JSON.stringify(input.meta ?? {}),
+          createdAt,
+        ],
+      )
+      const row = this.store.get('SELECT * FROM chief_messages WHERE seq = ?', [
+        res.lastInsertRowid,
+      ])
+      return mapChiefMessageRow(row!)
+    })
+  }
+
+  updateChiefMessage(id: ChiefMessageId, patch: UpdateChiefMessageInput): ChiefMessageRecord {
+    if (
+      patch.backingEventSeq !== undefined &&
+      patch.backingEventSeq !== null &&
+      !Number.isSafeInteger(patch.backingEventSeq)
+    ) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `backingEventSeq must be an integer, got ${String(patch.backingEventSeq)}`,
+      )
+    }
+
+    return this.store.transaction(() => {
+      const existingRow = this.store.get('SELECT * FROM chief_messages WHERE id = ?', [id])
+      if (!existingRow) {
+        throw new WorkKernelError('ERR_NOT_FOUND', `Chief message not found: ${id}`, {
+          messageId: id,
+        })
+      }
+      const current = mapChiefMessageRow(existingRow)
+      this.store.run(
+        `UPDATE chief_messages SET
+          content_md = ?,
+          blocks_json = ?,
+          meta_json = ?,
+          backing_session_id = ?,
+          backing_event_seq = ?,
+          turn_id = ?
+        WHERE id = ?`,
+        [
+          patch.contentMd ?? current.contentMd,
+          JSON.stringify(patch.blocks ?? current.blocks),
+          JSON.stringify(patch.meta ?? current.meta),
+          patch.backingSessionId !== undefined ? patch.backingSessionId : current.backingSessionId,
+          patch.backingEventSeq !== undefined ? patch.backingEventSeq : current.backingEventSeq,
+          patch.turnId !== undefined ? patch.turnId : current.turnId,
+          id,
+        ],
+      )
+      return mapChiefMessageRow(this.store.get('SELECT * FROM chief_messages WHERE id = ?', [id])!)
+    })
+  }
+
+  getMaxChiefBackingEventSeq(
+    backingSessionId: string,
+    threadId: string = DEFAULT_CHIEF_THREAD_ID,
+  ): number {
+    const cleanThreadId = normalizeChiefThreadId(threadId)
+    const row = this.store.get<{ max_seq: number }>(
+      `SELECT COALESCE(MAX(backing_event_seq), 0) AS max_seq
+       FROM chief_messages
+       WHERE thread_id = ? AND backing_session_id = ? AND backing_event_seq IS NOT NULL`,
+      [cleanThreadId, backingSessionId],
+    )
+    return Number(row?.max_seq ?? 0)
+  }
+
+  listChiefMessages(query: ListChiefMessagesQuery = {}): ListChiefMessagesResult {
+    const threadId = normalizeChiefThreadId(query.threadId)
+    const rawLimit = query.limit ?? 50
+    const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 50
+
+    const latestRow = this.store.get<{ latest_seq: number }>(
+      'SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM chief_messages WHERE thread_id = ?',
+      [threadId],
+    )
+    const latestSeq = Number(latestRow?.latest_seq ?? 0)
+
+    if (query.afterSeq !== undefined) {
+      const clauses = ['thread_id = ?', 'seq > ?']
+      const params: SQLInputValue[] = [threadId, query.afterSeq]
+      if (query.beforeSeq !== undefined) {
+        clauses.push('seq < ?')
+        params.push(query.beforeSeq)
+      }
+      params.push(limit)
+      const rows = this.store.all(
+        `SELECT * FROM chief_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT ?`,
+        params,
+      )
+      const messages = rows.map(mapChiefMessageRow)
+      const boundaryRow =
+        messages.length > 0
+          ? this.store.get<{ found: number }>(
+              'SELECT 1 AS found FROM chief_messages WHERE thread_id = ? AND seq < ? LIMIT 1',
+              [threadId, messages[0]!.seq],
+            )
+          : this.store.get<{ found: number }>(
+              'SELECT 1 AS found FROM chief_messages WHERE thread_id = ? AND seq <= ? LIMIT 1',
+              [threadId, query.afterSeq],
+            )
+      return {
+        threadId,
+        messages,
+        hasMoreBefore: boundaryRow !== undefined,
+        latestSeq,
+      }
+    }
+
+    const clauses = ['thread_id = ?']
+    const params: SQLInputValue[] = [threadId]
+    if (query.beforeSeq !== undefined) {
+      clauses.push('seq < ?')
+      params.push(query.beforeSeq)
+    }
+    params.push(limit + 1)
+
+    const descRows = this.store.all(
+      `SELECT * FROM chief_messages WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT ?`,
+      params,
+    )
+    const hasMoreBefore = descRows.length > limit
+    const messages = descRows.slice(0, limit).reverse().map(mapChiefMessageRow)
+    return {
+      threadId,
+      messages,
+      hasMoreBefore,
+      latestSeq,
+    }
+  }
+
+  recallChiefMessages(query: RecallChiefMessagesQuery): ScoredChiefMessageHit[] {
+    const trimmed = query.query.trim()
+    if (trimmed.length === 0) return []
+    const threadId = normalizeChiefThreadId(query.threadId)
+    const rawLimit = query.limit ?? 20
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.trunc(rawLimit))) : 20
+
+    const extraClauses: string[] = ['m.thread_id = ?']
+    const extraParams: SQLInputValue[] = [threadId]
+    if (query.kinds && query.kinds.length > 0) {
+      extraClauses.push(`m.kind IN (${query.kinds.map(() => '?').join(', ')})`)
+      extraParams.push(...query.kinds)
+    }
+    if (query.roles && query.roles.length > 0) {
+      extraClauses.push(`m.role IN (${query.roles.map(() => '?').join(', ')})`)
+      extraParams.push(...query.roles)
+    }
+    const extraSql = `AND ${extraClauses.join(' AND ')}`
+
+    const tokens = tokenizeSearchQuery(trimmed)
+    if (tokens.length === 0) return []
+
+    // FTS5 trigram path when every token has >= 3 code points
+    if (canUseFtsTrigram(tokens)) {
+      const ftsQuery = buildFtsMatchQuery(tokens)
+      try {
+        const rows = this.store.all(
+          `SELECT m.*, bm25(chief_messages_fts) AS rank_score
+           FROM chief_messages_fts
+           JOIN chief_messages m ON m.seq = chief_messages_fts.rowid
+           WHERE chief_messages_fts MATCH ?
+           ${extraSql}
+           ORDER BY rank_score ASC, m.seq DESC
+           LIMIT ?`,
+          [ftsQuery, ...extraParams, limit],
+        )
+        return rows.map((row) => ({
+          message: mapChiefMessageRow(row),
+          score: 1 + Math.abs(Number(row.rank_score ?? 0)),
+          matchedVia: 'fts5',
+        }))
+      } catch {
+        // Fall back to escaped LIKE on any FTS syntax anomaly
+      }
+    }
+
+    // Parameterized escaped LIKE fallback (handles 1-2 char CJK/EN tokens)
+    const likeClauses: string[] = []
+    const likeParams: SQLInputValue[] = []
+    for (const token of tokens) {
+      const escaped = `%${escapeLikeTerm(token)}%`
+      likeClauses.push(
+        "(m.content_md LIKE ? ESCAPE '\\' OR m.blocks_json LIKE ? ESCAPE '\\' OR m.meta_json LIKE ? ESCAPE '\\')",
+      )
+      likeParams.push(escaped, escaped, escaped)
+    }
+
+    const rows = this.store.all(
+      `SELECT m.*
+       FROM chief_messages m
+       WHERE (${likeClauses.join(' AND ')})
+       ${extraSql}
+       ORDER BY m.seq DESC
+       LIMIT ?`,
+      [...likeParams, ...extraParams, limit * 2],
+    )
+
+    const lowerTokens = tokens.map((t) => t.toLowerCase())
+    const hits: ScoredChiefMessageHit[] = rows.map((row) => {
+      const message = mapChiefMessageRow(row)
+      const lowerContent = message.contentMd.toLowerCase()
+      const lowerBlocks = String(row.blocks_json ?? '').toLowerCase()
+      const lowerMeta = String(row.meta_json ?? '').toLowerCase()
+      let score = 1.0
+      for (const tok of lowerTokens) {
+        if (lowerContent.includes(tok)) score += 2.0
+        if (lowerBlocks.includes(tok) || lowerMeta.includes(tok)) score += 0.5
+      }
+      return {
+        message,
+        score,
+        matchedVia: 'like',
+      }
+    })
+    hits.sort((a, b) => b.score - a.score || b.message.seq - a.message.seq)
+    return hits.slice(0, limit)
+  }
+
+  recordChiefRollover(input: RecordChiefRolloverInput): RecordChiefRolloverResult {
+    assertValidChiefRolloverReason(input.reason)
+    const cleanToSessionId = typeof input.toSessionId === 'string' ? input.toSessionId.trim() : ''
+    if (cleanToSessionId.length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Rollover toSessionId must not be empty')
+    }
+    if (input.watermarkAtRollover !== undefined) {
+      assertValidWatermark(input.watermarkAtRollover, 'watermarkAtRollover')
+    }
+    if (input.memoryCoveredSeq !== undefined) {
+      assertNonNegativeInt(input.memoryCoveredSeq, 'memoryCoveredSeq')
+    }
+    if (input.tailMessageSeq !== undefined) {
+      assertNonNegativeInt(input.tailMessageSeq, 'tailMessageSeq')
+    }
+
+    const threadId = normalizeChiefThreadId(input.threadId)
+    return this.store.transaction(() => {
+      if (input.summaryArtifactId !== undefined && input.summaryArtifactId !== null) {
+        if (!this.getArtifact(input.summaryArtifactId)) {
+          throw new WorkKernelError(
+            'ERR_NOT_FOUND',
+            `Summary artifact not found: ${input.summaryArtifactId}`,
+            { artifactId: input.summaryArtifactId },
+          )
+        }
+      }
+
+      const current = this.getOrCreateChiefThread(threadId)
+      const now = this.store.clock.nowIso()
+      const rolloverId = this.idGen.next('cro') as ChiefRolloverId
+
+      const fromSessionId =
+        input.fromSessionId !== undefined ? input.fromSessionId : current.activeSessionId
+      const fromEngine = input.fromEngine !== undefined ? input.fromEngine : current.activeEngine
+      const toEngine = input.toEngine !== undefined ? input.toEngine : current.activeEngine
+      const fromModel = input.fromModel !== undefined ? input.fromModel : current.activeModel
+      const toModel = input.toModel !== undefined ? input.toModel : current.activeModel
+      const watermarkAtRollover = input.watermarkAtRollover ?? current.contextWatermark
+      const nextMemorySnapshot =
+        input.memorySnapshot !== undefined
+          ? normalizeChiefMemorySnapshot(input.memorySnapshot)
+          : current.memorySnapshot
+      const nextMemoryUpdatedAt =
+        input.memorySnapshot !== undefined ? now : current.memoryUpdatedAt
+      const nextMemoryCoveredSeq = input.memoryCoveredSeq ?? current.memoryCoveredSeq
+
+      let tailMessageSeq = input.tailMessageSeq
+      if (tailMessageSeq === undefined) {
+        const latestRow = this.store.get<{ latest_seq: number }>(
+          'SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM chief_messages WHERE thread_id = ?',
+          [threadId],
+        )
+        tailMessageSeq = Number(latestRow?.latest_seq ?? 0)
+      }
+
+      this.store.run(
+        `INSERT INTO chief_rollovers (
+          id, thread_id, from_session_id, to_session_id,
+          from_engine, to_engine, from_model, to_model,
+          reason, watermark_at_rollover, summary_artifact_id,
+          memory_snapshot_json, tail_message_seq, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          rolloverId,
+          threadId,
+          fromSessionId,
+          cleanToSessionId,
+          fromEngine,
+          toEngine,
+          fromModel,
+          toModel,
+          input.reason,
+          watermarkAtRollover,
+          input.summaryArtifactId ?? null,
+          JSON.stringify(nextMemorySnapshot),
+          tailMessageSeq,
+          now,
+        ],
+      )
+
+      this.store.run(
+        `UPDATE chief_threads SET
+          active_session_id = ?,
+          active_engine = ?,
+          active_provider = ?,
+          active_model = ?,
+          active_effort = ?,
+          memory_snapshot_json = ?,
+          memory_updated_at = ?,
+          memory_covered_seq = ?,
+          context_watermark = 0.0,
+          rollover_count = rollover_count + 1,
+          revision = revision + 1,
+          updated_at = ?
+        WHERE id = ?`,
+        [
+          cleanToSessionId,
+          toEngine,
+          input.activeProvider !== undefined ? input.activeProvider : current.activeProvider,
+          toModel,
+          input.activeEffort !== undefined ? input.activeEffort : current.activeEffort,
+          JSON.stringify(nextMemorySnapshot),
+          nextMemoryUpdatedAt,
+          nextMemoryCoveredSeq,
+          now,
+          threadId,
+        ],
+      )
+
+      this.appendEvent({
+        workId: null,
+        runId: null,
+        actor: input.actor ?? 'chief',
+        type: 'chief.rolled_over',
+        payload: {
+          rolloverId,
+          threadId,
+          fromSessionId,
+          toSessionId: cleanToSessionId,
+          fromEngine,
+          toEngine,
+          fromModel,
+          toModel,
+          reason: input.reason,
+          watermarkAtRollover,
+          summaryArtifactId: input.summaryArtifactId ?? null,
+          tailMessageSeq,
+        },
+      })
+
+      const rollover = mapChiefRolloverRow(
+        this.store.get('SELECT * FROM chief_rollovers WHERE id = ?', [rolloverId])!,
+      )
+      const thread = this.getChiefThread(threadId)!
+      return { rollover, thread }
+    })
+  }
+
+  listChiefRollovers(
+    opts: { readonly threadId?: string; readonly limit?: number } = {},
+  ): ChiefRolloverRecord[] {
+    const threadId = normalizeChiefThreadId(opts.threadId)
+    const params: SQLInputValue[] = [threadId]
+    const limitSql = opts.limit !== undefined ? 'LIMIT ?' : ''
+    if (opts.limit !== undefined) {
+      params.push(Math.min(500, Math.max(1, Math.trunc(opts.limit))))
+    }
+    return this.store
+      .all(
+        `SELECT * FROM chief_rollovers WHERE thread_id = ? ORDER BY created_at DESC, id DESC ${limitSql}`,
+        params,
+      )
+      .map(mapChiefRolloverRow)
   }
 }

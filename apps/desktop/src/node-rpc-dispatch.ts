@@ -1,12 +1,16 @@
 import {
+  MetisChiefClientError,
   MetisWorkClientError,
+  createMetisChiefClient,
   createMetisRuntimeClient,
   createMetisWorkClient,
+  isLegacyChiefRouteNotFound,
   writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
 import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
 import {
+  CHIEF_ROLLOVER_REASONS,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
   formatMetisInlineContextPart,
   parseCapabilityPackId,
@@ -28,6 +32,14 @@ import {
   parseWorkModelTier,
   parseWorkStatus,
   parseWorkWorkspaceDriverKind,
+  type ChiefCancelRequest,
+  type ChiefConfigRequest,
+  type ChiefMemorySnapshot,
+  type ChiefMemoryUpdateRequest,
+  type ChiefRolloverReason,
+  type ChiefRolloverRequest,
+  type ChiefSendRequest,
+  type ChiefViewportHint,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionSummary,
@@ -94,6 +106,8 @@ import {
 } from "./node-rpc-helpers.js";
 import {
   buildLegacyAcpPromptBlocks,
+  buildUnsupportedChiefPayload,
+  buildUnsupportedChiefWriteError,
   buildUnsupportedWorkBridge,
   buildUnsupportedWorkCoordinator,
   buildUnsupportedWorkDigest,
@@ -161,6 +175,45 @@ function createHandleWorkClient(handle: MetisNodeHandle) {
     fetchJson: (path, init) => handle.fetchJson(path, init),
   };
   return createMetisWorkClient(transport);
+}
+
+function createHandleChiefClient(handle: MetisNodeHandle) {
+  const transport: RuntimeJsonTransport = {
+    fetchJson: (path, init) => handle.fetchJson(path, init),
+  };
+  return createMetisChiefClient(transport);
+}
+
+function toChiefHttpError(error: unknown): IpcResult<never> {
+  if (error instanceof MetisChiefClientError) {
+    const details = isRecord(error.payload.details)
+      ? error.payload.details
+      : undefined;
+    return {
+      ok: false,
+      code: error.code,
+      error: error.payload.error,
+      ...(details ? { details } : {}),
+    };
+  }
+  if (error instanceof Error) {
+    const rawBody = parseRawHttpJsonBody(error.message);
+    if (rawBody) {
+      const code = strTrim(rawBody, "code");
+      const errMsg =
+        strTrim(rawBody, "error") ?? strTrim(rawBody, "message") ?? error.message;
+      const details = isRecord(rawBody.details) ? rawBody.details : undefined;
+      if (code) {
+        return {
+          ok: false,
+          code,
+          error: errMsg,
+          ...(details ? { details } : {}),
+        };
+      }
+    }
+  }
+  return toAcpHttpError(error);
 }
 
 function parseRawHttpJsonBody(
@@ -1579,6 +1632,240 @@ async function dispatchWork(
   }
 }
 
+const CHIEF_MEMORY_ACTIONS: ReadonlySet<string> = new Set<
+  ChiefMemoryUpdateRequest["action"]
+>([
+  "replace",
+  "add_preference",
+  "remove_preference",
+  "remove_decision",
+  "remove_thread",
+  "clear_digest",
+]);
+
+function sanitizeChiefViewportHint(
+  raw: unknown,
+): ChiefViewportHint | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRecord(raw)) return undefined;
+  const hostId = strTrim(raw, "hostId");
+  const workspace = strTrim(raw, "workspace");
+  const path = strTrim(raw, "path");
+  const branch = strTrim(raw, "branch");
+  const sessionId = strTrim(raw, "sessionId");
+  const sessionTitle = strTrim(raw, "sessionTitle");
+  const workId = strTrim(raw, "workId");
+  const workTitle = strTrim(raw, "workTitle");
+  const activeFile = strTrim(raw, "activeFile");
+  return {
+    ...(hostId ? { hostId } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(path ? { path } : {}),
+    ...(branch ? { branch } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(sessionTitle ? { sessionTitle } : {}),
+    ...(workId ? { workId } : {}),
+    ...(workTitle ? { workTitle } : {}),
+    ...(activeFile ? { activeFile } : {}),
+  };
+}
+
+async function dispatchChief(
+  handle: MetisNodeHandle,
+  method: string,
+  p: Record<string, unknown>,
+): Promise<IpcResult<unknown> | undefined> {
+  if (!method.startsWith("chief:")) return undefined;
+  const chiefClient = createHandleChiefClient(handle);
+
+  switch (method) {
+    case "chief:state": {
+      try {
+        return ok(await chiefClient.getState());
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return ok(buildUnsupportedChiefPayload());
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:timeline": {
+      const beforeSeq = parseIntOpt(p.beforeSeq);
+      const afterSeq = parseIntOpt(p.afterSeq);
+      const limit = parseIntOpt(p.limit);
+      try {
+        return ok(
+          await chiefClient.getTimeline({
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(limit !== undefined && limit > 0 ? { limit } : {}),
+          }),
+        );
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return ok(buildUnsupportedChiefPayload());
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:send": {
+      if (
+        ("cwd" in p && p.cwd !== undefined) ||
+        ("workspaceId" in p && p.workspaceId !== undefined)
+      ) {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error:
+            "Metis Chief operates in a neutral root and does not accept cwd or workspaceId",
+        };
+      }
+      const text = typeof p.text === "string" ? p.text : "";
+      const attachments = sanitizeUnifiedPromptAttachments(p.attachments);
+      const resourceLinks = sanitizePromptResourceLinks(p.resourceLinks);
+      const contentParts = parseMetisPromptContentParts(p.contentParts);
+      const hasRich =
+        attachments.length > 0 ||
+        resourceLinks.length > 0 ||
+        Boolean(contentParts && contentParts.length > 0);
+      if (!text.trim() && !hasRich) {
+        return invalid("missing_chief_text");
+      }
+      const mode = p.mode !== undefined ? parseHostPromptDeliveryMode(p.mode) : undefined;
+      if (p.mode !== undefined && !mode) {
+        return invalid("invalid_prompt_mode");
+      }
+      const viewportHint = sanitizeChiefViewportHint(p.viewportHint);
+      const idempotencyKey = strTrim(p, "idempotencyKey");
+      const req: ChiefSendRequest = {
+        text,
+        ...(contentParts && contentParts.length > 0 ? { contentParts } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(resourceLinks.length > 0 ? { resourceLinks } : {}),
+        ...(mode ? { mode } : {}),
+        ...(viewportHint !== undefined ? { viewportHint } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      };
+      try {
+        return ok(await chiefClient.send(req));
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return buildUnsupportedChiefWriteError();
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:config": {
+      const provider = strTrim(p, "provider");
+      const model = strTrim(p, "model");
+      const effort = strTrim(p, "effort");
+      const req: ChiefConfigRequest = {
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      };
+      try {
+        return ok(await chiefClient.updateConfig(req));
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return buildUnsupportedChiefWriteError();
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:cancel": {
+      const childSessionId = strTrim(p, "childSessionId");
+      const req: ChiefCancelRequest = {
+        ...(childSessionId ? { childSessionId } : {}),
+      };
+      try {
+        return ok(await chiefClient.cancel(req));
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return buildUnsupportedChiefWriteError();
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:events": {
+      const afterSeq = parseIntOpt(p.afterSeq);
+      const waitMs = parseIntOpt(p.waitMs);
+      try {
+        return ok(
+          await chiefClient.getEvents({
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+          }),
+        );
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return ok(buildUnsupportedChiefPayload());
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:memoryGet": {
+      try {
+        return ok(await chiefClient.getMemory());
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return ok(buildUnsupportedChiefPayload());
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:memoryUpdate": {
+      const action = strTrim(p, "action");
+      if (!action || !CHIEF_MEMORY_ACTIONS.has(action)) {
+        return invalid("invalid_chief_memory_action");
+      }
+      const req: ChiefMemoryUpdateRequest = {
+        action: action as ChiefMemoryUpdateRequest["action"],
+        ...(isRecord(p.snapshot)
+          ? { snapshot: p.snapshot as unknown as ChiefMemorySnapshot }
+          : {}),
+        ...(typeof p.preference === "string"
+          ? { preference: p.preference }
+          : {}),
+        ...(typeof p.index === "number" && Number.isInteger(p.index)
+          ? { index: p.index }
+          : {}),
+      };
+      try {
+        return ok(await chiefClient.updateMemory(req));
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return buildUnsupportedChiefWriteError();
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    case "chief:rollover": {
+      const rawReason = strTrim(p, "reason");
+      if (
+        rawReason &&
+        !(CHIEF_ROLLOVER_REASONS as readonly string[]).includes(rawReason)
+      ) {
+        return invalid("invalid_chief_rollover_reason");
+      }
+      const req: ChiefRolloverRequest = {
+        ...(rawReason ? { reason: rawReason as ChiefRolloverReason } : {}),
+      };
+      try {
+        return ok(await chiefClient.rollover(req));
+      } catch (error) {
+        if (isLegacyChiefRouteNotFound(error)) {
+          return buildUnsupportedChiefWriteError();
+        }
+        return toChiefHttpError(error);
+      }
+    }
+    default:
+      return undefined;
+  }
+}
+
 async function dispatchConfigAndWorkspace(
   handle: MetisNodeHandle,
   method: string,
@@ -2096,6 +2383,9 @@ export async function dispatchNodeRpc(
 
     const workRes = await dispatchWork(handle, method, p);
     if (workRes !== undefined) return workRes;
+
+    const chiefRes = await dispatchChief(handle, method, p);
+    if (chiefRes !== undefined) return chiefRes;
 
     const secondary = await dispatchConfigAndWorkspace(
       handle,

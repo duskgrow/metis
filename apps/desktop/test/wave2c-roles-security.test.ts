@@ -647,7 +647,7 @@ test("Renderer strict diff approval card, approval payload normalization, and Se
     ),
   );
   assert.ok(rolesHtml.includes("任务编排"));
-  assert.ok(rolesHtml.includes("工作幕僚"));
+  assert.ok(rolesHtml.includes("Metis"));
   assert.ok(rolesHtml.includes("架构规划"));
   assert.ok(rolesHtml.includes("执行子代理"));
   assert.ok(rolesHtml.includes("探索调研员"));
@@ -1469,4 +1469,262 @@ test("ADR 0013: RunProfileCapsule preset sync, override detection, and increment
   });
   assert.equal(diffWhenMatched.isOverridden, false);
   assert.equal(diffWhenMatched.differsFromSavedPreset, false);
+});
+
+test("Role default model applies on New Session, setDraftRole, saveRole, hydration, and createMaterializedSession", async () => {
+  const {
+    formatRolePresetModelOptionValue,
+    resolveRolePreferredModelOptionValue,
+    resolveRolePresetSyncTarget,
+    syncDraftSessionWithRolePreset,
+  } = await import("../renderer/bridge/role-preset-utils.ts");
+
+  const bridge = createMockBridge("normal");
+  const snap0 = await bridge.getSnapshot();
+  const models = snap0.modelCatalogByNode.local ?? [];
+  const codex = models.find((m) => m.id === "gpt-5.4-codex")!;
+  const claude = models.find((m) => m.id === "claude-sonnet-4-6")!;
+  assert.ok(codex && claude);
+
+  // 1. Configure default model for default role `orchestrator`
+  const saveOrch = await bridge.saveRole!("local", {
+    patch: {
+      schemaVersion: 1,
+      id: "orchestrator",
+      extendsBuiltin: true,
+      runtime: { preferredModel: codex.id, effort: "low" },
+    },
+  });
+  assert.equal(saveOrch.ok, true);
+
+  // 2. Creating a New Session (without explicit roleId) uses `orchestrator`'s configured model & effort
+  const draft1 = await bridge.createSession("local", "metis");
+  assert.equal(draft1.roleId, "orchestrator");
+  assert.equal(draft1.provider, codex.provider);
+  assert.equal(draft1.model, codex.id);
+  assert.equal(draft1.effort, "low");
+
+  // 3. Manually overriding the draft model does NOT leak into a subsequent New Session for a role with a preset
+  await bridge.selectModel("local", claude.provider, claude.id, "high", draft1.id);
+  const snapAfterManual = await bridge.getSnapshot();
+  assert.equal(snapAfterManual.draftSession?.model, claude.id);
+  assert.equal(snapAfterManual.draftSession?.draftModelOverridden, true);
+
+  // Late hydration must NOT overwrite a manually overridden draft
+  assert.equal(syncDraftSessionWithRolePreset(snapAfterManual, "local"), false);
+  assert.equal(snapAfterManual.draftSession?.model, claude.id);
+
+  // Clicking New Session again still picks the role's configured default model over prevDraft
+  const draft2 = await bridge.createSession("local", "metis");
+  assert.equal(draft2.provider, codex.provider);
+  assert.equal(draft2.model, codex.id);
+  assert.equal(draft2.effort, "low");
+
+  // 4. Editing a role's default model while a draft of that role is open updates the open draft immediately
+  const saveOrch2 = await bridge.saveRole!("local", {
+    patch: {
+      schemaVersion: 1,
+      id: "orchestrator",
+      extendsBuiltin: true,
+      runtime: { preferredModel: claude.id, effort: "high" },
+    },
+  });
+  assert.equal(saveOrch2.ok, true);
+  const snapAfterSave = await bridge.getSnapshot();
+  assert.equal(snapAfterSave.draftSession?.provider, claude.provider);
+  assert.equal(snapAfterSave.draftSession?.model, claude.id);
+  assert.equal(snapAfterSave.draftSession?.effort, "high");
+
+  // 5. Configure `planner` with codex and verify explicit roleId + setDraftRole
+  await bridge.saveRole!("local", {
+    patch: {
+      schemaVersion: 1,
+      id: "planner",
+      extendsBuiltin: true,
+      runtime: { preferredModel: codex.id, effort: "low" },
+    },
+  });
+  const plannerDraft = await bridge.createSession("local", "metis", undefined, {
+    roleId: "planner",
+  });
+  assert.equal(plannerDraft.roleId, "planner");
+  assert.equal(plannerDraft.provider, codex.provider);
+  assert.equal(plannerDraft.model, codex.id);
+  assert.equal(plannerDraft.effort, "low");
+
+  bridge.setDraftRole?.(plannerDraft.id, "orchestrator");
+  const snapAfterRoleSwitch = await bridge.getSnapshot();
+  assert.equal(snapAfterRoleSwitch.draftSession?.roleId, "orchestrator");
+  assert.equal(snapAfterRoleSwitch.draftSession?.provider, claude.provider);
+  assert.equal(snapAfterRoleSwitch.draftSession?.model, claude.id);
+
+  // 6. createMaterializedSession (used by CoPilotDock) also respects target role preset when explicit model omitted
+  await bridge.saveRole!("local", {
+    patch: {
+      schemaVersion: 1,
+      id: "chief",
+      extendsBuiltin: true,
+      runtime: { preferredModel: codex.id, effort: "low" },
+    },
+  });
+  const chiefSid = await bridge.createMaterializedSession?.("local", "metis", {
+    roleId: "chief",
+  });
+  assert.ok(chiefSid);
+  const snapAfterChief = await bridge.getSnapshot();
+  const chiefSession = snapAfterChief.sessions.find((s) => s.id === chiefSid);
+  assert.equal(chiefSession?.provider, codex.provider);
+  assert.equal(chiefSession?.model, codex.id);
+  assert.equal(chiefSession?.effort, "low");
+
+  // 7. Duplicate bare model IDs across providers disambiguate cleanly & custom/unprobed ACP models work with engineAffinity
+  const dupCatalog = [
+    { ...claude, provider: "anthropic", id: "shared-model", configured: true },
+    { ...claude, provider: "acp:claude", id: "shared-model", configured: true },
+    {
+      ...claude,
+      provider: "acp:agy",
+      id: "default",
+      displayName: "AGY (Default)",
+      configured: true,
+      reasoning: { kind: "none" as const },
+    },
+  ];
+  assert.equal(
+    formatRolePresetModelOptionValue(dupCatalog[1]!, dupCatalog),
+    "acp:claude/shared-model",
+  );
+  assert.equal(
+    resolveRolePreferredModelOptionValue("acp:claude/shared-model", dupCatalog),
+    "acp:claude/shared-model",
+  );
+  const dupTarget = resolveRolePresetSyncTarget({
+    role: {
+      ...DEFAULT_MOCK_ROLES[0]!,
+      runtime: { preferredModel: "acp:claude/shared-model", effort: "high" },
+    },
+    models: dupCatalog,
+    activeProvider: "anthropic",
+    activeModel: "shared-model",
+    effortByModel: {},
+  });
+  assert.deepEqual(dupTarget, {
+    provider: "acp:claude",
+    model: "shared-model",
+    effort: "high",
+  });
+
+  const unprobedAcpTarget = resolveRolePresetSyncTarget({
+    role: {
+      ...DEFAULT_MOCK_ROLES[0]!,
+      runtime: {
+        engineAffinity: "acp:agy",
+        preferredModel: "gemini-4-neon",
+        effort: "xhigh",
+      },
+    },
+    models: dupCatalog,
+    activeProvider: "anthropic",
+    activeModel: "shared-model",
+    effortByModel: {},
+  });
+  assert.deepEqual(unprobedAcpTarget, {
+    provider: "acp:agy",
+    model: "gemini-4-neon",
+    effort: "xhigh",
+  });
+
+  // 8. Reviewer adversarial regressions:
+  // (a) Single unprobed ACP engine always qualifies as `acp:<driver>/<id>` (never bare "default")
+  assert.equal(
+    formatRolePresetModelOptionValue(dupCatalog[2]!, [dupCatalog[2]!]),
+    "acp:agy/default",
+  );
+  // (b) engineAffinity: "acp:agy" + bare ID that also exists on DSH MUST stay on acp:agy, never fall back to DSH
+  const affinityStrictTarget = resolveRolePresetSyncTarget({
+    role: {
+      ...DEFAULT_MOCK_ROLES[0]!,
+      runtime: {
+        engineAffinity: "acp:agy",
+        preferredModel: "shared-model",
+        effort: "high",
+      },
+    },
+    models: dupCatalog,
+    activeProvider: "anthropic",
+    activeModel: "shared-model",
+    effortByModel: {},
+  });
+  assert.deepEqual(affinityStrictTarget, {
+    provider: "acp:agy",
+    model: "shared-model",
+    effort: "high",
+  });
+  // (c) Unconfigured qualified preset under engineAffinity: "dsh" MUST NOT corrupt into { provider: "anthropic", model: "openai/..." }
+  const unconfiguredQualCatalog = [
+    { ...claude, provider: "anthropic", id: "claude-sonnet-4-6", configured: true },
+    { ...codex, provider: "openai", id: "gpt-5.4-codex", configured: false },
+  ];
+  const unconfiguredQualTarget = resolveRolePresetSyncTarget({
+    role: {
+      ...DEFAULT_MOCK_ROLES[0]!,
+      runtime: {
+        engineAffinity: "dsh",
+        preferredModel: "openai/gpt-5.4-codex",
+      },
+    },
+    models: unconfiguredQualCatalog,
+    activeProvider: "anthropic",
+    activeModel: "claude-sonnet-4-6",
+    effortByModel: {},
+  });
+  assert.equal(unconfiguredQualTarget, null);
+  // (d) buildRolePresetSaveInput drops contradictory engineAffinity when saving a cross-engine default
+  const { buildRolePresetSaveInput: buildPresetInput } = await import(
+    "../renderer/components/RunProfileCapsule.tsx"
+  );
+  const crossEngineSaved = buildPresetInput(
+    {
+      ...DEFAULT_MOCK_ROLES[0]!,
+      runtime: { engineAffinity: "dsh", preferredModel: "claude-sonnet-4-6" },
+    },
+    { preferredModel: "acp:agy/gemini-4-neon", provider: "acp:agy", effort: "xhigh" },
+  );
+  assert.equal(crossEngineSaved.spec.runtime?.engineAffinity, undefined);
+  assert.equal(crossEngineSaved.spec.runtime?.preferredModel, "acp:agy/gemini-4-neon");
+
+  // (e) Role editor dynamic effort reconciliation clears unsupported effort when switching models
+  const { findCatalogModelForRoleDraft, reconcileRoleDraftEffortForModel } = await import(
+    "../renderer/bridge/role-preset-utils.ts"
+  );
+  const carbonLike = {
+    ...claude,
+    provider: "acp:agy",
+    id: "gemini-4-carbon",
+    displayName: "Gemini Carbon",
+    reasoning: {
+      kind: "levels" as const,
+      levels: [
+        { id: "low", label: "Low" },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+      ],
+      defaultLevel: "high",
+    },
+    configured: true,
+  };
+  const noReasonModel = {
+    ...claude,
+    provider: "openai",
+    id: "gpt-4o",
+    displayName: "GPT-4o",
+    reasoning: { kind: "none" as const },
+    configured: true,
+  };
+  const editorCatalog = [carbonLike, noReasonModel];
+  const matchedCarbon = findCatalogModelForRoleDraft("acp:agy/gemini-4-carbon", editorCatalog);
+  assert.equal(matchedCarbon?.id, "gemini-4-carbon");
+  assert.equal(reconcileRoleDraftEffortForModel("xhigh", matchedCarbon), "");
+  assert.equal(reconcileRoleDraftEffortForModel("HIGH", matchedCarbon), "high");
+  assert.equal(reconcileRoleDraftEffortForModel("high", noReasonModel), "");
 });

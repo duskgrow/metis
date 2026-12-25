@@ -223,7 +223,7 @@ export function CapabilityPacksModal({
 
         <div className="work-modal-body">
           <p className="bridge-packs-intro">
-            保持控制室与事项主页清爽。默认仅启用代码工作区，其他能力随时按需开启或移除。
+            保持事项账本与事项主页清爽。默认仅启用代码工作区，其他能力随时按需开启或移除。
           </p>
 
           {error && <div className="work-inline-error">{error}</div>}

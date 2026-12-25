@@ -37,6 +37,22 @@ import type {
 } from "@metis/protocol/runtime";
 import type {
   CapabilityPackId,
+  ChiefCancelRequest,
+  ChiefCancelResponse,
+  ChiefConfigRequest,
+  ChiefConfigResponse,
+  ChiefEventsQuery,
+  ChiefEventsResponse,
+  ChiefMemoryGetResponse,
+  ChiefMemoryUpdateRequest,
+  ChiefMemoryUpdateResponse,
+  ChiefRolloverRequest,
+  ChiefRolloverResponse,
+  ChiefSendRequest,
+  ChiefSendResponse,
+  ChiefStateResponse,
+  ChiefTimelineQuery,
+  ChiefTimelineResponse,
   WorkActionRequest,
   WorkActionResponse,
   WorkArtifactReadQuery,
@@ -956,6 +972,44 @@ export interface ElectronDesktopApi {
     }): RpcRes<
       WorkPacksResponse & { readonly supported?: boolean; readonly reason?: string }
     >;
+  };
+  readonly chief?: {
+    state(req: {
+      readonly nodeId: string;
+    }): RpcRes<ChiefStateResponse | { readonly supported: false }>;
+    timeline(
+      req: { readonly nodeId: string } & ChiefTimelineQuery,
+    ): RpcRes<
+      | (ChiefTimelineResponse & { readonly supported?: true })
+      | { readonly supported: false }
+    >;
+    send(
+      req: { readonly nodeId: string } & ChiefSendRequest,
+    ): RpcRes<ChiefSendResponse>;
+    config(
+      req: { readonly nodeId: string } & ChiefConfigRequest,
+    ): RpcRes<ChiefConfigResponse>;
+    cancel(
+      req: { readonly nodeId: string } & ChiefCancelRequest,
+    ): RpcRes<ChiefCancelResponse>;
+    events(
+      req: { readonly nodeId: string } & ChiefEventsQuery,
+    ): RpcRes<
+      | (ChiefEventsResponse & { readonly supported?: true })
+      | { readonly supported: false }
+    >;
+    memoryGet(req: {
+      readonly nodeId: string;
+    }): RpcRes<
+      | (ChiefMemoryGetResponse & { readonly supported?: true })
+      | { readonly supported: false }
+    >;
+    memoryUpdate(
+      req: { readonly nodeId: string } & ChiefMemoryUpdateRequest,
+    ): RpcRes<ChiefMemoryUpdateResponse>;
+    rollover(
+      req: { readonly nodeId: string } & ChiefRolloverRequest,
+    ): RpcRes<ChiefRolloverResponse>;
   };
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;

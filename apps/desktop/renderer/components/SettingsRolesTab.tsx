@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Pencil, Plus, RotateCcw, Trash2, X } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import {
+  findCatalogModelForRoleDraft,
+  formatRolePresetModelOptionValue,
+  isEngineAffinityCompatibleWithProvider,
+  reconcileRoleDraftEffortForModel,
+  resolveRolePreferredModelOptionValue,
+  resolveRolePresetEffortForModel,
+} from "../bridge/role-preset-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   DesktopSnapshot,
@@ -617,8 +625,16 @@ function RoleFormBody({
   readonly onCancel: () => void;
   readonly onSave: () => void;
 }) {
-  const catalogIdSet = useMemo(() => new Set(modelCatalog.map((m) => m.id)), [modelCatalog]);
   const catalogGroups = useMemo(() => groupModelCatalogByProvider(modelCatalog), [modelCatalog]);
+  const resolvedModelOptionValue = useMemo(
+    () =>
+      resolveRolePreferredModelOptionValue(
+        draft.model,
+        modelCatalog,
+        draft.engine,
+      ),
+    [draft.engine, draft.model, modelCatalog],
+  );
   const engineOptions = useMemo(() => buildEngineOptions(externalEngines, draft.engine), [externalEngines, draft.engine]);
 
   const [interactionCapsOpen, setInteractionCapsOpen] = useState(false);
@@ -644,7 +660,16 @@ function RoleFormBody({
     ),
   );
   const [overlaysOpen, setOverlaysOpen] = useState(() => draft.promptOverlays.length > 0);
-  const [customModelMode, setCustomModelMode] = useState(() => Boolean(draft.model.trim() && !catalogIdSet.has(draft.model.trim())));
+  const [customModelMode, setCustomModelMode] = useState(() =>
+    Boolean(draft.model.trim() && resolvedModelOptionValue === null),
+  );
+  const selectedCatalogModel = useMemo(
+    () =>
+      customModelMode
+        ? null
+        : findCatalogModelForRoleDraft(draft.model, modelCatalog, draft.engine),
+    [customModelMode, draft.engine, draft.model, modelCatalog],
+  );
   const [newRuleKey, setNewRuleKey] = useState<string | null>(null);
   const isEditingBuiltin =
     draft.mode === "edit" &&
@@ -666,8 +691,8 @@ function RoleFormBody({
   const activeInteractionCount = INTERACTION_WORK_CAPABILITIES.filter((c) => draft.capabilities.includes(c.id)).length;
   const modelSelectValue = customModelMode
     ? CUSTOM_MODEL_SENTINEL
-    : draft.model && catalogIdSet.has(draft.model)
-      ? draft.model
+    : draft.model && resolvedModelOptionValue !== null
+      ? resolvedModelOptionValue
       : draft.model
         ? CUSTOM_MODEL_SENTINEL
         : "";
@@ -847,7 +872,16 @@ function RoleFormBody({
               className="st-select st-field-grow"
               aria-label="引擎亲和性"
               value={draft.engine}
-              onChange={(e) => onChangeDraft({ ...draft, engine: e.target.value })}
+              onChange={(e) => {
+                const nextEngine = e.target.value;
+                const nextModelEntry = customModelMode
+                  ? null
+                  : findCatalogModelForRoleDraft(draft.model, modelCatalog, nextEngine);
+                const nextEffort = nextModelEntry
+                  ? reconcileRoleDraftEffortForModel(draft.effort, nextModelEntry)
+                  : draft.effort;
+                onChangeDraft({ ...draft, engine: nextEngine, effort: nextEffort });
+              }}
             >
               {engineOptions.map((opt) => (
                 <option key={opt.id || "default"} value={opt.id}>{opt.label}</option>
@@ -866,7 +900,23 @@ function RoleFormBody({
                     setCustomModelMode(true);
                   } else {
                     setCustomModelMode(false);
-                    onChangeDraft({ ...draft, model: e.target.value });
+                    const nextModel = e.target.value;
+                    const nextEntry = findCatalogModelForRoleDraft(nextModel, modelCatalog);
+                    const nextEngine =
+                      nextEntry &&
+                      draft.engine &&
+                      !isEngineAffinityCompatibleWithProvider(draft.engine, nextEntry.provider)
+                        ? ""
+                        : draft.engine;
+                    const nextEffort = nextModel
+                      ? reconcileRoleDraftEffortForModel(draft.effort, nextEntry)
+                      : draft.effort;
+                    onChangeDraft({
+                      ...draft,
+                      engine: nextEngine,
+                      model: nextModel,
+                      effort: nextEffort,
+                    });
                   }
                 }}
               >
@@ -874,7 +924,12 @@ function RoleFormBody({
                 {catalogGroups.map((group) => (
                   <optgroup key={group.provider} label={group.providerName}>
                     {group.models.map((m) => (
-                      <option key={`${m.provider}/${m.id}`} value={m.id}>{m.displayName} ({m.id})</option>
+                      <option
+                        key={`${m.provider}/${m.id}`}
+                        value={formatRolePresetModelOptionValue(m, modelCatalog)}
+                      >
+                        {m.displayName} ({m.id})
+                      </option>
                     ))}
                   </optgroup>
                 ))}
@@ -886,11 +941,150 @@ function RoleFormBody({
                   className="st-input st-field-grow mono"
                   aria-label="自定义偏好模型 ID"
                   value={draft.model}
-                  placeholder="输入自定义模型 ID，例如 claude-opus-4-6"
+                  placeholder="输入自定义模型 ID，例如 provider/model-id"
                   onChange={(e) => onChangeDraft({ ...draft, model: e.target.value })}
                 />
               )}
             </div>
+
+            <label className="st-field-label" htmlFor={`role-eff-${draft.id}`}>推理力度</label>
+            {selectedCatalogModel ? (
+              <div className="st-field-stack" data-testid="role-effort-dynamic">
+                {selectedCatalogModel.reasoning.kind === "none" ? (
+                  <div className="st-row-inline">
+                    <span className="st-muted">当前模型不支持推理力度调节</span>
+                    {draft.effort.trim() && (
+                      <button
+                        type="button"
+                        className="st-btn st-btn-sm"
+                        onClick={() => onChangeDraft({ ...draft, effort: "" })}
+                      >
+                        清除无效值「{draft.effort}」
+                      </button>
+                    )}
+                  </div>
+                ) : selectedCatalogModel.reasoning.kind === "toggle" ? (
+                  <>
+                    <div
+                      id={`role-eff-${draft.id}`}
+                      className="st-seg"
+                      role="group"
+                      aria-label="推理力度"
+                    >
+                      {[
+                        { id: "", label: "跟随默认" },
+                        {
+                          id: "on",
+                          label: `开启${selectedCatalogModel.reasoning.label ? ` (${selectedCatalogModel.reasoning.label})` : ""}`,
+                        },
+                        { id: "off", label: "关闭" },
+                      ].map((opt) => {
+                        const normalized = draft.effort.trim()
+                          ? resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) ?? ""
+                          : "";
+                        const active = draft.effort.trim() === ""
+                          ? opt.id === ""
+                          : normalized === opt.id;
+                        return (
+                          <button
+                            key={opt.id || "default"}
+                            type="button"
+                            className={active ? "active" : ""}
+                            onClick={() => onChangeDraft({ ...draft, effort: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {draft.effort.trim() &&
+                      resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) === undefined && (
+                        <span className="st-field-warn">
+                          已存值「{draft.effort}」不受此模型支持，请重选或选择「跟随默认」
+                        </span>
+                      )}
+                  </>
+                ) : (
+                  <>
+                    {selectedCatalogModel.reasoning.levels.length <= 5 ? (
+                      <div
+                        id={`role-eff-${draft.id}`}
+                        className="st-seg"
+                        role="group"
+                        aria-label="推理力度"
+                      >
+                        <button
+                          type="button"
+                          className={draft.effort.trim() === "" ? "active" : ""}
+                          onClick={() => onChangeDraft({ ...draft, effort: "" })}
+                        >
+                          跟随默认
+                        </button>
+                        {selectedCatalogModel.reasoning.levels.map((lvl) => {
+                          const matched =
+                            draft.effort.trim().toLowerCase() === lvl.id.toLowerCase();
+                          return (
+                            <button
+                              key={lvl.id}
+                              type="button"
+                              className={matched ? "active" : ""}
+                              title={lvl.fullLabel ?? lvl.id}
+                              onClick={() => onChangeDraft({ ...draft, effort: lvl.id })}
+                            >
+                              {lvl.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <select
+                        id={`role-eff-${draft.id}`}
+                        className="st-select st-field-grow"
+                        aria-label="推理力度"
+                        value={
+                          resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) ?? ""
+                        }
+                        onChange={(e) => onChangeDraft({ ...draft, effort: e.target.value })}
+                      >
+                        <option value="">跟随默认</option>
+                        {selectedCatalogModel.reasoning.levels.map((lvl) => (
+                          <option key={lvl.id} value={lvl.id}>
+                            {lvl.label}
+                            {lvl.fullLabel && lvl.fullLabel !== lvl.label
+                              ? ` (${lvl.fullLabel})`
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {draft.effort.trim() &&
+                      resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) === undefined && (
+                        <div className="st-row-inline">
+                          <span className="st-field-warn">
+                            已存值「{draft.effort}」不被 {selectedCatalogModel.displayName} 支持
+                          </span>
+                          <button
+                            type="button"
+                            className="st-btn st-btn-sm"
+                            onClick={() => onChangeDraft({ ...draft, effort: "" })}
+                          >
+                            重置为默认
+                          </button>
+                        </div>
+                      )}
+                  </>
+                )}
+              </div>
+            ) : (
+              <input
+                id={`role-eff-${draft.id}`}
+                type="text"
+                className="st-input st-field-grow mono"
+                value={draft.effort}
+                placeholder="留空跟随目标模型默认（选取目录模型后可按能力点选）"
+                onChange={(e) => onChangeDraft({ ...draft, effort: e.target.value })}
+              />
+            )}
 
             <label className="st-field-label" htmlFor={`role-wr-${draft.id}`}>Work 角色</label>
             <select
@@ -903,16 +1097,6 @@ function RoleFormBody({
                 <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
               ))}
             </select>
-
-            <label className="st-field-label" htmlFor={`role-eff-${draft.id}`}>推理力度</label>
-            <input
-              id={`role-eff-${draft.id}`}
-              type="text"
-              className="st-input st-field-grow mono"
-              value={draft.effort}
-              placeholder="留空跟随默认（如 low / high / xhigh）"
-              onChange={(e) => onChangeDraft({ ...draft, effort: e.target.value })}
-            />
 
             <span className="st-field-label">默认组件</span>
             <div>

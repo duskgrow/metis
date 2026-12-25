@@ -779,6 +779,46 @@ export {
   type WorkspaceFileWriteResponse,
 } from '@metis/protocol'
 
+export {
+  CHIEF_MESSAGE_KINDS,
+  CHIEF_MESSAGE_ROLES,
+  CHIEF_ROLLOVER_REASONS,
+  METIS_CHIEF_ROUTES,
+  type ChiefCancelRequest,
+  type ChiefCancelResponse,
+  type ChiefConfigRequest,
+  type ChiefConfigResponse,
+  type ChiefDelegationSummaryDto,
+  type ChiefEventDto,
+  type ChiefEventKind,
+  type ChiefEventsQuery,
+  type ChiefEventsResponse,
+  type ChiefLiveTurnDto,
+  type ChiefMemoryDecision,
+  type ChiefMemoryGetResponse,
+  type ChiefMemoryOpenThread,
+  type ChiefMemorySnapshot,
+  type ChiefMemoryUpdateRequest,
+  type ChiefMemoryUpdateResponse,
+  type ChiefMessageDto,
+  type ChiefMessageKind,
+  type ChiefMessageRole,
+  type ChiefRolloverDto,
+  type ChiefRolloverReason,
+  type ChiefRolloverRequest,
+  type ChiefRolloverResponse,
+  type ChiefSendRequest,
+  type ChiefSendResponse,
+  type ChiefStateResponse,
+  type ChiefThreadDto,
+  type ChiefTimelineQuery,
+  type ChiefTimelineResponse,
+  type ChiefViewportHint,
+  type MetisChiefRouteKey,
+  type MetisChiefRoutePath,
+} from '@metis/protocol'
+
+export * from './chief-client.js'
 export * from './config-options.js'
 export * from './external-store.js'
 export * from './mcp-budget.js'

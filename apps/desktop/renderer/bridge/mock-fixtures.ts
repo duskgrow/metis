@@ -4,6 +4,7 @@ import {
   buildMockProviders,
 } from "./mock-models";
 import { buildAllNodeSettings } from "./mock-settings";
+import { buildMockChiefByNode } from "./mock-chief";
 import { buildMockWorkByNode } from "./mock-work";
 import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
@@ -99,9 +100,9 @@ export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
   {
     schemaVersion: 1,
     id: "chief",
-    name: "工作幕僚",
+    name: "Metis",
     description:
-      "跨任务统筹与全局工作幕僚，只读掌握态势、梳理目标优先级、流转任务并调度下游角色推进，绝不直接修改仓库代码。",
+      "跨任务统筹与全局协作伙伴，只读掌握态势、梳理目标优先级、流转任务并调度下游角色推进，绝不直接修改仓库代码。",
     source: "builtin",
     capabilities: [
       "fs.read",
@@ -1509,6 +1510,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     snap.sessions.map((s) => [s.id, "ready" as const]),
   );
   snap.workByNode = buildMockWorkByNode(fixture);
+  snap.chiefByNode = buildMockChiefByNode(fixture, snap.hosts);
 
   if (fixture === "empty" || fixture === "hydrating") {
     snap.sessions = [];

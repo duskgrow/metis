@@ -33,8 +33,8 @@ test('user-locked livingSpec rejects non-human and MCP overwrites with ERR_CONFL
   })
   cleanup.add(() => kernel.close())
 
-  assert.equal(kernel.getSchemaVersion(), 1)
-  assert.equal(SCHEMA_VERSION, 1)
+  assert.equal(kernel.getSchemaVersion(), SCHEMA_VERSION)
+  assert.equal(SCHEMA_VERSION, 2)
 
   const created = await kernel.createWork({
     title: 'Bridge architecture specification',

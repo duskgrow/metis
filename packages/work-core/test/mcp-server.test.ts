@@ -16,6 +16,7 @@ import {
   MAX_MCP_TOOLS_LIST_BYTES,
   MockExecutorDriver,
   runWorkCli,
+  SCHEMA_VERSION,
   serveWorkMcpStdio,
   WORK_MCP_TOOL_DEFINITIONS,
   WorkKernelError,
@@ -250,7 +251,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
         params: { name: 'work_query', arguments: { op: 'status' } },
       }),
     ) as { schemaVersion: number; pool: { maxWorkers: number } }
-    assert.equal(statusRes.schemaVersion, 1)
+    assert.equal(statusRes.schemaVersion, SCHEMA_VERSION)
     assert.equal(statusRes.pool.maxWorkers, 3)
 
     // 4. work_recall: search, artifact L1/L3, events

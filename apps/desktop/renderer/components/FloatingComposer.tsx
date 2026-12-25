@@ -178,7 +178,11 @@ interface FloatingComposerProps {
   onSelectRole?: (roleId: string) => void;
   onSaveRolePreset?: (
     role: MetisRoleSpec,
-    preset: { readonly preferredModel: string; readonly effort?: string },
+    preset: {
+      readonly preferredModel: string;
+      readonly effort?: string;
+      readonly provider?: string;
+    },
   ) =>
     | Promise<{ readonly ok: boolean; readonly error?: string }>
     | { readonly ok: boolean; readonly error?: string };
@@ -776,7 +780,10 @@ export function FloatingComposer({
     const resolvedId = matched?.id ?? canonical;
     draftRoleIdRef.current = resolvedId;
     setDraftRoleId(resolvedId);
-    onSelectRoleRef.current?.(resolvedId);
+    if (onSelectRoleRef.current) {
+      onSelectRoleRef.current(resolvedId);
+      return;
+    }
 
     const syncTarget = resolveRolePresetSyncTarget({
       role: matched,
@@ -1056,10 +1063,11 @@ export function FloatingComposer({
     committedModelRef.current = {
       ...committedModelRef.current,
       ...(session.provider ? { provider: session.provider } : {}),
-      ...(session.model ? { model: session.model } : {}),
+      model: session.model,
       effort: session.effort,
     };
-    if (session.model) setModelName(session.model);
+    if (session.provider) setProvider(session.provider);
+    setModelName(session.model);
     setEffort(session.effort);
   }, [session.provider, session.model, session.effort]);
   useEffect(() => {

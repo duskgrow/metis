@@ -646,6 +646,7 @@ export function normalizeSessions(
       ...(cwdExists !== undefined ? { cwdExists } : {}),
       parentSessionId,
       ...(origin ? { origin } : {}),
+      ...(row.delegatedByChief === true ? { delegatedByChief: true } : {}),
       ...(subagentMode ? { subagentMode } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
       ...(subagentName ? { subagentName } : {}),

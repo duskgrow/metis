@@ -2872,3 +2872,189 @@ test("listWorkspaceWorktrees and removeWorkspaceWorktree guard active sessions, 
     false,
   );
 });
+
+test("electron-session-actions: New Session applies role default model and sends it on first message (DSH & ACP)", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [
+    {
+      id: "local",
+      name: "local-dev",
+      isLocal: true,
+      status: "online",
+      projects: ["metis"],
+      workspaceEntries: [
+        {
+          id: "ws-metis",
+          project: "metis",
+          cwd: "/repo/metis",
+          branch: "main",
+        },
+      ],
+      sessionCount: 0,
+      unreadCount: 0,
+    },
+  ];
+  state.activeProvider = "anthropic";
+  state.modelCatalogByNode.local = [
+    {
+      id: "claude-sonnet-4-6",
+      provider: "anthropic",
+      providerName: "Anthropic",
+      displayName: "Claude Sonnet 4.6",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: {
+        kind: "levels",
+        levels: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+        defaultLevel: "high",
+      },
+      configured: true,
+    },
+    {
+      id: "gpt-5.4-codex",
+      provider: "openai",
+      providerName: "OpenAI",
+      displayName: "GPT-5.4 Codex",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: {
+        kind: "levels",
+        levels: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+        defaultLevel: "high",
+      },
+      configured: true,
+    },
+    {
+      id: "gemini-4-neon",
+      provider: "acp:agy",
+      providerName: "AGY",
+      displayName: "Gemini 4 Neon",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: {
+        kind: "levels",
+        levels: [
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "XHigh" },
+        ],
+        defaultLevel: "high",
+      },
+      configured: true,
+    },
+  ];
+  state.rolesByNode = {
+    local: [
+      {
+        schemaVersion: 1,
+        id: "orchestrator",
+        name: "任务编排",
+        description: "Default role",
+        source: "user",
+        isDefault: true,
+        capabilities: ["fs.read", "fs.write"],
+        permissions: { sandbox: "workspace-write", onAsk: "prompt", rules: [] },
+        runtime: { preferredModel: "gpt-5.4-codex", effort: "low" },
+        prompt: "You are orchestrator.",
+      },
+      {
+        schemaVersion: 1,
+        id: "planner",
+        name: "架构规划",
+        description: "Planner role",
+        source: "user",
+        capabilities: ["fs.read"],
+        permissions: { sandbox: "read-only", onAsk: "prompt", rules: [] },
+        runtime: {
+          engineAffinity: "acp:agy",
+          preferredModel: "gemini-4-neon",
+          effort: "xhigh",
+        },
+        prompt: "You are planner.",
+      },
+    ],
+  };
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  const selectModelCalls: Array<Record<string, unknown>> = [];
+  let seq = 0;
+
+  const fakeApi = {
+    sessions: {
+      create: async (req: Record<string, unknown>) => {
+        createCalls.push(req);
+        const sid =
+          typeof req.provider === "string" && req.provider.startsWith("acp:")
+            ? `acp-agy-ses-${++seq}`
+            : `dsh-ses-${++seq}`;
+        return { ok: true, data: { sessionId: sid } };
+      },
+    },
+    models: {
+      select: async (req: Record<string, unknown>) => {
+        selectModelCalls.push(req);
+        return { ok: true, data: {} };
+      },
+    },
+    chat: {
+      send: async () => ({ ok: true, data: { accepted: true } }),
+    },
+    acp: {
+      prompt: async () => ({ ok: true, data: { accepted: true } }),
+    },
+  };
+
+  const actions = createElectronSessionActions({
+    api: fakeApi as never,
+    state,
+    emit: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-metis",
+    followActive: () => {},
+    unfollowNode: () => {},
+    recordError: () => {},
+    setLastError: () => {},
+    scheduleRefresh: () => {},
+    hydrateAndSync: async () => {},
+  });
+
+  // Case 1: Default role (`orchestrator`) uses DSH openai/gpt-5.4-codex + low instead of activeProvider anthropic
+  const dshDraft = await actions.createSession("local", "ws-metis");
+  assert.equal(dshDraft.roleId, "orchestrator");
+  assert.equal(dshDraft.provider, "openai");
+  assert.equal(dshDraft.model, "gpt-5.4-codex");
+  assert.equal(dshDraft.effort, "low");
+
+  const dshSend = await actions.sendMessage(dshDraft.id, "hello dsh");
+  assert.equal(dshSend.ok, true);
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0]?.roleId, "orchestrator");
+  assert.equal(selectModelCalls[0]?.provider, "openai");
+  assert.equal(selectModelCalls[0]?.model, "gpt-5.4-codex");
+  assert.equal(selectModelCalls[0]?.reasoningEffort, "low");
+
+  // Case 2: Explicit `planner` role with ACP model (`acp:agy` / `gemini-4-neon` / `xhigh`)
+  const acpDraft = await actions.createSession("local", "ws-metis", undefined, {
+    roleId: "planner",
+  });
+  assert.equal(acpDraft.roleId, "planner");
+  assert.equal(acpDraft.provider, "acp:agy");
+  assert.equal(acpDraft.model, "gemini-4-neon");
+  assert.equal(acpDraft.effort, "xhigh");
+
+  const acpSend = await actions.sendMessage(acpDraft.id, "hello planner");
+  assert.equal(acpSend.ok, true);
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[1]?.roleId, "planner");
+  assert.equal(createCalls[1]?.provider, "acp:agy");
+  assert.equal(createCalls[1]?.model, "gemini-4-neon");
+  assert.equal(createCalls[1]?.reasoningEffort, "xhigh");
+  assert.equal(selectModelCalls[1]?.provider, "acp:agy");
+  assert.equal(selectModelCalls[1]?.model, "gemini-4-neon");
+  assert.equal(selectModelCalls[1]?.reasoningEffort, "xhigh");
+});

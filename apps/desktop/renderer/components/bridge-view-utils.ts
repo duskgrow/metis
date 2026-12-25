@@ -80,16 +80,16 @@ export const PACK_SLOT_LABELS: Readonly<Record<string, string>> = {
   "dock.terminal": "内置终端面板",
   "work.workspace_mount": "事项关联本地目录",
   "work.review_rating": "事项页复习评分卡",
-  "overview.review_filter": "控制室到期复习筛选",
+  "overview.review_filter": "事项账本到期复习筛选",
   "work.habit_checkin": "事项页周期打卡条",
-  "overview.habit_filter": "控制室习惯筛选",
+  "overview.habit_filter": "事项账本习惯筛选",
   work_home_files: "工作区文件浏览与编辑",
   work_home_diff: "工作区改动对比视图",
   work_home_worktrees: "隔离目录与分支管理",
   work_cadence_review: "事项页复习评分卡",
-  bridge_review_reminder: "控制室到期复习筛选",
+  bridge_review_reminder: "事项账本到期复习筛选",
   work_cadence_recurring: "事项页周期打卡条",
-  bridge_checkin_reminder: "控制室习惯筛选",
+  bridge_checkin_reminder: "事项账本习惯筛选",
 };
 
 export function formatPackSlotLabel(slot: string): string {
@@ -229,7 +229,7 @@ export function formatWorkEventHuman(evt: WorkEventDto): string {
       return `检测到方案分歧${reason}`;
     case "coordinator.updated":
     case "coordinator.rotated":
-      return "切换了工作幕僚对话窗口";
+      return "已衔接 Metis 对话上下文";
     default:
       return reason ? `系统更新${reason}` : "记录了一条状态更新";
   }

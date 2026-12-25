@@ -1258,11 +1258,11 @@ export function ThreadHeader({
                 if (onOpenBridge) onOpenBridge();
                 else onOpenWorkHome?.(linkedWork.id);
               }}
-              title="返回控制室"
+              title="打开事项账本"
               data-testid="thread-work-bridge-btn"
             >
               <Layers size={11} aria-hidden="true" />
-              <span>控制室</span>
+              <span>事项账本</span>
             </button>
             <ChevronRight
               size={11}

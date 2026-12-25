@@ -36,6 +36,7 @@ import {
 } from '@metis/protocol'
 import {
   READ_ONLY_MCP_VERBS,
+  SCHEMA_VERSION,
   WorkKernelError,
   canonicalizePathWithAncestors,
   createWorkKernel,
@@ -2391,7 +2392,7 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
       assert.equal(bridgeRes.status, 200)
       const bridge = bridgeRes.body
       assert.equal(bridge.ok, true)
-      assert.equal(bridge.schemaVersion, 1)
+      assert.equal(bridge.schemaVersion, SCHEMA_VERSION)
 
       // Telemetry counts
       assert.equal(bridge.telemetry.runningSessions, 1)

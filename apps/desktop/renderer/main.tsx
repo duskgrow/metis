@@ -13,6 +13,7 @@ import './styles/statusbar.css'
 import './styles/git-picker.css'
 import './styles/archive-view.css'
 import './styles/work-view.css'
+import './styles/metis-chief.css'
 
 hydrateAppearanceFromStorage()
 

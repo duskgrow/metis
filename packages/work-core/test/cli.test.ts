@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { runWorkCli, type WorkId } from '../src/index.ts'
+import { runWorkCli, SCHEMA_VERSION, type WorkId } from '../src/index.ts'
 import {
   createLifoCleanup,
   createSequentialIdGen,
@@ -48,7 +48,7 @@ describe('runWorkCli end-to-end (human & --json modes) + package manifest invari
     assert.equal(initRes.exitCode, 0)
     const initJson = JSON.parse(initRes.stdout) as { ok: boolean; data: { schemaVersion: number } }
     assert.equal(initJson.ok, true)
-    assert.equal(initJson.data.schemaVersion, 1)
+    assert.equal(initJson.data.schemaVersion, SCHEMA_VERSION)
 
     // 3. add two works (including Chinese memory topic)
     const addA = await runWorkCli(

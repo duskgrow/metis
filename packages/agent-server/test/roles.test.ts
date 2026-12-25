@@ -81,18 +81,24 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
     assert.equal(orchestrator.dispatch?.delegatable, true)
 
     const chief = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
+    assert.equal(chief.name, 'Metis')
     assert.equal(chief.permissions.sandbox, 'read-only')
     assert.equal(chief.permissions.onAsk, 'prompt')
     assert.equal(chief.capabilities.includes('fs.write'), false)
     assert.equal(chief.capabilities.includes('terminal.exec'), false)
+    assert.equal(chief.capabilities.includes('search.code'), false)
     assert.equal(chief.capabilities.includes('metis.config'), false)
     assert.ok(chief.capabilities.includes('work.mutate'))
     assert.deepEqual(chief.permissions.rules, [])
     assert.deepEqual(chief.delegation?.allow, ['explorer', 'planner', 'orchestrator'])
     assert.equal(chief.delegation?.allowedSubagents, undefined)
     assert.equal(chief.delegation?.maxDepth, 2)
+    assert.equal(chief.delegation?.crossWorkspace, 'registered_workspaces')
     assert.equal(chief.runtime?.workRole, 'router')
     assert.equal(chief.dispatch?.delegatable, false)
+    for (const other of BUILTIN_METIS_ROLES.filter((r) => r.id !== 'chief')) {
+      assert.equal(other.delegation?.crossWorkspace, undefined)
+    }
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     assert.equal(planner.permissions.sandbox, 'read-only')

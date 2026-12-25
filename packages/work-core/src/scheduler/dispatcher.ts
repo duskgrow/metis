@@ -349,6 +349,11 @@ export class WorkDispatcher {
     return [...this.routerBatchQueue]
   }
 
+  drainRouterBatchQueue(): RouterBatchItem[] {
+    if (this.routerBatchQueue.length === 0) return []
+    return this.routerBatchQueue.splice(0, this.routerBatchQueue.length)
+  }
+
   private selectAvailableSlotPool(priority: SlotPriority): SlotPoolKind | null {
     if (priority === 'human') {
       // Strictly reserved +1 human-priority pool guarantees human asks never starve;

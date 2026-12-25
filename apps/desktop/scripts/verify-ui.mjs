@@ -16,8 +16,8 @@ const FIXTURES = [
   { name: 'approval' },
   { name: 'question' },
   { name: 'offline' },
-  // Simulates Electron's initial empty snapshot hydrating into the live Control Room.
-  { name: 'hydrating', readySelector: '[data-testid="bridge-control-room"]' },
+  // Simulates Electron's initial empty snapshot hydrating into the live Metis Chief stage.
+  { name: 'hydrating', readySelector: '[data-chief-surface="true"][data-presentation="stage"]' },
 ]
 const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
@@ -121,9 +121,8 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
     await page.waitForSelector('[data-testid="global-statusbar"]', { timeout: 10000 })
 
-    // 0. Startup lands directly on Bridge Control Room with unified Sidebar top row (+ quick-new menu)
-    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
+    // 0. Startup lands directly on Metis Chief stage with unified Sidebar pinned nav (+ quick-new menu)
+    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 5000 })
     const quickNewBtn = page.locator('[data-testid="sidebar-quick-new"]')
     await quickNewBtn.click()
     const quickNewMenu = page.locator('[data-testid="sidebar-quick-new-menu"]')
@@ -133,11 +132,12 @@ async function verifyInteractiveSmoke(page, baseUrl) {
 
     // Enter an existing session from the unified Sidebar for ConversationPane interactive checks
     await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
-    await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const mainPane = page.locator('[data-testid="main-pane"]')
+    await mainPane.locator('[data-testid="conversation-pane"], .composer-textarea').first().waitFor({ state: 'visible', timeout: 5000 })
 
     // 1. Composer focus via keyboard ('i') + Unified RunProfileCapsule & Session Grants chips
-    await page.locator('[data-testid="run-profile-trigger"]').waitFor({ state: 'visible', timeout: 5000 })
-    const grantsTrigger = page.locator('[data-testid="session-grants-trigger"]')
+    await mainPane.locator('[data-testid="run-profile-trigger"]').waitFor({ state: 'visible', timeout: 5000 })
+    const grantsTrigger = mainPane.locator('[data-testid="session-grants-trigger"]')
     await grantsTrigger.waitFor({ state: 'visible', timeout: 5000 })
     await grantsTrigger.click()
     const grantsPop = page.locator('[data-testid="session-grants-popover"]')
@@ -147,16 +147,16 @@ async function verifyInteractiveSmoke(page, baseUrl) {
 
     await page.keyboard.press('i')
     const focusInfo = await page.evaluate(() => {
-      const ta = document.querySelector('.composer-textarea'), rect = document.querySelector('.composer-card')?.getBoundingClientRect()
+      const ta = document.querySelector('[data-testid="main-pane"] .composer-textarea'), rect = document.querySelector('[data-testid="main-pane"] .composer-card')?.getBoundingClientRect()
       return { focused: document.activeElement === ta, outlineStyle: ta ? getComputedStyle(ta).outlineStyle : null, cardOk: Boolean(rect && rect.width > 100 && rect.height > 40) }
     })
     if (!focusInfo.focused || focusInfo.outlineStyle !== 'none' || !focusInfo.cardOk) assertions.push(`composer focus failed: ${JSON.stringify(focusInfo)}`)
     await page.keyboard.press('Escape')
 
     // 2. SessionTelemetryStrip (TPS, 缓存 %, Context Ring %) directly beneath .composer-card with upward-anchored popovers
-    const strip = page.locator('[data-testid="session-telemetry-strip"]'); await strip.waitFor({ state: 'visible', timeout: 5000 })
+    const strip = mainPane.locator('[data-testid="session-telemetry-strip"]'); await strip.waitFor({ state: 'visible', timeout: 5000 })
     const stripPos = await page.evaluate(() => {
-      const card = document.querySelector('.composer-card')?.getBoundingClientRect(), el = document.querySelector('[data-testid="session-telemetry-strip"]'), rect = el?.getBoundingClientRect()
+      const card = document.querySelector('[data-testid="main-pane"] .composer-card')?.getBoundingClientRect(), el = document.querySelector('[data-testid="main-pane"] [data-testid="session-telemetry-strip"]'), rect = el?.getBoundingClientRect()
       return { beneath: Boolean(card && rect && rect.top >= card.bottom - 2 && rect.top - card.bottom < 32), text: el?.textContent ?? '' }
     })
     if (!stripPos.beneath || !stripPos.text.includes('TPS') || !stripPos.text.includes('缓存') || !stripPos.text.includes('%')) assertions.push(`session telemetry strip check failed: ${JSON.stringify(stripPos)}`)
@@ -173,7 +173,7 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     }
 
     // 3. Unified RunProfileCapsule (Role + Model + Dynamic Effort) on right side of composer
-    const profileBtn = page.locator('.composer-right [data-testid="run-profile-trigger"]')
+    const profileBtn = mainPane.locator('.composer-right [data-testid="run-profile-trigger"]')
     const profilePop = page.locator('[data-testid="run-profile-popover"]')
     await profileBtn.click(); await profilePop.waitFor({ state: 'visible', timeout: 5000 })
     await profilePop.locator('.mep-unconf-toggle').click()
@@ -310,7 +310,7 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
     // Submit the selected option and verify dock resolves into receipt + composer
     await submitBtn.click()
     await questionDock.waitFor({ state: 'hidden', timeout: 5000 })
-    await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
     const mainText = (await page.locator('[data-testid="main-pane"]').textContent()) ?? ''
     if (!expectedLabel || !mainText.includes(expectedLabel)) {
       assertions.push(`question submission receipt missing selected label "${expectedLabel}"`)
@@ -327,11 +327,12 @@ async function verifyWorkViewSmoke(page, baseUrl) {
   const BANNED_JARGON = [
     '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
     'MetaWork', '聚簇', '双环', '自演化', '玻璃箱', '只读问答', 'work_mutate',
-    '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '账本', '制品', '锚点', '遗产',
+    '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '制品', '锚点', '遗产',
+    'Jarvis', '贾维斯', '管家', '工作幕僚',
   ]
   page.on('pageerror', onErr); page.on('console', onCon)
   try {
-    // 1. Bridge Control Room renders across dark/light + 1440x900/960x720 with zero overflow and zero banned jargon
+    // 1. Metis Chief stage renders across dark/light + 1440x900/960x720 with zero overflow and zero banned copy
     for (const [theme, vp] of [
       ['dark', { name: '1440x900', width: 1440, height: 900 }],
       ['light', { name: '1440x900', width: 1440, height: 900 }],
@@ -339,15 +340,19 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
       await page.goto(`${baseUrl}/?fixture=normal&theme=${theme}`, { waitUntil: 'networkidle' })
+      const metisNav = page.locator('[data-testid="sidebar-nav-metis"]')
+      const metisText = (await metisNav.textContent()) ?? ''
+      if (!metisText.includes('Metis')) assertions.push(`sidebar-nav-metis expected Metis label, got: ${metisText}`)
       const workTab = page.locator('[data-testid="sidebar-tab-work"]')
       const tabText = (await workTab.textContent()) ?? ''
-      if (!tabText.includes('控制室')) assertions.push(`sidebar-tab-work expected 控制室 label, got: ${tabText}`)
-      // Lands directly on Bridge Control Room on startup (no click needed)
-      await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+      if (!tabText.includes('事项账本')) assertions.push(`sidebar-tab-work expected 事项账本 label, got: ${tabText}`)
+
+      await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="chief-work-card"]').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="chief-delegation-card"]').first().waitFor({ state: 'visible', timeout: 5000 })
+      await page.locator('[data-testid="chief-delegation-timer"]').first().waitFor({ state: 'visible', timeout: 5000 })
       const check = await page.evaluate((banned) => {
-        const text = document.querySelector('[data-testid="main-pane"]')?.textContent ?? ''
+        const text = document.querySelector('[data-chief-surface="true"]')?.textContent ?? ''
         const matchesTerm = (term) => {
           if (/^[A-Za-z0-9_]+$/.test(term)) {
             const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -360,207 +365,130 @@ async function verifyWorkViewSmoke(page, baseUrl) {
           jargon: banned.filter(matchesTerm),
         }
       }, BANNED_JARGON)
-      if (check.overflow) assertions.push(`bridge-control-room horizontal overflow at ${theme}/${vp.name}`)
-      if (check.jargon.length > 0) assertions.push(`bridge-control-room leaked banned jargon at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
-      const file = join(SNAPSHOT_DIR, `work-${theme}-${vp.name}.png`)
+      if (check.overflow) assertions.push(`metis-chief-stage horizontal overflow at ${theme}/${vp.name}`)
+      if (check.jargon.length > 0) assertions.push(`metis-chief-stage leaked banned copy at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
+      const file = join(SNAPSHOT_DIR, `chief-stage-${theme}-${vp.name}.png`)
       await page.screenshot({ path: file }); captured.push(file)
+
+      // Open Memory Popover in stage mode at 1440x900 (dark & light)
+      if (vp.name === '1440x900') {
+        const memTrigger = page.locator('[data-testid="chief-memory-trigger"]')
+        await memTrigger.click()
+        const memPop = page.locator('[data-testid="chief-memory-popover"]')
+        await memPop.waitFor({ state: 'visible', timeout: 5000 })
+        const memCheck = await page.evaluate((banned) => {
+          const el = document.querySelector('[data-testid="chief-memory-popover"]')
+          const text = el?.textContent ?? ''
+          const rect = el?.getBoundingClientRect()
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            clippedRight: Boolean(rect && rect.right > window.innerWidth + 1),
+            clippedLeft: Boolean(rect && rect.left < -1),
+            jargon: banned.filter((term) => (/^[A-Za-z0-9_]+$/.test(term) ? new RegExp(`(?<![A-Za-z0-9_])${term}(?![A-Za-z0-9_])`).test(text) : text.includes(term))),
+          }
+        }, BANNED_JARGON)
+        if (memCheck.overflow || memCheck.clippedRight || memCheck.clippedLeft) assertions.push(`chief-memory-popover overflow at ${theme}/${vp.name}: ${JSON.stringify(memCheck)}`)
+        if (memCheck.jargon.length > 0) assertions.push(`chief-memory-popover leaked banned copy at ${theme}: ${memCheck.jargon.join(', ')}`)
+        const memFile = join(SNAPSHOT_DIR, `chief-memory-${theme}-${vp.name}.png`)
+        await page.screenshot({ path: memFile }); captured.push(memFile)
+        if (theme === 'dark') {
+          const prefInput = memPop.locator('[data-testid="chief-memory-pref-input"]')
+          await prefInput.fill('偏好验证前先汇报影响范围')
+          await memPop.locator('[data-testid="chief-memory-pref-add"]').click()
+          await memPop.locator('[data-testid="chief-memory-prefs-list"]', { hasText: '偏好验证前先汇报影响范围' }).waitFor({ state: 'visible', timeout: 5000 })
+        }
+        await page.keyboard.press('Escape')
+        await memPop.waitFor({ state: 'hidden', timeout: 5000 })
+      }
     }
 
-    // Reset to dark 1440x900 for full Bridge v4 interactive walkthrough (lands directly on Control Room)
+    // 2. Active session -> Mod+J summon drawer over session with passive foreground viewport context pill -> Esc layered close
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    await page.locator('[data-chief-surface="true"][data-presentation="hidden"]').waitFor({ state: 'attached', timeout: 5000 })
 
-    // 1b. Hover Workspace header -> unoccluded 规划 button inside .ws-tree-actions opens workspace Co-Pilot
-    const metisHeader = page.locator('[data-testid="sidebar"] .ws-tree-header', { hasText: 'metis' }).first()
-    await metisHeader.hover()
-    const planBtn = metisHeader.locator('[data-testid="sidebar-ws-plan-metis"]')
-    await planBtn.waitFor({ state: 'visible', timeout: 5000 })
-    await planBtn.click()
-    const scopeAfterPlanClick = await page.locator('[data-testid="copilot-scope-select"]').inputValue()
-    if (scopeAfterPlanClick !== 'workspace:metis') assertions.push(`workspace hover plan button did not switch copilot scope, got: ${scopeAfterPlanClick}`)
-    await page.locator('[data-testid="copilot-scope-select"]').selectOption('global')
+    const summonOrb = page.locator('[data-testid="topbar-metis-orb"]')
+    await summonOrb.click()
+    const drawer = page.locator('[data-chief-surface="true"][data-presentation="drawer"]')
+    await drawer.waitFor({ state: 'visible', timeout: 5000 })
+    await drawer.locator('[data-testid="chief-viewport-pill"]').waitFor({ state: 'visible', timeout: 5000 })
+    const drawerFile = join(SNAPSHOT_DIR, 'chief-drawer-dark-1440x900.png')
+    await page.screenshot({ path: drawerFile }); captured.push(drawerFile)
 
-    // 2. 6-slot PendingEnvelopeCard: expand rationale + resolve work_review + conflict confirmation guard
-    const reviewCard = page.locator('[data-pending-id="pending_review_wrk_review_ipc"]')
-    await reviewCard.waitFor({ state: 'visible', timeout: 5000 })
-    await reviewCard.locator('[data-testid="bridge-rationale-toggle"]').click()
-    await reviewCard.locator('[data-testid="bridge-rationale-body"]').waitFor({ state: 'visible', timeout: 5000 })
-    await reviewCard.locator('[data-testid="bridge-action-approve"]').click()
-    await reviewCard.waitFor({ state: 'hidden', timeout: 5000 })
-
-    const conflictCard = page.locator('[data-pending-id="pending_conflict_wrk_conflict_auth"]')
-    await conflictCard.waitFor({ state: 'visible', timeout: 5000 })
-    await conflictCard.locator('[data-testid="bridge-action-resolve_keep_new"]').click()
-    const friction = page.locator('[data-testid="work-friction-confirm"]')
-    await friction.waitFor({ state: 'visible', timeout: 5000 })
-    const submitBtn = friction.locator('[data-testid="work-friction-submit"]')
-    if (!(await submitBtn.isDisabled())) assertions.push('confirmation modal submit button should start disabled')
-    const boxes = friction.locator('input[type="checkbox"]')
-    const boxCount = await boxes.count()
-    for (let i = 0; i < boxCount; i += 1) { await boxes.nth(i).check() }
-    if (await submitBtn.isDisabled()) assertions.push('confirmation modal submit button stayed disabled after checking all items')
+    // Open memory popover inside drawer -> Esc closes popover first while keeping drawer open
+    await drawer.locator('[data-testid="chief-memory-trigger"]').click()
+    const drawerMemPop = drawer.locator('[data-testid="chief-memory-popover"]')
+    await drawerMemPop.waitFor({ state: 'visible', timeout: 5000 })
+    const drawerMemCheck = await page.evaluate(() => {
+      const pop = document.querySelector('[data-testid="chief-memory-popover"]')?.getBoundingClientRect()
+      const dr = document.querySelector('[data-chief-surface="true"][data-presentation="drawer"]')?.getBoundingClientRect()
+      return {
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        outsideDrawer: Boolean(pop && dr && (pop.left < dr.left - 1 || pop.right > dr.right + 1)),
+      }
+    })
+    if (drawerMemCheck.overflow || drawerMemCheck.outsideDrawer) assertions.push(`drawer memory popover layout issue: ${JSON.stringify(drawerMemCheck)}`)
+    const drawerMemFile = join(SNAPSHOT_DIR, 'chief-memory-drawer-dark-1440x900.png')
+    await page.screenshot({ path: drawerMemFile }); captured.push(drawerMemFile)
     await page.keyboard.press('Escape')
-    await friction.waitFor({ state: 'hidden', timeout: 5000 })
+    await drawerMemPop.waitFor({ state: 'hidden', timeout: 5000 })
+    await drawer.waitFor({ state: 'visible', timeout: 5000 })
 
-    // 3. Zero-workspace quick capture
+    // Layered Esc: close drawer (blur composer if focused)
+    await page.keyboard.press('Escape')
+    if (await drawer.isVisible()) await page.keyboard.press('Escape')
+    await drawer.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // 3. WorkLedgerView (on-demand via sidebar) + quick capture + graph tab + WorkItemHomeView + 问 Metis drawer
+    await page.locator('[data-testid="sidebar-tab-work"]').click()
+    await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+    const ledgerFile = join(SNAPSHOT_DIR, 'work-ledger-dark-1440x900.png')
+    await page.screenshot({ path: ledgerFile }); captured.push(ledgerFile)
+
     const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
     await quickInput.fill('记一个无需代码目录的新想法')
     await quickInput.press('Enter')
     await page.locator('[data-testid="bridge-standalone-section"]', { hasText: '记一个无需代码目录的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
 
-    // 4. 因果关系 sparse SVG tab + archived toggle
-    await page.locator('[data-testid="bridge-tab-causal"]').click()
-    const causalGraph = page.locator('[data-testid="bridge-causal-graph"]')
-    await causalGraph.waitFor({ state: 'visible', timeout: 5000 })
-    await causalGraph.locator('svg.bridge-causal-svg').waitFor({ state: 'visible', timeout: 5000 })
-    await causalGraph.locator('[data-testid="bridge-causal-archived-toggle"]').check()
-    const causalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (causalOverflow) assertions.push('bridge causal graph horizontal overflow')
-    await page.locator('[data-testid="bridge-tab-overview"]').click()
+    await page.locator('[data-testid="ledger-tab-graph"]').click()
+    await page.locator('[data-testid="work-graph-view"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="ledger-tab-overview"]').click()
 
-    // 5. CoPilotDock scope switch, real FloatingComposer + SessionTelemetryStrip + unclipped ModelPicker
-    const copilot = page.locator('[data-testid="bridge-copilot-dock"]')
-    await copilot.waitFor({ state: 'visible', timeout: 5000 })
-    await copilot.locator('[data-testid="copilot-refresh-window-btn"]').waitFor({ state: 'visible', timeout: 5000 })
-    await copilot.locator('[data-testid="composer-input"]').waitFor({ state: 'visible', timeout: 5000 })
-
-    // On global scope (bound to s-1), SessionTelemetryStrip renders cleanly beneath FloatingComposer
-    const copilotStrip = copilot.locator('[data-testid="session-telemetry-strip"]')
-    await copilotStrip.waitFor({ state: 'visible', timeout: 5000 })
-    const copilotCtxBtn = copilotStrip.locator('button[aria-label^="上下文占用"]')
-    await copilotCtxBtn.click()
-    const copilotCtxPop = copilotStrip.locator('[role="dialog"][aria-label="上下文占用"]')
-    await copilotCtxPop.waitFor({ state: 'visible', timeout: 5000 })
-    await page.keyboard.press('Escape')
-    await copilotCtxPop.waitFor({ state: 'hidden', timeout: 5000 })
-
-    // Switch to workspace:metis (pre-materialization) and verify ModelPicker opens upwards with ZERO clipping
-    await copilot.locator('[data-testid="copilot-scope-select"]').selectOption('workspace:metis')
-    const selectedScope = await copilot.locator('[data-testid="copilot-scope-select"]').inputValue()
-    if (selectedScope !== 'workspace:metis') assertions.push(`copilot scope switch failed, got: ${selectedScope}`)
-
-    const copilotProfileBtn = copilot.locator('[data-testid="run-profile-trigger"]')
-    const copilotProfilePop = copilot.locator('[data-testid="run-profile-popover"]')
-    await copilotProfileBtn.click()
-    await copilotProfilePop.waitFor({ state: 'visible', timeout: 5000 })
-
-    const clipCheck = await page.evaluate(() => {
-      const vw = window.innerWidth
-      const vh = window.innerHeight
-      const pop = document.querySelector('[data-testid="bridge-copilot-dock"] [data-testid="run-profile-popover"]')
-      if (!pop) return { ok: false, reason: 'missing popover' }
-      const search = pop.querySelector('[data-testid="run-profile-model-search"]')
-      const options = Array.from(pop.querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]'))
-      const rectInfo = (el) => {
-        const r = el.getBoundingClientRect()
-        return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
-      }
-      const inViewport = (r) =>
-        r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.right <= vw && r.bottom <= vh
-
-      // Also check that no ancestor with clipping overflow slices the popover
-      const popRect = rectInfo(pop)
-      const clippingAncestors = []
-      let cur = pop.parentElement
-      while (cur && cur !== document.documentElement) {
-        const cs = getComputedStyle(cur)
-        const ox = cs.overflowX
-        const oy = cs.overflowY
-        const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto'
-        const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto'
-        if (clipsX || clipsY) {
-          const ar = rectInfo(cur)
-          const slicedX = clipsX && (popRect.left < ar.left - 1 || popRect.right > ar.right + 1)
-          const slicedY = clipsY && (popRect.top < ar.top - 1 || popRect.bottom > ar.bottom + 1)
-          if (slicedX || slicedY) {
-            clippingAncestors.push({
-              tag: cur.tagName,
-              cls: cur.className,
-              overflowX: ox,
-              overflowY: oy,
-              ancestor: ar,
-              pop: popRect,
-            })
-          }
-        }
-        cur = cur.parentElement
-      }
-
-      const searchRect = search ? rectInfo(search) : null
-      const optionRects = options.map((opt) => ({
-        text: (opt.textContent ?? '').trim(),
-        rect: rectInfo(opt),
-      }))
-      const ok =
-        inViewport(popRect) &&
-        Boolean(searchRect && inViewport(searchRect)) &&
-        optionRects.length > 0 &&
-        optionRects.some((o) => inViewport(o.rect)) &&
-        clippingAncestors.length === 0
-      return { ok, vw, vh, popRect, searchRect, optionCount: optionRects.length, firstOption: optionRects[0] ?? null, clippingAncestors }
-    })
-    if (!clipCheck.ok) {
-      assertions.push(`copilot RunProfileCapsule clipped or outside viewport: ${JSON.stringify(clipCheck)}`)
-    }
-
-    const copilotPickerFile = join(SNAPSHOT_DIR, 'work-copilot-model-picker.png')
-    await page.screenshot({ path: copilotPickerFile }); captured.push(copilotPickerFile)
-
-    await copilotProfilePop.locator('[data-testid="run-profile-model-list"] [role="option"]', { hasText: 'GPT-5.4 Codex' }).click()
-    await page.keyboard.press('Escape')
-    await copilotProfilePop.waitFor({ state: 'hidden', timeout: 5000 })
-    const copilotModelLabelAfter = (await copilotProfileBtn.textContent())?.trim() ?? ''
-    if (!copilotModelLabelAfter.includes('GPT-5.4 Codex')) {
-      assertions.push(`copilot model switch failed, expected GPT-5.4 Codex, got: ${copilotModelLabelAfter}`)
-    }
-
-    // 6. Click WorkItem -> WorkItemHomeView -> inline spec edit & lock
     await page.locator('[data-testid="bridge-work-node-wrk_bridge_desktop"]').click()
     const home = page.locator('[data-testid="work-item-home-view"]')
     await home.waitFor({ state: 'visible', timeout: 5000 })
-    await home.locator('[data-testid="work-home-edit-spec"]').click()
-    await home.locator('[data-testid="work-home-spec-textarea"]').fill('手写锁定说明：保持四层零黑箱下钻一致体验')
-    await home.locator('[data-testid="work-home-save-spec"]').click()
-    await home.locator('[data-testid="work-home-spec-locked"]').waitFor({ state: 'visible', timeout: 5000 })
-    const homeOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (homeOverflow) assertions.push('work-item-home-view horizontal overflow')
+    await home.locator('[data-testid="work-home-ask-metis"]').click()
+    await page.locator('[data-chief-surface="true"][data-presentation="drawer"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="chief-drawer-close-btn"]').click()
 
-    // 7. Click bound Session -> real ConversationPane with Work breadcrumb
-    await home.locator('.bridge-session-link').first().click()
-    await page.locator('[data-testid="thread-work-breadcrumb"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="session-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
+    // 4. Approval & Question fixtures render risk-tiered inline approval_card synced with backend
+    await page.goto(`${baseUrl}/?fixture=approval&theme=dark`, { waitUntil: 'networkidle' })
+    const apCard = page.locator('[data-testid="chief-approval-card"][data-risk-level="destructive"]')
+    await apCard.waitFor({ state: 'visible', timeout: 10000 })
+    await apCard.locator('[data-testid="chief-high-risk-hint"]').waitFor({ state: 'visible', timeout: 5000 })
+    const apFile = join(SNAPSHOT_DIR, 'chief-approval-dark-1440x900.png')
+    await page.screenshot({ path: apFile }); captured.push(apFile)
+    await apCard.locator('[data-testid="chief-approval-allow"]').click()
+    const stillPending = await apCard.getAttribute('data-resolved')
+    if (stillPending !== 'false') assertions.push(`destructive inline approval resolved on single click: ${stillPending}`)
 
-    // 8. CapabilityPacksModal from Sidebar -> remove & re-add 代码工作区 (verifies live Terminal toggle gating)
-    await page.locator('[data-testid="sidebar-packs-trigger"]').click()
-    const packsModal = page.locator('[data-testid="capability-packs-modal"]')
-    await packsModal.waitFor({ state: 'visible', timeout: 5000 })
-    const termToggle = page.locator('button[aria-label="切换底部终端"]')
-    await termToggle.waitFor({ state: 'visible', timeout: 5000 })
-    await packsModal.locator('[data-testid="pack-toggle-code_workspace"]').click()
-    await termToggle.waitFor({ state: 'hidden', timeout: 5000 })
-    await packsModal.locator('[data-testid="pack-toggle-code_workspace"]').click()
-    await termToggle.waitFor({ state: 'visible', timeout: 5000 })
-    await page.keyboard.press('Escape')
-    await packsModal.waitFor({ state: 'hidden', timeout: 5000 })
+    await page.goto(`${baseUrl}/?fixture=question&theme=dark`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="chief-approval-card"][data-card-subtype="question"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="chief-question-option"]').first().waitFor({ state: 'visible', timeout: 5000 })
 
-    // 9. Legacy remote node 404 degradation (nix-home)
-    await page.locator('[data-testid="sidebar-tab-work"]').click()
-    await page.locator('[data-testid="work-host-selector"]').selectOption('nix-home')
-    await page.locator('[data-testid="work-unsupported-state"]').waitFor({ state: 'visible', timeout: 5000 })
-    const pendingUnsupported = await page.locator('[data-testid="bridge-pending-card"]').count()
-    if (pendingUnsupported !== 0) assertions.push(`unsupported host should render 0 pending cards, got ${pendingUnsupported}`)
-
-    // 10. Day-1 zero-works (empty fixture) keeps BridgeControlRoom + CoPilotDock 100% live
+    // 5. Empty fixture shows calm Metis welcome intro (zero fake history)
     await page.goto(`${baseUrl}/?fixture=empty&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
-    await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="bridge-copilot-dock"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="work-empty-state"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="chief-empty-state"]').waitFor({ state: 'visible', timeout: 10000 })
 
-    // 11. Hydrating transition into Bridge Control Room (zero React #310)
+    // 5. Offline fixture keeps remote host cached state read-only without crashing
+    await page.goto(`${baseUrl}/?fixture=offline&theme=dark`, { waitUntil: 'networkidle' })
+    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
+
+    // 6. Hydrating fixture transitions cleanly into Metis Chief stage
     await page.goto(`${baseUrl}/?fixture=hydrating&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-chief-surface="true"][data-presentation="stage"]').waitFor({ state: 'visible', timeout: 10000 })
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
   return { pageErrors, consoleErrors, assertions, captured }
 }

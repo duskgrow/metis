@@ -27,6 +27,8 @@ import {
 import { resolveHostTerminalSessionId } from "./bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
+  CanvasMode,
+  ChiefViewportHint,
   ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
@@ -106,9 +108,13 @@ import {
 import { TerminalDock } from "./components/TerminalDock";
 import { TopBar } from "./components/TopBar";
 import { UndoToast } from "./components/UndoToast";
+import { MetisChiefSurface } from "./components/MetisChiefSurface";
+import {
+  WorkLedgerView,
+  type WorkLedgerAskRequest,
+} from "./components/WorkLedgerView";
 import { WorktreeCreateModal } from "./components/WorktreeCreateModal";
 import { WorktreeRemoveConfirmModal } from "./components/WorktreeRemoveConfirmModal";
-import { WorkView, type CoPilotScopeRequest } from "./components/WorkView";
 import { CapabilityPacksModal } from "./components/CapabilityPacksModal";
 import {
   DEFAULT_CAPABILITY_PACKS,
@@ -149,6 +155,11 @@ interface ShellProps {
       | ((prev: SettingsTargetState) => SettingsTargetState),
   ) => void;
   composerRef: MutableRefObject<HTMLElement | null>;
+  chiefComposerRef: MutableRefObject<HTMLElement | null>;
+  canvasMode: CanvasMode;
+  setCanvasMode: (
+    next: CanvasMode | ((prev: CanvasMode) => CanvasMode),
+  ) => void;
 }
 
 const GIT_FOCUS_REFRESH_THROTTLE_MS = 1500;
@@ -211,15 +222,27 @@ function DesktopWorkspace({
   settingsTarget,
   setSettingsTarget,
   composerRef,
+  chiefComposerRef,
+  canvasMode,
+  setCanvasMode,
 }: ShellProps) {
   const { bridge, theme, setTheme } = useMetisBridge();
   const kb = useKeyboard();
-  const [activeSection, setActiveSection] = useState<PrimaryTab | "archive">(
-    "work",
-  );
+  const [chiefDrawerOpen, setChiefDrawerOpen] = useState(false);
+  const [chiefDrawerWidth, setChiefDrawerWidth] = useState(400);
+  const [chiefViewportEnabled, setChiefViewportEnabled] = useState(true);
+  const [chiefExternalPrompt, setChiefExternalPrompt] = useState<{
+    readonly text: string;
+    readonly nonce: number;
+  } | null>(null);
+  const [chiefOverrideHint, setChiefOverrideHint] =
+    useState<ChiefViewportHint | null>(null);
+  const [chiefJumpStack, setChiefJumpStack] = useState<string[]>([]);
   const [openedArchivedFromView, setOpenedArchivedFromView] = useState(false);
   const primaryTab: PrimaryTab =
-    activeSection === "work" ? "work" : "sessions";
+    canvasMode === "work_ledger" || canvasMode === "work_item"
+      ? "work"
+      : "sessions";
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [diffOpen, setDiffOpen] = useState(false);
   const [inspectorMounted, setInspectorMounted] = useState(false);
@@ -264,8 +287,6 @@ function DesktopWorkspace({
   const [quickCaptureFocusNonce, setQuickCaptureFocusNonce] = useState(0);
   const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [packsNodeId, setPacksNodeId] = useState("");
-  const [coPilotScopeRequest, setCoPilotScopeRequest] =
-    useState<CoPilotScopeRequest | null>(null);
   const [workspaceHighlightNonce, setWorkspaceHighlightNonce] = useState(0);
   const [dismissedUndoId, setDismissedUndoId] = useState<string | null>(null);
   const commentSeqRef = useRef(0);
@@ -274,9 +295,11 @@ function DesktopWorkspace({
   const attentionBannerSeqRef = useRef(0);
   const workspaceToastSeqRef = useRef(0);
   const worktreeNoticeSeqRef = useRef(0);
-  const coPilotScopeSeqRef = useRef(0);
+  const chiefPromptSeqRef = useRef(0);
   const workSessionCreateSeqRef = useRef(0);
+  const priorFocusBeforeDrawerRef = useRef<HTMLElement | null>(null);
   const autoLoadedWorkBridgeHostsRef = useRef<Set<string>>(new Set());
+  const autoLoadedChiefHostsRef = useRef<Set<string>>(new Set());
   const recentResolutionRef = useRef<{ sessionId: string; at: number } | null>(
     null,
   );
@@ -296,6 +319,23 @@ function DesktopWorkspace({
   useEffect(() => {
     if (terminalOpen) setTerminalMounted(true);
   }, [terminalOpen]);
+  // Enforce narrow-window (< 1280px) mutual exclusion between chiefDrawerOpen and diffOpen
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      if (window.innerWidth < 1280 && chiefDrawerOpen && diffOpen) {
+        setDiffOpen(false);
+        setInspectorFull(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [chiefDrawerOpen, diffOpen]);
+  useEffect(() => {
+    if (canvasMode === "chief" && chiefDrawerOpen) {
+      setChiefDrawerOpen(false);
+    }
+  }, [canvasMode, chiefDrawerOpen]);
 
   const hiddenSet = useMemo(
     () => new Set(snapshot.hiddenHostIds),
@@ -338,6 +378,45 @@ function DesktopWorkspace({
       }
     }
   }, [bridge, snapshot.bootStatus, snapshot.workByNode, visibleHosts]);
+
+  // Auto-load Metis Chief state + initial timeline page once per online host
+  useEffect(() => {
+    if (
+      snapshot.bootStatus === "booting" ||
+      (!bridge.loadChiefState && !bridge.loadChiefTimeline)
+    ) {
+      return;
+    }
+    const loaded = autoLoadedChiefHostsRef.current;
+    const activeOnlineIds = new Set<string>();
+    for (const host of visibleHosts) {
+      if (host.status !== "online") {
+        loaded.delete(host.id);
+        continue;
+      }
+      activeOnlineIds.add(host.id);
+      const chiefState = snapshot.chiefByNode?.[host.id];
+      if (
+        chiefState &&
+        (chiefState.supported === false ||
+          chiefState.hydration === "ready" ||
+          chiefState.hydration === "loading" ||
+          chiefState.hydration === "error")
+      ) {
+        loaded.add(host.id);
+        continue;
+      }
+      if (loaded.has(host.id)) continue;
+      loaded.add(host.id);
+      void bridge.loadChiefState?.(host.id);
+      void bridge.loadChiefTimeline?.(host.id, { limit: 60 });
+    }
+    for (const hostId of [...loaded]) {
+      if (!activeOnlineIds.has(hostId)) {
+        loaded.delete(hostId);
+      }
+    }
+  }, [bridge, snapshot.bootStatus, snapshot.chiefByNode, visibleHosts]);
   const activeSession =
     snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??
     snapshot.draftSession ??
@@ -462,14 +541,75 @@ function DesktopWorkspace({
       : undefined;
     return packs && packs.length > 0 ? packs : DEFAULT_CAPABILITY_PACKS;
   }, [effectivePacksNodeId, snapshot.workByNode]);
-  const activeWorkTitle = useMemo(() => {
-    if (activeSection !== "work" || !selectedWorkId) return null;
+  const selectedWorkRecord = useMemo(() => {
+    if (!selectedWorkId) return null;
     for (const hostState of Object.values(snapshot.workByNode ?? {})) {
       const hit = collectHostWorkMap(hostState).get(selectedWorkId);
-      if (hit) return hit.title;
+      if (hit) return hit;
     }
     return null;
-  }, [activeSection, selectedWorkId, snapshot.workByNode]);
+  }, [selectedWorkId, snapshot.workByNode]);
+  const activeWorkTitle =
+    canvasMode === "work_item" ? (selectedWorkRecord?.title ?? null) : null;
+  const activeSessionLinkedWork = useMemo(() => {
+    if (!activeSession || activeSession.isDraft) return null;
+    const hostWorkState = snapshot.workByNode?.[activeSession.hostId];
+    const boundWorkId = hostWorkState?.bridge?.sessionBindings?.[activeSession.id];
+    if (!boundWorkId) return null;
+    return collectHostWorkMap(hostWorkState).get(boundWorkId) ?? null;
+  }, [activeSession, snapshot.workByNode]);
+  const derivedViewportHint = useMemo<ChiefViewportHint | null>(() => {
+    if (canvasMode === "chief") return null;
+    if (chiefOverrideHint) return chiefOverrideHint;
+    if (canvasMode === "work_item" && selectedWorkRecord) {
+      return {
+        hostId: activeNodeId || undefined,
+        workId: selectedWorkRecord.id,
+        workTitle: selectedWorkRecord.title,
+        ...(selectedWorkRecord.projectKey
+          ? { workspace: selectedWorkRecord.projectKey }
+          : {}),
+      };
+    }
+    if (canvasMode === "work_ledger") {
+      return activeNodeId
+        ? {
+            hostId: activeNodeId,
+            ...(activeWorkspaceId ? { workspace: activeWorkspaceId } : {}),
+          }
+        : null;
+    }
+    if (canvasMode === "session" && activeSession) {
+      return {
+        hostId: activeSession.hostId,
+        ...(activeSession.project ? { workspace: activeSession.project } : {}),
+        ...(activeWorkspaceCwd ? { path: activeWorkspaceCwd } : {}),
+        ...(activeSession.branch ? { branch: activeSession.branch } : {}),
+        sessionId: activeSession.id,
+        ...(activeSession.title ? { sessionTitle: activeSession.title } : {}),
+        ...(activeSessionLinkedWork
+          ? {
+              workId: activeSessionLinkedWork.id,
+              workTitle: activeSessionLinkedWork.title,
+            }
+          : {}),
+        ...(focusedFileTarget?.path
+          ? { activeFile: focusedFileTarget.path }
+          : {}),
+      };
+    }
+    return null;
+  }, [
+    activeNodeId,
+    activeSession,
+    activeSessionLinkedWork,
+    activeWorkspaceCwd,
+    activeWorkspaceId,
+    canvasMode,
+    chiefOverrideHint,
+    focusedFileTarget?.path,
+    selectedWorkRecord,
+  ]);
 
   useEffect(() => {
     if (!codeWorkspaceEnabled) {
@@ -730,10 +870,10 @@ function DesktopWorkspace({
   }, [activeSessionKey, activeApprovalId, activeQuestionId, nextOtherPending]);
 
   useEffect(() => {
-    if (!nextOtherPending || activeSection !== "sessions") {
+    if (!nextOtherPending || canvasMode !== "session") {
       setAttentionBanner(null);
     }
-  }, [nextOtherPending, activeSection]);
+  }, [nextOtherPending, canvasMode]);
 
   useEffect(() => {
     if (!attentionBanner) return;
@@ -845,55 +985,175 @@ function DesktopWorkspace({
     return Array.from(byTurn.values()).sort((a, b) => a.turn - b.turn);
   }, [activeSession, snapshot.messagesBySession]);
 
+  const setDiffOpenScoped = useCallback(
+    (next: boolean | ((v: boolean) => boolean)) => {
+      setDiffOpen((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (
+          resolved &&
+          typeof window !== "undefined" &&
+          window.innerWidth < 1280
+        ) {
+          setChiefDrawerOpen(false);
+        }
+        if (!resolved) setInspectorFull(false);
+        return resolved;
+      });
+    },
+    [],
+  );
+  const openChiefStage = useCallback(() => {
+    setChiefDrawerOpen(false);
+    setChiefOverrideHint(null);
+    setOpenedArchivedFromView(false);
+    setCanvasMode("chief");
+    if (activeNodeId) {
+      void bridge.loadChiefState?.(activeNodeId);
+      void bridge.loadChiefTimeline?.(activeNodeId, { limit: 60 });
+    }
+    requestAnimationFrame(() => kb.focusRegion("stream"));
+  }, [activeNodeId, bridge, kb]);
+  const toggleChiefDrawer = useCallback(() => {
+    if (canvasMode === "chief") {
+      requestAnimationFrame(() => {
+        chiefComposerRef.current?.focus({ preventScroll: true });
+      });
+      return;
+    }
+    setChiefDrawerOpen((open) => {
+      if (open) {
+        const prior = priorFocusBeforeDrawerRef.current;
+        if (prior && typeof prior.focus === "function" && prior.isConnected) {
+          requestAnimationFrame(() => prior.focus({ preventScroll: true }));
+        }
+        setChiefOverrideHint(null);
+        return false;
+      }
+      priorFocusBeforeDrawerRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (typeof window !== "undefined" && window.innerWidth < 1280) {
+        setDiffOpen(false);
+        setInspectorFull(false);
+      }
+      return true;
+    });
+  }, [canvasMode]);
+  const openWorkLedger = useCallback(() => {
+    setSelectedWorkId(null);
+    setOpenedArchivedFromView(false);
+    setChiefOverrideHint(null);
+    setCanvasMode("work_ledger");
+    if (activeNodeId) {
+      if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
+      if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
+    }
+  }, [activeNodeId, bridge]);
   const selectPrimaryTab = useCallback(
     (tab: PrimaryTab) => {
-      setActiveSection(tab);
       setOpenedArchivedFromView(false);
-      if (tab === "work" && activeNodeId) {
+      setChiefOverrideHint(null);
+      if (tab === "work") {
+        setCanvasMode(selectedWorkId ? "work_item" : "work_ledger");
+        if (activeNodeId) {
+          if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
+          if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
+        }
+      } else {
+        setCanvasMode("session");
+      }
+    },
+    [activeNodeId, bridge, selectedWorkId],
+  );
+  const handleSelectSidebarTab = useCallback(
+    (tab: PrimaryTab) => {
+      if (tab === "work") {
+        setSelectedWorkId(null);
+        openWorkLedger();
+        return;
+      }
+      selectPrimaryTab("sessions");
+    },
+    [openWorkLedger, selectPrimaryTab],
+  );
+  const handleQuickNewWork = useCallback(() => {
+    setSelectedWorkId(null);
+    openWorkLedger();
+    setQuickCaptureFocusNonce((n) => n + 1);
+  }, [openWorkLedger]);
+  const handleSelectWorkId = useCallback(
+    (workId: WorkId | null) => {
+      setSelectedWorkId(workId);
+      setOpenedArchivedFromView(false);
+      setChiefOverrideHint(null);
+      setCanvasMode(workId ? "work_item" : "work_ledger");
+      if (activeNodeId) {
         if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
         if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
       }
     },
     [activeNodeId, bridge],
   );
-  const handleSelectSidebarTab = useCallback(
-    (tab: PrimaryTab) => {
-      if (tab === "work") {
-        setSelectedWorkId(null);
+  const handleAskMetisFromWork = useCallback(
+    (req: WorkLedgerAskRequest) => {
+      if (req.work) {
+        setChiefOverrideHint({
+          hostId: req.hostId || activeNodeId || undefined,
+          workId: req.work.id,
+          workTitle: req.work.title,
+          ...(req.work.projectKey ? { workspace: req.work.projectKey } : {}),
+        });
+      } else {
+        setChiefOverrideHint(null);
       }
-      selectPrimaryTab(tab);
-    },
-    [selectPrimaryTab],
-  );
-  const handleQuickNewWork = useCallback(() => {
-    setSelectedWorkId(null);
-    selectPrimaryTab("work");
-    setQuickCaptureFocusNonce((n) => n + 1);
-  }, [selectPrimaryTab]);
-  const handleSelectWorkId = useCallback(
-    (workId: WorkId | null) => {
-      setSelectedWorkId(workId);
-      if (workId) {
-        selectPrimaryTab("work");
+      if (req.prompt?.trim()) {
+        chiefPromptSeqRef.current += 1;
+        setChiefExternalPrompt({
+          text: req.prompt.trim(),
+          nonce: chiefPromptSeqRef.current,
+        });
+      } else if (req.quote?.excerpt?.trim()) {
+        chiefPromptSeqRef.current += 1;
+        setChiefExternalPrompt({
+          text: `结合「${req.quote.label ?? "引用"}」：\n> ${req.quote.excerpt.trim()}\n\n`,
+          nonce: chiefPromptSeqRef.current,
+        });
       }
+      if (canvasMode === "chief") return;
+      priorFocusBeforeDrawerRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (typeof window !== "undefined" && window.innerWidth < 1280) {
+        setDiffOpen(false);
+        setInspectorFull(false);
+      }
+      setChiefDrawerOpen(true);
     },
-    [selectPrimaryTab],
+    [activeNodeId, canvasMode],
   );
-  const handleOpenWorkspaceCopilot = useCallback(
-    (project: string, hostId?: string) => {
-      const trimmed = project.trim();
-      if (!trimmed) return;
-      coPilotScopeSeqRef.current += 1;
-      setSelectedWorkId(null);
-      setCoPilotScopeRequest({
-        scopeKey: `workspace:${trimmed}`,
-        ...(hostId ? { hostId } : {}),
-        nonce: coPilotScopeSeqRef.current,
-      });
-      selectPrimaryTab("work");
+  const handleOpenDelegationSession = useCallback(
+    (sessionId: string) => {
+      workSessionCreateSeqRef.current += 1;
+      setChiefJumpStack((prev) =>
+        prev[prev.length - 1] === sessionId ? prev : [...prev, sessionId],
+      );
+      setChiefDrawerOpen(false);
+      setChiefOverrideHint(null);
+      setOpenedArchivedFromView(false);
+      setCanvasMode("session");
+      void bridge.selectSession(sessionId);
     },
-    [selectPrimaryTab],
+    [bridge],
   );
+  const handleReturnToMetis = useCallback(() => {
+    setChiefJumpStack((prev) => prev.slice(0, -1));
+    openChiefStage();
+  }, [openChiefStage]);
+  const toggleViewportContext = useCallback(() => {
+    setChiefViewportEnabled((v) => !v);
+  }, []);
   const handleOpenPacks = useCallback(
     (hostId?: string) => {
       const target =
@@ -912,12 +1172,12 @@ function DesktopWorkspace({
     [activeNodeId, bridge, kb, setCmdOpen, setSettingsOpen, snapshot.hosts, snapshot.workByNode],
   );
   const toggleArchiveView = useCallback(() => {
-    setActiveSection((cur) => (cur === "archive" ? "sessions" : "archive"));
+    setCanvasMode((cur) => (cur === "archive" ? "chief" : "archive"));
     setOpenedArchivedFromView(false);
   }, []);
   const openArchivedSessionFromView = useCallback(
     (sessionId: string) => {
-      setActiveSection("sessions");
+      setCanvasMode("session");
       setOpenedArchivedFromView(true);
       void bridge.selectSession(sessionId);
     },
@@ -925,7 +1185,7 @@ function DesktopWorkspace({
   );
   const returnToArchiveView = useCallback(() => {
     setOpenedArchivedFromView(false);
-    setActiveSection("archive");
+    setCanvasMode("archive");
   }, []);
 
   useEffect(() => {
@@ -934,9 +1194,38 @@ function DesktopWorkspace({
     }
   }, [activeSession, openedArchivedFromView]);
 
+  // Support Ctrl-o returning from a Chief-delegated child session back to Metis
+  const hasReturnedFromChief = Boolean(
+    canvasMode === "session" &&
+      activeSession &&
+      chiefJumpStack[chiefJumpStack.length - 1] === activeSession.id,
+  );
+  useEffect(() => {
+    if (!hasReturnedFromChief) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== "o") return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "SELECT" ||
+          (activeEl as HTMLElement).isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleReturnToMetis();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleReturnToMetis, hasReturnedFromChief]);
+
   useEffect(() => {
     if (
-      activeSection !== "sessions" ||
+      canvasMode !== "session" ||
       !openedArchivedFromView ||
       !activeSession?.archived
     ) {
@@ -966,12 +1255,12 @@ function DesktopWorkspace({
       }
       e.preventDefault();
       setOpenedArchivedFromView(false);
-      setActiveSection("archive");
+      setCanvasMode("archive");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activeSection,
+    canvasMode,
     activeSession?.archived,
     kb.activeRegion,
     kb.hasOverlay,
@@ -1030,7 +1319,8 @@ function DesktopWorkspace({
         nonce: jumpSeqRef.current,
       });
       setInspectorTab("artifacts");
-      setDiffOpen(true);
+      setCanvasMode("session");
+      setDiffOpenScoped(true);
       if (targetSid) {
         bridge.markArtifactsRead?.(targetSid);
       }
@@ -1066,7 +1356,7 @@ function DesktopWorkspace({
       const res = await bridge.deleteSession(sessionId, { force: true });
       if (res.ok && openedArchivedFromView && activeSession?.id === sessionId) {
         setOpenedArchivedFromView(false);
-        setActiveSection("archive");
+        setCanvasMode("archive");
       }
       return res;
     },
@@ -1169,7 +1459,8 @@ function DesktopWorkspace({
 
   const openExternalFileInput = useCallback(() => {
     jumpSeqRef.current += 1;
-    setDiffOpen(true);
+    setCanvasMode("session");
+    setDiffOpenScoped(true);
     setInspectorTab("files");
     setFocusedFileTarget({
       path: "",
@@ -1177,11 +1468,11 @@ function DesktopWorkspace({
       nonce: jumpSeqRef.current,
     });
     requestAnimationFrame(() => kb.focusRegion("inspector"));
-  }, [kb]);
+  }, [kb, setDiffOpenScoped]);
 
   useSyncFocusRegions(
     kb.activeRegion,
-    [sidebarOpen, diffOpen, terminalOpen, activeSection, activeSessionKey],
+    [sidebarOpen, diffOpen, terminalOpen, canvasMode, activeSessionKey],
     composerRef,
   );
   useDesktopCommands({
@@ -1190,16 +1481,28 @@ function DesktopWorkspace({
     activeSession,
     activeNodeId,
     activeWorkspaceId,
-    primaryTab: activeSection,
+    primaryTab:
+      canvasMode === "archive"
+        ? "archive"
+        : canvasMode === "work_ledger" || canvasMode === "work_item"
+          ? "work"
+          : "sessions",
+    canvasMode,
+    chiefDrawerOpen,
     sidebarOpen,
     diffPanelOpen: diffOpen,
     inspectorTab,
     terminalOpen,
     composerTextareaRef: composerRef,
+    chiefComposerRef,
     setPrimaryTab: handleSelectSidebarTab,
+    onToggleChiefDrawer: toggleChiefDrawer,
+    onOpenChiefStage: openChiefStage,
+    onOpenWorkLedger: openWorkLedger,
+    onToggleViewportContext: toggleViewportContext,
     toggleArchiveView,
     setSidebarOpen,
-    setDiffPanelOpen: setDiffOpen,
+    setDiffPanelOpen: setDiffOpenScoped,
     setInspectorTab,
     setInspectorFullWidth: setInspectorFull,
     setTerminalOpen,
@@ -1213,11 +1516,7 @@ function DesktopWorkspace({
     onToggleTheme: toggleTheme,
   });
 
-  const toggleDiff = () =>
-    setDiffOpen((open) => {
-      if (open) setInspectorFull(false);
-      return !open;
-    });
+  const toggleDiff = () => setDiffOpenScoped((open) => !open);
   const openDiffFile = useCallback((path: string, turnSeq?: number) => {
     jumpSeqRef.current += 1;
     setFocusedDiffTarget({
@@ -1226,21 +1525,24 @@ function DesktopWorkspace({
       nonce: jumpSeqRef.current,
     });
     setInspectorTab("diff");
-    setDiffOpen(true);
-  }, []);
+    setCanvasMode("session");
+    setDiffOpenScoped(true);
+  }, [setDiffOpenScoped]);
   const openSessionDiff = useCallback(() => {
     setInspectorTab("diff");
-    setDiffOpen(true);
+    setCanvasMode("session");
+    setDiffOpenScoped(true);
     requestAnimationFrame(() => kb.focusRegion("inspector"));
-  }, [kb]);
+  }, [kb, setDiffOpenScoped]);
   const openSessionArtifacts = useCallback(() => {
     if (activeSession?.id) {
       bridge.markArtifactsRead?.(activeSession.id);
     }
     setInspectorTab("artifacts");
-    setDiffOpen(true);
+    setCanvasMode("session");
+    setDiffOpenScoped(true);
     requestAnimationFrame(() => kb.focusRegion("inspector"));
-  }, [activeSession?.id, bridge, kb]);
+  }, [activeSession?.id, bridge, kb, setDiffOpenScoped]);
   const handleMarkArtifactsRead = useCallback(
     (sid: string) => {
       bridge.markArtifactsRead?.(sid);
@@ -1249,13 +1551,15 @@ function DesktopWorkspace({
   );
   const openSessionFiles = useCallback(() => {
     setInspectorTab("files");
-    setDiffOpen(true);
+    setCanvasMode("session");
+    setDiffOpenScoped(true);
     requestAnimationFrame(() => kb.focusRegion("inspector"));
-  }, [kb]);
+  }, [kb, setDiffOpenScoped]);
   const handleOpenReferencedFile = useCallback(
     (target: ParsedFileReference, options?: OpenFileReferenceOptions) => {
       jumpSeqRef.current += 1;
-      setDiffOpen(true);
+      setCanvasMode("session");
+      setDiffOpenScoped(true);
       setInspectorTab("files");
       setFocusedFileTarget(
         buildFocusedFileTarget(
@@ -1266,14 +1570,15 @@ function DesktopWorkspace({
         ),
       );
     },
-    [activeWorkspaceCwd],
+    [activeWorkspaceCwd, setDiffOpenScoped],
   );
   const handleBrowseDirectory = useCallback(
     (dir: string) => {
       const trimmed = dir.trim();
       if (!trimmed) return;
       jumpSeqRef.current += 1;
-      setDiffOpen(true);
+      setCanvasMode("session");
+      setDiffOpenScoped(true);
       setInspectorTab("files");
       setFocusedFileTarget({
         path: "",
@@ -1282,7 +1587,7 @@ function DesktopWorkspace({
       });
       requestAnimationFrame(() => kb.focusRegion("inspector"));
     },
-    [kb],
+    [kb, setDiffOpenScoped],
   );
   const openTerminal = useCallback(() => {
     setTerminalOpen(true);
@@ -1293,10 +1598,10 @@ function DesktopWorkspace({
       selectPrimaryTab("sessions");
       void bridge.selectWorkspace(ctx, { selectRecentSession: true });
       setInspectorTab(tab);
-      setDiffOpen(true);
+      setDiffOpenScoped(true);
       requestAnimationFrame(() => kb.focusRegion("inspector"));
     },
-    [bridge, kb, selectPrimaryTab],
+    [bridge, kb, selectPrimaryTab, setDiffOpenScoped],
   );
   const handleOpenWorkspaceFiles = useCallback(
     (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "files"),
@@ -1346,7 +1651,8 @@ function DesktopWorkspace({
         (att.kind === "file_snippet" || att.kind === "file") &&
         att.filePath
       ) {
-        setDiffOpen(true);
+        setCanvasMode("session");
+        setDiffOpenScoped(true);
         setInspectorTab("files");
         setFocusedFileTarget(
           buildFocusedFileTarget(
@@ -1364,7 +1670,8 @@ function DesktopWorkspace({
         return;
       }
       if (att.kind === "diff_snippet" && att.filePath) {
-        setDiffOpen(true);
+        setCanvasMode("session");
+        setDiffOpenScoped(true);
         setInspectorTab("diff");
         setFocusedDiffTarget({
           path: att.filePath,
@@ -1377,7 +1684,8 @@ function DesktopWorkspace({
       if (att.kind === "diff_comments") {
         const target = specificComment ?? att.comments?.[0];
         if (target?.filePath) {
-          setDiffOpen(true);
+          setCanvasMode("session");
+          setDiffOpenScoped(true);
           setInspectorTab("diff");
           setFocusedDiffTarget({
             path: target.filePath,
@@ -1388,7 +1696,7 @@ function DesktopWorkspace({
         }
       }
     },
-    [activeWorkspaceCwd, selectPrimaryTab],
+    [activeWorkspaceCwd, selectPrimaryTab, setDiffOpenScoped],
   );
   const addComposerAttachment = useCallback(
     (item: ComposerAttachment) => {
@@ -1740,24 +2048,28 @@ function DesktopWorkspace({
       <TopBar
         snapshot={snapshot}
         activeSession={activeSession}
-        primaryTab={activeSection}
+        activeNodeId={activeNodeId}
+        canvasMode={canvasMode}
         activeWorkTitle={activeWorkTitle}
         sidebarOpen={sidebarOpen}
         inspectorFull={inspectorFull}
         diffPanelOpen={diffOpen}
         terminalOpen={codeWorkspaceEnabled && terminalOpen}
+        chiefDrawerOpen={chiefDrawerOpen}
         codeWorkspaceEnabled={codeWorkspaceEnabled}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleDiffPanel={toggleDiff}
         onToggleTerminal={() => {
           if (codeWorkspaceEnabled) setTerminalOpen((v) => !v);
         }}
+        onToggleChiefDrawer={toggleChiefDrawer}
         onOpenCommandPalette={() => {
           setSettingsOpen(false);
           kb.setShortcutSheetOpen(false);
           setCmdOpen(true);
         }}
         onSelectAttentionSession={selectAttentionSession}
+        onSelectAttentionWork={(workId) => handleSelectWorkId(workId)}
       />
       <div
         className={`workspace-body ${sidebarOpen ? "" : "sidebar-collapsed"}`}
@@ -1765,16 +2077,18 @@ function DesktopWorkspace({
         {sidebarOpen && (
           <Sidebar
             snapshot={snapshot}
+            canvasMode={canvasMode}
             primaryTab={primaryTab}
-            archiveViewOpen={activeSection === "archive"}
+            archiveViewOpen={canvasMode === "archive"}
             selectedWorkId={selectedWorkId}
             onSelectTab={handleSelectSidebarTab}
+            onSelectChief={openChiefStage}
+            onSelectWorkLedger={openWorkLedger}
             onQuickNewWork={handleQuickNewWork}
             onSelectWorkId={handleSelectWorkId}
             onCreateWorkSession={(work, cwd, hostId) =>
               void handleCreateWorkSession(work, cwd, hostId)
             }
-            onOpenWorkspaceCopilot={handleOpenWorkspaceCopilot}
             onOpenPacks={() => handleOpenPacks(activeNodeId)}
             installedPacksCount={installedPacksCount}
             onOpenArchiveView={toggleArchiveView}
@@ -1800,28 +2114,18 @@ function DesktopWorkspace({
         )}
         <div className="workbench-stage">
           <div className="workbench-upper">
-            {activeSection === "work" ? (
-              <WorkView
+            {(canvasMode === "work_ledger" || canvasMode === "work_item") && (
+              <WorkLedgerView
                 snapshot={snapshot}
-                sessions={snapshot.sessions}
-                messagesBySession={snapshot.messagesBySession}
-                pendingQuestionsBySession={snapshot.pendingQuestionsBySession}
-                pendingApprovalsBySession={snapshot.pendingApprovalsBySession}
-                modelCatalogByNode={snapshot.modelCatalogByNode}
-                providersByNode={snapshot.providersByNode}
-                hostHydrationByNode={snapshot.hostHydrationByNode}
-                effortByModel={snapshot.effortByModel}
-                activeProvider={snapshot.activeProvider}
-                scopedErrors={snapshot.scopedErrors}
-                isLiveMode={snapshot.isLiveMode}
-                hasGlobalError={Boolean(snapshot.lastError)}
-                readingDensity={snapshot.defaultDensity ?? "standard"}
-                selectedWorkId={selectedWorkId}
-                onSelectWorkId={setSelectedWorkId}
+                selectedWorkId={canvasMode === "work_item" ? selectedWorkId : null}
+                quickCaptureFocusNonce={quickCaptureFocusNonce}
+                onSelectWorkId={handleSelectWorkId}
                 onSelectSession={selectSession}
                 onCreateWorkSession={handleCreateWorkSession}
                 onOpenSubagent={selectSession}
                 onOpenPacks={handleOpenPacks}
+                onAskMetis={handleAskMetisFromWork}
+                onOpenFile={handleOpenReferencedFile}
                 onAnswerPendingQuestion={(id, answer, target) =>
                   bridge.respondQuestion(id, answer, target)
                 }
@@ -1831,19 +2135,10 @@ function DesktopWorkspace({
                 onRespondElicitation={(id, reply, target) =>
                   bridge.respondElicitation?.(id, reply, target)
                 }
-                coPilotScopeRequest={coPilotScopeRequest}
-                quickCaptureFocusNonce={quickCaptureFocusNonce}
-                onOpenFile={handleOpenReferencedFile}
-                onOpenSettings={openSettings}
-                onOpenModelSettings={(provider) =>
-                  openSettings("models", provider)
-                }
-                onAbortSession={(sessionId) =>
-                  void bridge.stopSession(sessionId)
-                }
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
               />
-            ) : activeSection === "archive" ? (
+            )}
+            {canvasMode === "archive" && (
               <ArchiveView
                 snapshot={snapshot}
                 onOpenSession={openArchivedSessionFromView}
@@ -1853,7 +2148,8 @@ function DesktopWorkspace({
                   bridge.deleteSession ? handleDeleteSession : undefined
                 }
               />
-            ) : (
+            )}
+            {canvasMode === "session" && (
               <ConversationPane
                 snapshot={snapshot}
                 session={activeSession}
@@ -1913,19 +2209,15 @@ function DesktopWorkspace({
                   openSettings("models", provider)
                 }
                 isRegionActive={kb.activeRegion === "stream"}
-                onOpenBridge={() => {
-                  setSelectedWorkId(null);
-                  selectPrimaryTab("work");
-                }}
-                onOpenWorkHome={(workId) => {
-                  setSelectedWorkId(workId);
-                  selectPrimaryTab("work");
-                }}
+                onOpenBridge={openWorkLedger}
+                onOpenWorkHome={(workId) => handleSelectWorkId(workId)}
+                returnedFromChief={hasReturnedFromChief}
+                onReturnToMetis={handleReturnToMetis}
               />
             )}
             {(inspectorMounted || diffOpen) && (
               <InspectorPane
-                visible={diffOpen}
+                visible={canvasMode === "session" && diffOpen}
                 nodeId={activeNodeId}
                 workspaceId={activeWorkspaceId}
                 sessionId={activeSession?.id}
@@ -1980,9 +2272,45 @@ function DesktopWorkspace({
                 }}
               />
             )}
+            {/* Single persistently mounted Metis Chief surface (stage | drawer | hidden) */}
+            <MetisChiefSurface
+              snapshot={snapshot}
+              nodeId={activeNodeId}
+              presentation={
+                canvasMode === "chief"
+                  ? "stage"
+                  : chiefDrawerOpen
+                    ? "drawer"
+                    : "hidden"
+              }
+              viewportHint={derivedViewportHint}
+              viewportContextEnabled={chiefViewportEnabled}
+              onToggleViewportContext={toggleViewportContext}
+              drawerWidth={chiefDrawerWidth}
+              onChangeDrawerWidth={setChiefDrawerWidth}
+              onExpandToStage={openChiefStage}
+              onCloseDrawer={() => {
+                setChiefDrawerOpen(false);
+                setChiefOverrideHint(null);
+              }}
+              onOpenWork={(workId) => {
+                setChiefDrawerOpen(false);
+                handleSelectWorkId(workId);
+              }}
+              onOpenSession={handleOpenDelegationSession}
+              onOpenFile={handleOpenReferencedFile}
+              onOpenModelSettings={(provider) =>
+                openSettings("models", provider)
+              }
+              onOpenRoleSettings={() => openSettings("roles")}
+              onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
+              composerRef={chiefComposerRef}
+              priorFocusRef={priorFocusBeforeDrawerRef}
+              externalPrompt={chiefExternalPrompt}
+            />
             {attentionBanner &&
               nextOtherPending &&
-              activeSection === "sessions" && (
+              canvasMode === "session" && (
                 <div
                   className={`attention-next-toast${attentionBanner.leaving ? " leaving" : ""}`}
                   role="status"
@@ -2040,7 +2368,7 @@ function DesktopWorkspace({
               )}
             {workspaceToast &&
               !attentionBanner &&
-              activeSection === "sessions" && (
+              canvasMode === "session" && (
                 <div
                   className={`workspace-switch-toast${workspaceToast.leaving ? " leaving" : ""}`}
                   role="status"
@@ -2067,7 +2395,7 @@ function DesktopWorkspace({
               isLiveMode={snapshot.isLiveMode}
               cwd={activeCwd}
               theme={theme}
-              visible={terminalOpen}
+              visible={canvasMode === "session" && terminalOpen}
               onClose={() => setTerminalOpen(false)}
             />
           )}
@@ -2306,6 +2634,8 @@ export function App() {
     tab: "models",
   });
   const composerRef = useRef<HTMLElement | null>(null);
+  const chiefComposerRef = useRef<HTMLElement | null>(null);
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>("chief");
 
   useEffect(() => {
     applyAtmosphereToDocument(atmosphere, false);
@@ -2400,6 +2730,39 @@ export function App() {
       snapshot.draftSession ??
       null)
     : null;
+  const hiddenSet = useMemo(
+    () => new Set(snapshot?.hiddenHostIds ?? []),
+    [snapshot?.hiddenHostIds],
+  );
+  const visibleHosts = useMemo(
+    () =>
+      (snapshot?.hosts ?? []).filter(
+        (h) => !hiddenSet.has(h.id) && h.lifecycle !== "hidden",
+      ),
+    [snapshot?.hosts, hiddenSet],
+  );
+  const fallbackHost =
+    visibleHosts.find((h) => h.status === "online") ??
+    visibleHosts[0] ??
+    snapshot?.hosts[0] ??
+    null;
+  const activeNodeId =
+    activeSession?.hostId ??
+    snapshot?.activeWorkspace?.hostId ??
+    fallbackHost?.id ??
+    "";
+  const activeChiefState = activeNodeId
+    ? snapshot?.chiefByNode?.[activeNodeId]
+    : undefined;
+  const isChiefStreaming =
+    activeChiefState?.status === "running" ||
+    activeChiefState?.status === "rolling_over";
+  const isCurrentCanvasStreaming =
+    canvasMode === "chief"
+      ? isChiefStreaming
+      : canvasMode === "session"
+        ? activeSession?.status === "running"
+        : false;
   const activeApproval =
     activeSession && !activeSession.archived
       ? (snapshot?.pendingApprovalsBySession[activeSession.id] ?? null)
@@ -2418,10 +2781,18 @@ export function App() {
     if (cmdOpen) setCmdOpen(false);
     else if (settingsOpen) setSettingsOpen(false);
   }, [cmdOpen, settingsOpen]);
-  const onFocusRegion = useCallback((region: FocusRegionId) => {
-    if (region === "composer")
-      composerRef.current?.focus({ preventScroll: true });
-  }, []);
+  const onFocusRegion = useCallback(
+    (region: FocusRegionId) => {
+      if (region === "composer") {
+        if (canvasMode === "chief") {
+          chiefComposerRef.current?.focus({ preventScroll: true });
+        } else {
+          composerRef.current?.focus({ preventScroll: true });
+        }
+      }
+    },
+    [canvasMode],
+  );
 
   useEffect(() => installSelectionEnvironment(), []);
 
@@ -2439,13 +2810,19 @@ export function App() {
   return (
     <KeyboardProvider
       hasOverlay={cmdOpen || settingsOpen}
-      hasPendingApproval={Boolean(activeApproval)}
-      approvalRisk={approvalRisk}
-      hasPendingQuestion={Boolean(activeQuestion)}
-      isStreaming={activeSession?.status === "running"}
+      hasPendingApproval={canvasMode === "session" && Boolean(activeApproval)}
+      approvalRisk={canvasMode === "session" ? approvalRisk : "none"}
+      hasPendingQuestion={canvasMode === "session" && Boolean(activeQuestion)}
+      isStreaming={isCurrentCanvasStreaming}
       onCloseOverlay={closeOverlay}
       onStopRun={() => {
-        if (activeSession) void bridge.stopSession(activeSession.id);
+        if (canvasMode === "chief") {
+          if (activeNodeId) void bridge.cancelChief?.(activeNodeId);
+          return;
+        }
+        if (canvasMode === "session" && activeSession) {
+          void bridge.stopSession(activeSession.id);
+        }
       }}
       onFocusRegion={onFocusRegion}
     >
@@ -2462,6 +2839,9 @@ export function App() {
         settingsTarget={settingsTarget}
         setSettingsTarget={setSettingsTarget}
         composerRef={composerRef}
+        chiefComposerRef={chiefComposerRef}
+        canvasMode={canvasMode}
+        setCanvasMode={setCanvasMode}
       />
     </KeyboardProvider>
   );

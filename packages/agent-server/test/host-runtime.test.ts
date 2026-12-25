@@ -22,6 +22,7 @@ import {
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { EnvSettingsStore } from '../src/env-settings.ts'
 import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
+import { MetisRoleRegistry } from '../src/roles.ts'
 import {
   ACP_RUNTIME_CAPABILITIES,
   DSH_RUNTIME_CAPABILITIES,
@@ -3096,6 +3097,153 @@ test('Phase 2B: GET and PUT /api/metis/runtime/env-settings round-trip, validate
     assert.equal(unavailRes.status, 503)
 
     projectEnvResolver.dispose()
+  } finally {
+    safeRemoveTree(rootDir)
+  }
+})
+
+test('createSession resolves role preset provider/model and effort in a single config call with graceful fallback', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'metis-role-preset-'))
+  try {
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(rootDir, 'roles'),
+      hostConfigDir: rootDir,
+    })
+    roleRegistry.saveRole({
+      patch: {
+        schemaVersion: 1,
+        id: 'orchestrator',
+        extendsBuiltin: true,
+        runtime: { preferredModel: 'openai/gpt-5.4-codex', effort: 'xhigh' },
+      },
+    })
+    roleRegistry.saveRole({
+      patch: {
+        schemaVersion: 1,
+        id: 'planner',
+        extendsBuiltin: true,
+        runtime: { preferredModel: 'acp:agy/gemini-4-neon', effort: 'xhigh' },
+      },
+    })
+
+    // 1. DSH createSession splits qualified `provider/model` when bare lookup fails and falls back to model-only when effort is rejected
+    const dshSelectCalls: Array<{ provider: string; model: string; reasoningEffort?: string }> = []
+    const dshCtx: DshHostContextLike = {
+      agentDefaultModel: {
+        currentSelection: () => ({ provider: 'anthropic', model: 'claude-sonnet-4-6' }),
+      },
+      agents: {
+        get: (id) => ({
+          id,
+          model: { current: () => ({ provider: 'anthropic', model: 'claude-sonnet-4-6' }) },
+        }),
+        list: () => [],
+      },
+      commands: {
+        list: () => [],
+        execute: async () => ({ commandId: 'cmd-perm', result: { kind: 'success', text: 'ok' } }),
+      },
+      sessionController: {
+        create: async () => ({ agent: { id: 'dsh-role-1' } }),
+        selectModel: async (req) => {
+          dshSelectCalls.push({
+            provider: req.provider,
+            model: req.model,
+            ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+          })
+          // Reject wrong provider or unsupported effort `xhigh`
+          if (req.provider !== 'openai' || req.model !== 'gpt-5.4-codex') {
+            throw new Error(`unknown model ${req.provider}/${req.model}`)
+          }
+          if (req.reasoningEffort === 'xhigh') {
+            throw new Error('unsupported effort xhigh')
+          }
+          return {
+            selected: {
+              provider: req.provider,
+              model: req.model,
+              ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+            },
+          }
+        },
+      },
+    }
+
+    const dshRuntime = new MetisHostRuntime([
+      createDshEngineRuntime(dshCtx, { roleRegistry }),
+    ])
+    // Also works when caller passes provider: 'dsh' explicitly
+    await dshRuntime.createSession({ provider: 'dsh', roleId: 'orchestrator' })
+    const acceptedDsh = dshSelectCalls.at(-1)
+    assert.deepEqual(acceptedDsh, { provider: 'openai', model: 'gpt-5.4-codex' })
+
+    // Explicit model override on a role with effort MUST NOT leak role presetEffort
+    const callsBeforeExplicit = dshSelectCalls.length
+    await dshRuntime.createSession({
+      roleId: 'orchestrator',
+      provider: 'openai',
+      model: 'gpt-5.4-codex',
+    })
+    assert.deepEqual(dshSelectCalls.slice(callsBeforeExplicit), [
+      { provider: 'openai', model: 'gpt-5.4-codex' },
+    ])
+
+    // DSH skips BOTH `acp:*` presetModel AND its paired presetEffort (zero selectModel calls!)
+    const callsBeforeAcpRole = dshSelectCalls.length
+    await dshRuntime.createSession({ roleId: 'planner' })
+    assert.equal(dshSelectCalls.length, callsBeforeAcpRole)
+
+    // 2. ACP createSession strips matching `acp:<driver>/` prefix and applies model + effort
+    const acpConfigCalls: Array<{ configId: string; value: string | boolean }> = []
+    const acpCreatedModels: Array<string | undefined> = []
+    const acpService: AcpEngineServiceLike = {
+      hasSession: (sid) => sid === 'acp-agy-role-1',
+      getSessionSummary: (sid) =>
+        sid === 'acp-agy-role-1'
+          ? {
+              sessionId: sid,
+              driverId: 'agy',
+              lastActivityMs: Date.now(),
+              archived: false,
+              permissionMode: 'default',
+            }
+          : undefined,
+      listSessions: () => [],
+      createSession: async (params) => {
+        acpCreatedModels.push(params.model)
+        return {
+          sessionId: 'acp-agy-role-1',
+          driverId: params.driverId,
+          lastActivityMs: Date.now(),
+          archived: false,
+          permissionMode: 'default',
+        }
+      },
+      setConfigOption: async (params) => {
+        acpConfigCalls.push({ configId: params.configId, value: params.value })
+        return {
+          sessionId: 'acp-agy-role-1',
+          driverId: 'agy',
+          lastActivityMs: Date.now(),
+          archived: false,
+          permissionMode: 'default',
+        }
+      },
+    }
+
+    const acpRuntime = new MetisHostRuntime([
+      createAcpEngineRuntime(acpService, { roleRegistry }),
+    ])
+    await acpRuntime.createSession({
+      provider: 'acp:agy',
+      cwd: rootDir,
+      roleId: 'planner',
+    })
+    assert.equal(acpCreatedModels[0], 'gemini-4-neon')
+    assert.deepEqual(acpConfigCalls, [
+      { configId: 'model', value: 'gemini-4-neon' },
+      { configId: 'effort', value: 'xhigh' },
+    ])
   } finally {
     safeRemoveTree(rootDir)
   }

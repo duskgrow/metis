@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  BookOpen,
   Archive,
   ChevronDown,
   ChevronRight,
@@ -27,7 +28,6 @@ import {
   Plus,
   RotateCcw,
   Settings,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -42,13 +42,14 @@ import {
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import { isHostConnecting } from "./host-status-utils";
+import { buildUnifiedAttentionItems } from "./attention-summary";
 import {
   collectHostWorkMap,
-  computeUnifiedPendingCount,
   extractWorkWorkspaces,
 } from "./bridge-view-utils";
 import type {
   ActiveWorkspaceContext,
+  CanvasMode,
   DesktopSnapshot,
   DraftGitConfig,
   HostNode,
@@ -132,11 +133,14 @@ export interface RequestRemoveWorktreeTarget {
 
 export interface SidebarProps {
   snapshot: DesktopSnapshot;
-  primaryTab: PrimaryTab;
+  canvasMode?: CanvasMode;
+  primaryTab?: PrimaryTab;
   archiveViewOpen?: boolean;
   selectedWorkId?: WorkId | null;
   defaultGroupBy?: SessionGroupBy;
   onSelectTab: (tab: PrimaryTab) => void;
+  onSelectChief?: () => void;
+  onSelectWorkLedger?: () => void;
   onQuickNewWork?: () => void;
   onSelectWorkId?: (workId: WorkId) => void;
   onCreateWorkSession?: (
@@ -144,7 +148,6 @@ export interface SidebarProps {
     cwd?: string | null,
     hostId?: string,
   ) => void;
-  onOpenWorkspaceCopilot?: (project: string, hostId?: string) => void;
   onOpenPacks?: () => void;
   installedPacksCount?: number;
   onOpenArchiveView?: () => void;
@@ -1381,15 +1384,17 @@ function buildProjectTree(
 
 export function Sidebar({
   snapshot,
-  primaryTab,
+  canvasMode,
+  primaryTab = "sessions",
   archiveViewOpen = false,
   selectedWorkId = null,
   defaultGroupBy = "project",
   onSelectTab,
+  onSelectChief,
+  onSelectWorkLedger,
   onQuickNewWork,
   onSelectWorkId,
   onCreateWorkSession,
-  onOpenWorkspaceCopilot,
   onOpenPacks,
   installedPacksCount,
   onOpenArchiveView,
@@ -1720,7 +1725,10 @@ export function Sidebar({
   const scopedActiveSessions = useMemo(
     () =>
       scopedSessions.filter(
-        (s) => !s.archived && !hasArchivedAncestor(scopedSessions, s.id),
+        (s) =>
+          (s as { origin?: string }).origin !== "chief" &&
+          !s.archived &&
+          !hasArchivedAncestor(scopedSessions, s.id),
       ),
     [scopedSessions],
   );
@@ -3427,7 +3435,21 @@ export function Sidebar({
   const filterKey =
     getCommandPrimaryBinding(kb.commands, "sidebar.filter", kb.isMac, "/") ??
     "/";
+  const effectiveCanvasMode: CanvasMode =
+    canvasMode ??
+    (archiveViewOpen
+      ? "archive"
+      : primaryTab === "work"
+        ? selectedWorkId
+          ? "work_item"
+          : "work_ledger"
+        : "session");
+  const isSessionCanvasActive = effectiveCanvasMode === "session";
+  const chiefChordKey =
+    getCommandPrimaryBinding(kb.commands, "chief.open-stage", kb.isMac, "g m") ??
+    "g m";
   const workChordKey =
+    getCommandPrimaryBinding(kb.commands, "work.open-ledger", kb.isMac, "g w") ??
     getCommandPrimaryBinding(kb.commands, "chord.work", kb.isMac, "g w") ??
     "g w";
   const newSessionKey =
@@ -3560,8 +3582,7 @@ export function Sidebar({
           key={s.id}
           session={s}
           active={
-            !archiveViewOpen &&
-            primaryTab === "sessions" &&
+            isSessionCanvasActive &&
             snapshot.activeSessionId === null
           }
           isCursor={isRowCursor}
@@ -3602,8 +3623,7 @@ export function Sidebar({
         key={s.id}
         session={s}
         active={
-          !archiveViewOpen &&
-          primaryTab === "sessions" &&
+          isSessionCanvasActive &&
           s.id === snapshot.activeSessionId
         }
         isCursor={isRowCursor}
@@ -3763,8 +3783,7 @@ export function Sidebar({
   };
 
   const isWorkspaceOnlyActive = Boolean(
-    !archiveViewOpen &&
-      primaryTab === "sessions" &&
+    isSessionCanvasActive &&
       snapshot.activeWorkspace &&
       !snapshot.activeSessionId &&
       !snapshot.draftSession,
@@ -3922,13 +3941,49 @@ export function Sidebar({
     hostScope,
   ]);
 
-  const workAttentionBadge = useMemo(
-    () => computeUnifiedPendingCount(snapshot),
+  const unifiedAttention = useMemo(
+    () => buildUnifiedAttentionItems(snapshot),
     [snapshot],
   );
+  const activeWorkCount = useMemo(() => {
+    const seen = new Set<string>();
+    for (const host of visibleHosts) {
+      const workState = snapshot.workByNode?.[host.id];
+      if (!workState) continue;
+      for (const work of collectHostWorkMap(workState).values()) {
+        if (
+          work.status !== "done" &&
+          work.status !== "superseded" &&
+          work.status !== "composted"
+        ) {
+          seen.add(`${host.id}:${work.id}`);
+        }
+      }
+    }
+    return seen.size;
+  }, [snapshot.workByNode, visibleHosts]);
+  const activeChiefStatus = useMemo(() => {
+    const targetHostId =
+      effectiveScope !== "all"
+        ? effectiveScope
+        : (visibleHosts.find((h) => h.status === "online")?.id ??
+          visibleHosts[0]?.id ??
+          "");
+    return targetHostId
+      ? snapshot.chiefByNode?.[targetHostId]?.status
+      : undefined;
+  }, [effectiveScope, snapshot.chiefByNode, visibleHosts]);
+  const metisDotTone =
+    unifiedAttention.blockingCount > 0 || unifiedAttention.chiefAttentionCount > 0
+      ? "approval"
+      : activeChiefStatus === "running" || activeChiefStatus === "rolling_over"
+        ? "working"
+        : "online";
 
-  const isBridgeOverviewActive =
-    !archiveViewOpen && primaryTab === "work" && !selectedWorkId;
+  const isMetisActive = effectiveCanvasMode === "chief";
+  const isWorkLedgerActive =
+    effectiveCanvasMode === "work_ledger" ||
+    effectiveCanvasMode === "work_item";
 
   return (
     <aside
@@ -3937,92 +3992,131 @@ export function Sidebar({
       data-focus-region="sidebar"
     >
       <div
-        className="sidebar-bridge-nav"
+        className="sidebar-pinned-nav"
         role="navigation"
         aria-label="主导航"
         ref={quickNewRef}
       >
+        <div className="sidebar-pinned-row">
+          <button
+            type="button"
+            className={`sidebar-bridge-entry sidebar-metis-entry ${isMetisActive ? "active" : ""}`}
+            aria-current={isMetisActive ? "page" : undefined}
+            onClick={() => {
+              if (onSelectChief) onSelectChief();
+              else onSelectTab("sessions");
+            }}
+            data-testid="sidebar-nav-metis"
+            title={chiefChordKey ? `Metis (${chiefChordKey})` : "Metis"}
+          >
+            <span className="sidebar-bridge-entry-left">
+              <span
+                className={`sidebar-metis-dot tone-${metisDotTone}`}
+                aria-hidden="true"
+              />
+              <span>Metis</span>
+            </span>
+            <span className="sidebar-entry-right">
+              {unifiedAttention.totalCount > 0 ? (
+                <span
+                  className="sidebar-work-badge tnum"
+                  data-testid="sidebar-metis-badge"
+                >
+                  {unifiedAttention.totalCount}
+                </span>
+              ) : (
+                <kbd className="sidebar-chord-hint mono">{chiefChordKey}</kbd>
+              )}
+            </span>
+          </button>
+          <div className="pop-anchor">
+            <button
+              type="button"
+              className={`icon-btn sidebar-quick-new-btn ${quickNewOpen ? "active" : ""}`}
+              aria-expanded={quickNewOpen}
+              aria-haspopup="menu"
+              aria-label="快速新建"
+              title="新建独立对话或事项"
+              data-testid="sidebar-quick-new"
+              onClick={() => setQuickNewOpen((v) => !v)}
+            >
+              <Plus size={14} />
+            </button>
+            {quickNewOpen && (
+              <div
+                className="popover-menu drop-down align-right sidebar-quick-new-menu"
+                role="menu"
+                aria-label="快速新建菜单"
+                data-testid="sidebar-quick-new-menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  data-testid="sidebar-quick-new-session"
+                  onClick={() => {
+                    setQuickNewOpen(false);
+                    handleQuickNewSession();
+                  }}
+                >
+                  <span className="menu-item-label">
+                    <MessageSquare size={13} aria-hidden="true" />
+                    <span>新建独立对话</span>
+                  </span>
+                  {newSessionKey && (
+                    <kbd className="kbd mono">{newSessionKey}</kbd>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  data-testid="sidebar-quick-new-work"
+                  onClick={() => {
+                    setQuickNewOpen(false);
+                    handleQuickNewWork();
+                  }}
+                >
+                  <span className="menu-item-label">
+                    <BookOpen size={13} aria-hidden="true" />
+                    <span>新建事项</span>
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
         <button
           type="button"
-          className={`sidebar-bridge-entry ${isBridgeOverviewActive ? "active" : ""}`}
-          aria-current={isBridgeOverviewActive ? "page" : undefined}
-          onClick={() => onSelectTab("work")}
+          className={`sidebar-bridge-entry sidebar-ledger-entry ${isWorkLedgerActive ? "active" : ""}`}
+          aria-current={isWorkLedgerActive ? "page" : undefined}
+          onClick={() => {
+            if (onSelectWorkLedger) onSelectWorkLedger();
+            else onSelectTab("work");
+          }}
           data-testid="sidebar-tab-work"
-          title={workChordKey ? `控制室 (${workChordKey})` : "控制室"}
+          title={workChordKey ? `事项账本 (${workChordKey})` : "事项账本"}
         >
           <span className="sidebar-bridge-entry-left">
-            <Compass
-              size={14}
+            <BookOpen
+              size={13}
               className="sidebar-bridge-icon"
               aria-hidden="true"
             />
-            <span>控制室</span>
+            <span>事项账本</span>
           </span>
-          {workAttentionBadge > 0 && (
-            <span
-              className="sidebar-work-badge tnum"
-              data-testid="sidebar-work-badge"
-            >
-              {workAttentionBadge}
-            </span>
-          )}
+          <span className="sidebar-entry-right">
+            {activeWorkCount > 0 && (
+              <span
+                className="sidebar-ledger-count tnum"
+                data-testid="sidebar-work-count"
+              >
+                {activeWorkCount}
+              </span>
+            )}
+            <kbd className="sidebar-chord-hint mono">{workChordKey}</kbd>
+          </span>
         </button>
-        <div className="pop-anchor">
-          <button
-            type="button"
-            className={`icon-btn sidebar-quick-new-btn ${quickNewOpen ? "active" : ""}`}
-            aria-expanded={quickNewOpen}
-            aria-haspopup="menu"
-            aria-label="快速新建"
-            title="新建独立对话或事项"
-            data-testid="sidebar-quick-new"
-            onClick={() => setQuickNewOpen((v) => !v)}
-          >
-            <Plus size={14} />
-          </button>
-          {quickNewOpen && (
-            <div
-              className="popover-menu drop-down align-right sidebar-quick-new-menu"
-              role="menu"
-              aria-label="快速新建菜单"
-              data-testid="sidebar-quick-new-menu"
-            >
-              <button
-                type="button"
-                role="menuitem"
-                className="popover-item"
-                data-testid="sidebar-quick-new-session"
-                onClick={() => {
-                  setQuickNewOpen(false);
-                  handleQuickNewSession();
-                }}
-              >
-                <span className="menu-item-label">
-                  <MessageSquare size={13} aria-hidden="true" />
-                  <span>新建独立对话</span>
-                </span>
-                {newSessionKey && (
-                  <kbd className="kbd mono">{newSessionKey}</kbd>
-                )}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="popover-item"
-                data-testid="sidebar-quick-new-work"
-                onClick={() => {
-                  setQuickNewOpen(false);
-                  handleQuickNewWork();
-                }}
-              >
-                <span className="menu-item-label">
-                  <Compass size={13} aria-hidden="true" />
-                  <span>新建事项</span>
-                </span>
-              </button>
-            </div>
-          )}
-        </div>
       </div>
       <HostScopeHeader
         hosts={snapshot.hosts}
@@ -4253,8 +4347,6 @@ export function Sidebar({
                 (!matchesSpecificWt || isCollapsed);
               const isWsCollapsedContext =
                 !isWsActive && isCollapsed && matchesActiveWs;
-              const hasWorkBridge =
-                workTreeIndex.hasBridgeByHost.get(ws.hostId) === true;
               const hostBindings =
                 workTreeIndex.bindingsByHost.get(ws.hostId) ?? {};
               const wsWorkEntries =
@@ -4413,23 +4505,6 @@ export function Sidebar({
                       className="ws-tree-actions"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {hasWorkBridge &&
-                        onOpenWorkspaceCopilot &&
-                        !ws.hostOffline && (
-                          <button
-                            type="button"
-                            className="icon-btn ws-tree-action group-plan-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenWorkspaceCopilot(ws.project, ws.hostId);
-                            }}
-                            data-testid={`sidebar-ws-plan-${ws.project}`}
-                            aria-label={`打开「${ws.project}」空间幕僚`}
-                            title={`打开「${ws.project}」空间幕僚`}
-                          >
-                            <Sparkles size={12} />
-                          </button>
-                        )}
                       {wsCtx && onOpenWorkspaceFiles && (
                         <button
                           type="button"
@@ -4497,8 +4572,7 @@ export function Sidebar({
                         >
                           {wsWorkRows.map((entry) => {
                             const isActiveWork =
-                              !archiveViewOpen &&
-                              primaryTab === "work" &&
+                              effectiveCanvasMode === "work_item" &&
                               selectedWorkId === entry.work.id;
                             return (
                               <div
@@ -5026,8 +5100,7 @@ export function Sidebar({
                   <div className="sidebar-ws-works" role="group">
                     {workTreeIndex.unmountedWorks.map((entry) => {
                       const isActiveWork =
-                        !archiveViewOpen &&
-                        primaryTab === "work" &&
+                        effectiveCanvasMode === "work_item" &&
                         selectedWorkId === entry.work.id;
                       return (
                         <div key={entry.work.id} className="sidebar-work-node">

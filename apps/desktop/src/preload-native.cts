@@ -183,6 +183,16 @@ const CHANNELS: MetisIpcChannels = {
     workCoordinator: "metis:work:coordinator",
     workPacks: "metis:work:packs",
 
+    chiefState: "metis:chief:state",
+    chiefTimeline: "metis:chief:timeline",
+    chiefSend: "metis:chief:send",
+    chiefConfig: "metis:chief:config",
+    chiefCancel: "metis:chief:cancel",
+    chiefEvents: "metis:chief:events",
+    chiefMemoryGet: "metis:chief:memoryGet",
+    chiefMemoryUpdate: "metis:chief:memoryUpdate",
+    chiefRollover: "metis:chief:rollover",
+
     streamBatch: "metis:stream:batch",
 };
 
@@ -426,6 +436,17 @@ const api: MetisDesktopBridge = {
         bind: (req) => call(CHANNELS.workBind, req),
         coordinator: (req) => call(CHANNELS.workCoordinator, req),
         packs: (req) => call(CHANNELS.workPacks, req),
+    },
+    chief: {
+        state: (req) => call(CHANNELS.chiefState, req),
+        timeline: (req) => call(CHANNELS.chiefTimeline, req),
+        send: (req) => call(CHANNELS.chiefSend, req),
+        config: (req) => call(CHANNELS.chiefConfig, req),
+        cancel: (req) => call(CHANNELS.chiefCancel, req),
+        events: (req) => call(CHANNELS.chiefEvents, req),
+        memoryGet: (req) => call(CHANNELS.chiefMemoryGet, req),
+        memoryUpdate: (req) => call(CHANNELS.chiefMemoryUpdate, req),
+        rollover: (req) => call(CHANNELS.chiefRollover, req),
     },
     stream: {
         onBatch: (listener) => {

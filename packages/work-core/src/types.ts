@@ -12,8 +12,21 @@ export type OutboxId = `obx_${string}`
 export type SubscriptionId = `sub_${string}`
 export type CardId = `crd_${string}`
 export type SnapId = `snp_${string}`
+export type ChiefMessageId = `cmsg_${string}`
+export type ChiefRolloverId = `cro_${string}`
 
-export type IdPrefix = 'wrk' | 'run' | 'art' | 'evt' | 'mnt' | 'obx' | 'sub' | 'crd' | 'snp'
+export type IdPrefix =
+  | 'wrk'
+  | 'run'
+  | 'art'
+  | 'evt'
+  | 'mnt'
+  | 'obx'
+  | 'sub'
+  | 'crd'
+  | 'snp'
+  | 'cmsg'
+  | 'cro'
 
 export const WORK_STATUSES = [
   'shaping',
@@ -583,4 +596,374 @@ export function isTerminalWorkStatus(status: WorkStatus): boolean {
 
 export function isActiveWorkStatus(status: WorkStatus): boolean {
   return !isTerminalWorkStatus(status)
+}
+
+// ---------------------------------------------------------------------------
+// Metis Chief (Unified Continuous Companion) Zero-Dep Types
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_CHIEF_THREAD_ID = 'main' as const
+
+export const CHIEF_MESSAGE_KINDS = [
+  'user',
+  'assistant',
+  'system_notice',
+  'phase_divider',
+  'work_card',
+  'delegation_card',
+  'approval_card',
+  'rollover_marker',
+] as const
+export type ChiefMessageKind = (typeof CHIEF_MESSAGE_KINDS)[number]
+
+export const CHIEF_MESSAGE_ROLES = ['user', 'assistant', 'system'] as const
+export type ChiefMessageRole = (typeof CHIEF_MESSAGE_ROLES)[number]
+
+export const CHIEF_ROLLOVER_REASONS = [
+  'initial',
+  'watermark',
+  'engine_switch',
+  'model_switch',
+  'recovery',
+  'manual',
+] as const
+export type ChiefRolloverReason = (typeof CHIEF_ROLLOVER_REASONS)[number]
+
+export const MAX_CHIEF_MEMORY_SNAPSHOT_BYTES = 2560
+export const MAX_CHIEF_MEMORY_PREFERENCES = 10
+export const MAX_CHIEF_MEMORY_DECISIONS = 12
+export const MAX_CHIEF_MEMORY_OPEN_THREADS = 12
+export const MAX_CHIEF_MEMORY_DIGEST_BYTES = 900
+
+export interface ChiefMemoryDecision {
+  readonly workId?: string
+  readonly summary: string
+  readonly decidedAt: string
+}
+
+export interface ChiefMemoryOpenThread {
+  readonly topic: string
+  readonly workId?: string
+  readonly childSessionId?: string
+  readonly workspace?: string
+  readonly status: string
+}
+
+export interface ChiefMemorySnapshot {
+  readonly schemaVersion: 1
+  readonly userPreferences: readonly string[]
+  readonly activeDecisions: readonly ChiefMemoryDecision[]
+  readonly openThreads: readonly ChiefMemoryOpenThread[]
+  readonly recentRolloverDigest: string
+  readonly legacyCoordinatorRefs?: Readonly<Record<string, string>>
+}
+
+export const DEFAULT_CHIEF_MEMORY_SNAPSHOT: ChiefMemorySnapshot = Object.freeze({
+  schemaVersion: 1,
+  userPreferences: Object.freeze([]),
+  activeDecisions: Object.freeze([]),
+  openThreads: Object.freeze([]),
+  recentRolloverDigest: '',
+})
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) return ''
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
+  let used = 0
+  let out = ''
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (used + chBytes > maxBytes) break
+    out += ch
+    used += chBytes
+  }
+  return out
+}
+
+function measureSnapshotBytes(snapshot: ChiefMemorySnapshot): number {
+  return Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+}
+
+export function normalizeChiefMemorySnapshot(raw: unknown): ChiefMemorySnapshot {
+  const source =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+
+  const userPreferences: string[] = []
+  if (Array.isArray(source.userPreferences)) {
+    const seenPrefs = new Set<string>()
+    for (const item of source.userPreferences) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed.length === 0 || seenPrefs.has(trimmed)) continue
+      seenPrefs.add(trimmed)
+      userPreferences.push(trimmed)
+      if (userPreferences.length >= MAX_CHIEF_MEMORY_PREFERENCES) break
+    }
+  }
+
+  const activeDecisions: ChiefMemoryDecision[] = []
+  if (Array.isArray(source.activeDecisions)) {
+    for (const item of source.activeDecisions) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const summary = typeof rec.summary === 'string' ? rec.summary.trim() : ''
+      if (summary.length === 0) continue
+      const decidedAt = typeof rec.decidedAt === 'string' ? rec.decidedAt.trim() : ''
+      const workId =
+        typeof rec.workId === 'string' && rec.workId.trim().length > 0
+          ? rec.workId.trim()
+          : undefined
+      activeDecisions.push({
+        ...(workId !== undefined ? { workId } : {}),
+        summary,
+        decidedAt,
+      })
+      if (activeDecisions.length >= MAX_CHIEF_MEMORY_DECISIONS) break
+    }
+  }
+
+  const openThreads: ChiefMemoryOpenThread[] = []
+  if (Array.isArray(source.openThreads)) {
+    for (const item of source.openThreads) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const topic = typeof rec.topic === 'string' ? rec.topic.trim() : ''
+      if (topic.length === 0) continue
+      const status = typeof rec.status === 'string' ? rec.status.trim() : ''
+      const workId =
+        typeof rec.workId === 'string' && rec.workId.trim().length > 0
+          ? rec.workId.trim()
+          : undefined
+      const childSessionId =
+        typeof rec.childSessionId === 'string' && rec.childSessionId.trim().length > 0
+          ? rec.childSessionId.trim()
+          : undefined
+      const workspace =
+        typeof rec.workspace === 'string' && rec.workspace.trim().length > 0
+          ? rec.workspace.trim()
+          : undefined
+      openThreads.push({
+        topic,
+        ...(workId !== undefined ? { workId } : {}),
+        ...(childSessionId !== undefined ? { childSessionId } : {}),
+        ...(workspace !== undefined ? { workspace } : {}),
+        status,
+      })
+      if (openThreads.length >= MAX_CHIEF_MEMORY_OPEN_THREADS) break
+    }
+  }
+
+  let recentRolloverDigest =
+    typeof source.recentRolloverDigest === 'string'
+      ? truncateUtf8Bytes(source.recentRolloverDigest, MAX_CHIEF_MEMORY_DIGEST_BYTES)
+      : ''
+
+  const legacyEntries: Array<[string, string]> = []
+  if (
+    source.legacyCoordinatorRefs &&
+    typeof source.legacyCoordinatorRefs === 'object' &&
+    !Array.isArray(source.legacyCoordinatorRefs)
+  ) {
+    for (const [k, v] of Object.entries(source.legacyCoordinatorRefs as Record<string, unknown>)) {
+      const cleanKey = k.trim()
+      const cleanVal = typeof v === 'string' ? v.trim() : ''
+      if (cleanKey.length === 0 || cleanVal.length === 0) continue
+      legacyEntries.push([cleanKey, cleanVal])
+    }
+  }
+
+  const build = (): ChiefMemorySnapshot => ({
+    schemaVersion: 1,
+    userPreferences,
+    activeDecisions,
+    openThreads,
+    recentRolloverDigest,
+    ...(legacyEntries.length > 0
+      ? { legacyCoordinatorRefs: Object.fromEntries(legacyEntries) }
+      : {}),
+  })
+
+  let snapshot = build()
+  let totalBytes = measureSnapshotBytes(snapshot)
+
+  while (totalBytes > MAX_CHIEF_MEMORY_SNAPSHOT_BYTES && recentRolloverDigest.length > 0) {
+    const overflow = totalBytes - MAX_CHIEF_MEMORY_SNAPSHOT_BYTES
+    const currentDigestBytes = Buffer.byteLength(recentRolloverDigest, 'utf8')
+    const nextBudget = Math.max(0, currentDigestBytes - overflow)
+    const truncated = truncateUtf8Bytes(recentRolloverDigest, nextBudget)
+    recentRolloverDigest =
+      truncated.length < recentRolloverDigest.length
+        ? truncated
+        : truncateUtf8Bytes(recentRolloverDigest, Math.max(0, nextBudget - 1))
+    snapshot = build()
+    totalBytes = measureSnapshotBytes(snapshot)
+  }
+
+  while (totalBytes > MAX_CHIEF_MEMORY_SNAPSHOT_BYTES && openThreads.length > 0) {
+    openThreads.pop()
+    snapshot = build()
+    totalBytes = measureSnapshotBytes(snapshot)
+  }
+
+  while (totalBytes > MAX_CHIEF_MEMORY_SNAPSHOT_BYTES && activeDecisions.length > 0) {
+    activeDecisions.pop()
+    snapshot = build()
+    totalBytes = measureSnapshotBytes(snapshot)
+  }
+
+  while (totalBytes > MAX_CHIEF_MEMORY_SNAPSHOT_BYTES && userPreferences.length > 0) {
+    userPreferences.pop()
+    snapshot = build()
+    totalBytes = measureSnapshotBytes(snapshot)
+  }
+
+  while (totalBytes > MAX_CHIEF_MEMORY_SNAPSHOT_BYTES && legacyEntries.length > 0) {
+    legacyEntries.pop()
+    snapshot = build()
+    totalBytes = measureSnapshotBytes(snapshot)
+  }
+
+  return snapshot
+}
+
+export interface ChiefThreadRecord {
+  readonly id: string
+  readonly activeSessionId: string | null
+  readonly activeEngine: string | null
+  readonly activeProvider: string | null
+  readonly activeModel: string | null
+  readonly activeEffort: string | null
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly memoryUpdatedAt: string | null
+  readonly memoryCoveredSeq: number
+  readonly contextWatermark: number
+  readonly rolloverCount: number
+  readonly lastWorkEventSeq: number
+  readonly lastWsCatalogHash: string
+  readonly revision: number
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface ChiefMessageRecord {
+  readonly seq: number
+  readonly id: ChiefMessageId
+  readonly threadId: string
+  readonly kind: ChiefMessageKind
+  readonly role: ChiefMessageRole
+  readonly backingSessionId: string | null
+  readonly backingEventSeq: number | null
+  readonly turnId: string | null
+  readonly contentMd: string
+  readonly blocks: readonly unknown[]
+  readonly meta: Readonly<Record<string, unknown>>
+  readonly createdAt: string
+}
+
+export interface ChiefRolloverRecord {
+  readonly id: ChiefRolloverId
+  readonly threadId: string
+  readonly fromSessionId: string | null
+  readonly toSessionId: string
+  readonly fromEngine: string | null
+  readonly toEngine: string | null
+  readonly fromModel: string | null
+  readonly toModel: string | null
+  readonly reason: ChiefRolloverReason
+  readonly watermarkAtRollover: number
+  readonly summaryArtifactId: ArtifactId | null
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly tailMessageSeq: number
+  readonly createdAt: string
+}
+
+export interface UpdateChiefThreadInput {
+  readonly activeSessionId?: string | null
+  readonly activeEngine?: string | null
+  readonly activeProvider?: string | null
+  readonly activeModel?: string | null
+  readonly activeEffort?: string | null
+  readonly memorySnapshot?: ChiefMemorySnapshot
+  readonly memoryUpdatedAt?: string | null
+  readonly memoryCoveredSeq?: number
+  readonly contextWatermark?: number
+  readonly rolloverCount?: number
+  readonly lastWorkEventSeq?: number
+  readonly lastWsCatalogHash?: string
+  readonly expectedRevision?: number
+}
+
+export interface AppendChiefMessageInput {
+  readonly threadId?: string
+  readonly kind: ChiefMessageKind
+  readonly role: ChiefMessageRole
+  readonly backingSessionId?: string | null
+  readonly backingEventSeq?: number | null
+  readonly turnId?: string | null
+  readonly contentMd: string
+  readonly blocks?: readonly unknown[]
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly createdAt?: string
+  readonly dedupeByTurn?: boolean
+}
+
+export interface UpdateChiefMessageInput {
+  readonly contentMd?: string
+  readonly blocks?: readonly unknown[]
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly backingSessionId?: string | null
+  readonly backingEventSeq?: number | null
+  readonly turnId?: string | null
+}
+
+export interface ListChiefMessagesQuery {
+  readonly threadId?: string
+  readonly beforeSeq?: number
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
+export interface ListChiefMessagesResult {
+  readonly threadId: string
+  readonly messages: readonly ChiefMessageRecord[]
+  readonly hasMoreBefore: boolean
+  readonly latestSeq: number
+}
+
+export interface RecordChiefRolloverInput {
+  readonly threadId?: string
+  readonly fromSessionId?: string | null
+  readonly toSessionId: string
+  readonly fromEngine?: string | null
+  readonly toEngine?: string | null
+  readonly fromModel?: string | null
+  readonly toModel?: string | null
+  readonly reason: ChiefRolloverReason
+  readonly watermarkAtRollover?: number
+  readonly summaryArtifactId?: ArtifactId | null
+  readonly memorySnapshot?: ChiefMemorySnapshot
+  readonly memoryCoveredSeq?: number
+  readonly tailMessageSeq?: number
+  readonly activeProvider?: string | null
+  readonly activeEffort?: string | null
+  readonly actor?: string
+}
+
+export interface RecordChiefRolloverResult {
+  readonly rollover: ChiefRolloverRecord
+  readonly thread: ChiefThreadRecord
+}
+
+export interface RecallChiefMessagesQuery {
+  readonly threadId?: string
+  readonly query: string
+  readonly limit?: number
+  readonly kinds?: readonly ChiefMessageKind[]
+  readonly roles?: readonly ChiefMessageRole[]
+}
+
+export interface ScoredChiefMessageHit {
+  readonly message: ChiefMessageRecord
+  readonly score: number
+  readonly matchedVia: 'fts5' | 'like'
 }

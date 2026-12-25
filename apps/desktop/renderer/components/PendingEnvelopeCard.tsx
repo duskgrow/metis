@@ -413,7 +413,7 @@ export function PendingEnvelopeCard({
           {!item.source.workspaceLabel &&
             !item.source.workId &&
             !item.source.sessionId && (
-              <span className="bridge-lineage-seg">控制室</span>
+              <span className="bridge-lineage-seg">事项账本</span>
             )}
         </nav>
 

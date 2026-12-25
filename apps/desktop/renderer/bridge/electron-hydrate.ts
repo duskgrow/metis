@@ -40,6 +40,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import { syncDraftSessionWithRolePreset } from "./role-preset-utils";
 import {
   mapAcpConfigOptionsToMode,
   normalizePermissionMode,
@@ -146,6 +147,7 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     pendingQuestionsBySession: {},
     queuedMessagesBySession: {},
     workItems: [],
+    chiefByNode: {},
     identityFingerprint: "",
     deviceId: "",
     deviceLabel: "",
@@ -461,6 +463,7 @@ export function mergeNodeSessions(
           ? prev.agentAvailable
           : undefined;
     const nextOrigin = s.origin ?? prev.origin;
+    const nextDelegatedByChief = s.delegatedByChief ?? prev.delegatedByChief;
     const nextParentSessionId = s.parentSessionId ?? prev.parentSessionId;
     const nextForkedFromSessionId =
       s.forkedFromSessionId ?? prev.forkedFromSessionId;
@@ -607,6 +610,7 @@ export function mergeNodeSessions(
         ? { agentAvailable: nextAgentAvailable }
         : {}),
       ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
+      ...(nextDelegatedByChief === true ? { delegatedByChief: true } : {}),
       ...(nextParentSessionId !== undefined
         ? { parentSessionId: nextParentSessionId }
         : {}),
@@ -862,6 +866,7 @@ export async function hydrateNodeModelsAndSettings(
     if (!state.activeProvider)
       state.activeProvider = externalModelEntries[0]?.provider;
   }
+  syncDraftSessionWithRolePreset(state, nodeId);
   if (settingsRes?.ok && settingsRes.data !== undefined) {
     state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data);
   }
@@ -1269,6 +1274,7 @@ export function normalizeHostSessionSummaries(
         ? { latestCursorId: summary.latestCursorId }
         : {}),
       ...(origin ? { origin } : {}),
+      ...(summary.delegatedByChief === true ? { delegatedByChief: true } : {}),
       ...(subagentMode ? { subagentMode } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
       ...(subagentName ? { subagentName } : {}),
@@ -1600,6 +1606,7 @@ export async function hydrateNodeTier1(
     } else if (!state.activeProvider && existingExternal.length > 0) {
       state.activeProvider = existingExternal[0]?.provider;
     }
+    syncDraftSessionWithRolePreset(state, nodeId);
   } else if (!api.models?.list) {
     hydration.modelsLoaded = true;
   }
@@ -1728,6 +1735,7 @@ export async function hydrateNodeTier2(
       state.activeProvider = externalModelEntries[0]?.provider;
     }
   }
+  syncDraftSessionWithRolePreset(state, nodeId);
 
   if (settingsRes?.ok && settingsRes.data !== undefined) {
     state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data);
@@ -1764,6 +1772,7 @@ export async function hydrateNodeTier2(
     settingsRes,
     acpEnginesRes,
     runtimeEnginesRes,
+    rolesRes,
   ].filter((r) => r !== undefined).length;
   const succeededCount = [
     mcpRes,
@@ -1771,6 +1780,7 @@ export async function hydrateNodeTier2(
     settingsRes,
     acpEnginesRes,
     runtimeEnginesRes,
+    rolesRes,
   ].filter((r) => r?.ok).length;
 
   if (attemptedCount > 0 && succeededCount === 0) {

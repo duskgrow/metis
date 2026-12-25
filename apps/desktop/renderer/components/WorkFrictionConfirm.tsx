@@ -18,6 +18,7 @@ export interface WorkFrictionPayload {
   readonly resolution?: WorkConflictResolution;
   readonly targetWorkId?: WorkId;
   readonly reason?: string;
+  readonly note?: string;
   readonly explicitChecklist?: readonly string[];
   readonly candidateTargets?: readonly WorkRecordDto[];
 }
@@ -40,6 +41,7 @@ interface WorkFrictionConfirmProps {
 
 const ACTION_TITLE: Readonly<Partial<Record<WorkActionType, string>>> = {
   approve: "确认重要决策",
+  redirect: "确认调整方向",
   compost: "放弃并归档工作项",
   supersede: "替换为新方案",
   resolve_conflict: "解决分歧",
@@ -62,6 +64,7 @@ function buildConfirmChecklist(
   const cardChecklist = card?.l1.actions.find(
     (a) =>
       (action === "approve" && a.id === "approve") ||
+      (action === "redirect" && a.id === "redirect") ||
       (action === "compost" && a.id === "compost") ||
       (action === "supersede" && a.id === "supersede") ||
       (action === "resolve_conflict" && a.primary === true),

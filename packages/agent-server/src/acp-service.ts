@@ -13,6 +13,7 @@ import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   deriveCompatPermissionModeFromRole,
   escapeCommandPatternLiteral,
@@ -55,6 +56,7 @@ import {
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostSessionForkResponse,
+  type HostSessionOrigin,
   type HostSessionRewindResponse,
   type HostSessionState,
   type MetisCapabilityId,
@@ -113,6 +115,7 @@ import {
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
+  shouldAttachMetisWork,
   type AgyBackendMode,
   type AgyRoleCompiler,
   type CompiledAgyRole,
@@ -149,9 +152,11 @@ import {
 } from './session-event-bus.ts'
 import {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  buildWorkMcpServerSpec,
   sanitizeHostMcpServerSummary,
   type HostMcpCatalogProvider,
 } from './mcp-catalog.ts'
+import type { WorkMcpRole } from '@metis/work-core'
 import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
@@ -544,7 +549,7 @@ export interface AcpSessionSummary {
   readonly pendingElicitations: readonly AcpPendingElicitationView[]
   readonly capabilities?: AcpAgentCapabilities
   readonly lastSeq: number
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: AcpSubagentMode
   readonly subagentLabel?: string
@@ -593,7 +598,7 @@ export interface PersistedAcpSessionFile {
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
   readonly branch?: string
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: AcpSubagentMode
   readonly subagentLabel?: string
@@ -633,6 +638,7 @@ export type ExecCommandFn = (
 
 export interface MetisAcpServiceOptions {
   readonly configFile: string
+  readonly metisHome?: string
   readonly sessionsDir?: string
   readonly sharedSpawnCwd?: string
   readonly now?: () => number
@@ -790,7 +796,7 @@ interface TrackedSession {
   tier?: AcpTierInfo
   usage?: AcpUsageSnapshot
   lastTelemetry?: AcpTurnTelemetry
-  origin?: 'subagent'
+  origin?: HostSessionOrigin
   parentSessionId?: string
   subagentMode?: AcpSubagentMode
   subagentLabel?: string
@@ -1614,6 +1620,22 @@ function isBuiltinMetisMcpSpec(spec: AcpMcpServerSpec): boolean {
     }
   }
   return false
+}
+
+function resolveWorkMcpRoleForSession(
+  role: MetisRoleSpec | undefined,
+  origin?: HostSessionOrigin,
+): WorkMcpRole {
+  if (origin === 'chief' || role?.id === CHIEF_METIS_ROLE_ID) {
+    return 'router'
+  }
+  const workRole = role?.runtime?.workRole?.trim().toLowerCase()
+  if (workRole === 'execute') return 'execute'
+  if (workRole === 'worker') return 'worker'
+  if (workRole === 'router' || workRole === 'coordinator' || workRole === 'classifier') {
+    return 'router'
+  }
+  return 'router'
 }
 
 function computeProjectEnvDelta(
@@ -2999,6 +3021,7 @@ function diffHydratedTranscriptEvents(
 export class MetisAcpService implements HostExternalEngineRuntime {
   readonly protocol = 'acp' as const
   private readonly configFile: string
+  private readonly metisHome: string
   private readonly sessionsDir: string
   private readonly sharedSpawnCwd: string
   private readonly now: () => number
@@ -3053,6 +3076,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   constructor(options: MetisAcpServiceOptions) {
     this.configFile = options.configFile
+    this.metisHome = options.metisHome?.trim()
+      ? resolve(options.metisHome.trim())
+      : dirname(resolve(options.configFile))
     this.sessionsDir = options.sessionsDir
       ? resolve(options.sessionsDir)
       : resolveMetisAcpSessionsDir(dirname(resolve(options.configFile)))
@@ -3216,7 +3242,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   private resolveDelegationContextForSession(params: {
     readonly role: MetisRoleSpec
-    readonly origin?: 'subagent'
+    readonly origin?: HostSessionOrigin
     readonly parentSessionId?: string
     readonly subagentMode?: AcpSubagentMode
     readonly delegationDepth?: number
@@ -3280,6 +3306,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly userSpecs?: readonly AcpMcpServerSpec[]
     readonly capabilities?: AcpAgentCapabilities
     readonly resolvedRole?: MetisRoleSpec
+    readonly origin?: HostSessionOrigin
     readonly remainingDelegationDepth?: number
   }): Promise<{
     readonly specs: readonly AcpMcpServerSpec[] | undefined
@@ -3292,7 +3319,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     )
 
     let effectiveSpecs: AcpMcpServerSpec[] = baseSpecs
-    if (hasExternalStdio && this.projectEnvResolver) {
+    if (hasExternalStdio && this.projectEnvResolver && params.origin !== 'chief') {
       try {
         const resolved = await this.projectEnvResolver.resolveProjectEnv({
           cwd: params.cwd,
@@ -3323,6 +3350,30 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         attachedBuiltinSet.add('metis-work')
       }
     }
+    const effectiveRole = params.resolvedRole ?? this.roleRegistry?.getRole(DEFAULT_METIS_ROLE_ID)
+    if (
+      !attachedBuiltinSet.has('metis-work') &&
+      params.capabilities?.supportsStdioMcp !== false &&
+      shouldAttachMetisWork(effectiveRole, params.origin)
+    ) {
+      const workMcpRole = resolveWorkMcpRoleForSession(effectiveRole, params.origin)
+      const workSpec = buildWorkMcpServerSpec({
+        metisHome: this.metisHome,
+        role: workMcpRole,
+      })
+      effectiveSpecs = [
+        ...effectiveSpecs,
+        {
+          transport: 'stdio',
+          name: workSpec.name,
+          command: workSpec.command,
+          ...(workSpec.args ? { args: [...workSpec.args] } : {}),
+          ...(workSpec.env ? { env: [...workSpec.env] } : {}),
+          estimatedSchemaBytes: workSpec.estimatedSchemaBytes,
+        },
+      ]
+      attachedBuiltinSet.add('metis-work')
+    }
     const capabilityBridgeActive =
       this.terminalBackend === 'metis-mcp' ||
       this.delegationBackend === 'metis-mcp' ||
@@ -3332,7 +3383,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.internalCapabilityBridge &&
       params.capabilities?.supportsStdioMcp !== false
     ) {
-      const effectiveRole = params.resolvedRole ?? this.roleRegistry?.getRole(DEFAULT_METIS_ROLE_ID)
       const attachTerminal =
         this.terminalBackend === 'metis-mcp' &&
         (effectiveRole ? shouldAttachMetisTerminal(effectiveRole) : true)
@@ -5171,7 +5221,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly roleId?: string
     readonly model?: string
     readonly onAsk?: MetisOnAskPolicy
-    readonly origin?: 'subagent'
+    readonly origin?: HostSessionOrigin
     readonly parentSessionId?: string
     readonly subagentMode?: AcpSubagentMode
     readonly subagentLabel?: string
@@ -5207,7 +5257,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         canonicalRoleId = resolvedRole.id
       }
     } else if (this.roleRegistry) {
-      resolvedRole = this.roleRegistry.getRole(DEFAULT_METIS_ROLE_ID)
+      const fallbackRoleId =
+        params.origin === 'chief' ? CHIEF_METIS_ROLE_ID : DEFAULT_METIS_ROLE_ID
+      resolvedRole = this.roleRegistry.getRole(fallbackRoleId)
       if (resolvedRole) {
         canonicalRoleId = resolvedRole.id
       }
@@ -5269,7 +5321,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         resolvedMcpSpecs = filtered
         retainedInlineMcpServers = cloneAcpMcpServerSpecs(filtered)
       }
-    } else {
+    } else if (params.origin !== 'chief') {
       const defaultNames = normalizeMcpServerNames(
         this.config.engines[driver.id]?.defaultMcpServerNames,
       )
@@ -5291,6 +5343,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       userSpecs: resolvedMcpSpecs,
       capabilities: cachedCaps,
       resolvedRole,
+      ...(params.origin ? { origin: params.origin } : {}),
       ...(remainingDelegationDepth !== undefined ? { remainingDelegationDepth } : {}),
     })
     const launchMcpSpecs = preparedMcp.specs
@@ -5336,6 +5389,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ? { attachedMcpServers: attachedMcpNames }
           : {}),
         ...(systemPromptAppend ? { extraSystemPromptAppend: systemPromptAppend } : {}),
+        ...(params.origin ? { origin: params.origin } : {}),
         platform: this.platform,
       })
       openExtraArgs = compiledAgyRole.extraArgs
@@ -6734,6 +6788,75 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
+  /**
+   * Atomically migrate tracked ACP child sessions and `subagentChildren` catalog
+   * entries from `fromParentSessionId` to `toParentSessionId`, persisting all
+   * affected records so archiving the old parent never throws `SESSION_BUSY` or
+   * cascade-archives reparented children.
+   */
+  async reparentChildren(fromParentSessionId: string, toParentSessionId: string): Promise<number> {
+    const fromParentId = optStr(fromParentSessionId)
+    const toParentId = optStr(toParentSessionId)
+    if (!fromParentId || !toParentId || fromParentId === toParentId) return 0
+
+    await this.ensurePersistedSessionsLoaded()
+
+    const fromParent = this.trackedSessions.get(fromParentId)
+    const toParent = this.trackedSessions.get(toParentId)
+    const movedChildIds = new Set<string>()
+    const movedCatalogEntries = new Map<string, AcpSubagentChildSummary>()
+
+    if (fromParent?.subagentChildren && fromParent.subagentChildren.length > 0) {
+      for (const entry of fromParent.subagentChildren) {
+        if (entry.id === toParentId || entry.id === fromParentId) continue
+        movedCatalogEntries.set(entry.id, entry)
+        movedChildIds.add(entry.id)
+      }
+      fromParent.subagentChildren = undefined
+    }
+
+    const modifiedChildren: TrackedSession[] = []
+    for (const candidate of this.trackedSessions.values()) {
+      if (candidate.parentSessionId !== fromParentId) continue
+      if (candidate.sessionId === toParentId || candidate.sessionId === fromParentId) continue
+      candidate.parentSessionId = toParentId
+      movedChildIds.add(candidate.sessionId)
+      modifiedChildren.push(candidate)
+      if (toParent) {
+        this.upsertParentSubagentChild(toParent, candidate)
+      }
+    }
+
+    if (toParent && movedCatalogEntries.size > 0) {
+      const existingList = toParent.subagentChildren ?? []
+      const seen = new Set(existingList.map((c) => c.id))
+      const appended: AcpSubagentChildSummary[] = []
+      for (const entry of movedCatalogEntries.values()) {
+        if (seen.has(entry.id)) continue
+        seen.add(entry.id)
+        appended.push(entry)
+      }
+      if (appended.length > 0) {
+        toParent.subagentChildren = [...existingList, ...appended]
+      }
+    }
+
+    for (const child of modifiedChildren) {
+      this.flushSessionNow(child)
+      this.eventBus.notify(child.sessionId)
+    }
+    if (fromParent && movedCatalogEntries.size > 0) {
+      this.flushSessionNow(fromParent)
+      this.eventBus.notify(fromParentId)
+    }
+    if (toParent && movedChildIds.size > 0) {
+      this.flushSessionNow(toParent)
+      this.eventBus.notify(toParentId)
+    }
+
+    return movedChildIds.size
+  }
+
   async archiveSession(
     sessionId: string,
     opts?: { readonly force?: boolean },
@@ -7023,6 +7146,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       userSpecs: forkedMcpServers,
       capabilities: forkCapabilities,
       resolvedRole,
+      ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(forkRemainingDepth !== undefined ? { remainingDelegationDepth: forkRemainingDepth } : {}),
     })
     const launchForkMcpServers =
@@ -7067,6 +7191,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(tracked.systemPromptAppend
           ? { extraSystemPromptAppend: tracked.systemPromptAppend }
           : {}),
+        ...(tracked.origin ? { origin: tracked.origin } : {}),
         platform: this.platform,
       })
       forkAdditionalDirs = [
@@ -7535,6 +7660,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         userSpecs: resolvedMcpSpecs,
         capabilities: knownCapabilities,
         resolvedRole,
+        ...(tracked.origin ? { origin: tracked.origin } : {}),
         ...(resumeRemainingDepth !== undefined
           ? { remainingDelegationDepth: resumeRemainingDepth }
           : {}),
@@ -7577,6 +7703,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(tracked.systemPromptAppend
             ? { extraSystemPromptAppend: tracked.systemPromptAppend }
             : {}),
+          ...(tracked.origin ? { origin: tracked.origin } : {}),
           platform: this.platform,
         })
         resumeExtraArgs = compiledAgyRole.extraArgs
@@ -10585,7 +10712,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
     const driverName =
       optStr(raw.driverName) ?? this.getDriver(driverId)?.displayName ?? driverId
-    const origin = raw.origin === 'subagent' ? ('subagent' as const) : undefined
+    const origin: HostSessionOrigin | undefined =
+      raw.origin === 'subagent' || raw.origin === 'chief' ? raw.origin : undefined
     const parentSessionId = optStr(raw.parentSessionId)
     const subagentMode =
       parsePersistedSubagentMode(raw.subagentMode) ?? (origin === 'subagent' ? 'one-shot' : undefined)

@@ -1,6 +1,6 @@
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
-export const SCHEMA_SQL = `
+export const SCHEMA_V1_SQL = `
 -- ============================================================================
 -- Metis Work OS Kernel Ledger Schema v1 (SQLite WAL + FTS5 trigram)
 -- ============================================================================
@@ -217,3 +217,107 @@ CREATE TRIGGER IF NOT EXISTS trg_artifacts_fts_au AFTER UPDATE OF title, l1_summ
   VALUES (new.rowid, new.title, new.l1_summary, new.l2_detail_json);
 END;
 `
+
+export const SCHEMA_V2_SQL = `
+-- ============================================================================
+-- Metis Work OS Kernel Ledger Schema v2 (Unified Chief companion tables)
+-- ============================================================================
+
+-- 10. Unified Chief singleton/named threads
+CREATE TABLE IF NOT EXISTS chief_threads (
+  id                   TEXT PRIMARY KEY,
+  active_session_id    TEXT,
+  active_engine        TEXT,
+  active_provider      TEXT,
+  active_model         TEXT,
+  active_effort        TEXT,
+  memory_snapshot_json TEXT NOT NULL DEFAULT '{"schemaVersion":1,"userPreferences":[],"activeDecisions":[],"openThreads":[],"recentRolloverDigest":""}',
+  memory_updated_at    TEXT,
+  memory_covered_seq   INTEGER NOT NULL DEFAULT 0,
+  context_watermark    REAL NOT NULL DEFAULT 0.0
+                       CHECK (context_watermark >= 0.0 AND context_watermark <= 1.0),
+  rollover_count       INTEGER NOT NULL DEFAULT 0 CHECK (rollover_count >= 0),
+  last_work_event_seq  INTEGER NOT NULL DEFAULT 0,
+  last_ws_catalog_hash TEXT NOT NULL DEFAULT '',
+  revision             INTEGER NOT NULL DEFAULT 1,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
+);
+
+-- 11. Unified Chief permanent timeline messages
+CREATE TABLE IF NOT EXISTS chief_messages (
+  seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+  id                 TEXT NOT NULL UNIQUE,
+  thread_id          TEXT NOT NULL REFERENCES chief_threads(id) ON DELETE CASCADE,
+  kind               TEXT NOT NULL CHECK (kind IN (
+                       'user','assistant','system_notice','phase_divider',
+                       'work_card','delegation_card','approval_card','rollover_marker'
+                     )),
+  role               TEXT NOT NULL CHECK (role IN ('user','assistant','system')),
+  backing_session_id TEXT,
+  backing_event_seq  INTEGER,
+  turn_id            TEXT,
+  content_md         TEXT NOT NULL DEFAULT '',
+  blocks_json        TEXT NOT NULL DEFAULT '[]',
+  meta_json          TEXT NOT NULL DEFAULT '{}',
+  created_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chief_messages_thread_seq
+  ON chief_messages(thread_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_chief_messages_thread_turn
+  ON chief_messages(thread_id, turn_id, kind) WHERE turn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_chief_messages_backing
+  ON chief_messages(backing_session_id, backing_event_seq)
+  WHERE backing_session_id IS NOT NULL;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chief_messages_fts USING fts5(
+  content_md, blocks_json, meta_json,
+  content='chief_messages', content_rowid='seq',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_chief_messages_fts_ai AFTER INSERT ON chief_messages BEGIN
+  INSERT INTO chief_messages_fts(rowid, content_md, blocks_json, meta_json)
+  VALUES (new.seq, new.content_md, new.blocks_json, new.meta_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chief_messages_fts_ad AFTER DELETE ON chief_messages BEGIN
+  INSERT INTO chief_messages_fts(chief_messages_fts, rowid, content_md, blocks_json, meta_json)
+  VALUES ('delete', old.seq, old.content_md, old.blocks_json, old.meta_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chief_messages_fts_au AFTER UPDATE OF content_md, blocks_json, meta_json ON chief_messages BEGIN
+  INSERT INTO chief_messages_fts(chief_messages_fts, rowid, content_md, blocks_json, meta_json)
+  VALUES ('delete', old.seq, old.content_md, old.blocks_json, old.meta_json);
+  INSERT INTO chief_messages_fts(rowid, content_md, blocks_json, meta_json)
+  VALUES (new.seq, new.content_md, new.blocks_json, new.meta_json);
+END;
+
+-- 12. Unified Chief session rollover audit log
+CREATE TABLE IF NOT EXISTS chief_rollovers (
+  id                    TEXT PRIMARY KEY,
+  thread_id             TEXT NOT NULL REFERENCES chief_threads(id) ON DELETE CASCADE,
+  from_session_id       TEXT,
+  to_session_id         TEXT NOT NULL,
+  from_engine           TEXT,
+  to_engine             TEXT,
+  from_model            TEXT,
+  to_model              TEXT,
+  reason                TEXT NOT NULL CHECK (reason IN (
+                          'initial','watermark','engine_switch',
+                          'model_switch','recovery','manual'
+                        )),
+  watermark_at_rollover REAL NOT NULL DEFAULT 0.0
+                        CHECK (watermark_at_rollover >= 0.0 AND watermark_at_rollover <= 1.0),
+  summary_artifact_id   TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
+  memory_snapshot_json  TEXT NOT NULL DEFAULT '{}',
+  tail_message_seq      INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chief_rollovers_thread_created
+  ON chief_rollovers(thread_id, created_at DESC, id DESC);
+`
+
+export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${SCHEMA_V2_SQL}`

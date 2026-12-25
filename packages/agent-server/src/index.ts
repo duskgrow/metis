@@ -1,8 +1,10 @@
+import { realpathSync } from "node:fs";
 import { hostname, homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AuthorizedDeviceStore,
+  METIS_CHIEF_ROUTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
   type NodeHealthSnapshot,
@@ -22,6 +24,7 @@ import {
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
+  shouldAttachMetisWork,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
@@ -191,6 +194,9 @@ import {
   MAX_WAIT_TIMEOUT_MS,
   MetisDelegationService,
   type DelegationHostRuntimeLike,
+  type DelegationChildLifecycleEvent,
+  type DelegationChildLifecycleKind,
+  type DelegationChildSnapshot,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
   type MetisDelegationNativeToolCallContext,
@@ -456,6 +462,54 @@ import {
   type WorkRouteDef,
 } from "./work-http.ts";
 import {
+  CHIEF_BOOT_CONTEXT_MAX_BYTES,
+  CHIEF_LIVE_STATE_MAX_BYTES,
+  compileChiefBootContext,
+  compileChiefLiveStatePrefix,
+  hashWorkspaceCatalog,
+  type ChiefRecentTurn,
+  type ChiefWorkDeltaEvent,
+  type ChiefWorkSummary,
+  type ChiefWorkspaceSummary,
+  type CompileChiefBootContextInput,
+  type CompileChiefLiveStatePrefixInput,
+} from "./chief-context.ts";
+import {
+  CHIEF_HARD_ROLLOVER_WATERMARK,
+  CHIEF_SOFT_ROLLOVER_WATERMARK,
+  ChiefServiceError,
+  MetisChiefService,
+  type ChiefAppendCardInput,
+  type ChiefDelegationServiceLike,
+  type ChiefHostRuntimeLike,
+  type ChiefMemorySummarizer,
+  type ChiefMemorySummaryInput,
+  type ChiefProactiveWakeupInput,
+  type ChiefServiceStatus,
+  type ChiefSessionPolicyRegistryLike,
+  type ChiefWorkServiceLike,
+  type MetisChiefServiceOptions,
+} from "./chief-service.ts";
+import {
+  DEFAULT_CHIEF_BATCH_COALESCE_MS,
+  DEFAULT_CHIEF_CHILD_COALESCE_MS,
+  DEFAULT_CHIEF_HYGIENE_INTERVAL_MS,
+  DEFAULT_CHIEF_MAX_PROACTIVE_TURNS_PER_10M,
+  MetisChiefLoop,
+  type ChiefL3AlertInput,
+  type ChiefLoopDelegationLike,
+  type ChiefLoopServiceLike,
+  type ChiefLoopWorkServiceLike,
+  type ChiefRouterBatchItemLike,
+  type MetisChiefLoopOptions,
+} from "./chief-loop.ts";
+import {
+  MAX_CHIEF_HTTP_BODY_BYTES,
+  METIS_CHIEF_ROUTE_DEFS,
+  createChiefHttpFetchHandler,
+  type ChiefRouteDef,
+} from "./chief-http.ts";
+import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
   toMetisSessionArtifact,
@@ -567,9 +621,52 @@ import {
 
 export {
   AuthorizedDeviceStore,
+  METIS_CHIEF_ROUTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
 } from "@metis/protocol";
+export {
+  CHIEF_BOOT_CONTEXT_MAX_BYTES,
+  CHIEF_HARD_ROLLOVER_WATERMARK,
+  CHIEF_LIVE_STATE_MAX_BYTES,
+  CHIEF_SOFT_ROLLOVER_WATERMARK,
+  ChiefServiceError,
+  DEFAULT_CHIEF_BATCH_COALESCE_MS,
+  DEFAULT_CHIEF_CHILD_COALESCE_MS,
+  DEFAULT_CHIEF_HYGIENE_INTERVAL_MS,
+  DEFAULT_CHIEF_MAX_PROACTIVE_TURNS_PER_10M,
+  MAX_CHIEF_HTTP_BODY_BYTES,
+  METIS_CHIEF_ROUTE_DEFS,
+  MetisChiefLoop,
+  MetisChiefService,
+  compileChiefBootContext,
+  compileChiefLiveStatePrefix,
+  createChiefHttpFetchHandler,
+  hashWorkspaceCatalog,
+  type ChiefAppendCardInput,
+  type ChiefDelegationServiceLike,
+  type ChiefHostRuntimeLike,
+  type ChiefL3AlertInput,
+  type ChiefLoopDelegationLike,
+  type ChiefLoopServiceLike,
+  type ChiefLoopWorkServiceLike,
+  type ChiefMemorySummarizer,
+  type ChiefMemorySummaryInput,
+  type ChiefProactiveWakeupInput,
+  type ChiefRecentTurn,
+  type ChiefRouteDef,
+  type ChiefRouterBatchItemLike,
+  type ChiefServiceStatus,
+  type ChiefSessionPolicyRegistryLike,
+  type ChiefWorkDeltaEvent,
+  type ChiefWorkServiceLike,
+  type ChiefWorkSummary,
+  type ChiefWorkspaceSummary,
+  type CompileChiefBootContextInput,
+  type CompileChiefLiveStatePrefixInput,
+  type MetisChiefLoopOptions,
+  type MetisChiefServiceOptions,
+};
 export {
   MAX_WORK_HTTP_BODY_BYTES,
   METIS_WORK_ROUTE_DEFS,
@@ -685,6 +782,7 @@ export {
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
+  shouldAttachMetisWork,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
@@ -854,6 +952,9 @@ export {
   MAX_WAIT_TIMEOUT_MS,
   MetisDelegationService,
   type DelegationHostRuntimeLike,
+  type DelegationChildLifecycleEvent,
+  type DelegationChildLifecycleKind,
+  type DelegationChildSnapshot,
   type DelegationSessionMeta,
   type DelegationSessionMetaStoreLike,
   type MetisDelegationNativeToolCallContext,
@@ -1496,7 +1597,7 @@ export function apply(
     metisDelegationEnabled: true,
   });
   const envSettingsStore = new EnvSettingsStore({ metisHome });
-  const projectEnvResolver = new ProjectEnvResolver({ envSettingsStore });
+  const projectEnvResolver = new ProjectEnvResolver({ envSettingsStore, metisHome });
   const fileArtifactStore = new MetisFileArtifactStore({ metisHome });
   const metisSearchService = new MetisSearchService({
     envResolver: projectEnvResolver,
@@ -1558,6 +1659,7 @@ export function apply(
 
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
+    metisHome,
     eventBus: sessionEventBus,
     mcpCatalogProvider,
     roleRegistry,
@@ -1681,12 +1783,101 @@ export function apply(
       fileArtifactStore,
     },
   );
+  let workServiceRef: MetisWorkService | undefined;
+  const listRegisteredWorkspacePaths = (): readonly string[] => {
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    const canonicalize = (target: string): string => {
+      const resolved = resolve(target);
+      try {
+        return realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
+    const normalizeCmp = (target: string): string =>
+      process.platform === "win32" ? target.toLowerCase() : target;
+    const isEqualOrInside = (root: string, candidate: string): boolean => {
+      const rootCmp = normalizeCmp(root);
+      const candCmp = normalizeCmp(candidate);
+      if (rootCmp === candCmp) return true;
+      const rel = relative(rootCmp, candCmp);
+      return (
+        rel.length > 0 &&
+        rel !== ".." &&
+        !rel.startsWith(`..${sep}`) &&
+        !rel.startsWith("../") &&
+        !rel.startsWith("..\\") &&
+        !isAbsolute(rel)
+      );
+    };
+    const canonicalMetisHome = canonicalize(metisHome);
+    const addPath = (raw: unknown): void => {
+      if (typeof raw !== "string") return;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      const canonicalCandidate = canonicalize(trimmed);
+      if (
+        isEqualOrInside(canonicalMetisHome, canonicalCandidate) ||
+        isEqualOrInside(canonicalCandidate, canonicalMetisHome)
+      ) {
+        return;
+      }
+      seen.add(trimmed);
+      paths.push(trimmed);
+    };
+
+    const wsRegistry =
+      (typeof ctx.get === "function"
+        ? (ctx.get("workspaceRegistry") as DshWorkspaceRegistryLike | undefined)
+        : undefined) ??
+      (ctx.workspaceRegistry as DshWorkspaceRegistryLike | undefined);
+    if (wsRegistry) {
+      const snap =
+        typeof wsRegistry.snapshot === "function"
+          ? wsRegistry.snapshot()
+          : undefined;
+      let wsItems: readonly DshWorkspaceItemLike[] = [];
+      if (typeof wsRegistry.list === "function") {
+        try {
+          wsItems = wsRegistry.list() ?? [];
+        } catch {
+          wsItems = [];
+        }
+      } else if (Array.isArray(wsRegistry.items)) {
+        wsItems = wsRegistry.items;
+      } else if (Array.isArray(wsRegistry.workspaces)) {
+        wsItems = wsRegistry.workspaces;
+      } else if (Array.isArray(snap?.items)) {
+        wsItems = snap.items;
+      }
+      for (const item of wsItems) {
+        addPath(item.path ?? item.cwd);
+      }
+    }
+
+    if (workServiceRef) {
+      try {
+        for (const mount of workServiceRef.listWorkspaceMounts()) {
+          if (mount.driver === "git" || mount.driver === "folder") {
+            addPath(mount.rootPath);
+          }
+        }
+      } catch {
+        // Best-effort aggregation: keep DSH workspaces usable if Work ledger cannot be read.
+      }
+    }
+
+    return paths;
+  };
   const metisDelegationService = new MetisDelegationService({
     hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
     roleRegistry,
     sessionMetaStore: sessionPolicyRegistry,
     fileArtifactStore,
     eventBus: sessionEventBus,
+    metisHome,
+    listRegisteredWorkspacePaths,
   });
   metisDelegationServiceRef = metisDelegationService;
   hostRuntime.setDelegationService(metisDelegationService);
@@ -1804,8 +1995,31 @@ export function apply(
       }
     },
   });
+  workServiceRef = workService;
   const workFetchHandler = createWorkFetchHandler(workService);
+
+  const chiefService = new MetisChiefService({
+    metisHome,
+    hostRuntime,
+    workService,
+    delegationService: metisDelegationService,
+    sessionPolicyRegistry,
+    roleRegistry,
+    eventBus: sessionEventBus,
+    listRegisteredWorkspaces: listRegisteredWorkspacePaths,
+  });
+  const chiefLoop = new MetisChiefLoop({
+    chiefService,
+    delegationService: metisDelegationService,
+    workService,
+    wakeOnChildCompletion: false,
+  });
+  const chiefFetchHandler = createChiefHttpFetchHandler(chiefService);
+  provideHostService(ctx, "metisChiefService", chiefService);
+
   ctx.effect?.(() => () => {
+    chiefLoop.dispose();
+    chiefService.dispose();
     void workService.dispose();
   });
 
@@ -1816,6 +2030,14 @@ export function apply(
         methods: [...def.methods],
         requestBody: "buffered",
         fetch: workFetchHandler,
+      });
+    }
+    for (const def of METIS_CHIEF_ROUTE_DEFS) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: "buffered",
+        fetch: chiefFetchHandler,
       });
     }
   } else if (
@@ -1852,6 +2074,41 @@ export function apply(
               def.path,
               workFetchHandler,
               MAX_WORK_HTTP_BODY_BYTES,
+            );
+          },
+        }),
+      );
+    }
+    for (const def of METIS_CHIEF_ROUTE_DEFS) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: "exact",
+          path: def.path,
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
+            }
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
+            }
+            await bridgeNodeRequestToFetch(
+              req,
+              res,
+              def.path,
+              chiefFetchHandler,
+              MAX_CHIEF_HTTP_BODY_BYTES,
             );
           },
         }),

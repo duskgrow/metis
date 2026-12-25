@@ -821,6 +821,7 @@ export function normalizeAcpSessionSummary(
     ...(repoRoot ? { repoRoot } : {}),
     ...(mainRepoRoot ? { mainRepoRoot } : {}),
     ...(origin ? { origin } : {}),
+    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(forkedFromSessionId ? { forkedFromSessionId } : {}),
     ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),

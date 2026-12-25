@@ -1,5 +1,9 @@
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, parse as parsePath, relative, resolve, sep } from 'node:path'
+import { resolveMetisChiefRootDir } from '@metis/dsh-adapter'
 import {
+  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   evaluateMetisPermission,
   isValidRoleId,
@@ -8,6 +12,7 @@ import {
   type HostSessionArtifactReadResponse,
   type HostSessionArtifactsResponse,
   type HostSessionEventsResponse,
+  type HostSessionOrigin,
   type HostSessionState,
   type HostSessionSubagentMode,
   type HostSessionSummary,
@@ -142,7 +147,8 @@ export interface DelegationSessionMeta {
   readonly roleId: string
   readonly cwd?: string
   readonly engine?: string
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
+  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -154,6 +160,48 @@ export interface DelegationSessionMetaStoreLike {
   getSessionMeta(sessionId: string): DelegationSessionMeta | undefined
   listChildSessions(parentSessionId: string): readonly DelegationSessionMeta[]
   recordDelegatedChildMeta?(meta: DelegationSessionMeta): void
+  reparentChildren?(fromParentSessionId: string, toParentSessionId: string): number
+}
+
+export type DelegationChildLifecycleKind =
+  | 'spawned'
+  | 'updated'
+  | 'completed'
+  | 'error'
+  | 'waiting_permission'
+  | 'waiting_question'
+
+export interface DelegationChildSnapshot {
+  readonly childSessionId: string
+  readonly parentSessionId: string
+  readonly roleId: string
+  readonly roleName?: string
+  readonly title?: string
+  readonly cwd?: string
+  readonly engine?: string
+  readonly status: string
+  readonly completed: boolean
+  readonly turnEpoch: number
+  readonly startedAtMs?: number
+  readonly lastActivityMs?: number
+  readonly summary?: string
+  readonly error?: string
+}
+
+export interface DelegationChildLifecycleEvent {
+  readonly kind: DelegationChildLifecycleKind
+  readonly childSessionId: string
+  readonly parentSessionId: string
+  readonly roleId: string
+  readonly roleName?: string
+  readonly title?: string
+  readonly cwd?: string
+  readonly engine?: string
+  readonly status: string
+  readonly turnEpoch: number
+  readonly updatedAtMs: number
+  readonly summary?: string
+  readonly error?: string
 }
 
 export interface MetisDelegationServiceOptions {
@@ -178,12 +226,16 @@ export interface MetisDelegationServiceOptions {
   readonly maxTrackedChildren?: number
   readonly homeDir?: string
   readonly metisHome?: string
+  /** Optional provider returning currently registered workspace root paths for cross-workspace delegation whitelisting. */
+  readonly listRegisteredWorkspacePaths?: () => readonly string[]
 }
+
+type ChildCwdPolicy = 'caller_only' | 'registered_workspaces' | 'unrestricted'
 
 type WakeupChildStatus = 'completed' | 'error' | 'waiting_permission' | 'waiting_question'
 
 interface TrackedChildRecord {
-  readonly meta: DelegationSessionMeta
+  meta: DelegationSessionMeta
   readonly outputPath?: string
   readonly callerCwd?: string
   readonly allowOutsideWorkspace: boolean
@@ -201,6 +253,11 @@ interface TrackedChildRecord {
   activeWaiters: number
   armedForWakeup: boolean
   lastEmittedSubagentSignature?: string
+  lastKnownState?: HostSessionState
+  lastTitle?: string
+  lastSummary?: string
+  lastError?: string
+  lastActivityMs?: number
 }
 
 interface PendingWakeupEntry {
@@ -282,6 +339,12 @@ function containsNulByte(value: unknown, depth = 0): boolean {
 function normalizePathForCompare(targetPath: string): string {
   const resolved = resolve(targetPath)
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isFilesystemRootPath(targetPath: string): boolean {
+  const normalized = resolve(targetPath)
+  const parsed = parsePath(normalized)
+  return normalized === parsed.root
 }
 
 function isEqualOrInsideDir(canonicalRoot: string, canonicalTarget: string): boolean {
@@ -560,6 +623,7 @@ export class MetisDelegationService {
   private readonly maxTrackedChildren: number
   private readonly homeDir?: string
   private readonly metisHome: string
+  private readonly listRegisteredWorkspacePaths?: () => readonly string[]
 
   private readonly trackedChildren = new Map<string, TrackedChildRecord>()
   private readonly inFlightSpawnsByParent = new Map<string, number>()
@@ -568,6 +632,7 @@ export class MetisDelegationService {
   private readonly childInspectDirty = new Set<string>()
   private readonly childLifecycleSyncInFlight = new Set<string>()
   private readonly childLifecycleSyncDirty = new Set<string>()
+  private readonly childLifecycleListeners = new Set<(event: DelegationChildLifecycleEvent) => void>()
   private readonly detachEventBus?: () => void
   private disposed = false
 
@@ -653,6 +718,7 @@ export class MetisDelegationService {
       typeof options.metisHome === 'string' && options.metisHome.trim().length > 0
         ? options.metisHome.trim()
         : options.fileArtifactStore.metisHome
+    this.listRegisteredWorkspacePaths = options.listRegisteredWorkspacePaths
 
     if (this.eventBus) {
       this.detachEventBus = this.eventBus.subscribe((sid) => {
@@ -678,6 +744,181 @@ export class MetisDelegationService {
     this.childInspectDirty.clear()
     this.childLifecycleSyncInFlight.clear()
     this.childLifecycleSyncDirty.clear()
+    this.childLifecycleListeners.clear()
+  }
+
+  /**
+   * Subscribe to read-only delegated child lifecycle events without polling.
+   */
+  onChildLifecycleEvent(listener: (event: DelegationChildLifecycleEvent) => void): () => void {
+    if (this.disposed) return () => {}
+    this.childLifecycleListeners.add(listener)
+    return () => {
+      this.childLifecycleListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Return a read-only snapshot of delegated children owned by `parentSessionId`,
+   * merging live tracked state over persisted metadata.
+   */
+  listChildrenForParent(
+    parentSessionId: string,
+    opts?: { readonly includeCompleted?: boolean },
+  ): DelegationChildSnapshot[] {
+    const trimmed = optTrimmedStr(parentSessionId)
+    if (!trimmed) return []
+    const includeCompleted = opts?.includeCompleted !== false
+    const byId = new Map<string, DelegationChildSnapshot>()
+
+    for (const meta of this.sessionMetaStore.listChildSessions(trimmed)) {
+      const roleName = this.roleRegistry.getRole(meta.roleId)?.name
+      const title = optTrimmedStr(meta.subagentLabel) ?? optTrimmedStr(meta.subagentName)
+      byId.set(meta.sessionId, {
+        childSessionId: meta.sessionId,
+        parentSessionId: trimmed,
+        roleId: meta.roleId,
+        ...(roleName ? { roleName } : {}),
+        ...(title ? { title } : {}),
+        ...(meta.cwd ? { cwd: meta.cwd } : {}),
+        ...(meta.engine ? { engine: meta.engine } : {}),
+        status: 'idle',
+        completed: false,
+        turnEpoch: 0,
+      })
+    }
+
+    for (const [childId, record] of this.trackedChildren.entries()) {
+      if (record.meta.parentSessionId !== trimmed) continue
+      if (!includeCompleted && record.completed) {
+        byId.delete(childId)
+        continue
+      }
+      const roleName = this.roleRegistry.getRole(record.meta.roleId)?.name
+      const title =
+        optTrimmedStr(record.lastTitle) ??
+        optTrimmedStr(record.meta.subagentLabel) ??
+        optTrimmedStr(record.meta.subagentName)
+      const status =
+        record.lastKnownState === 'approval'
+          ? 'waiting_permission'
+          : record.lastKnownState === 'question'
+            ? 'waiting_question'
+            : record.lastKnownState === 'error'
+              ? 'error'
+              : record.lastKnownState === 'running'
+                ? 'running'
+                : record.completed
+                  ? 'completed'
+                  : 'idle'
+      byId.set(childId, {
+        childSessionId: childId,
+        parentSessionId: trimmed,
+        roleId: record.meta.roleId,
+        ...(roleName ? { roleName } : {}),
+        ...(title ? { title } : {}),
+        ...(record.meta.cwd ? { cwd: record.meta.cwd } : {}),
+        ...(record.meta.engine ? { engine: record.meta.engine } : {}),
+        status,
+        completed: record.completed,
+        turnEpoch: record.turnEpoch,
+        startedAtMs: record.turnStartedAtMs,
+        ...(record.lastActivityMs !== undefined ? { lastActivityMs: record.lastActivityMs } : {}),
+        ...(record.lastSummary ? { summary: record.lastSummary } : {}),
+        ...(record.lastError ? { error: record.lastError } : {}),
+      })
+    }
+
+    return [...byId.values()]
+  }
+
+  /**
+   * Atomically migrate tracked children, wakeup queues, in-flight spawn counters,
+   * and persisted child `parentSessionId` metadata from `fromParentSessionId` to
+   * `toParentSessionId` so active children survive chief session rollover and wake
+   * up the new backing session instead of the archived one.
+   */
+  reparentActiveChildren(fromParentSessionId: string, toParentSessionId: string): number {
+    const fromParent = optTrimmedStr(fromParentSessionId)
+    const toParent = optTrimmedStr(toParentSessionId)
+    if (!fromParent || !toParent || fromParent === toParent) return 0
+
+    let trackedMigrated = 0
+    for (const record of this.trackedChildren.values()) {
+      if (record.meta.parentSessionId !== fromParent) continue
+      record.meta = {
+        ...record.meta,
+        parentSessionId: toParent,
+      }
+      record.lastEmittedSubagentSignature = undefined
+      trackedMigrated += 1
+    }
+
+    const fromSpawnCount = this.inFlightSpawnsByParent.get(fromParent) ?? 0
+    if (fromSpawnCount > 0) {
+      this.inFlightSpawnsByParent.delete(fromParent)
+      this.inFlightSpawnsByParent.set(
+        toParent,
+        (this.inFlightSpawnsByParent.get(toParent) ?? 0) + fromSpawnCount,
+      )
+    }
+
+    const fromState = this.parentWakeupStates.get(fromParent)
+    let toState: ParentWakeupState | undefined
+    if (fromState) {
+      this.clearParentWakeupTimers(fromState)
+      toState = this.getOrCreateParentWakeupState(toParent)
+      if (!toState.autoWakeupPaused && fromState.autoWakeupPaused) {
+        toState.autoWakeupPaused = true
+        toState.pauseReason = fromState.pauseReason
+      }
+      toState.consecutiveWakeups = Math.max(
+        toState.consecutiveWakeups,
+        fromState.consecutiveWakeups,
+      )
+      for (const noticeKey of fromState.passiveNoticeKeys) {
+        toState.passiveNoticeKeys.add(noticeKey)
+      }
+      for (const [childId, entry] of fromState.pending.entries()) {
+        const existing = toState.pending.get(childId)
+        if (
+          !existing ||
+          entry.turnEpoch > existing.turnEpoch ||
+          (entry.turnEpoch === existing.turnEpoch && entry.updatedAtMs >= existing.updatedAtMs)
+        ) {
+          toState.pending.set(childId, entry)
+        }
+      }
+      fromState.pending.clear()
+      fromState.passiveNoticeKeys.clear()
+      this.parentWakeupStates.delete(fromParent)
+    }
+
+    const storeMigrated = this.sessionMetaStore.reparentChildren?.(fromParent, toParent) ?? 0
+
+    if (
+      !this.disposed &&
+      toState &&
+      !toState.autoWakeupPaused &&
+      toState.pending.size > 0 &&
+      !toState.coalesceTimer &&
+      !toState.flushInFlight
+    ) {
+      this.scheduleParentWakeupFlush(toParent, this.wakeupCoalesceMs)
+    }
+
+    return Math.max(trackedMigrated, storeMigrated)
+  }
+
+  private emitChildLifecycleListener(event: DelegationChildLifecycleEvent): void {
+    if (this.disposed || this.childLifecycleListeners.size === 0) return
+    for (const listener of [...this.childLifecycleListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Never allow observer errors to disrupt delegation execution.
+      }
+    }
   }
 
   /**
@@ -961,8 +1202,20 @@ export class MetisDelegationService {
     parentSessionId: string,
     input: DelegationSubagentUpdateInput,
     record?: TrackedChildRecord,
+    overrideKind?: DelegationChildLifecycleKind,
   ): void {
-    if (this.disposed || typeof this.hostRuntime.emitSubagentUpdate !== 'function') return
+    if (this.disposed) return
+    const hasRuntimeSink = typeof this.hostRuntime.emitSubagentUpdate === 'function'
+    const hasListeners = this.childLifecycleListeners.size > 0
+    if (!hasRuntimeSink && !hasListeners) return
+
+    if (record) {
+      record.lastKnownState = input.state
+      if (input.title) record.lastTitle = input.title
+      if (input.errorMessage) record.lastError = input.errorMessage
+      record.lastActivityMs = this.now()
+    }
+
     const sig = JSON.stringify([
       input.childSessionId,
       record?.turnEpoch ?? 0,
@@ -982,10 +1235,48 @@ export class MetisDelegationService {
     if (record) {
       record.lastEmittedSubagentSignature = sig
     }
-    try {
-      this.hostRuntime.emitSubagentUpdate(parentSessionId, input)
-    } catch {
-      // Best-effort UI lifecycle broadcast; never disrupt delegation execution.
+    if (hasRuntimeSink) {
+      try {
+        this.hostRuntime.emitSubagentUpdate!(parentSessionId, input)
+      } catch {
+        // Best-effort UI lifecycle broadcast; never disrupt delegation execution.
+      }
+    }
+    if (hasListeners) {
+      const roleId = input.roleId ?? record?.meta.roleId ?? DEFAULT_METIS_ROLE_ID
+      const roleName = this.roleRegistry.getRole(roleId)?.name
+      const kind: DelegationChildLifecycleKind =
+        overrideKind ??
+        (input.state === 'approval'
+          ? 'waiting_permission'
+          : input.state === 'question'
+            ? 'waiting_question'
+            : input.state === 'error'
+              ? 'error'
+              : 'updated')
+      const status =
+        input.state === 'approval'
+          ? 'waiting_permission'
+          : input.state === 'question'
+            ? 'waiting_question'
+            : input.state === 'idle' && record?.completed
+              ? 'completed'
+              : input.state
+      this.emitChildLifecycleListener({
+        kind,
+        childSessionId: input.childSessionId,
+        parentSessionId,
+        roleId,
+        ...(roleName ? { roleName } : {}),
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(input.engine ? { engine: input.engine } : {}),
+        status,
+        turnEpoch: record?.turnEpoch ?? 0,
+        updatedAtMs: this.now(),
+        ...(record?.lastSummary ? { summary: record.lastSummary } : {}),
+        ...(input.errorMessage ? { error: input.errorMessage } : {}),
+      })
     }
   }
 
@@ -1038,7 +1329,13 @@ export class MetisDelegationService {
   }
 
   private async syncChildLifecycleFromSummary(childSessionId: string): Promise<void> {
-    if (this.disposed || typeof this.hostRuntime.emitSubagentUpdate !== 'function') return
+    if (
+      this.disposed ||
+      (typeof this.hostRuntime.emitSubagentUpdate !== 'function' &&
+        this.childLifecycleListeners.size === 0)
+    ) {
+      return
+    }
     if (this.childLifecycleSyncInFlight.has(childSessionId)) {
       this.childLifecycleSyncDirty.add(childSessionId)
       return
@@ -1181,13 +1478,25 @@ export class MetisDelegationService {
           break
         }
 
+        const latestParentSessionId = latestRecord.meta.parentSessionId
+        if (!latestParentSessionId) break
+        if (latestParentSessionId !== parentSessionId) {
+          const latestParentMeta = this.getSessionMeta(latestParentSessionId)
+          if (
+            latestParentMeta?.origin === 'subagent' &&
+            latestParentMeta.subagentMode !== 'continuable'
+          ) {
+            break
+          }
+        }
+
         const wakeupStatus = this.classifyChildSummaryForWakeup(latestRecord, summary)
         if (wakeupStatus) {
           if (wakeupStatus === 'completed' || wakeupStatus === 'error') {
             this.markChildCompleted(childSessionId, true)
             // Eagerly mirror artifacts into the parent store even if auto-wakeup is paused.
             await this.mirrorChildArtifacts({
-              parentSessionId,
+              parentSessionId: latestParentSessionId,
               childSessionId,
               childRoleId: latestRecord.meta.roleId,
               outputPath: latestRecord.outputPath,
@@ -1198,9 +1507,11 @@ export class MetisDelegationService {
 
           // Re-check all invariants after async artifact mirroring before enqueueing.
           const afterMirrorRecord = this.trackedChildren.get(childSessionId)
+          const finalParentSessionId = afterMirrorRecord?.meta.parentSessionId
           if (
             !this.disposed &&
             afterMirrorRecord === record &&
+            finalParentSessionId &&
             afterMirrorRecord.turnEpoch === observedTurnEpoch &&
             afterMirrorRecord.armedForWakeup &&
             afterMirrorRecord.notifyOnComplete &&
@@ -1208,7 +1519,37 @@ export class MetisDelegationService {
             afterMirrorRecord.consumedTurnEpoch < observedTurnEpoch &&
             afterMirrorRecord.cancelledByCallerTurnEpoch < observedTurnEpoch
           ) {
-            const parentState = this.getOrCreateParentWakeupState(parentSessionId)
+            afterMirrorRecord.lastKnownState =
+              wakeupStatus === 'waiting_permission'
+                ? 'approval'
+                : wakeupStatus === 'waiting_question'
+                  ? 'question'
+                  : wakeupStatus === 'error'
+                    ? 'error'
+                    : 'idle'
+            afterMirrorRecord.lastActivityMs = this.now()
+            const roleName = this.roleRegistry.getRole(afterMirrorRecord.meta.roleId)?.name
+            const title =
+              optTrimmedStr(summary.title) ??
+              optTrimmedStr(afterMirrorRecord.lastTitle) ??
+              optTrimmedStr(afterMirrorRecord.meta.subagentLabel)
+            if (title) afterMirrorRecord.lastTitle = title
+            this.emitChildLifecycleListener({
+              kind: wakeupStatus,
+              childSessionId,
+              parentSessionId: finalParentSessionId,
+              roleId: afterMirrorRecord.meta.roleId,
+              ...(roleName ? { roleName } : {}),
+              ...(title ? { title } : {}),
+              ...(afterMirrorRecord.meta.cwd ? { cwd: afterMirrorRecord.meta.cwd } : {}),
+              ...(afterMirrorRecord.meta.engine ? { engine: afterMirrorRecord.meta.engine } : {}),
+              status: wakeupStatus,
+              turnEpoch: observedTurnEpoch,
+              updatedAtMs: this.now(),
+              ...(afterMirrorRecord.lastSummary ? { summary: afterMirrorRecord.lastSummary } : {}),
+              ...(afterMirrorRecord.lastError ? { error: afterMirrorRecord.lastError } : {}),
+            })
+            const parentState = this.getOrCreateParentWakeupState(finalParentSessionId)
             parentState.pending.set(childSessionId, {
               childSessionId,
               role: afterMirrorRecord.meta.roleId,
@@ -1218,9 +1559,9 @@ export class MetisDelegationService {
               transientRetries: 0,
             })
             if (parentState.autoWakeupPaused) {
-              await this.emitPassivePausedNotice(parentSessionId, parentState)
+              await this.emitPassivePausedNotice(finalParentSessionId, parentState)
             } else {
-              this.scheduleParentWakeupFlush(parentSessionId, this.wakeupCoalesceMs)
+              this.scheduleParentWakeupFlush(finalParentSessionId, this.wakeupCoalesceMs)
             }
           }
         }
@@ -1543,22 +1884,30 @@ export class MetisDelegationService {
         if (rolledBack || this.disposed) return
         rolledBack = true
         state.consecutiveWakeups = Math.max(0, state.consecutiveWakeups - 1)
-        let shouldRetry = false
+        const parentsToRetry = new Set<string>()
         for (const entry of stillValid) {
           const prev = previousConsumed.get(entry.childSessionId)
           const rec = this.trackedChildren.get(entry.childSessionId)
-          if (rec && prev) {
+          if (!rec) continue
+          if (prev) {
             rec.consumedTurnEpoch = prev.consumed
             rec.notifiedWaitingTurnEpoch = prev.waiting
           }
+          const targetParentId = rec.meta.parentSessionId
+          if (!targetParentId) continue
+          const targetState = this.getOrCreateParentWakeupState(targetParentId)
           if (entry.transientRetries < MAX_WAKEUP_TRANSIENT_RETRIES) {
             entry.transientRetries += 1
-            state.pending.set(entry.childSessionId, entry)
-            shouldRetry = true
+            targetState.pending.set(entry.childSessionId, entry)
+            if (!targetState.autoWakeupPaused) {
+              parentsToRetry.add(targetParentId)
+            }
           }
         }
-        if (shouldRetry && !state.autoWakeupPaused && !this.disposed) {
-          this.scheduleParentWakeupRetry(parentSessionId)
+        if (!this.disposed) {
+          for (const retryParentId of parentsToRetry) {
+            this.scheduleParentWakeupRetry(retryParentId)
+          }
         }
       }
 
@@ -1726,6 +2075,7 @@ export class MetisDelegationService {
           roleId: recoveredRoleId ? resolveCanonicalRoleId(recoveredRoleId) : DEFAULT_METIS_ROLE_ID,
           ...(recoveredCwd !== undefined ? { cwd: recoveredCwd } : {}),
           ...(recoveredEngine !== undefined ? { engine: recoveredEngine } : {}),
+          ...(summary.origin === 'chief' ? { origin: 'chief' as const } : {}),
           ...(recoveredParentId !== undefined ? { parentSessionId: recoveredParentId } : {}),
           delegationDepth:
             typeof summary.delegationDepth === 'number' &&
@@ -1994,13 +2344,196 @@ export class MetisDelegationService {
     })
   }
 
+  private resolveValidRegisteredWorkspaces(
+    canonicalMetisHome: string | undefined,
+    canonicalHomeDir: string | undefined,
+  ): string[] {
+    const rawPaths = this.listRegisteredWorkspacePaths?.() ?? []
+    const valid: string[] = []
+    const seenCmp = new Set<string>()
+    for (const raw of rawPaths) {
+      if (typeof raw !== 'string' || raw.includes('\0')) continue
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      const isTilde = trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+      if (!isAbsolute(trimmed) && !isTilde) continue
+      const expanded = expandHostCwd(trimmed, this.homeDir)
+      if (!expanded || expanded.includes('\0') || !isAbsolute(expanded)) continue
+      const canonicalWs = resolveCanonicalPath(resolve(expanded))
+      if (!canonicalWs) continue
+      if (isFilesystemRootPath(canonicalWs)) continue
+      if (
+        canonicalHomeDir &&
+        normalizePathForCompare(canonicalWs) === normalizePathForCompare(canonicalHomeDir)
+      ) {
+        continue
+      }
+      if (
+        canonicalMetisHome &&
+        (isEqualOrInsideDir(canonicalMetisHome, canonicalWs) ||
+          isEqualOrInsideDir(canonicalWs, canonicalMetisHome))
+      ) {
+        continue
+      }
+      try {
+        if (!statSync(canonicalWs).isDirectory()) continue
+      } catch {
+        continue
+      }
+      const cmp = normalizePathForCompare(canonicalWs)
+      if (seenCmp.has(cmp)) continue
+      seenCmp.add(cmp)
+      valid.push(canonicalWs)
+    }
+    return valid
+  }
+
   private resolveChildCwd(
     requestedCwd: string | undefined,
     callerCwd: string | undefined,
-    allowOutsideWorkspace: boolean,
+    cwdPolicy: ChildCwdPolicy,
   ):
     | { readonly ok: true; readonly cwd?: string }
     | { readonly ok: false; readonly error: string } {
+    if (cwdPolicy === 'registered_workspaces') {
+      const canonicalMetisHome = resolveCanonicalPath(
+        expandHostCwd(this.metisHome, this.homeDir),
+      )
+      if (!canonicalMetisHome) {
+        return {
+          ok: false,
+          error: `Unable to resolve canonical METIS_HOME "${this.metisHome}" (fail-closed)`,
+        }
+      }
+      const chiefRootRaw = resolveMetisChiefRootDir(this.metisHome)
+      const canonicalChiefRoot =
+        resolveCanonicalPath(expandHostCwd(chiefRootRaw, this.homeDir)) ?? resolve(chiefRootRaw)
+      const effectiveHomeDir = this.homeDir ?? homedir()
+      const canonicalHomeDir =
+        resolveCanonicalPath(expandHostCwd(effectiveHomeDir, this.homeDir)) ??
+        resolve(effectiveHomeDir)
+
+      // 1. Reject omitted cwd when caller is in the neutral chief root or inside $METIS_HOME.
+      let candidateCwdRaw: string
+      if (requestedCwd === undefined) {
+        const callerResolved = callerCwd
+          ? (resolveCanonicalPath(expandHostCwd(callerCwd, this.homeDir)) ??
+            resolve(expandHostCwd(callerCwd, this.homeDir)))
+          : undefined
+        const inNeutralRoot =
+          !callerResolved ||
+          isEqualOrInsideDir(canonicalChiefRoot, callerResolved) ||
+          isEqualOrInsideDir(canonicalMetisHome, callerResolved)
+        if (inNeutralRoot) {
+          const validWorkspaces = this.resolveValidRegisteredWorkspaces(
+            canonicalMetisHome,
+            canonicalHomeDir,
+          )
+          const hint =
+            validWorkspaces.length > 0
+              ? `Registered workspaces: ${validWorkspaces.join(', ')}`
+              : 'No registered workspaces are currently configured.'
+          return {
+            ok: false,
+            error: `Cross-workspace delegation requires an explicit registered cwd when spawning from chief neutral root. ${hint}`,
+          }
+        }
+        // Non-neutral callerCwd must still pass Steps 2-5 blacklist/whitelist validation.
+        candidateCwdRaw = callerCwd!
+      } else {
+        candidateCwdRaw = requestedCwd
+      }
+
+      // 2. Reject empty, NUL-byte, or relative paths.
+      if (candidateCwdRaw.includes('\0') || candidateCwdRaw.trim().length === 0) {
+        return {
+          ok: false,
+          error: `Invalid child cwd "${candidateCwdRaw}": path must be non-empty and contain no NUL bytes`,
+        }
+      }
+      const trimmed = candidateCwdRaw.trim()
+      const isTilde = trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+      if (!isAbsolute(trimmed) && !isTilde) {
+        return {
+          ok: false,
+          error: `Cross-workspace delegation requires an absolute or ~-prefixed cwd path (got "${candidateCwdRaw}")`,
+        }
+      }
+
+      // 3. Resolve canonical realpath (symlink loop fail-closed) and verify directory exists.
+      const expanded = expandHostCwd(trimmed, this.homeDir)
+      if (!expanded || expanded.includes('\0') || !isAbsolute(expanded)) {
+        return {
+          ok: false,
+          error: `Unable to expand child cwd "${candidateCwdRaw}" to an absolute path`,
+        }
+      }
+      const canonicalChild = resolveCanonicalPath(resolve(expanded))
+      if (!canonicalChild) {
+        return {
+          ok: false,
+          error: `Unable to resolve canonical child cwd "${candidateCwdRaw}" (fail-closed)`,
+        }
+      }
+      let isDir = false
+      try {
+        isDir = statSync(canonicalChild).isDirectory()
+      } catch {
+        isDir = false
+      }
+      if (!isDir) {
+        return {
+          ok: false,
+          error: `Requested child cwd "${candidateCwdRaw}" does not exist or is not a directory`,
+        }
+      }
+
+      // 4. Hard blacklist BEFORE whitelist: filesystem root, $HOME root, and ANY overlap with $METIS_HOME.
+      if (isFilesystemRootPath(canonicalChild)) {
+        return {
+          ok: false,
+          error: `Requested child cwd "${candidateCwdRaw}" is forbidden (filesystem root)`,
+        }
+      }
+      if (normalizePathForCompare(canonicalChild) === normalizePathForCompare(canonicalHomeDir)) {
+        return {
+          ok: false,
+          error: `Requested child cwd "${candidateCwdRaw}" is forbidden (user home root)`,
+        }
+      }
+      if (
+        isEqualOrInsideDir(canonicalMetisHome, canonicalChild) ||
+        isEqualOrInsideDir(canonicalChild, canonicalMetisHome)
+      ) {
+        return {
+          ok: false,
+          error: `Requested child cwd "${candidateCwdRaw}" is forbidden (overlaps METIS_HOME "${canonicalMetisHome}")`,
+        }
+      }
+
+      // 5. Whitelist match against valid registered workspace roots (skipping any inside $METIS_HOME).
+      const validWorkspaces = this.resolveValidRegisteredWorkspaces(
+        canonicalMetisHome,
+        canonicalHomeDir,
+      )
+      const matched = validWorkspaces.some((wsRoot) =>
+        isEqualOrInsideDir(wsRoot, canonicalChild),
+      )
+      if (!matched) {
+        const hint =
+          validWorkspaces.length > 0
+            ? `Registered workspaces: ${validWorkspaces.join(', ')}`
+            : 'No registered workspaces are currently configured.'
+        return {
+          ok: false,
+          error: `Requested child cwd "${candidateCwdRaw}" is outside registered workspaces. ${hint}`,
+        }
+      }
+
+      return { ok: true, cwd: canonicalChild }
+    }
+
+    const allowOutsideWorkspace = cwdPolicy === 'unrestricted'
     if (requestedCwd === undefined) {
       return { ok: true, ...(callerCwd !== undefined ? { cwd: callerCwd } : {}) }
     }
@@ -2655,9 +3188,16 @@ export class MetisDelegationService {
       }
 
       callerCwd = callerMeta.cwd ?? ctx.cwd
+      // Step 6: keep read-only sandbox (e.g. chief) strictly allowOutsideWorkspace=false so output_path remains blocked.
       allowOutsideWorkspace = callerRole.permissions.sandbox === 'unrestricted'
+      const cwdPolicy: ChildCwdPolicy =
+        callerRole.permissions.sandbox === 'unrestricted'
+          ? 'unrestricted'
+          : callerRole.delegation?.crossWorkspace === 'registered_workspaces'
+            ? 'registered_workspaces'
+            : 'caller_only'
 
-      const cwdResolution = this.resolveChildCwd(requestedCwd, callerCwd, allowOutsideWorkspace)
+      const cwdResolution = this.resolveChildCwd(requestedCwd, callerCwd, cwdPolicy)
       if (!cwdResolution.ok) {
         return { isError: true, result: { error: cwdResolution.error } }
       }
@@ -2737,12 +3277,26 @@ export class MetisDelegationService {
         }
       }
 
+      const rawTargetModel =
+        requestedModel ?? optTrimmedStr(targetRole.runtime?.preferredModel ?? undefined)
+      let qualifiedAcpEngine: string | undefined
+      let targetModel = rawTargetModel
+      if (rawTargetModel && rawTargetModel.toLowerCase().startsWith('acp:')) {
+        const slashIdx = rawTargetModel.indexOf('/')
+        if (slashIdx > 4) {
+          qualifiedAcpEngine = rawTargetModel.slice(0, slashIdx).trim()
+          const stripped = rawTargetModel.slice(slashIdx + 1).trim()
+          targetModel = stripped && stripped.toLowerCase() !== 'default' ? stripped : undefined
+        }
+      }
       const targetEngine =
+        qualifiedAcpEngine ??
         optTrimmedStr(targetRole.runtime?.engineAffinity ?? undefined) ??
         optTrimmedStr(callerMeta.engine)
-      const targetModel =
-        requestedModel ?? optTrimmedStr(targetRole.runtime?.preferredModel ?? undefined)
-      const targetEffort = optTrimmedStr(targetRole.runtime?.effort ?? undefined)
+      const targetEffort =
+        requestedModel !== undefined
+          ? undefined
+          : optTrimmedStr(targetRole.runtime?.effort ?? undefined)
       const targetOnAsk: MetisOnAskPolicy = targetRole.permissions.onAsk ?? 'deny'
       const subagentMode: HostSessionSubagentMode =
         mode === 'continuable' ? 'continuable' : 'one-shot'
@@ -2779,12 +3333,15 @@ export class MetisDelegationService {
         targetEngine ??
         'unknown'
 
+      const delegatedByChief =
+        callerMeta.origin === 'chief' || callerRole.id === CHIEF_METIS_ROLE_ID
       const childMeta: DelegationSessionMeta = {
         sessionId: childSessionId,
         roleId: targetRole.id,
         ...(cwdResolution.cwd !== undefined ? { cwd: cwdResolution.cwd } : {}),
         ...(childEngine !== 'unknown' ? { engine: childEngine } : {}),
         origin: 'subagent',
+        ...(delegatedByChief ? { delegatedByChief: true } : {}),
         parentSessionId: ctx.sessionId,
         subagentMode,
         subagentLabel: title ?? targetRole.name,
@@ -2857,6 +3414,7 @@ export class MetisDelegationService {
           createdAtMs: created.session?.createdAtMs ?? turnStartedAtMs,
         },
         childRecord,
+        'spawned',
       )
     } finally {
       this.releaseInFlightSpawn(ctx.sessionId)
@@ -3717,6 +4275,18 @@ export class MetisDelegationService {
         status: 'cancelled',
       },
     }
+  }
+
+  /**
+   * Cancel a delegated child owned by `parentSessionId`, marking its current turn
+   * cancelled so no spurious completion wakeup fires afterwards.
+   */
+  async cancelChild(parentSessionId: string, childSessionId: string): Promise<boolean> {
+    const res = await this.handleCancel(
+      { sessionId: parentSessionId },
+      { child_session_id: childSessionId },
+    )
+    return !res.isError
   }
 
   /**

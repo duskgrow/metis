@@ -92,6 +92,36 @@ import type {
   BridgePendingSourceDto,
   CapabilityPackDto,
   CapabilityPackId,
+  ChiefCancelRequest,
+  ChiefCancelResponse,
+  ChiefConfigRequest,
+  ChiefConfigResponse,
+  ChiefDelegationSummaryDto,
+  ChiefEventDto,
+  ChiefEventKind,
+  ChiefEventsQuery,
+  ChiefEventsResponse,
+  ChiefLiveTurnDto,
+  ChiefMemoryDecision,
+  ChiefMemoryGetResponse,
+  ChiefMemoryOpenThread,
+  ChiefMemorySnapshot,
+  ChiefMemoryUpdateRequest,
+  ChiefMemoryUpdateResponse,
+  ChiefMessageDto,
+  ChiefMessageKind,
+  ChiefMessageRole,
+  ChiefRolloverDto,
+  ChiefRolloverReason,
+  ChiefRolloverRequest,
+  ChiefRolloverResponse,
+  ChiefSendRequest,
+  ChiefSendResponse,
+  ChiefStateResponse,
+  ChiefThreadDto,
+  ChiefTimelineQuery,
+  ChiefTimelineResponse,
+  ChiefViewportHint,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -370,6 +400,36 @@ export type {
   BridgePendingSourceDto,
   CapabilityPackDto,
   CapabilityPackId,
+  ChiefCancelRequest,
+  ChiefCancelResponse,
+  ChiefConfigRequest,
+  ChiefConfigResponse,
+  ChiefDelegationSummaryDto,
+  ChiefEventDto,
+  ChiefEventKind,
+  ChiefEventsQuery,
+  ChiefEventsResponse,
+  ChiefLiveTurnDto,
+  ChiefMemoryDecision,
+  ChiefMemoryGetResponse,
+  ChiefMemoryOpenThread,
+  ChiefMemorySnapshot,
+  ChiefMemoryUpdateRequest,
+  ChiefMemoryUpdateResponse,
+  ChiefMessageDto,
+  ChiefMessageKind,
+  ChiefMessageRole,
+  ChiefRolloverDto,
+  ChiefRolloverReason,
+  ChiefRolloverRequest,
+  ChiefRolloverResponse,
+  ChiefSendRequest,
+  ChiefSendResponse,
+  ChiefStateResponse,
+  ChiefThreadDto,
+  ChiefTimelineQuery,
+  ChiefTimelineResponse,
+  ChiefViewportHint,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -499,6 +559,22 @@ export interface WorkHostSnapshotState {
   readonly bridge?: WorkBridgeResponse | null;
   readonly error?: string | null;
   readonly updatedAtMs?: number;
+}
+
+export interface ChiefNodeState {
+  readonly supported: boolean;
+  readonly hydration: HydrationPhase;
+  readonly error?: string | null;
+  readonly thread: ChiefThreadDto | null;
+  readonly status: "idle" | "running" | "rolling_over" | "error";
+  readonly messages: ChiefMessageDto[];
+  readonly hasMoreBefore: boolean;
+  readonly latestSeq: number;
+  readonly latestEventSeq: number;
+  readonly liveTurn: ChiefLiveTurnDto | null;
+  readonly activeDelegations: ChiefDelegationSummaryDto[];
+  readonly pendingAttentionCount: number;
+  readonly recentRollovers?: ChiefRolloverDto[];
 }
 
 export type {
@@ -651,6 +727,12 @@ export type FixtureName =
   | "offline"
   | "hydrating";
 export type PrimaryTab = "sessions" | "work";
+export type CanvasMode =
+  | "chief"
+  | "session"
+  | "work_ledger"
+  | "work_item"
+  | "archive";
 export type SessionGroupBy = "status" | "project";
 export type ReadingDensity = "compact" | "standard" | "detailed";
 export type PermissionMode = "plan" | "default" | "auto-edit" | "full-access";
@@ -704,6 +786,8 @@ export type HostInfo = HostNode;
 export interface SessionItem {
   id: string;
   readonly isDraft?: boolean;
+  /** Internal draft flag: true once the user explicitly overrides the role's preset model on this draft. */
+  draftModelOverridden?: boolean;
   readonly pendingWorkId?: WorkId;
   title: string;
   hostId: string;
@@ -745,6 +829,7 @@ export interface SessionItem {
   forkedAtCursorId?: string;
   latestCursorId?: string;
   origin?: "subagent";
+  readonly delegatedByChief?: boolean;
   subagentMode?: "one-shot" | "continuable" | "unknown";
   subagentLabel?: string;
   subagentName?: string;
@@ -837,6 +922,7 @@ export interface DesktopSnapshot {
   >;
   workItems: WorkItemPreview[];
   workByNode?: Record<string, WorkHostSnapshotState>;
+  chiefByNode?: Record<string, ChiefNodeState>;
   identityFingerprint: string;
   deviceId?: string;
   deviceLabel?: string;
@@ -1675,6 +1761,38 @@ export interface RendererBridge {
     error?: string;
     code?: string;
   }>;
+  loadChiefState?(nodeId: string): Promise<void>;
+  loadChiefTimeline?(
+    nodeId: string,
+    query?: ChiefTimelineQuery,
+  ): Promise<void>;
+  sendChiefMessage?(
+    nodeId: string,
+    req: ChiefSendRequest,
+  ): Promise<{ ok: boolean; error?: string; message?: ChiefMessageDto }>;
+  updateChiefConfig?(
+    nodeId: string,
+    req: ChiefConfigRequest,
+  ): Promise<{ ok: boolean; error?: string }>;
+  cancelChief?(
+    nodeId: string,
+    req?: ChiefCancelRequest,
+  ): Promise<{ ok: boolean; error?: string }>;
+  getChiefMemory?(
+    nodeId: string,
+  ): Promise<{ ok: boolean; data?: ChiefMemoryGetResponse; error?: string }>;
+  updateChiefMemory?(
+    nodeId: string,
+    req: ChiefMemoryUpdateRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: ChiefMemoryUpdateResponse;
+    error?: string;
+  }>;
+  rolloverChief?(
+    nodeId: string,
+    req?: ChiefRolloverRequest,
+  ): Promise<{ ok: boolean; error?: string }>;
   reconnectHost(hostId: string): Promise<void>;
   resyncHost(hostId: string): Promise<void>;
   refreshWorkbench(): Promise<void>;

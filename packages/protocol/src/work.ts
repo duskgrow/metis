@@ -9,7 +9,13 @@
  * - Every route in `METIS_WORK_ROUTES` is an exact static path (no `:id` params)
  */
 
-import type { HostQuestionItem } from './runtime.js'
+import type {
+  HostPromptDeliveryMode,
+  HostQuestionItem,
+  MetisPromptAttachment,
+  MetisPromptContentPart,
+  MetisPromptResourceLink,
+} from './runtime.js'
 
 // ---------------------------------------------------------------------------
 // Canonical Exact-Path HTTP Routes
@@ -42,6 +48,21 @@ export const METIS_WORK_ROUTES = {
 } as const
 
 export const METIS_WORKSPACE_FILE_ROUTE = '/api/metis/workspace-file' as const
+
+/** Canonical static exact-path HTTP routes for Metis Chief (unified continuous companion). */
+export const METIS_CHIEF_ROUTES = {
+  state: '/api/metis/chief/state',
+  timeline: '/api/metis/chief/timeline',
+  send: '/api/metis/chief/send',
+  config: '/api/metis/chief/config',
+  cancel: '/api/metis/chief/cancel',
+  events: '/api/metis/chief/events',
+  memory: '/api/metis/chief/memory',
+  rollover: '/api/metis/chief/rollover',
+} as const
+
+export type MetisChiefRouteKey = keyof typeof METIS_CHIEF_ROUTES
+export type MetisChiefRoutePath = (typeof METIS_CHIEF_ROUTES)[MetisChiefRouteKey]
 
 export type MetisWorkRouteKey = keyof typeof METIS_WORK_ROUTES
 export type MetisWorkRoutePath = (typeof METIS_WORK_ROUTES)[MetisWorkRouteKey]
@@ -1579,4 +1600,280 @@ export interface WorkspaceFileConflictResponse {
   readonly currentMtimeMs: number
   readonly currentSha256: string
   readonly error: string
+}
+
+// ---------------------------------------------------------------------------
+// Metis Chief (Unified Continuous Companion) DTOs
+// ---------------------------------------------------------------------------
+
+export const CHIEF_MESSAGE_KINDS = [
+  'user',
+  'assistant',
+  'system_notice',
+  'phase_divider',
+  'work_card',
+  'delegation_card',
+  'approval_card',
+  'rollover_marker',
+] as const
+
+export type ChiefMessageKind = (typeof CHIEF_MESSAGE_KINDS)[number]
+
+export const CHIEF_MESSAGE_ROLES = ['user', 'assistant', 'system'] as const
+export type ChiefMessageRole = (typeof CHIEF_MESSAGE_ROLES)[number]
+
+export const CHIEF_ROLLOVER_REASONS = [
+  'initial',
+  'watermark',
+  'engine_switch',
+  'model_switch',
+  'recovery',
+  'manual',
+] as const
+
+export type ChiefRolloverReason = (typeof CHIEF_ROLLOVER_REASONS)[number]
+
+export interface ChiefMemoryDecision {
+  readonly workId?: string
+  readonly summary: string
+  readonly decidedAt: string
+}
+
+export interface ChiefMemoryOpenThread {
+  readonly topic: string
+  readonly workId?: string
+  readonly childSessionId?: string
+  readonly workspace?: string
+  readonly status: string
+}
+
+export interface ChiefMemorySnapshot {
+  readonly schemaVersion: 1
+  readonly userPreferences: readonly string[]
+  readonly activeDecisions: readonly ChiefMemoryDecision[]
+  readonly openThreads: readonly ChiefMemoryOpenThread[]
+  readonly recentRolloverDigest: string
+  readonly legacyCoordinatorRefs?: Readonly<Record<string, string>>
+}
+
+export interface ChiefViewportHint {
+  readonly hostId?: string
+  readonly workspace?: string
+  readonly path?: string
+  readonly branch?: string
+  readonly sessionId?: string
+  readonly sessionTitle?: string
+  readonly workId?: string
+  readonly workTitle?: string
+  readonly activeFile?: string
+}
+
+export interface ChiefThreadDto {
+  readonly id: string
+  readonly activeSessionId: string | null
+  readonly activeEngine: string | null
+  readonly activeProvider: string | null
+  readonly activeModel: string | null
+  readonly activeEffort: string | null
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly memoryUpdatedAt: string | null
+  readonly memoryCoveredSeq: number
+  readonly contextWatermark: number
+  readonly rolloverCount: number
+  readonly lastWorkEventSeq: number
+  readonly lastWsCatalogHash: string
+  readonly revision: number
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface ChiefMessageDto {
+  readonly seq: number
+  readonly id: string
+  readonly threadId: string
+  readonly kind: ChiefMessageKind
+  readonly role: ChiefMessageRole
+  readonly backingSessionId: string | null
+  readonly backingEventSeq: number | null
+  readonly turnId: string | null
+  readonly contentMd: string
+  readonly blocks: readonly unknown[]
+  readonly meta: Readonly<Record<string, unknown>>
+  readonly createdAt: string
+}
+
+export interface ChiefRolloverDto {
+  readonly id: string
+  readonly threadId: string
+  readonly fromSessionId: string | null
+  readonly toSessionId: string
+  readonly fromEngine: string | null
+  readonly toEngine: string | null
+  readonly fromModel: string | null
+  readonly toModel: string | null
+  readonly reason: ChiefRolloverReason
+  readonly watermarkAtRollover: number
+  readonly summaryArtifactId: string | null
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly tailMessageSeq: number
+  readonly createdAt: string
+}
+
+export interface ChiefDelegationSummaryDto {
+  readonly childSessionId: string
+  readonly roleId: string
+  readonly roleName?: string
+  readonly title?: string
+  readonly workspace?: string
+  readonly cwd?: string
+  readonly workId?: string
+  readonly status: string
+  readonly startedAtMs?: number
+  readonly lastActivityMs?: number
+  readonly summary?: string
+}
+
+export interface ChiefLiveTurnDto {
+  readonly turnId: string
+  readonly status: 'running' | 'rolling_over' | 'awaiting_approval'
+  readonly contentMd: string
+  readonly thinking?: string
+  readonly blocks: readonly unknown[]
+  readonly startedAt: string
+  readonly updatedAt: string
+}
+
+export interface ChiefStateResponse {
+  readonly ok: true
+  readonly supported: true
+  readonly thread: ChiefThreadDto
+  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
+  readonly activeDelegations: readonly ChiefDelegationSummaryDto[]
+  readonly pendingAttentionCount: number
+  readonly latestSeq: number
+  readonly recentRollovers?: readonly ChiefRolloverDto[]
+}
+
+export interface ChiefTimelineQuery {
+  readonly beforeSeq?: number
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
+export interface ChiefTimelineResponse {
+  readonly ok: true
+  readonly threadId: string
+  readonly messages: readonly ChiefMessageDto[]
+  readonly hasMoreBefore: boolean
+  readonly latestSeq: number
+  readonly liveTurn?: ChiefLiveTurnDto | null
+  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
+}
+
+export interface ChiefSendRequest {
+  readonly text: string
+  readonly contentParts?: readonly MetisPromptContentPart[]
+  readonly attachments?: readonly MetisPromptAttachment[]
+  readonly resourceLinks?: readonly MetisPromptResourceLink[]
+  readonly mode?: HostPromptDeliveryMode
+  readonly viewportHint?: ChiefViewportHint | null
+  readonly idempotencyKey?: string
+}
+
+export interface ChiefSendResponse {
+  readonly ok: true
+  readonly message: ChiefMessageDto
+  readonly turnId: string
+  readonly rolledOver?: boolean
+  readonly queued?: boolean
+}
+
+export interface ChiefConfigRequest {
+  readonly provider?: string
+  readonly model?: string
+  readonly effort?: string
+}
+
+export interface ChiefConfigResponse {
+  readonly ok: true
+  readonly thread: ChiefThreadDto
+  readonly rolledOver: boolean
+  readonly pendingRollover: boolean
+}
+
+export interface ChiefCancelRequest {
+  readonly childSessionId?: string
+}
+
+export interface ChiefCancelResponse {
+  readonly ok: true
+  readonly cancelled: boolean
+  readonly target: 'chief' | 'child'
+  readonly sessionId?: string
+}
+
+export interface ChiefEventsQuery {
+  readonly afterSeq?: number
+  readonly waitMs?: number
+}
+
+export type ChiefEventKind =
+  | 'message_appended'
+  | 'message_updated'
+  | 'live_turn_delta'
+  | 'live_turn_cleared'
+  | 'state_changed'
+  | 'rollover_started'
+  | 'rollover_completed'
+  | 'delegation_updated'
+
+export interface ChiefEventDto {
+  readonly eventSeq: number
+  readonly kind: ChiefEventKind
+  readonly timestamp: string
+  readonly message?: ChiefMessageDto
+  readonly liveTurn?: ChiefLiveTurnDto | null
+  readonly thread?: ChiefThreadDto
+  readonly rollover?: ChiefRolloverDto
+  readonly status?: 'idle' | 'running' | 'rolling_over' | 'error'
+  readonly pendingAttentionCount?: number
+  readonly activeDelegations?: readonly ChiefDelegationSummaryDto[]
+}
+
+export interface ChiefEventsResponse {
+  readonly ok: true
+  readonly events: readonly ChiefEventDto[]
+  readonly latestEventSeq: number
+  readonly latestMessageSeq: number
+  readonly status: 'idle' | 'running' | 'rolling_over' | 'error'
+}
+
+export interface ChiefMemoryGetResponse {
+  readonly ok: true
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly memoryUpdatedAt: string | null
+  readonly memoryCoveredSeq: number
+}
+
+export interface ChiefMemoryUpdateRequest {
+  readonly action: 'replace' | 'add_preference' | 'remove_preference' | 'remove_decision' | 'remove_thread' | 'clear_digest'
+  readonly snapshot?: ChiefMemorySnapshot
+  readonly preference?: string
+  readonly index?: number
+}
+
+export interface ChiefMemoryUpdateResponse {
+  readonly ok: true
+  readonly memorySnapshot: ChiefMemorySnapshot
+  readonly memoryUpdatedAt: string
+}
+
+export interface ChiefRolloverRequest {
+  readonly reason?: ChiefRolloverReason
+}
+
+export interface ChiefRolloverResponse {
+  readonly ok: true
+  readonly rollover: ChiefRolloverDto
+  readonly thread: ChiefThreadDto
 }

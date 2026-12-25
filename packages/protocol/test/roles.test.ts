@@ -733,4 +733,38 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
       promptAppend: 'Always list rollback steps.',
     })
   })
+
+  it('parses, validates, diffs, merges, and round-trips delegation.crossWorkspace cleanly', () => {
+    const chiefSpec = parseMetisRoleSpec({
+      schemaVersion: 1,
+      id: 'chief',
+      name: 'Metis',
+      description: 'Unified chief companion',
+      capabilities: ['fs.read', 'agents.delegate', 'work.read', 'work.mutate'],
+      permissions: { sandbox: 'read-only', onAsk: 'prompt' },
+      delegation: {
+        allow: ['explorer', 'planner', 'orchestrator'],
+        maxDepth: 2,
+        crossWorkspace: 'registered_workspaces',
+      },
+      prompt: 'You are Metis.',
+    })
+    assert.equal(chiefSpec.delegation?.crossWorkspace, 'registered_workspaces')
+    const md = serializeRoleMarkdown(chiefSpec)
+    assert.equal(md.includes('crossWorkspace: registered_workspaces'), true)
+    const parsed = parseRoleMarkdown(md, 'chief')
+    assert.equal(parsed.delegation?.crossWorkspace, 'registered_workspaces')
+
+    assert.throws(
+      () =>
+        parseMetisRoleSpec({
+          ...chiefSpec,
+          delegation: {
+            allow: ['explorer'],
+            crossWorkspace: 'anywhere' as never,
+          },
+        }),
+      /Invalid delegation\.crossWorkspace/,
+    )
+  })
 })

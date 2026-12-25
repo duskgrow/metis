@@ -59,7 +59,9 @@ import {
   type WorkLensKind,
   type WorkStatus,
 } from "@metis/protocol";
+import type { HostSessionOrigin } from "@metis/protocol/runtime";
 import type {
+  ChiefUnsupportedPayload,
   IpcResult,
   WorkBridgeIpcResponse,
   WorkCoordinatorIpcResponse,
@@ -1520,6 +1522,7 @@ export function convertLegacyAcpSessionSummary(
     ...(usage ? { usage } : {}),
     ...(lastTelemetry ? { lastTelemetry } : {}),
     ...(origin ? { origin } : {}),
+    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
@@ -1705,6 +1708,7 @@ export function convertLegacyDshSessionSummary(
     ...(asOfSeq !== undefined ? { lastSeq: asOfSeq, asOfSeq } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
     ...(origin ? { origin } : {}),
+    ...(raw.delegatedByChief === true ? { delegatedByChief: true } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
@@ -1758,7 +1762,7 @@ function mapLegacyToolStatus(raw: unknown): "running" | "done" | "error" {
 
 interface LegacyAcpEventContext {
   readonly driverId?: string;
-  readonly origin?: "user" | "subagent";
+  readonly origin?: HostSessionOrigin;
   readonly parentSessionId?: string;
   readonly rawEngine?: Record<string, unknown>;
   seenMessage: boolean;
@@ -2917,5 +2921,17 @@ export function buildUnsupportedWorkWriteError(): IpcResult<never> {
     ok: false,
     code: "WORK_UNSUPPORTED",
     error: "当前节点版本暂不支持 Metis Work OS，请升级节点服务端",
+  };
+}
+
+export function buildUnsupportedChiefPayload(): ChiefUnsupportedPayload {
+  return { supported: false };
+}
+
+export function buildUnsupportedChiefWriteError(): IpcResult<never> {
+  return {
+    ok: false,
+    code: "CHIEF_UNSUPPORTED",
+    error: "当前节点版本暂不支持 Metis Chief，请升级节点服务端",
   };
 }

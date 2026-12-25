@@ -83,6 +83,7 @@ export interface WorkItemHomeViewProps {
     work: WorkRecordDto,
     card?: WorkGlassBoxCardDto,
   ) => void;
+  readonly onAskMetis?: (work: WorkRecordDto) => void;
   readonly onUpdated?: () => Promise<void> | void;
 }
 
@@ -111,6 +112,7 @@ export function WorkItemHomeView({
   onCreateWorkSession,
   onOpenFile,
   onRequestFriction,
+  onAskMetis,
   onUpdated,
 }: WorkItemHomeViewProps) {
   const { bridge } = useMetisBridge();
@@ -928,7 +930,7 @@ export function WorkItemHomeView({
             data-testid="work-home-back"
           >
             <ArrowLeft size={13} aria-hidden="true" />
-            <span>控制室</span>
+            <span>事项账本</span>
           </button>
           <span className="bridge-lineage-sep" aria-hidden="true">
             ›
@@ -945,6 +947,17 @@ export function WorkItemHomeView({
         </div>
 
         <div className="work-header-right">
+          {work && onAskMetis && (
+            <button
+              type="button"
+              className="work-btn work-btn-sm work-btn-secondary"
+              onClick={() => onAskMetis(work)}
+              data-testid="work-home-ask-metis"
+            >
+              <Sparkles size={12} aria-hidden="true" />
+              <span>问 Metis</span>
+            </button>
+          )}
           {work && (
             <select
               className="bridge-status-select"
@@ -1002,7 +1015,7 @@ export function WorkItemHomeView({
                 className="work-btn work-btn-sm work-btn-secondary"
                 onClick={onBack}
               >
-                返回控制室
+                返回事项账本
               </button>
             </div>
           ) : (

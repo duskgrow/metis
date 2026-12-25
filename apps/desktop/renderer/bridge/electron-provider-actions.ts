@@ -269,15 +269,25 @@ export function createElectronProviderActions(
           state.draftSession.hostId === nodeId &&
           pick &&
           (!state.draftSession.model ||
-            !ready.some(
+            (!ready.some(
               (m) =>
                 m.id === state.draftSession?.model &&
                 (!state.draftSession?.provider ||
                   m.provider === state.draftSession.provider),
-            ))
+            ) &&
+              !(
+                state.draftSession.provider &&
+                ready.some((m) => m.provider === state.draftSession?.provider)
+              )))
         ) {
+          const modelChanged =
+            state.draftSession.provider !== pick.provider ||
+            state.draftSession.model !== pick.id;
           state.draftSession.provider = pick.provider;
           state.draftSession.model = pick.id;
+          if (modelChanged) {
+            state.draftSession.effort = undefined;
+          }
         }
       }
       emit();

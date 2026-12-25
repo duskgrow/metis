@@ -11,7 +11,9 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CHIEF_METIS_ROLE_ID,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  type HostSessionOrigin,
   type MetisGlobalPermissionBaseline,
   type MetisRoleSpec,
 } from '@metis/protocol'
@@ -43,6 +45,7 @@ export interface CompileAgyRoleOptions {
   readonly workContext?: string
   readonly attachedMcpServers?: readonly string[]
   readonly extraSystemPromptAppend?: string
+  readonly origin?: HostSessionOrigin
   readonly terminalBackend?: AgyBackendMode
   readonly delegationBackend?: AgyBackendMode
   readonly platform?: NodeJS.Platform
@@ -378,6 +381,20 @@ export function shouldAttachMetisAgents(
 }
 
 /**
+ * SSOT predicate determining whether a session should have the built-in
+ * `metis-work` 4-verb Work OS MCP server attached (always true when
+ * `origin === 'chief'`, `role?.id === 'chief'`, or `role` includes `'work.mutate'`).
+ */
+export function shouldAttachMetisWork(
+  role: MetisRoleSpec | undefined,
+  origin?: HostSessionOrigin,
+): boolean {
+  if (origin === 'chief') return true
+  if (role?.id === CHIEF_METIS_ROLE_ID) return true
+  return role?.capabilities.includes('work.mutate') === true
+}
+
+/**
  * SSOT predicate determining whether a role should have the built-in
  * `metis-config` configuration MCP attached (true when the role permits `metis.config`).
  */
@@ -389,6 +406,7 @@ function deriveEagerMcpServers(
   role: MetisRoleSpec,
   attachedMcpServers?: readonly string[],
   options?: {
+    readonly origin?: HostSessionOrigin
     readonly terminalBackend?: AgyBackendMode
     readonly delegationBackend?: AgyBackendMode
     readonly platform?: NodeJS.Platform
@@ -455,7 +473,7 @@ function deriveEagerMcpServers(
     }
   }
 
-  if (hasWorkCap && attachedSet?.has('metis-work')) {
+  if ((hasWorkCap || shouldAttachMetisWork(role, options?.origin)) && attachedSet?.has('metis-work')) {
     eager.add('metis-work')
   }
 
@@ -720,6 +738,7 @@ export class AgyRoleCompiler {
         : promptStack.combinedText
 
     const eagerMcpServers = deriveEagerMcpServers(role, options.attachedMcpServers, {
+      ...(options.origin ? { origin: options.origin } : {}),
       terminalBackend,
       delegationBackend,
       platform,

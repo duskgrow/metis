@@ -28,6 +28,11 @@ import {
   workspaceGitKey,
 } from "./path-utils";
 import {
+  findRoleSpecById,
+  isMatchingRolePresetSelection,
+  resolveDefaultRoleId,
+} from "./role-preset-utils";
+import {
   formatSessionMarkdown,
   isDraftSessionId,
   nextSeqFor,
@@ -1393,6 +1398,25 @@ export function createMockExtraActions(
         target.model = model;
         if (reasoningEffort) target.effort = reasoningEffort;
         else if (modelChanged) target.effort = undefined;
+        if (target.isDraft) {
+          const hostRoles = state.rolesByNode?.[target.hostId] ?? [];
+          const draftRole = findRoleSpecById(
+            hostRoles,
+            target.roleId ?? resolveDefaultRoleId(hostRoles),
+          );
+          target.draftModelOverridden = !isMatchingRolePresetSelection({
+            role: draftRole,
+            models: state.modelCatalogByNode[target.hostId] ?? [],
+            activeProvider: provider,
+            activeModel: model,
+            effortByModel: state.effortByModel,
+            selection: {
+              provider,
+              model,
+              effort: target.effort,
+            },
+          });
+        }
       }
       if (reasoningEffort)
         state.effortByModel[`${provider}/${model}`] = reasoningEffort;

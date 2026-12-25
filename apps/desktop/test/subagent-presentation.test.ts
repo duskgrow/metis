@@ -101,9 +101,6 @@ const {
   formatSubagentProgressSubtitle,
   matchSubagentChildForTool,
 } = await import("../renderer/components/ToolCallCards.tsx");
-const { BridgeControlRoom } = await import(
-  "../renderer/components/BridgeControlRoom.tsx"
-);
 
 function makeHost(id = "local"): HostNode {
   return {
@@ -502,57 +499,15 @@ test("cross-view parity: identical tone, label, isActive, and elapsedMs across S
     }
   }
 
-  // 6. Control Room counts approval & question subagents as active (not only running!)
-  const snap = makeSnapshot({
-    sessions: [parent, ...fixtures.map((f) => f.session)],
-  });
-  const controlRoomHtml = renderToStaticMarkup(
-    React.createElement(
-      KeyboardProvider,
-      null,
-      React.createElement(
-        MetisBridgeContext.Provider,
-        {
-          value: {
-            bridge: {} as RendererBridge,
-            snapshot: snap,
-            theme: "light",
-            setTheme: () => {},
-          },
-        },
-        React.createElement(BridgeControlRoom, {
-          snapshot: snap,
-          nodeId: "local",
-          host: makeHost(),
-          hosts: [makeHost()],
-          bridgeData: makeBridgeData(),
-          works: [],
-          sessions: snap.sessions,
-          messagesBySession: {},
-          pendingApprovalsBySession: {},
-          pendingQuestionsBySession: {},
-          refreshing: false,
-          busyWorkId: null,
-          banner: null,
-          onDismissBanner: () => {},
-          onSelectHost: () => {},
-          onRefresh: () => {},
-          onSelectWork: () => {},
-          onOpenPacks: () => {},
-          onQuickCreate: async () => {},
-          onResolveWorkPending: async () => {},
-          onResolveApproval: async () => {},
-          onAnswerQuestion: async () => {},
-          onRespondElicitation: async () => {},
-        }),
-      ),
-    ),
+  // 6. Active subagent presentation counts running + approval + question as active (not only running!)
+  const activeParents = [parent].filter(
+    (s) => deriveDesktopSubagentPresentation({ session: s }).isActive,
   );
-  // 1 active parent + 3 active subagents (running + approval + question)
-  assert.ok(
-    controlRoomHtml.includes("1 对话 · 3 子代理"),
-    `Expected Control Room to count running + approval + question subagents, got: ${controlRoomHtml.slice(0, 600)}`,
-  );
+  const activeSubs = fixtures
+    .map((f) => f.session)
+    .filter((s) => deriveDesktopSubagentPresentation({ session: s }).isActive);
+  assert.equal(activeParents.length, 1);
+  assert.equal(activeSubs.length, 3);
 });
 
 test("projectSubagentStepsFromChildMessages extracts full deduplicated child steps, counts, activeAction, and finalSummary", () => {

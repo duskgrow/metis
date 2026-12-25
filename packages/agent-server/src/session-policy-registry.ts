@@ -4,12 +4,14 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  CHIEF_METIS_ROLE_ID,
   DEFAULT_METIS_ROLE_ID,
   parseMcpToolCall,
   parseMetisOnAskPolicy,
   parseMetisSessionGrant,
   resolveCanonicalRoleId,
   stripMcpSyntheticInputKeys,
+  type HostSessionOrigin,
   type HostSessionSubagentMode,
   type McpToolAnnotations,
   type MetisCapabilityId,
@@ -39,7 +41,8 @@ export interface PersistedSessionMetaEntry {
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
   readonly engine?: string
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
+  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -63,7 +66,8 @@ export interface SessionPolicyBinding {
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
   readonly engine?: string
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
+  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -83,7 +87,8 @@ export interface BindSessionRoleInput {
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
   readonly engine?: string
-  readonly origin?: 'subagent'
+  readonly origin?: HostSessionOrigin
+  readonly delegatedByChief?: boolean
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
@@ -661,7 +666,11 @@ export class MetisSessionPolicyRegistry {
         const onAsk = parseMetisOnAskPolicy(rawEntry.onAsk)
         const cwd = optStr(rawEntry.cwd)
         const engine = optStr(rawEntry.engine)
-        const origin = rawEntry.origin === 'subagent' ? ('subagent' as const) : undefined
+        const origin: HostSessionOrigin | undefined =
+          rawEntry.origin === 'subagent' || rawEntry.origin === 'chief'
+            ? rawEntry.origin
+            : undefined
+        const delegatedByChief = rawEntry.delegatedByChief === true ? true : undefined
         const parentSessionId = optStr(rawEntry.parentSessionId)
         const subagentMode = parseSubagentModeField(rawEntry.subagentMode)
         const subagentLabel = optStr(rawEntry.subagentLabel)
@@ -692,7 +701,7 @@ export class MetisSessionPolicyRegistry {
                 allowWorkspaceWrite: allowWorkspaceWrite === true,
               }
             : undefined
-        if (!roleId && !onAsk && !dshWorkPolicy && !origin && !parentSessionId) continue
+        if (!roleId && !onAsk && !dshWorkPolicy && !origin && !parentSessionId && !delegatedByChief) continue
         this.bindings.set(sessionId, {
           sessionId,
           ...(roleId ? { roleId } : {}),
@@ -700,6 +709,7 @@ export class MetisSessionPolicyRegistry {
           ...(cwd ? { cwd } : {}),
           ...(engine ? { engine } : {}),
           ...(origin ? { origin } : {}),
+          ...(delegatedByChief ? { delegatedByChief: true } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
           ...(subagentMode ? { subagentMode } : {}),
           ...(subagentLabel ? { subagentLabel } : {}),
@@ -725,6 +735,7 @@ export class MetisSessionPolicyRegistry {
         ...(binding.cwd ? { cwd: binding.cwd } : {}),
         ...(binding.engine ? { engine: binding.engine } : {}),
         ...(binding.origin ? { origin: binding.origin } : {}),
+        ...(binding.delegatedByChief ? { delegatedByChief: true } : {}),
         ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
         ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
         ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
@@ -767,6 +778,8 @@ export class MetisSessionPolicyRegistry {
     const cwd = input.cwd !== undefined ? optStr(input.cwd) : existing?.cwd
     const engine = input.engine !== undefined ? optStr(input.engine) : existing?.engine
     const origin = input.origin !== undefined ? input.origin : existing?.origin
+    const delegatedByChief =
+      input.delegatedByChief !== undefined ? input.delegatedByChief : existing?.delegatedByChief
     const parentSessionId =
       input.parentSessionId !== undefined
         ? optStr(input.parentSessionId)
@@ -820,6 +833,7 @@ export class MetisSessionPolicyRegistry {
       ...(cwd ? { cwd } : {}),
       ...(engine ? { engine } : {}),
       ...(origin ? { origin } : {}),
+      ...(delegatedByChief ? { delegatedByChief: true } : {}),
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(subagentMode ? { subagentMode } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
@@ -874,6 +888,7 @@ export class MetisSessionPolicyRegistry {
       ...(binding.cwd ? { cwd: binding.cwd } : {}),
       ...(binding.engine ? { engine: binding.engine } : {}),
       ...(binding.origin ? { origin: binding.origin } : {}),
+      ...(binding.delegatedByChief ? { delegatedByChief: true } : {}),
       ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
       ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
       ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
@@ -892,7 +907,7 @@ export class MetisSessionPolicyRegistry {
   computeDelegationContext(params: {
     readonly role: MetisRoleSpec
     readonly parentSessionId?: string
-    readonly origin?: 'subagent'
+    readonly origin?: HostSessionOrigin
     readonly subagentMode?: HostSessionSubagentMode
     readonly delegationDepth?: number
   }): MetisPromptDelegationContext {
@@ -973,6 +988,35 @@ export class MetisSessionPolicyRegistry {
     return children
   }
 
+  /**
+   * Atomically migrate all child session bindings from `fromParentSessionId` to
+   * `toParentSessionId` in memory and in persisted `sessions-meta.json`.
+   */
+  reparentChildren(fromParentSessionId: string, toParentSessionId: string): number {
+    this.ensureLoaded()
+    const fromParent = optStr(fromParentSessionId)
+    const toParent = optStr(toParentSessionId)
+    if (!fromParent || !toParent || fromParent === toParent) return 0
+
+    const mutatedIds: string[] = []
+    for (const [sessionId, binding] of this.bindings.entries()) {
+      if (binding.parentSessionId !== fromParent) continue
+      this.bindings.set(sessionId, {
+        ...binding,
+        parentSessionId: toParent,
+      })
+      mutatedIds.push(sessionId)
+    }
+
+    if (mutatedIds.length > 0) {
+      this.persist()
+      for (const sessionId of mutatedIds) {
+        this.emitPolicyChanged(sessionId)
+      }
+    }
+    return mutatedIds.length
+  }
+
   recordDelegatedChildMeta(
     meta: DelegationSessionMeta & { readonly delegatedFromEngine?: string },
   ): void {
@@ -984,12 +1028,19 @@ export class MetisSessionPolicyRegistry {
       : undefined
     const delegatedFromEngine =
       optStr(meta.delegatedFromEngine) ?? optStr(parentBinding?.engine)
+    const delegatedByChief =
+      meta.delegatedByChief === true ||
+      parentBinding?.origin === 'chief' ||
+      parentBinding?.roleId === CHIEF_METIS_ROLE_ID
+        ? true
+        : undefined
     this.bindSessionRole(sessionId, {
       roleId: meta.roleId,
       delegatedRoleId: meta.roleId,
       ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}),
       ...(meta.engine !== undefined ? { engine: meta.engine } : {}),
       origin: meta.origin ?? 'subagent',
+      ...(delegatedByChief ? { delegatedByChief: true } : {}),
       ...(meta.parentSessionId !== undefined ? { parentSessionId: meta.parentSessionId } : {}),
       ...(meta.subagentMode !== undefined ? { subagentMode: meta.subagentMode } : {}),
       ...(meta.subagentLabel !== undefined ? { subagentLabel: meta.subagentLabel } : {}),

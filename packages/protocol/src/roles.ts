@@ -108,6 +108,22 @@ export function parseMetisDelegationInteraction(
   return METIS_DELEGATION_INTERACTIONS.find((interaction) => interaction === value)
 }
 
+/** Canonical cross-workspace delegation policy (strictly fail-closed to `'deny'`). */
+export const METIS_CROSS_WORKSPACE_DELEGATION_POLICIES = [
+  'deny',
+  'registered_workspaces',
+] as const
+export type MetisCrossWorkspaceDelegationPolicy =
+  (typeof METIS_CROSS_WORKSPACE_DELEGATION_POLICIES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisCrossWorkspaceDelegationPolicy`. */
+export function parseMetisCrossWorkspaceDelegationPolicy(
+  value: unknown,
+): MetisCrossWorkspaceDelegationPolicy | undefined {
+  if (typeof value !== 'string') return undefined
+  return METIS_CROSS_WORKSPACE_DELEGATION_POLICIES.find((policy) => policy === value)
+}
+
 /** Canonical built-in default role ID for standard interactive sessions. */
 export const DEFAULT_METIS_ROLE_ID = 'orchestrator'
 
@@ -219,6 +235,7 @@ export interface MetisRoleDelegation {
   readonly allowedSubagents?: readonly string[]
   readonly maxChildren?: number
   readonly interaction?: MetisDelegationInteraction
+  readonly crossWorkspace?: MetisCrossWorkspaceDelegationPolicy
 }
 
 export interface MetisRoleRuntimeHints {
@@ -267,6 +284,7 @@ export interface MetisRoleOverridePatchDelegation {
   readonly allowedSubagents?: readonly string[]
   readonly maxChildren?: number
   readonly interaction?: MetisDelegationInteraction
+  readonly crossWorkspace?: MetisCrossWorkspaceDelegationPolicy
 }
 
 /**
@@ -694,12 +712,24 @@ function parseRoleDelegation(raw: unknown): MetisRoleDelegation {
     }
   }
 
+  const rawCrossWorkspace = getSafeProp(raw, 'crossWorkspace')
+  let crossWorkspace: MetisCrossWorkspaceDelegationPolicy | undefined
+  if (rawCrossWorkspace !== undefined) {
+    crossWorkspace = parseMetisCrossWorkspaceDelegationPolicy(rawCrossWorkspace)
+    if (!crossWorkspace) {
+      throw new Error(
+        `Invalid delegation.crossWorkspace: expected one of ${METIS_CROSS_WORKSPACE_DELEGATION_POLICIES.join(', ')}`,
+      )
+    }
+  }
+
   return {
     allow,
     ...(maxDepth !== undefined ? { maxDepth } : {}),
     ...(allowedSubagents !== undefined ? { allowedSubagents } : {}),
     ...(maxChildren !== undefined ? { maxChildren } : {}),
     ...(interaction !== undefined ? { interaction } : {}),
+    ...(crossWorkspace !== undefined ? { crossWorkspace } : {}),
   }
 }
 
@@ -942,12 +972,24 @@ function parseOptionalPatchDelegation(raw: unknown): MetisRoleOverridePatchDeleg
     }
   }
 
+  const rawCrossWorkspace = getSafeProp(raw, 'crossWorkspace')
+  let crossWorkspace: MetisCrossWorkspaceDelegationPolicy | undefined
+  if (rawCrossWorkspace !== undefined) {
+    crossWorkspace = parseMetisCrossWorkspaceDelegationPolicy(rawCrossWorkspace)
+    if (!crossWorkspace) {
+      throw new Error(
+        `Invalid delegation.crossWorkspace: expected one of ${METIS_CROSS_WORKSPACE_DELEGATION_POLICIES.join(', ')}`,
+      )
+    }
+  }
+
   return {
     ...(allow !== undefined ? { allow } : {}),
     ...(maxDepth !== undefined ? { maxDepth } : {}),
     ...(allowedSubagents !== undefined ? { allowedSubagents } : {}),
     ...(maxChildren !== undefined ? { maxChildren } : {}),
     ...(interaction !== undefined ? { interaction } : {}),
+    ...(crossWorkspace !== undefined ? { crossWorkspace } : {}),
   }
 }
 
@@ -1264,12 +1306,14 @@ export function mergeRoleOverridePatch(
           : baseDel.allowedSubagents
     const maxChildren = validPatch.delegation.maxChildren ?? baseDel.maxChildren
     const interaction = validPatch.delegation.interaction ?? baseDel.interaction
+    const crossWorkspace = validPatch.delegation.crossWorkspace ?? baseDel.crossWorkspace
     mergedDelegation = {
       allow,
       ...(maxDepth !== undefined ? { maxDepth } : {}),
       ...(allowedSubagents !== undefined ? { allowedSubagents } : {}),
       ...(maxChildren !== undefined ? { maxChildren } : {}),
       ...(interaction !== undefined ? { interaction } : {}),
+      ...(crossWorkspace !== undefined ? { crossWorkspace } : {}),
     }
   }
 
@@ -1395,6 +1439,12 @@ export function diffRoleAgainstBuiltin(
     }
     if (nextDel.interaction !== baseDel?.interaction && nextDel.interaction !== undefined) {
       delDiff.interaction = nextDel.interaction
+    }
+    if (
+      nextDel.crossWorkspace !== baseDel?.crossWorkspace &&
+      nextDel.crossWorkspace !== undefined
+    ) {
+      delDiff.crossWorkspace = nextDel.crossWorkspace
     }
   }
   if (Object.keys(delDiff).length > 0) {
@@ -2574,6 +2624,9 @@ export function serializeRoleOverrideMarkdown(patch: MetisRoleOverridePatch): st
     if (valid.delegation.interaction !== undefined) {
       delLines.push(`  interaction: ${formatYamlString(valid.delegation.interaction)}`)
     }
+    if (valid.delegation.crossWorkspace !== undefined) {
+      delLines.push(`  crossWorkspace: ${formatYamlString(valid.delegation.crossWorkspace)}`)
+    }
     if (delLines.length > 0) {
       lines.push('delegation:')
       lines.push(...delLines)
@@ -2664,6 +2717,9 @@ export function serializeRoleMarkdown(spec: MetisRoleSpec): string {
     }
     if (valid.delegation.interaction !== undefined) {
       lines.push(`  interaction: ${formatYamlString(valid.delegation.interaction)}`)
+    }
+    if (valid.delegation.crossWorkspace !== undefined) {
+      lines.push(`  crossWorkspace: ${formatYamlString(valid.delegation.crossWorkspace)}`)
     }
   }
 

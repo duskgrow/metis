@@ -1655,6 +1655,40 @@ describe('MetisDelegationService', () => {
       assert.equal(createdReq.roleId, 'explorer')
       assert.equal(createdReq.model, 'gemini-3-flash')
       assert.equal(createdReq.reasoningEffort, 'low')
+
+      // Explicit model override on agent_spawn MUST NOT leak role's preset effort onto overridden model
+      const overrideRes = await service.callTool(
+        { sessionId: 'orch-root', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', model: 'gemini-4-neon', prompt: 'Inspect docs/', wait: true },
+      )
+      assert.equal(overrideRes.isError, undefined)
+      const overrideReq = hostRuntime.createdRequests.at(-1)!
+      assert.equal(overrideReq.model, 'gemini-4-neon')
+      assert.equal(overrideReq.reasoningEffort, undefined)
+
+      // Qualified ACP preferredModel (`acp:agy/gemini-4-neon`) routes to provider `acp:agy` with stripped model ID
+      roleRegistry.saveRole({
+        patch: {
+          schemaVersion: 1,
+          id: 'explorer',
+          extendsBuiltin: true,
+          runtime: {
+            preferredModel: 'acp:agy/gemini-4-neon',
+            effort: 'high',
+          },
+        },
+      })
+      const qualRes = await service.callTool(
+        { sessionId: 'orch-root', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'Inspect pkg/', wait: true },
+      )
+      assert.equal(qualRes.isError, undefined)
+      const qualReq = hostRuntime.createdRequests.at(-1)!
+      assert.equal(qualReq.provider, 'acp:agy')
+      assert.equal(qualReq.model, 'gemini-4-neon')
+      assert.equal(qualReq.reasoningEffort, 'high')
     } finally {
       safeRemoveTree(root)
     }

@@ -102,6 +102,11 @@ export function resolveMetisArtifactsDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "artifacts");
 }
 
+/** Resolve Metis workspace-neutral chief root directory under `METIS_HOME/work/chief`. */
+export function resolveMetisChiefRootDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "work", "chief");
+}
+
 export interface IsolatedRuntimeEnvOptions {
   readonly metisHome: string;
   readonly baseEnv?: NodeJS.ProcessEnv;

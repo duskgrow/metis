@@ -32,8 +32,10 @@ import {
   type ElectronIpcResult,
   type SubagentSessionRef,
 } from "./electron-ipc-types";
+import { createElectronChiefActions } from "./electron-chief-actions";
 import { createElectronSessionActions } from "./electron-session-actions";
 import { createElectronWorkActions } from "./electron-work-actions";
+import { syncDraftSessionWithRolePreset } from "./role-preset-utils";
 import {
   buildSessionHistoryCacheEntry,
   createElectronSessionHistoryCache,
@@ -1073,6 +1075,7 @@ export function createElectronBridge(
       prefetchScheduler.scheduleHost(nodeId);
 
       // Tier 2 runs asynchronously in the background and NEVER blocks Tier 1 first paint.
+      hydrateChiefForNode(nodeId);
       const existingTier2 = inFlightTier2ByNode.get(nodeId);
       if (existingTier2) {
         tier2Promise = existingTier2;
@@ -1189,14 +1192,21 @@ export function createElectronBridge(
       if (h.status === "online") {
         errorStore.clearHostErrors(h.id);
       }
-      const prevStatus = prevById.get(h.id)?.status;
+      const prev = prevById.get(h.id);
+      const prevStatus = prev?.status;
+      const becameHidden = prev?.lifecycle !== "hidden" && h.lifecycle === "hidden";
       if (prevStatus !== h.status) {
         acpPoller.onHostStatusChanged?.(h.id, h.status);
+        if (h.status !== "online" || h.lifecycle === "hidden") {
+          chiefActions.stopChiefEvents(h.id);
+        }
         if (h.status !== "online") {
           clearDelegationDiscoveryTimer(h.id);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(h.id);
         }
+      } else if (becameHidden) {
+        chiefActions.stopChiefEvents(h.id);
       }
     }
     emit();
@@ -1268,6 +1278,54 @@ export function createElectronBridge(
   };
 
   const workActions = createElectronWorkActions(api, state, emit, now);
+  const chiefActions = createElectronChiefActions(api, state, emit, {
+    now,
+    ...(opts?.longPollWaitMs !== undefined
+      ? { eventsWaitMs: opts.longPollWaitMs }
+      : {}),
+    ...(opts?.errorBackoffScheduleMs !== undefined
+      ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
+      : {}),
+  });
+  const chiefBridgeMethods = {
+    loadChiefState: chiefActions.loadChiefState,
+    loadChiefTimeline: chiefActions.loadChiefTimeline,
+    sendChiefMessage: chiefActions.sendChiefMessage,
+    updateChiefConfig: chiefActions.updateChiefConfig,
+    cancelChief: chiefActions.cancelChief,
+    getChiefMemory: chiefActions.getChiefMemory,
+    updateChiefMemory: chiefActions.updateChiefMemory,
+    rolloverChief: chiefActions.rolloverChief,
+  };
+  const chiefHydrateInFlight = new Set<string>();
+  const hydrateChiefForNode = (nodeId: string): void => {
+    if (!api.chief?.state || !isHostOnlineAndVisible(nodeId)) return;
+    if (chiefHydrateInFlight.has(nodeId)) return;
+    const cur = state.chiefByNode?.[nodeId];
+    if (cur && cur.supported === false) {
+      return;
+    }
+    const needsHydrate =
+      !cur ||
+      cur.hydration === "idle" ||
+      cur.hydration === "error" ||
+      !chiefActions.isWatching(nodeId);
+    if (!needsHydrate) return;
+    chiefHydrateInFlight.add(nodeId);
+    void Promise.all([
+      chiefActions.loadChiefState(nodeId),
+      chiefActions.loadChiefTimeline(nodeId, { limit: 60 }),
+    ])
+      .then(() => {
+        const latest = state.chiefByNode?.[nodeId];
+        if (latest && latest.supported !== false && isHostOnlineAndVisible(nodeId)) {
+          chiefActions.startChiefEvents(nodeId);
+        }
+      })
+      .finally(() => {
+        chiefHydrateInFlight.delete(nodeId);
+      });
+  };
 
   const extra = createElectronExtraActions({
     api,
@@ -1287,6 +1345,7 @@ export function createElectronBridge(
     },
     onActiveSessionTransition: transitionActiveSession,
     onHostRemoved: (hostId) => {
+      chiefActions.clearNode(hostId);
       clearDelegationDiscoveryTimer(hostId);
       lastMissingChildHydrateAtByNode.delete(hostId);
       prefetchScheduler.clearHost(hostId);
@@ -1425,6 +1484,7 @@ export function createElectronBridge(
         }
         acpPoller.onHostStatusChanged?.(nodeId, nextStatus);
         if (nextStatus !== "online") {
+          chiefActions.stopChiefEvents(nodeId);
           clearDelegationDiscoveryTimer(nodeId);
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(nodeId);
@@ -1448,6 +1508,7 @@ export function createElectronBridge(
     ...extra,
     ...sessionActions,
     ...workActions,
+    ...chiefBridgeMethods,
     async getSnapshot() {
       recomputeHostCounts(state);
       projectScopedErrorsToSnapshot(errorStore, state);
@@ -1694,7 +1755,11 @@ export function createElectronBridge(
       }
       if (!state.rolesByNode) state.rolesByNode = {};
       state.rolesByNode[nodeId] = [...res.data.roles];
+      const synced = syncDraftSessionWithRolePreset(state, nodeId);
       emit();
+      if (synced && state.draftSession?.hostId === nodeId) {
+        void refreshCommandsForSession(state.draftSession);
+      }
       return {
         ok: true,
         roles: [...res.data.roles],
@@ -1727,7 +1792,14 @@ export function createElectronBridge(
         idx >= 0
           ? existing.map((r, i) => (i === idx ? savedRole : r))
           : [...existing, savedRole];
+      const synced = syncDraftSessionWithRolePreset(state, nodeId, {
+        roleId: savedRole.id,
+        force: true,
+      });
       emit();
+      if (synced && state.draftSession?.hostId === nodeId) {
+        void refreshCommandsForSession(state.draftSession);
+      }
       return {
         ok: true,
         role: savedRole,
@@ -1749,12 +1821,26 @@ export function createElectronBridge(
       }
       if (res.data.revertedToBuiltin && api.runtime?.rolesList) {
         await bridge.listRoles?.(nodeId);
+        const synced = syncDraftSessionWithRolePreset(state, nodeId, {
+          roleId,
+          force: true,
+        });
+        if (synced) {
+          emit();
+          if (state.draftSession?.hostId === nodeId) {
+            void refreshCommandsForSession(state.draftSession);
+          }
+        }
       } else {
         if (!state.rolesByNode) state.rolesByNode = {};
         state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).filter(
           (r) => r.id !== roleId,
         );
+        const synced = syncDraftSessionWithRolePreset(state, nodeId, { force: true });
         emit();
+        if (synced && state.draftSession?.hostId === nodeId) {
+          void refreshCommandsForSession(state.draftSession);
+        }
       }
       return {
         ok: true,

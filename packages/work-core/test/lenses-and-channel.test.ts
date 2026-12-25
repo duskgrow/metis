@@ -242,7 +242,7 @@ describe('Phase 4A: Userland Lenses (Learning, Life, Evolution), WebhookChannelD
     )
     assert.equal(view2.stats.mastered, 5)
 
-    // Verify ZERO new SQLite tables were added (strictly 8 core tables + schema_migrations + FTS virtual tables)
+    // Verify ZERO lens-specific SQLite tables were added (core v2 tables + schema_migrations; FTS virtual tables excluded)
     const tables = kernel.store
       .all<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%' ORDER BY name ASC",
@@ -250,6 +250,9 @@ describe('Phase 4A: Userland Lenses (Learning, Life, Evolution), WebhookChannelD
       .map((r) => r.name)
     assert.deepEqual(tables, [
       'artifacts',
+      'chief_messages',
+      'chief_rollovers',
+      'chief_threads',
       'events',
       'outbox',
       'runs',

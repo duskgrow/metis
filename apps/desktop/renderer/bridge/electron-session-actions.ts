@@ -1,3 +1,4 @@
+import { resolveCanonicalRoleId } from "@metis/protocol/roles";
 import {
   formatMetisInlineContextPart,
   parseSlashCommandLine,
@@ -46,6 +47,11 @@ import {
   pathBaseName,
   sameWorkspacePath,
 } from "./path-utils";
+import {
+  findRoleSpecById,
+  resolveDefaultRoleId,
+  resolveRolePresetSyncTarget,
+} from "./role-preset-utils";
 import {
   clearSessionErrorsOnState,
   getAttachedScopedErrorStore,
@@ -1158,18 +1164,42 @@ export function createElectronSessionActions(
         (m) => m.status === "connected",
       ).length;
       const prevDraft = state.draftSession;
+      const hostRoles = state.rolesByNode?.[host.id] ?? [];
+      const initialRoleId = opts?.roleId?.trim()
+        ? resolveCanonicalRoleId(opts.roleId.trim())
+        : prevDraft?.hostId === host.id && prevDraft.roleId?.trim()
+          ? resolveCanonicalRoleId(prevDraft.roleId.trim())
+          : hostRoles.length > 0
+            ? resolveDefaultRoleId(hostRoles)
+            : undefined;
+      const matchedRole = findRoleSpecById(hostRoles, initialRoleId);
+      const resolvedRoleId = matchedRole?.id ?? initialRoleId;
+      const sameRoleAsPrevDraft =
+        !opts?.roleId?.trim() ||
+        !prevDraft?.roleId?.trim() ||
+        resolveCanonicalRoleId(opts.roleId.trim()) ===
+          resolveCanonicalRoleId(prevDraft.roleId.trim());
       const keepPrevModel = Boolean(
         prevDraft &&
         prevDraft.hostId === host.id &&
+        sameRoleAsPrevDraft &&
         (prevDraft.provider || prevDraft.model),
       );
-      const defaults = keepPrevModel
+      const fallbackDefaults = keepPrevModel
         ? {
             provider: prevDraft?.provider,
             model: prevDraft?.model,
             effort: prevDraft?.effort,
           }
         : resolveDefaultModelSelection(state, host.id);
+      const rolePreset = resolveRolePresetSyncTarget({
+        role: matchedRole,
+        models: state.modelCatalogByNode[host.id] ?? [],
+        activeProvider: fallbackDefaults.provider ?? state.activeProvider,
+        activeModel: fallbackDefaults.model,
+        effortByModel: state.effortByModel,
+      });
+      const defaults = rolePreset ?? fallbackDefaults;
       const draftId = `draft:${host.id}:${resolvedWsId || wsEntry?.id || project || "default"}`;
       const mainRepoRoot =
         cachedGit?.mainRepoRoot ??
@@ -1180,14 +1210,6 @@ export function createElectronSessionActions(
         opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
           ? opts.pendingWorkId
           : undefined;
-      const initialRoleId =
-        opts?.roleId?.trim() ||
-        (prevDraft?.hostId === host.id ? prevDraft.roleId : undefined);
-      const matchedRole = initialRoleId
-        ? (state.rolesByNode?.[host.id] ?? []).find(
-            (r) => r.id === initialRoleId,
-          )
-        : undefined;
       const initialOnAsk =
         opts?.onAsk ??
         (prevDraft?.hostId === host.id ? prevDraft.onAsk : undefined);
@@ -1195,8 +1217,9 @@ export function createElectronSessionActions(
       const draft: SessionItem = {
         id: draftId,
         isDraft: true,
+        draftModelOverridden: false,
         ...(pendingWorkId ? { pendingWorkId } : {}),
-        ...(initialRoleId ? { roleId: initialRoleId } : {}),
+        ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
         ...(matchedRole?.name ? { roleName: matchedRole.name } : {}),
         ...(initialOnAsk ? { onAsk: initialOnAsk } : {}),
         title: "新会话",
@@ -1331,12 +1354,28 @@ export function createElectronSessionActions(
       const activeMcp = (state.mcpServersByNode[host.id] ?? []).filter(
         (m) => m.status === "connected",
       ).length;
-      const defaults = resolveDefaultModelSelection(state, host.id);
+      const baseDefaults = resolveDefaultModelSelection(state, host.id);
       const selectedProvider = modelSelection?.provider?.trim() || undefined;
       const selectedModel = modelSelection?.model?.trim() || undefined;
       const selectedEffort = modelSelection?.effort?.trim() || undefined;
       const selectedRoleId = modelSelection?.roleId?.trim() || undefined;
       const selectedOnAsk = modelSelection?.onAsk;
+      const hostRoles = state.rolesByNode?.[host.id] ?? [];
+      const effectiveRoleIdForPreset = selectedRoleId
+        ? resolveCanonicalRoleId(selectedRoleId)
+        : resolveDefaultRoleId(hostRoles);
+      const matchedRole = findRoleSpecById(hostRoles, effectiveRoleIdForPreset);
+      const rolePreset =
+        !selectedProvider && !selectedModel
+          ? resolveRolePresetSyncTarget({
+              role: matchedRole,
+              models: state.modelCatalogByNode[host.id] ?? [],
+              activeProvider: baseDefaults.provider ?? state.activeProvider,
+              activeModel: baseDefaults.model,
+              effortByModel: state.effortByModel,
+            })
+          : null;
+      const defaults = rolePreset ?? baseDefaults;
       const targetProvider =
         selectedProvider ??
         defaults.provider ??
@@ -1397,7 +1436,7 @@ export function createElectronSessionActions(
         ? extractCreatedSessionId(createdRes.data)
         : undefined;
       if (!createdRes?.ok || !realSessionId || realSessionId.startsWith("draft:")) {
-        recordError(createdRes, "创建工作幕僚对话失败", {
+        recordError(createdRes, "创建 Metis 对话失败", {
           scope: "action",
           hostId: host.id,
         });
@@ -1431,7 +1470,7 @@ export function createElectronSessionActions(
       const createdMeta = extractCreatedSessionSummary(createdRes.data);
       const realSession: SessionItem = {
         id: realSessionId,
-        title: "工作幕僚",
+        title: "Metis",
         hostId: host.id,
         hostName: host.name,
         isRemote: !host.isLocal,
@@ -1576,11 +1615,49 @@ export function createElectronSessionActions(
       if (!draft || draft.id !== sessionId) return;
       const trimmed = roleId.trim();
       if (!trimmed) return;
+      const canonical = resolveCanonicalRoleId(trimmed);
       const hostRoles = state.rolesByNode?.[draft.hostId] ?? [];
-      const matched = hostRoles.find((r) => r.id === trimmed);
-      draft.roleId = trimmed;
+      const matched = findRoleSpecById(hostRoles, canonical);
+      draft.roleId = matched?.id ?? canonical;
       draft.roleName = matched?.name ?? trimmed;
+      draft.draftModelOverridden = false;
+      const rolePreset = resolveRolePresetSyncTarget({
+        role: matched,
+        models: state.modelCatalogByNode[draft.hostId] ?? [],
+        activeProvider: draft.provider ?? state.activeProvider,
+        activeModel: draft.model,
+        effortByModel: state.effortByModel,
+      });
+      let modelChanged = false;
+      if (
+        rolePreset &&
+        (draft.provider !== rolePreset.provider ||
+          draft.model !== rolePreset.model ||
+          draft.effort !== rolePreset.effort)
+      ) {
+        draft.provider = rolePreset.provider;
+        draft.model = rolePreset.model;
+        draft.effort = rolePreset.effort;
+        modelChanged = true;
+        if (
+          draft.draftAdditionalDirectories &&
+          draft.draftAdditionalDirectories.length > 0
+        ) {
+          const nextCaps = resolveSessionRuntimeCapabilities(
+            draft,
+            state.externalEnginesByNode?.[draft.hostId],
+            state.runtimeEnginesByNode?.[draft.hostId],
+          );
+          if (nextCaps.supportsAdditionalDirectories !== true) {
+            draft.draftAdditionalDirectories = undefined;
+            emitInfoToast("当前引擎不支持附加参考目录，已自动清空");
+          }
+        }
+      }
       emit();
+      if (modelChanged) {
+        onRefreshCommands?.(draft);
+      }
     },
     async renameSession(sessionId, title) {
       const nodeId = nodeIdFor(sessionId);
@@ -2943,11 +3020,17 @@ export function createElectronSessionActions(
                     cwd,
                   )
                 : [];
+            const effectiveDraftModel =
+              draft.model && draft.model !== "default"
+                ? draft.model
+                : undefined;
             const created = await safeInvoke(() =>
               api.sessions?.create({
                 nodeId,
                 provider: targetProvider!,
                 cwd,
+                ...(effectiveDraftModel ? { model: effectiveDraftModel } : {}),
+                ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
                 ...(draft.roleId ? { roleId: draft.roleId } : {}),
                 ...(draft.onAsk ? { onAsk: draft.onAsk } : {}),
                 ...(effectiveAdditionalDirs.length > 0
@@ -2986,10 +3069,6 @@ export function createElectronSessionActions(
               }
             }
 
-            const effectiveDraftModel =
-              draft.model && draft.model !== "default"
-                ? draft.model
-                : undefined;
             if (effectiveDraftModel || draft.effort) {
               await safeInvoke(() =>
                 api.models?.select({
@@ -3010,6 +3089,7 @@ export function createElectronSessionActions(
                 : undefined);
             const {
               isDraft: _dropDraft,
+              draftModelOverridden: _dropModelOverridden,
               pendingWorkId: draftPendingWorkId,
               draftPrefill: _dropPrefill,
               draftGit: _dropDraftGit,
@@ -3367,6 +3447,7 @@ export function createElectronSessionActions(
             (dshAdditionalDirs.length > 0 ? dshAdditionalDirs : undefined);
           const {
             isDraft: _dropDraft,
+            draftModelOverridden: _dropModelOverridden,
             pendingWorkId: draftPendingWorkId,
             draftPrefill: _dropPrefill,
             draftGit: _dropDraftGit,

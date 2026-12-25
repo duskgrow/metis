@@ -1,6 +1,22 @@
 import type {
   BridgePendingInteractionDto,
   CapabilityPackDto,
+  ChiefCancelRequest,
+  ChiefCancelResponse,
+  ChiefConfigRequest,
+  ChiefConfigResponse,
+  ChiefEventsQuery,
+  ChiefEventsResponse,
+  ChiefMemoryGetResponse,
+  ChiefMemoryUpdateRequest,
+  ChiefMemoryUpdateResponse,
+  ChiefRolloverRequest,
+  ChiefRolloverResponse,
+  ChiefSendRequest,
+  ChiefSendResponse,
+  ChiefStateResponse,
+  ChiefTimelineQuery,
+  ChiefTimelineResponse,
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
   HostEngineAuthStatusResponse,
@@ -305,6 +321,16 @@ export const METIS_IPC_CHANNELS = {
   workBind: "metis:work:bind",
   workCoordinator: "metis:work:coordinator",
   workPacks: "metis:work:packs",
+
+  chiefState: "metis:chief:state",
+  chiefTimeline: "metis:chief:timeline",
+  chiefSend: "metis:chief:send",
+  chiefConfig: "metis:chief:config",
+  chiefCancel: "metis:chief:cancel",
+  chiefEvents: "metis:chief:events",
+  chiefMemoryGet: "metis:chief:memoryGet",
+  chiefMemoryUpdate: "metis:chief:memoryUpdate",
+  chiefRollover: "metis:chief:rollover",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -1214,6 +1240,45 @@ export type WorkPacksIpcRequest =
   | (NodeScopedRequest & { readonly action?: "list" })
   | (NodeScopedRequest & WorkPacksMutateRequest);
 
+export interface ChiefUnsupportedPayload {
+  readonly supported: false;
+}
+
+export type ChiefStateIpcResponse = ChiefStateResponse | ChiefUnsupportedPayload;
+export type ChiefTimelineIpcResponse =
+  | (ChiefTimelineResponse & { readonly supported?: true })
+  | ChiefUnsupportedPayload;
+export type ChiefEventsIpcResponse =
+  | (ChiefEventsResponse & { readonly supported?: true })
+  | ChiefUnsupportedPayload;
+export type ChiefMemoryGetIpcResponse =
+  | (ChiefMemoryGetResponse & { readonly supported?: true })
+  | ChiefUnsupportedPayload;
+
+export type ChiefStateIpcRequest = NodeScopedRequest;
+export interface ChiefTimelineIpcRequest
+  extends NodeScopedRequest,
+    ChiefTimelineQuery {}
+export interface ChiefSendIpcRequest
+  extends NodeScopedRequest,
+    ChiefSendRequest {}
+export interface ChiefConfigIpcRequest
+  extends NodeScopedRequest,
+    ChiefConfigRequest {}
+export interface ChiefCancelIpcRequest
+  extends NodeScopedRequest,
+    ChiefCancelRequest {}
+export interface ChiefEventsIpcRequest
+  extends NodeScopedRequest,
+    ChiefEventsQuery {}
+export type ChiefMemoryGetIpcRequest = NodeScopedRequest;
+export interface ChiefMemoryUpdateIpcRequest
+  extends NodeScopedRequest,
+    ChiefMemoryUpdateRequest {}
+export interface ChiefRolloverIpcRequest
+  extends NodeScopedRequest,
+    ChiefRolloverRequest {}
+
 export interface MetisDesktopBridge {
   readonly platform: string;
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> };
@@ -1555,6 +1620,27 @@ export interface MetisDesktopBridge {
       req: WorkCoordinatorIpcRequest,
     ): Promise<IpcResult<WorkCoordinatorIpcResponse>>;
     packs(req: WorkPacksIpcRequest): Promise<IpcResult<WorkPacksIpcResponse>>;
+  };
+  readonly chief: {
+    state(req: ChiefStateIpcRequest): Promise<IpcResult<ChiefStateIpcResponse>>;
+    timeline(
+      req: ChiefTimelineIpcRequest,
+    ): Promise<IpcResult<ChiefTimelineIpcResponse>>;
+    send(req: ChiefSendIpcRequest): Promise<IpcResult<ChiefSendResponse>>;
+    config(req: ChiefConfigIpcRequest): Promise<IpcResult<ChiefConfigResponse>>;
+    cancel(req: ChiefCancelIpcRequest): Promise<IpcResult<ChiefCancelResponse>>;
+    events(
+      req: ChiefEventsIpcRequest,
+    ): Promise<IpcResult<ChiefEventsIpcResponse>>;
+    memoryGet(
+      req: ChiefMemoryGetIpcRequest,
+    ): Promise<IpcResult<ChiefMemoryGetIpcResponse>>;
+    memoryUpdate(
+      req: ChiefMemoryUpdateIpcRequest,
+    ): Promise<IpcResult<ChiefMemoryUpdateResponse>>;
+    rollover(
+      req: ChiefRolloverIpcRequest,
+    ): Promise<IpcResult<ChiefRolloverResponse>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

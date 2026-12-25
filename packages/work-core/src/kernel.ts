@@ -101,8 +101,13 @@ import {
 } from './scheduler/frontier.ts'
 import {
   type AnchorVerifier,
+  type AppendChiefMessageInput,
   type Artifact,
   type ArtifactId,
+  type ChiefMessageId,
+  type ChiefMessageRecord,
+  type ChiefRolloverRecord,
+  type ChiefThreadRecord,
   type Clock,
   createDefaultIdGen,
   createNodeProcessRunner,
@@ -118,20 +123,28 @@ import {
   type IntakeClassifier,
   isActiveWorkStatus,
   isTerminalWorkStatus,
+  type ListChiefMessagesQuery,
+  type ListChiefMessagesResult,
   type MountId,
   type OutboxItem,
   type OutboxStatus,
   type ParentProgressRollup,
   type ProcessRunner,
   type ReadyFrontierEntry,
+  type RecallChiefMessagesQuery,
+  type RecordChiefRolloverInput,
+  type RecordChiefRolloverResult,
   type ReviewBackpressureStatus,
   type RiskLevel,
   type Run,
   type RunId,
   type RunKind,
   type RunStatus,
+  type ScoredChiefMessageHit,
   type Subscription,
   type SubscriptionMode,
+  type UpdateChiefMessageInput,
+  type UpdateChiefThreadInput,
   type Work,
   type WorkEdge,
   type WorkEvent,
@@ -263,6 +276,7 @@ export class WorkKernel {
       dataDir: deps.dataDir,
       dbPath: deps.dbPath,
       clock: this.clock,
+      idGen: this.idGen,
     })
     this.repo = new WorkRepo(this.store, this.idGen)
     this.intake = new IntakeFunnel({
@@ -1046,6 +1060,53 @@ export class WorkKernel {
       })
     }
     return out
+  }
+
+  // --------------------------------------------------------------------------
+  // Unified Chief Thread, Timeline Messages & Rollovers (Schema v2)
+  // --------------------------------------------------------------------------
+
+  getChiefThread(threadId?: string): ChiefThreadRecord | null {
+    return this.repo.getChiefThread(threadId)
+  }
+
+  getOrCreateChiefThread(threadId?: string): ChiefThreadRecord {
+    return this.repo.getOrCreateChiefThread(threadId)
+  }
+
+  updateChiefThread(threadId: string, patch: UpdateChiefThreadInput): ChiefThreadRecord {
+    return this.repo.updateChiefThread(threadId, patch)
+  }
+
+  appendChiefMessage(input: AppendChiefMessageInput): ChiefMessageRecord {
+    return this.repo.appendChiefMessage(input)
+  }
+
+  updateChiefMessage(id: ChiefMessageId, patch: UpdateChiefMessageInput): ChiefMessageRecord {
+    return this.repo.updateChiefMessage(id, patch)
+  }
+
+  getMaxChiefBackingEventSeq(backingSessionId: string, threadId?: string): number {
+    return this.repo.getMaxChiefBackingEventSeq(backingSessionId, threadId)
+  }
+
+  listChiefMessages(query?: ListChiefMessagesQuery): ListChiefMessagesResult {
+    return this.repo.listChiefMessages(query)
+  }
+
+  recallChiefMessages(query: RecallChiefMessagesQuery): ScoredChiefMessageHit[] {
+    return this.repo.recallChiefMessages(query)
+  }
+
+  recordChiefRollover(input: RecordChiefRolloverInput): RecordChiefRolloverResult {
+    return this.repo.recordChiefRollover(input)
+  }
+
+  listChiefRollovers(opts?: {
+    readonly threadId?: string
+    readonly limit?: number
+  }): ChiefRolloverRecord[] {
+    return this.repo.listChiefRollovers(opts)
   }
 
   listCapabilityPacks(): CapabilityPackState[] {

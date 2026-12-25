@@ -14,6 +14,14 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
+import {
+  formatRolePresetModelOptionValue,
+  isEngineAffinityCompatibleWithProvider,
+  matchRolePresetModel,
+  resolveRolePresetEffortForModel,
+  resolveRolePresetSyncTarget,
+  type RolePresetSyncTarget,
+} from "../bridge/role-preset-utils";
 import type {
   ConfigurableProviderInfo,
   MetisRoleSpec,
@@ -25,6 +33,13 @@ import { isMacPlatform } from "../keyboard/registry";
 import { resolveActiveModelEntry, resolveEffort, resolveSessionEffort } from "./ModelEffortPicker";
 import { ProviderGlyph, resolveProviderGlyphKind } from "./ProviderGlyph";
 import { formatSandboxLabel } from "./role-display-utils";
+
+export {
+  matchRolePresetModel,
+  resolveRolePresetEffortForModel,
+  resolveRolePresetSyncTarget,
+  type RolePresetSyncTarget,
+};
 
 const OFF_SET = new Set(["off", "false", "none", "disabled"]);
 
@@ -80,94 +95,6 @@ function ModelProviderGlyph({
   );
 }
 
-/**
- * Find the configured catalog model referenced by a role's `runtime.preferredModel`.
- * Supports bare model IDs (preferring `activeProvider` on ties) as well as `provider/model` form.
- */
-export function matchRolePresetModel(
-  preferredModel: string | null | undefined,
-  models: readonly ModelCatalogEntry[],
-  activeProvider?: string,
-): ModelCatalogEntry | null {
-  const raw = preferredModel?.trim();
-  if (!raw) return null;
-  const configured = models.filter((m) => m.configured);
-  const pool = configured.length > 0 ? configured : models;
-  if (activeProvider) {
-    const sameProv = pool.find((m) => m.provider === activeProvider && m.id === raw);
-    if (sameProv) return sameProv;
-  }
-  const exactId = pool.find((m) => m.id === raw);
-  if (exactId) return exactId;
-  const qualified = pool.find((m) => `${m.provider}/${m.id}` === raw);
-  if (qualified) return qualified;
-  return null;
-}
-
-/**
- * Resolve a role's preset effort strictly against a target model's declared reasoning capability.
- * Returns `undefined` if the model does not support reasoning or does not recognize the preset level.
- */
-export function resolveRolePresetEffortForModel(
-  roleEffort: string | null | undefined,
-  model: ModelCatalogEntry | null,
-): string | undefined {
-  const raw = roleEffort?.trim();
-  if (!raw || !model) return undefined;
-  const r = model.reasoning;
-  if (r.kind === "none") return undefined;
-  if (r.kind === "toggle") {
-    return OFF_SET.has(raw.toLowerCase()) ? "off" : "on";
-  }
-  const matched = r.levels.find((l) => l.id.toLowerCase() === raw.toLowerCase());
-  return matched?.id;
-}
-
-export interface RolePresetSyncTarget {
-  readonly provider: string;
-  readonly model: string;
-  readonly effort?: string;
-}
-
-/**
- * Compute the model + effort selection to auto-sync when switching to `role` in a draft composer.
- * Returns `null` when the role declares no compatible preset override.
- */
-export function resolveRolePresetSyncTarget(params: {
-  readonly role: MetisRoleSpec | undefined;
-  readonly models: readonly ModelCatalogEntry[];
-  readonly activeProvider?: string;
-  readonly activeModel?: string;
-  readonly effortByModel: Readonly<Record<string, string>>;
-}): RolePresetSyncTarget | null {
-  const { role, models, activeProvider, activeModel, effortByModel } = params;
-  if (!role?.runtime) return null;
-  const presetModel = matchRolePresetModel(role.runtime.preferredModel, models, activeProvider);
-  if (presetModel) {
-    const presetEffort =
-      resolveRolePresetEffortForModel(role.runtime.effort, presetModel) ??
-      resolveEffort(presetModel, effortByModel);
-    return {
-      provider: presetModel.provider,
-      model: presetModel.id,
-      ...(presetEffort !== undefined ? { effort: presetEffort } : {}),
-    };
-  }
-  if (role.runtime.effort?.trim()) {
-    const currentEntry = resolveActiveModelEntry(models, activeProvider, activeModel);
-    if (!currentEntry) return null;
-    const presetEffort = resolveRolePresetEffortForModel(role.runtime.effort, currentEntry);
-    if (presetEffort !== undefined) {
-      return {
-        provider: currentEntry.provider,
-        model: currentEntry.id,
-        effort: presetEffort,
-      };
-    }
-  }
-  return null;
-}
-
 export interface ProfilePresetDiff {
   readonly hasRolePreset: boolean;
   readonly isOverridden: boolean;
@@ -188,12 +115,20 @@ export function evaluateProfilePresetDiff(params: {
   const savedEffort = role?.runtime?.effort?.trim() || "";
   const hasRolePreset = Boolean(savedModel || savedEffort);
 
-  const presetModelEntry = matchRolePresetModel(savedModel, models, activeProvider);
+  const presetModelEntry = matchRolePresetModel(
+    savedModel,
+    models,
+    activeProvider,
+    role?.runtime?.engineAffinity,
+  );
   const modelOverridden = Boolean(
     savedModel &&
       activeEntry &&
-      activeEntry.id !== savedModel &&
-      `${activeEntry.provider}/${activeEntry.id}` !== savedModel,
+      (presetModelEntry
+        ? presetModelEntry.provider !== activeEntry.provider ||
+          presetModelEntry.id !== activeEntry.id
+        : activeEntry.id !== savedModel &&
+          `${activeEntry.provider}/${activeEntry.id}` !== savedModel),
   );
   const targetForEffort = presetModelEntry ?? activeEntry;
   const resolvedSavedEffort = resolveRolePresetEffortForModel(savedEffort, targetForEffort);
@@ -206,10 +141,16 @@ export function evaluateProfilePresetDiff(params: {
   const isOverridden = modelOverridden || effortOverridden;
 
   const currentModelId = activeEntry?.id ?? "";
+  const currentQualifiedModelId = activeEntry
+    ? `${activeEntry.provider}/${activeEntry.id}`
+    : "";
   const currentEffortId = activeEffort ?? "";
+  const modelMatchesSaved =
+    Boolean(savedModel) &&
+    (savedModel === currentModelId || savedModel === currentQualifiedModelId);
   const differsFromSavedPreset = Boolean(
     activeEntry &&
-      (savedModel !== currentModelId ||
+      (!modelMatchesSaved ||
         (activeEntry.reasoning.kind !== "none" && savedEffort !== currentEffortId)),
   );
 
@@ -241,16 +182,30 @@ export function evaluateProfilePresetDiff(params: {
  */
 export function buildRolePresetSaveInput(
   role: MetisRoleSpec,
-  preset: { readonly preferredModel: string; readonly effort?: string },
+  preset: {
+    readonly preferredModel: string;
+    readonly effort?: string;
+    readonly provider?: string;
+  },
 ): { readonly spec: MetisRoleSpec } {
   const isUnmodifiedBuiltin = role.source === "builtin";
   const isIncrementalOverride =
     role.overridesBuiltin === true &&
     (role.overrideMode === "patch" || role.extendsBuiltin === true);
-  const { effort: _prevEffort, ...restRuntime } = role.runtime ?? {};
+  const { effort: _prevEffort, engineAffinity: prevEngineAffinity, ...restRuntime } =
+    role.runtime ?? {};
   void _prevEffort;
+  const inferredProvider =
+    preset.provider?.trim() ||
+    (preset.preferredModel.startsWith("acp:")
+      ? preset.preferredModel.slice(0, preset.preferredModel.indexOf("/")).trim() || undefined
+      : undefined);
+  const keepEngineAffinity =
+    prevEngineAffinity !== undefined &&
+    isEngineAffinityCompatibleWithProvider(prevEngineAffinity, inferredProvider);
   const nextRuntime = {
     ...restRuntime,
+    ...(keepEngineAffinity ? { engineAffinity: prevEngineAffinity } : {}),
     preferredModel: preset.preferredModel,
     ...(preset.effort !== undefined ? { effort: preset.effort } : {}),
   };
@@ -284,7 +239,11 @@ export interface RunProfileCapsuleProps {
   readonly onSelectModel: (provider: string, model: string, effort?: string) => void;
   readonly onSaveRolePreset?: (
     role: MetisRoleSpec,
-    preset: { readonly preferredModel: string; readonly effort?: string },
+    preset: {
+      readonly preferredModel: string;
+      readonly effort?: string;
+      readonly provider?: string;
+    },
   ) => Promise<{ readonly ok: boolean; readonly error?: string }> | { readonly ok: boolean; readonly error?: string };
   readonly onOpenRoleSettings?: () => void;
   readonly onOpenModelSettings?: (provider?: string) => void;
@@ -345,10 +304,36 @@ export function RunProfileCapsule({
     activeRole?.permissions.sandbox ?? "workspace-write";
   const sandboxLabel = formatSandboxLabel(activeSandbox);
 
-  const activeEntry = useMemo(
-    () => resolveActiveModelEntry(models, activeProvider, activeModel),
-    [models, activeModel, activeProvider],
-  );
+  const activeEntry = useMemo<ModelCatalogEntry | null>(() => {
+    const exact = activeModel
+      ? models.find(
+          (m) =>
+            m.id === activeModel &&
+            (!activeProvider || m.provider === activeProvider),
+        ) ?? models.find((m) => m.id === activeModel)
+      : undefined;
+    if (exact) return exact;
+    if (activeModel && activeModel !== "default" && activeProvider) {
+      const providerPeer = models.find((m) => m.provider === activeProvider);
+      return {
+        id: activeModel,
+        provider: activeProvider,
+        providerName: providerPeer?.providerName ?? activeProvider,
+        displayName: activeModel,
+        supportsTools: providerPeer?.supportsTools ?? true,
+        supportsVision: providerPeer?.supportsVision ?? true,
+        reasoning: activeEffort
+          ? {
+              kind: "levels",
+              levels: [{ id: activeEffort, label: activeEffort }],
+              defaultLevel: activeEffort,
+            }
+          : { kind: "none" },
+        configured: true,
+      };
+    }
+    return resolveActiveModelEntry(models, activeProvider, activeModel);
+  }, [activeEffort, activeModel, activeProvider, models]);
   const resolvedEff = activeEntry ? resolveSessionEffort(activeEntry, activeEffort) : undefined;
 
   const effortChipLabel = useMemo(() => {
@@ -494,7 +479,8 @@ export function RunProfileCapsule({
     setPresetSaveError(null);
     try {
       const res = await onSaveRolePreset(activeRole, {
-        preferredModel: activeEntry.id,
+        preferredModel: formatRolePresetModelOptionValue(activeEntry, models),
+        provider: activeEntry.provider,
         ...(resolvedEff !== undefined ? { effort: resolvedEff } : {}),
       });
       if (!res.ok) {

@@ -717,6 +717,7 @@ describe('Phase 2C full integration wiring', () => {
         readonly eagerMcpServers?: readonly string[]
       }
       assert.deepEqual(defaultMeta.eagerMcpServers, [
+        'metis-work',
         'metis-terminal',
         'metis-agents',
         'metis-config',
@@ -1501,7 +1502,7 @@ describe('Phase 2C full integration wiring', () => {
       })
       const chiefDrvId = harness.latestDriverSessionId()
 
-      // Attached built-ins (metis-agents, metis-search) with AGY _<8hex> suffixes auto-allow for chief.
+      // Attached built-in (metis-agents) with AGY _<8hex> suffix auto-allows for chief.
       const agentStatusRes = await harness.sendPermissionRequest('perm-hashed-agent-status', {
         sessionId: chiefDrvId,
         toolCall: {
@@ -1519,6 +1520,7 @@ describe('Phase 2C full integration wiring', () => {
         outcome: { outcome: 'selected', optionId: 'allow_once' },
       })
 
+      // Built-in metis-search is no longer attached or permitted for chief (removed search.code for 12 KiB budget).
       const searchFilesRes = await harness.sendPermissionRequest('perm-hashed-search-files', {
         sessionId: chiefDrvId,
         toolCall: {
@@ -1533,7 +1535,7 @@ describe('Phase 2C full integration wiring', () => {
         ],
       })
       assert.deepEqual(searchFilesRes, {
-        outcome: { outcome: 'selected', optionId: 'allow_once' },
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
       })
 
       // Unattached built-in (metis-terminal) with _<8hex> suffix stays fail-closed denied for chief.
