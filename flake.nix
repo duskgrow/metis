@@ -45,10 +45,10 @@
         # Nightly tags look like v0.1.0-nightly.YYYYMMDD.<short-sha>.<run>.<attempt>;
         # refresh version+hash together whenever you want to pin a newer nightly.
         nightly = {
-          version = "v0.1.0-nightly.20261223.9ac85e0.24.1";
+          version = "v0.1.0-nightly.20261225.76ef790.26.1";
           hash = {
-            x86_64-linux = "sha256-lLOP4t91YeJZ60RNxQO9fobtZ8CBvsWuT44r/ARNUvk=";
-            aarch64-darwin = "sha256-fX72NMJ61RLD9bnNoFHLITTtcydKLjdg8kl5KpxlFEY=";
+            x86_64-linux = "sha256-s89x6oxFrWD73ADBOaq0jiAvW6hChvfMBA0FjTZAMyQ=";
+            aarch64-darwin = "sha256-6rahbxYjE4j6p1XYDIrCyVw1lGgLw213xMfBvaYuzJw=";
           };
         };
       };
