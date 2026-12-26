@@ -343,6 +343,25 @@ export function parseHostSessionOrigin(value: unknown): HostSessionOrigin | unde
 
 export type HostSessionSubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
 
+/** Provenance of a subagent session across DSH-native, ACP-native, and Metis-delegated runtimes. */
+export const HOST_SESSION_SUBAGENT_SOURCES = [
+  'dsh-native',
+  'protocol',
+  'agy-brain',
+  'metis-delegation',
+] as const
+
+export type HostSessionSubagentSource = (typeof HOST_SESSION_SUBAGENT_SOURCES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostSessionSubagentSource`. */
+export function parseHostSessionSubagentSource(
+  value: unknown,
+): HostSessionSubagentSource | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_SESSION_SUBAGENT_SOURCES.find((source) => source === normalized)
+}
+
 export interface HostPendingPermissionSummary {
   readonly requestId: string
   readonly toolName: string
@@ -462,6 +481,7 @@ export interface HostSessionSummary {
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentSource?: HostSessionSubagentSource
   readonly subagentLabel?: string
   readonly subagentName?: string
   readonly delegationDepth?: number

@@ -1065,9 +1065,11 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       assert.equal(childAfter.archived, true)
       assert.equal(childAfter.state, 'idle')
 
-      // 4. Force delete removes both parent and descendant
+      // 4. Force delete removes both parent and descendant and reports affectedSessionIds
       const deleted = await service.deleteSession(parent.sessionId, { force: true })
       assert.equal(deleted.ok, true)
+      assert.ok(deleted.affectedSessionIds?.includes(parent.sessionId))
+      assert.ok(deleted.affectedSessionIds?.includes(childId))
       assert.equal(service.listSessions().length, 0)
     } finally {
       await service.dispose()

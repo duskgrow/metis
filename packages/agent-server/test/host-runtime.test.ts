@@ -23,6 +23,7 @@ import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { EnvSettingsStore } from '../src/env-settings.ts'
 import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
+import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
 import {
   ACP_RUNTIME_CAPABILITIES,
   DSH_RUNTIME_CAPABILITIES,
@@ -30,6 +31,7 @@ import {
   MAX_HOST_RUNTIME_BODY_BYTES,
   MetisHostRuntime,
   createAcpEngineRuntime,
+  createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
   type AcpEngineServiceLike,
@@ -3545,4 +3547,507 @@ test('ACP runtime advertises supportsQueue=true/supportsSteer=false, forwards pr
   }
   assert.equal(removeJson.ok, true)
   assert.deepEqual(removeJson.queuedMessages, [])
+})
+
+test('Metis-delegated DSH child sessions use ordinary DSH session addressing and RPCs while DSH-native subagents keep subagent addressing', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'metis-dsh-delegated-subagent-'))
+  try {
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(tempRoot, 'roles'),
+      hostConfigDir: tempRoot,
+    })
+    const policyRegistry = new MetisSessionPolicyRegistry({
+      metisHome: tempRoot,
+      roleRegistry,
+      now: () => 1700000000000,
+    })
+
+    const eventsAddresses: unknown[] = []
+    const sessionPrompts: DshSessionPromptRequestLike[] = []
+    const subagentPrompts: DshSubagentPromptRequestLike[] = []
+    const sessionCancels: string[] = []
+    const subagentCancels: string[] = []
+    const createdDshSessions = new Map<string, { readonly cwd: string }>()
+    let nextSeq = 0
+
+    const dshCtx: DshHostContextLike = {
+      agents: {
+        get: (sid) =>
+          createdDshSessions.has(sid)
+            ? {
+                id: sid,
+                status: 'idle',
+                session: {
+                  id: sid,
+                  header: { cwd: createdDshSessions.get(sid)?.cwd ?? '/repo/metis' },
+                },
+              }
+            : undefined,
+      },
+      permissionPresets: {
+        set: async () => {},
+      },
+      commands: {
+        execute: async () => ({ result: { kind: 'success', text: '' } }),
+      },
+      sessionController: {
+        list: async () => ({
+          items: [
+            {
+              sessionId: 'dsh-parent',
+              cwd: '/repo/metis',
+              updatedAt: 1000,
+              running: false,
+            },
+            {
+              sessionId: 'dsh-native-sub',
+              cwd: '/repo/metis',
+              updatedAt: 2000,
+              running: false,
+              origin: 'subagent',
+              parentSessionId: 'dsh-parent',
+              subagentMode: 'continuable',
+            },
+            ...[...createdDshSessions.entries()].map(([sid, info]) => ({
+              sessionId: sid,
+              cwd: info.cwd,
+              updatedAt: 3000,
+              running: false,
+              // Real DSH projcache/empty object must never falsely flip origin to subagent.
+              projections: { asOfSeq: 2, values: { subagent: {} } },
+            })),
+          ],
+        }),
+        create: async (req) => {
+          const sid = req.sessionId ?? `dsh-delegated-${++nextSeq}`
+          createdDshSessions.set(sid, { cwd: req.cwd ?? '/repo/metis' })
+          return { sessionId: sid }
+        },
+        events: async (req) => {
+          eventsAddresses.push(req.address)
+          if (
+            req.address.kind === 'subagent' &&
+            req.address.childSessionId !== 'dsh-native-sub'
+          ) {
+            const err = new Error('subagent does not belong to the supplied parent') as Error & {
+              code: string
+            }
+            err.code = 'subagent/unauthorized'
+            throw err
+          }
+          return { records: [], cursor: 0, hasMore: false }
+        },
+        prompt: async (req) => {
+          sessionPrompts.push(req)
+          return { accepted: true }
+        },
+        cancel: (req) => {
+          sessionCancels.push(req.sessionId)
+          return { accepted: true }
+        },
+      },
+      subagents: {
+        prompt: async (req) => {
+          subagentPrompts.push(req)
+          return { messageId: 'native-sub-msg-1' }
+        },
+        interruptByUser: (childSessionId) => {
+          subagentCancels.push(childSessionId)
+          return { accepted: true }
+        },
+      },
+    }
+
+    const hostRuntime = new MetisHostRuntime(
+      [
+        createDshEngineRuntime(dshCtx, {
+          roleRegistry,
+          sessionPolicyRegistry: policyRegistry,
+          metisHome: tempRoot,
+        }),
+      ],
+      {
+        roleRegistry,
+        sessionPolicyRegistry: policyRegistry,
+        metisHome: tempRoot,
+      },
+    )
+
+    // Create a continuable Metis-delegated DSH child and a one-shot Metis-delegated DSH child.
+    const continuableChild = await hostRuntime.createSession({
+      provider: 'dsh',
+      cwd: '/repo/metis',
+      roleId: 'explorer',
+      origin: 'subagent',
+      parentSessionId: 'dsh-parent',
+      subagentMode: 'continuable',
+      subagentLabel: 'Delegated Explorer',
+      subagentName: 'explorer',
+      delegationDepth: 1,
+    })
+    const oneShotChild = await hostRuntime.createSession({
+      provider: 'dsh',
+      cwd: '/repo/metis',
+      roleId: 'reviewer',
+      origin: 'subagent',
+      parentSessionId: 'dsh-parent',
+      subagentMode: 'one-shot',
+      subagentLabel: 'Delegated Reviewer',
+      subagentName: 'reviewer',
+      delegationDepth: 1,
+      isDelegatedTurn: true,
+    })
+
+    // 1. listSessions distinguishes `metis-delegation` vs `dsh-native` cleanly
+    const listed = await hostRuntime.listSessions()
+    const contSummary = listed.sessions.find((s) => s.sessionId === continuableChild.sessionId)
+    const oneShotSummary = listed.sessions.find((s) => s.sessionId === oneShotChild.sessionId)
+    const nativeSummary = listed.sessions.find((s) => s.sessionId === 'dsh-native-sub')
+    assert.equal(contSummary?.origin, 'subagent')
+    assert.equal(contSummary?.parentSessionId, 'dsh-parent')
+    assert.equal(contSummary?.subagentSource, 'metis-delegation')
+    assert.equal(oneShotSummary?.subagentSource, 'metis-delegation')
+    assert.equal(nativeSummary?.origin, 'subagent')
+    assert.equal(nativeSummary?.subagentSource, 'dsh-native')
+
+    // 2. getSessionEvents uses `{ kind: 'session' }` for Metis-delegated DSH child and `{ kind: 'subagent' }` for DSH-native
+    await hostRuntime.getSessionEvents({ sessionId: continuableChild.sessionId, sinceSeq: 0 })
+    assert.deepEqual(eventsAddresses.at(-1), {
+      kind: 'session',
+      sessionId: continuableChild.sessionId,
+    })
+
+    await hostRuntime.getSessionEvents({ sessionId: 'dsh-native-sub', sinceSeq: 0 })
+    assert.deepEqual(eventsAddresses.at(-1), {
+      kind: 'subagent',
+      parentSessionId: 'dsh-parent',
+      childSessionId: 'dsh-native-sub',
+      mode: 'continuable',
+    })
+
+    // 3. sendPrompt on continuable Metis-delegated DSH child routes to ordinary sessionController.prompt
+    await hostRuntime.sendPrompt({
+      sessionId: continuableChild.sessionId,
+      text: 'Follow-up instruction',
+      isSubagent: true,
+      subagentMode: 'continuable',
+    })
+    assert.equal(sessionPrompts.length, 1)
+    assert.equal(sessionPrompts[0]?.sessionId, continuableChild.sessionId)
+    assert.equal(subagentPrompts.length, 0)
+
+    // 4. One-shot Metis-delegated DSH child allows ONLY its initial delegated turn and blocks all subsequent prompts & wakeups
+    await hostRuntime.sendDelegatedPrompt(oneShotChild.sessionId, 'Initial delegated brief')
+    assert.equal(sessionPrompts.at(-1)?.sessionId, oneShotChild.sessionId)
+    for (const attempt of [
+      { sessionId: oneShotChild.sessionId, text: 'Omitted subagentMode', isSubagent: true },
+      {
+        sessionId: oneShotChild.sessionId,
+        text: 'Desktop unknown mode',
+        isSubagent: true,
+        subagentMode: 'unknown',
+      },
+      {
+        sessionId: oneShotChild.sessionId,
+        text: 'Spoofed continuable mode',
+        isSubagent: true,
+        subagentMode: 'continuable',
+      },
+      { sessionId: oneShotChild.sessionId, text: 'Direct prompt omitting isSubagent' },
+    ]) {
+      await assert.rejects(
+        () => hostRuntime.sendPrompt(attempt),
+        (err: unknown) => err instanceof HostRuntimeError && err.code === 'SUBAGENT_READ_ONLY',
+      )
+    }
+    await assert.rejects(
+      () =>
+        hostRuntime.sendWakeupNotification(oneShotChild.sessionId, {
+          text: 'wakeup',
+          displayText: 'wakeup',
+          childSessionIds: [],
+        }),
+      (err: unknown) => err instanceof HostRuntimeError && err.code === 'SUBAGENT_READ_ONLY',
+    )
+
+    // 4b. Post-create config/permission/slash-command mutations are rejected as SUBAGENT_READ_ONLY on Metis-delegated DSH children
+    await assert.rejects(
+      () =>
+        hostRuntime.setSessionConfig({
+          sessionId: continuableChild.sessionId,
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+        }),
+      (err: unknown) => err instanceof HostRuntimeError && err.code === 'SUBAGENT_READ_ONLY',
+    )
+    await assert.rejects(
+      () =>
+        hostRuntime.setPermissionMode({
+          sessionId: continuableChild.sessionId,
+          mode: 'full-access',
+        }),
+      (err: unknown) => err instanceof HostRuntimeError && err.code === 'SUBAGENT_READ_ONLY',
+    )
+    await assert.rejects(
+      () =>
+        hostRuntime.executeCommand({
+          sessionId: continuableChild.sessionId,
+          line: '/goal mutate',
+        }),
+      (err: unknown) => err instanceof HostRuntimeError && err.code === 'SUBAGENT_READ_ONLY',
+    )
+
+    // 5. sendPrompt on true DSH-native subagent still routes to subagents.prompt
+    await hostRuntime.sendPrompt({
+      sessionId: 'dsh-native-sub',
+      text: 'Native follow-up',
+      isSubagent: true,
+      subagentMode: 'continuable',
+    })
+    assert.equal(subagentPrompts.length, 1)
+    assert.equal(subagentPrompts[0]?.childSessionId, 'dsh-native-sub')
+
+    // 6. cancelSession routes Metis-delegated DSH child to controller.cancel, DSH-native to subagents.interruptByUser
+    await hostRuntime.cancelSession({ sessionId: continuableChild.sessionId, isSubagent: true })
+    assert.deepEqual(sessionCancels, [continuableChild.sessionId])
+    assert.deepEqual(subagentCancels, [])
+
+    await hostRuntime.cancelSession({ sessionId: 'dsh-native-sub', isSubagent: true })
+    assert.deepEqual(subagentCancels, ['dsh-native-sub'])
+  } finally {
+    safeRemoveTree(tempRoot)
+  }
+})
+
+test('createSession rollback and delegation/delete cleanup unbind sessions-meta.json and archive failed DSH spawns', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'metis-create-rollback-'))
+  try {
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(tempRoot, 'roles'),
+      hostConfigDir: tempRoot,
+    })
+    const policyRegistry = new MetisSessionPolicyRegistry({
+      metisHome: tempRoot,
+      roleRegistry,
+      now: () => 1700000000000,
+    })
+
+    const archivedCalls: Array<{ readonly sessionId: string; readonly stopActivity?: boolean }> = []
+    const dshSessions = new Map<string, { readonly cwd: string }>()
+    const acpDeletedIds: string[] = []
+    const acpSessions = new Map<string, AcpSessionViewLike>()
+    let dshSeq = 0
+    let acpSeq = 0
+
+    const dshCtx: DshHostContextLike = {
+      agents: {
+        get: (sid) =>
+          dshSessions.has(sid)
+            ? {
+                id: sid,
+                status: 'idle',
+                session: {
+                  id: sid,
+                  header: { cwd: dshSessions.get(sid)?.cwd ?? '/repo/metis' },
+                },
+              }
+            : undefined,
+      },
+      permissionPresets: {
+        set: async () => {},
+      },
+      commands: {
+        execute: async () => ({ result: { kind: 'success', text: '' } }),
+      },
+      agentDefaultModel: {
+        currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
+      },
+      sessionController: {
+        list: async () => ({
+          items: [
+            { sessionId: 'dsh-parent', cwd: '/repo/metis', updatedAt: 1000, running: false },
+            ...[...dshSessions.entries()].map(([sid, info]) => ({
+              sessionId: sid,
+              cwd: info.cwd,
+              updatedAt: 2000,
+              running: false,
+            })),
+          ],
+        }),
+        create: async (req) => {
+          const sid = req.sessionId ?? `dsh-child-${++dshSeq}`
+          dshSessions.set(sid, { cwd: req.cwd ?? '/repo/metis' })
+          return { sessionId: sid }
+        },
+        selectModel: async (req) => {
+          if (req.model === 'unavailable-model') {
+            const err = new Error('Select an available model before sending a message.') as Error & {
+              code: string
+            }
+            err.code = 'session/model-unavailable'
+            throw err
+          }
+          return { selected: { provider: req.provider, model: req.model } }
+        },
+      },
+      workspaceController: {
+        archiveSession: async (req) => {
+          archivedCalls.push(req)
+          dshSessions.delete(req.sessionId)
+          return { archivedSessionIds: [req.sessionId] }
+        },
+      },
+    }
+
+    const acpService: AcpEngineServiceLike = {
+      listDrivers: () => [{ id: 'agy', name: 'AGY', available: true, enabled: true }],
+      listSessions: () => [...acpSessions.values()],
+      getSessionSummary: (sid) => acpSessions.get(sid),
+      createSession: async (params) => {
+        const sid = `acp-agy-child-${++acpSeq}`
+        const view: AcpSessionViewLike = {
+          sessionId: sid,
+          driverId: params.driverId,
+          cwd: params.cwd,
+          state: 'idle',
+          createdAtMs: 1000,
+          lastActivityMs: 1000,
+          archived: false,
+          permissionMode: 'default',
+          availableCommands: [],
+          origin: params.origin,
+          parentSessionId: params.parentSessionId,
+          subagentMode: params.subagentMode,
+          subagentSource: params.origin === 'subagent' ? 'metis-delegation' : undefined,
+        }
+        acpSessions.set(sid, view)
+        return view
+      },
+      setConfigOption: async (params) => {
+        if (params.value === 'broken-acp-model') {
+          throw new HostRuntimeError(400, 'BAD_REQUEST', 'Unsupported ACP model')
+        }
+        return acpSessions.get(params.sessionId)
+      },
+      setPermissionMode: async () => ({}),
+      deleteSession: async (sid) => {
+        acpDeletedIds.push(sid)
+        acpSessions.delete(sid)
+        // Mirror real MetisAcpService.deleteSession unbinding before returning to MetisHostRuntime.
+        policyRegistry.unbindSession(sid)
+        return { deleted: true, affectedSessionIds: [sid] }
+      },
+    }
+
+    const notifiedSessions: string[] = []
+    const hostRuntime = new MetisHostRuntime(
+      [
+        createDshEngineRuntime(dshCtx, {
+          roleRegistry,
+          sessionPolicyRegistry: policyRegistry,
+          metisHome: tempRoot,
+        }),
+        createAcpEngineRuntime(acpService, {
+          roleRegistry,
+          sessionPolicyRegistry: policyRegistry,
+        }),
+      ],
+      {
+        roleRegistry,
+        sessionPolicyRegistry: policyRegistry,
+        metisHome: tempRoot,
+        eventBus: {
+          notify: (sid: string) => {
+            notifiedSessions.push(sid)
+          },
+          getVersion: () => 0,
+          waitForChange: async () => ({ changed: false, version: 0 }),
+        } as never,
+      },
+    )
+
+    // 1. DSH createSession failing in setDshConfig rolls back sessions-meta.json and archives the blank session
+    await assert.rejects(
+      () =>
+        hostRuntime.createSession({
+          provider: 'dsh',
+          cwd: '/repo/metis',
+          roleId: 'reviewer',
+          model: 'unavailable-model',
+          origin: 'subagent',
+          parentSessionId: 'dsh-parent',
+          subagentMode: 'one-shot',
+          subagentLabel: 'Failed Reviewer',
+          subagentName: 'reviewer',
+          delegationDepth: 1,
+        }),
+      /Select an available model before sending a message/,
+    )
+    assert.equal(policyRegistry.getSessionBinding('dsh-child-1'), undefined)
+    assert.deepEqual(policyRegistry.listChildSessions('dsh-parent'), [])
+    assert.deepEqual(archivedCalls, [{ sessionId: 'dsh-child-1', stopActivity: true }])
+
+    // 2. ACP createSession failing in applyAcpConfig deletes the leaked ACP session
+    await assert.rejects(
+      () =>
+        hostRuntime.createSession({
+          provider: 'acp:agy',
+          cwd: '/repo/metis',
+          roleId: 'reviewer',
+          model: 'broken-acp-model',
+          origin: 'subagent',
+          parentSessionId: 'dsh-parent',
+          subagentMode: 'one-shot',
+          subagentLabel: 'Failed ACP Reviewer',
+          delegationDepth: 1,
+        }),
+      /Unsupported ACP model/,
+    )
+    assert.deepEqual(acpDeletedIds, ['acp-agy-child-1'])
+    assert.equal(policyRegistry.getSessionBinding('acp-agy-child-1'), undefined)
+
+    // 3. Delegation adapter DSH deleteSession fallback archives with stopActivity AND unbinds sessions-meta.json
+    const dshSpawned = await hostRuntime.createSession({
+      provider: 'dsh',
+      cwd: '/repo/metis',
+      roleId: 'explorer',
+      origin: 'subagent',
+      parentSessionId: 'dsh-parent',
+      subagentMode: 'one-shot',
+      subagentLabel: 'SendPrompt Failed Child',
+      delegationDepth: 1,
+    })
+    assert.ok(policyRegistry.getSessionBinding(dshSpawned.sessionId))
+    const adapter = createDelegationHostRuntimeAdapter(hostRuntime)
+    await adapter.deleteSession!(dshSpawned.sessionId)
+    assert.equal(policyRegistry.getSessionBinding(dshSpawned.sessionId), undefined)
+    assert.deepEqual(policyRegistry.listChildSessions('dsh-parent'), [])
+    assert.deepEqual(archivedCalls.at(-1), {
+      sessionId: dshSpawned.sessionId,
+      stopActivity: true,
+    })
+
+    // 4. Permanent ACP deleteSession unbinds sessions-meta.json AND notifies DSH parent even when engine unbinds internally
+    const acpSpawned = await hostRuntime.createSession({
+      provider: 'acp:agy',
+      cwd: '/repo/metis',
+      roleId: 'explorer',
+      origin: 'subagent',
+      parentSessionId: 'dsh-parent',
+      subagentMode: 'one-shot',
+      subagentLabel: 'Deleted ACP Child',
+      delegationDepth: 1,
+    })
+    assert.ok(policyRegistry.getSessionBinding(acpSpawned.sessionId))
+    notifiedSessions.length = 0
+    await hostRuntime.deleteSession({ sessionId: acpSpawned.sessionId, force: true })
+    assert.equal(policyRegistry.getSessionBinding(acpSpawned.sessionId), undefined)
+    assert.deepEqual(policyRegistry.listChildSessions('dsh-parent'), [])
+    assert.ok(
+      notifiedSessions.includes('dsh-parent'),
+      'expected MetisHostRuntime.deleteSession to notify cross-engine DSH parent even when ACP service unbinds internally',
+    )
+  } finally {
+    safeRemoveTree(tempRoot)
+  }
 })

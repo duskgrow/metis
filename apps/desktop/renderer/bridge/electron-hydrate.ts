@@ -1,6 +1,7 @@
-import type {
-  HostMcpCatalogResponse,
-  HostSessionSummary,
+import {
+  parseHostSessionSubagentSource,
+  type HostMcpCatalogResponse,
+  type HostSessionSummary,
 } from "@metis/protocol/runtime";
 import {
   buildWorkspaceEntries,
@@ -477,6 +478,7 @@ export function mergeNodeSessions(
     const nextForkedAtCursorId = s.forkedAtCursorId ?? prev.forkedAtCursorId;
     const nextLatestCursorId = s.latestCursorId ?? prev.latestCursorId;
     const nextSubagentMode = s.subagentMode ?? prev.subagentMode;
+    const nextSubagentSource = s.subagentSource ?? prev.subagentSource;
     const nextSubagentLabel = s.subagentLabel ?? prev.subagentLabel;
     const nextSubagentName = s.subagentName ?? prev.subagentName;
     const nextSubagentCanCancel =
@@ -633,6 +635,9 @@ export function mergeNodeSessions(
         : {}),
       ...(nextSubagentMode !== undefined
         ? { subagentMode: nextSubagentMode }
+        : {}),
+      ...(nextSubagentSource !== undefined
+        ? { subagentSource: nextSubagentSource }
         : {}),
       ...(nextSubagentLabel !== undefined
         ? { subagentLabel: nextSubagentLabel }
@@ -958,6 +963,9 @@ export function normalizeHostSessionSummaries(
     const subagentMode =
       narrowSummarySubagentMode(summary.subagentMode) ??
       (isAcp && origin === "subagent" ? "one-shot" : undefined);
+    const subagentSource = parseHostSessionSubagentSource(
+      summary.subagentSource,
+    );
     const subagentLabel = summary.subagentLabel?.trim() || undefined;
     const subagentName = summary.subagentName?.trim() || undefined;
     const subagentCanCancel =
@@ -1288,6 +1296,7 @@ export function normalizeHostSessionSummaries(
         : {}),
       ...(origin ? { origin } : {}),
       ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentSource ? { subagentSource } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
       ...(subagentName ? { subagentName } : {}),
       ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),

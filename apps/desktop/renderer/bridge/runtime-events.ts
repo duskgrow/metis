@@ -9,6 +9,7 @@ import {
   isSubagentManagementToolName,
   mergeSubagentToolViewPayload,
   normalizeSubagentMode,
+  parseHostSessionSubagentSource,
   sanitizeExternalElicitationUrl,
   type HostEngineProtocol,
   type HostPendingPermissionSummary,
@@ -3695,6 +3696,9 @@ function applySubagentEvent(
   const eventSubagentMode = narrowSessionSubagentMode(
     event.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
   );
+  const eventSubagentSource = parseHostSessionSubagentSource(
+    event.source ?? payloadRec?.source,
+  );
   const childStatus: SessionStatus = event.state
     ? mapHostStateToDesktopStatus(event.state)
     : "idle";
@@ -3771,6 +3775,9 @@ function applySubagentEvent(
       existingChild.subagentMode = eventSubagentMode;
     } else if (!existingChild.subagentMode) {
       existingChild.subagentMode = "one-shot";
+    }
+    if (eventSubagentSource) {
+      existingChild.subagentSource = eventSubagentSource;
     }
     if (event.canCancel !== undefined) {
       existingChild.subagentCanCancel = event.canCancel;
@@ -3888,6 +3895,7 @@ function applySubagentEvent(
       origin: "subagent",
       parentSessionId: sessionId,
       subagentMode: eventSubagentMode ?? "one-shot",
+      ...(eventSubagentSource ? { subagentSource: eventSubagentSource } : {}),
       ...(title ? { subagentLabel: title } : {}),
       ...(description ? { subagentName: description } : {}),
       ...(event.canCancel !== undefined
@@ -4852,6 +4860,14 @@ export function applyMetisSessionEventsToDesktopState(
     const nextLabel = str(response.subagentLabel ?? respSession?.subagentLabel);
     if (nextLabel && session.subagentLabel !== nextLabel) {
       session.subagentLabel = nextLabel;
+      changed = true;
+    }
+
+    const nextSource = parseHostSessionSubagentSource(
+      respSession?.subagentSource,
+    );
+    if (nextSource && session.subagentSource !== nextSource) {
+      session.subagentSource = nextSource;
       changed = true;
     }
 

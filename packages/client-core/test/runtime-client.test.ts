@@ -1322,6 +1322,7 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
         durationMs: 1400,
         stopReason: 'end_turn',
       },
+      subagentSource: 'metis-delegation',
       subagentLabel: 'Parent',
       subagentName: 'Main Agent',
       subagentCanCancel: true,
@@ -1473,6 +1474,7 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
     assert.equal(listed.sessions[0]?.queuedCount, 2)
     assert.equal(listed.sessions[0]?.tier, 'Pro')
     assert.equal(listed.sessions[0]?.configOptions?.[0]?.currentValue, 'claude-sonnet-4')
+    assert.equal(listed.sessions[0]?.subagentSource, 'metis-delegation')
     assert.equal(listed.sessions[0]?.pendingPermissions?.[0]?.requestId, 'perm-1')
     assert.equal(listed.sessions[0]?.usage?.cacheReadTokens, 900)
     assert.equal(listed.sessions[0]?.lastTelemetry?.tokPerSec, 38.4)

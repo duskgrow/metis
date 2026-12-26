@@ -53,6 +53,7 @@ import type {
   HostEngineAuthStatus,
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
+  HostSessionSubagentSource,
   HostEngineCapabilities,
   HostEngineLogoutResponse,
   HostEngineMcpBudgetState,
@@ -369,6 +370,7 @@ export type {
   HostEngineAuthStatus,
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
+  HostSessionSubagentSource,
   HostEngineCapabilities,
   HostEngineLogoutResponse,
   HostEngineMcpBudgetState,
@@ -831,6 +833,7 @@ export interface SessionItem {
   latestCursorId?: string;
   origin?: "subagent" | "sidecar";
   subagentMode?: "one-shot" | "continuable" | "unknown";
+  subagentSource?: HostSessionSubagentSource;
   subagentLabel?: string;
   subagentName?: string;
   subagentCanCancel?: boolean;

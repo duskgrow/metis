@@ -1,6 +1,7 @@
 import {
   mapDshPermissionPreset,
   normalizeSubagentMode as normalizeProtocolSubagentMode,
+  parseHostSessionSubagentSource,
   type HostSessionState,
 } from "@metis/protocol/runtime";
 import {
@@ -509,6 +510,9 @@ export function normalizeSessions(
     const subagentMode = normalizeSessionSubagentMode(
       projSub?.mode ?? row.subagentMode,
     );
+    const subagentSource =
+      parseHostSessionSubagentSource(row.subagentSource) ??
+      (origin === "subagent" ? "dsh-native" : undefined);
     const subagentLabel = str(projSub?.label) ?? str(row.subagentLabel);
     const subagentName = str(projSub?.name) ?? str(row.subagentName);
     const subagentTiming = parseSubagentTiming(proj.subagentTiming);
@@ -659,6 +663,7 @@ export function normalizeSessions(
       parentSessionId,
       ...(origin ? { origin } : {}),
       ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentSource ? { subagentSource } : {}),
       ...(subagentLabel ? { subagentLabel } : {}),
       ...(subagentName ? { subagentName } : {}),
       ...(subagentTiming ? { subagentTiming } : {}),

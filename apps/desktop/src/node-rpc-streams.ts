@@ -75,10 +75,43 @@ export function buildSessionAddress(
   return { kind: 'session', sessionId }
 }
 
+function extractStreamErrorCode(error: unknown): string | undefined {
+  return isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0
+    ? error.code.trim()
+    : undefined
+}
+
 function extractStreamErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message.trim() || error.name || 'Session follow stream failed'
   if (typeof error === 'string') return error.trim() || 'Session follow stream failed'
+  if (isRecord(error) && typeof error.message === 'string') {
+    return error.message.trim() || 'Session follow stream failed'
+  }
   return String(error)
+}
+
+/**
+ * Recognize DSH `subagent/unauthorized` ("subagent does not belong to the supplied parent"),
+ * which happens when a plain DSH session (such as a Metis-delegated child whose `subagentSource`
+ * has not yet been hydrated) is addressed via `{ kind: 'subagent' }`.
+ */
+export function isDshSubagentParentMismatchError(error: unknown): boolean {
+  const code = extractStreamErrorCode(error)
+  if (code === 'subagent/unauthorized') return true
+  const message = extractStreamErrorMessage(error).toLowerCase()
+  return message.includes('subagent does not belong to the supplied parent')
+}
+
+/**
+ * Recognize DSH's rejection when a genuine DSH-native subagent is addressed as a plain
+ * `{ kind: 'session' }` instead of `{ kind: 'subagent' }`.
+ */
+export function isDshSubagentRequiresParentAddressError(error: unknown): boolean {
+  const message = extractStreamErrorMessage(error).toLowerCase()
+  return (
+    message.includes('subagent sessions require their durable parent address')
+    || message.includes('use subagent delivery for this child session')
+  )
 }
 
 export async function readFirstStreamFrame<T = unknown>(
@@ -169,6 +202,10 @@ interface FollowedSessionState {
   readonly sessionId: string
   readonly subagent?: SubagentSessionRef
   readonly address: SessionAddressPayload
+  readonly fallbackFromSubagentError?: {
+    readonly message: string
+    readonly code?: string
+  }
 }
 
 interface ActiveJobFollow {
@@ -302,7 +339,7 @@ export class NodeStreamManager {
     return { ok: true, data: { following: true, sessionId } }
   }
 
-  private openSessionFollowStreams(
+  private openSessionFollowStreamOnly(
     handle: MetisNodeHandle,
     target: FollowedSessionState,
     generation: number,
@@ -321,6 +358,15 @@ export class NodeStreamManager {
     ])
     this.sessionFollows.set(sessionId, stream)
     void this.pumpSessionFollow(handle, target, generation, stream)
+  }
+
+  private openSessionFollowStreams(
+    handle: MetisNodeHandle,
+    target: FollowedSessionState,
+    generation: number,
+  ): void {
+    const { sessionId } = target
+    this.openSessionFollowStreamOnly(handle, target, generation)
     try {
       const projStream = handle.openStream('session', 'observeProjections', [{ sessionId }])
       this.projectionFollows.set(sessionId, projStream)
@@ -458,18 +504,54 @@ export class NodeStreamManager {
         return
       }
       const message = extractStreamErrorMessage(error)
-      const code =
-        isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0
-          ? error.code.trim()
-          : undefined
+      const code = extractStreamErrorCode(error)
+      if (
+        target.address.kind === 'subagent'
+        && !target.fallbackFromSubagentError
+        && isDshSubagentParentMismatchError(error)
+        && this.followGeneration === generation
+        && this.followedSession === target
+      ) {
+        // Defense-in-depth fallback: Metis-delegated DSH child sessions have ordinary DSH
+        // headers (no `origin: 'subagent'`). Retry once as a plain `{ kind: 'session' }`;
+        // genuine DSH-native subagents belonging to another parent are still rejected by DSH
+        // with `subagent Sessions require their durable parent address`.
+        const fallbackTarget: FollowedSessionState = {
+          sessionId,
+          address: { kind: 'session', sessionId },
+          fallbackFromSubagentError: {
+            message,
+            ...(code ? { code } : {}),
+          },
+        }
+        this.followedSession = fallbackTarget
+        this.sessionFollows.delete(sessionId)
+        try { stream.dispose() } catch { /* ignore */ }
+        try {
+          this.openSessionFollowStreamOnly(handle, fallbackTarget, generation)
+          return
+        } catch (openErr) {
+          if (isTransientRemoteStreamError(openErr) || handle.getState() !== 'connected') {
+            if (handle.getState() === 'connected') {
+              this.scheduleSessionFollowRestoreRetry(handle, fallbackTarget, generation)
+            }
+            return
+          }
+          this.followedSession = target
+        }
+      }
+      const effectiveError =
+        target.fallbackFromSubagentError && isDshSubagentRequiresParentAddressError(error)
+          ? target.fallbackFromSubagentError
+          : { message, ...(code ? { code } : {}) }
       this.emit({
         type: 'session.error',
         nodeId: this.nodeId,
         sessionId,
         timestamp: this.now(),
         payload: {
-          message,
-          ...(code ? { code } : {}),
+          message: effectiveError.message,
+          ...(effectiveError.code ? { code: effectiveError.code } : {}),
           source: 'session.follow',
         },
       })

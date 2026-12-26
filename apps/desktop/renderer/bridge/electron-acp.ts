@@ -3,6 +3,7 @@ import {
   normalizeSubagentMode as normalizeProtocolSubagentMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseHostSessionSubagentSource,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -782,6 +783,7 @@ export function normalizeAcpSessionSummary(
   const subagentMode =
     normalizeAcpSubagentMode(raw.subagentMode) ??
     (origin === "subagent" ? "one-shot" : undefined);
+  const subagentSource = parseHostSessionSubagentSource(raw.subagentSource);
   const subagentLabel = str(raw.subagentLabel);
   const subagentName = str(raw.subagentName);
   const subagentCanCancel =
@@ -849,6 +851,7 @@ export function normalizeAcpSessionSummary(
     ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
     ...(latestCursorId ? { latestCursorId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentSource ? { subagentSource } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),

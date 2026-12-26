@@ -6,6 +6,7 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseHostSessionSubagentSource,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
@@ -1461,6 +1462,7 @@ export function convertLegacyAcpSessionSummary(
           ? "user"
           : undefined;
   const subagentMode = parseSubagentMode(raw.subagentMode);
+  const subagentSource = parseHostSessionSubagentSource(raw.subagentSource);
   const subagentLabel = strTrim(raw, "subagentLabel");
   const subagentName = strTrim(raw, "subagentName");
   const subagentCanCancel =
@@ -1534,6 +1536,7 @@ export function convertLegacyAcpSessionSummary(
     ...(roleId ? { roleId } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentSource ? { subagentSource } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
@@ -1685,6 +1688,9 @@ export function convertLegacyDshSessionSummary(
   const subagentMode =
     parseSubagentMode(raw.subagentMode) ??
     (subagentRec ? parseSubagentMode(subagentRec.mode) : undefined);
+  const subagentSource =
+    parseHostSessionSubagentSource(raw.subagentSource) ??
+    (origin === "subagent" ? "dsh-native" : undefined);
   const subagentLabel =
     strTrim(raw, "subagentLabel") ??
     (subagentRec ? strTrim(subagentRec, "label") : undefined);
@@ -1728,6 +1734,7 @@ export function convertLegacyDshSessionSummary(
     ...(roleId ? { roleId } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentSource ? { subagentSource } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
     capabilities: mergeLegacyRuntimeCapabilities(

@@ -23,6 +23,7 @@ import {
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
+  parseHostSessionSubagentSource,
   parseMetisElicitationAction,
   parseMetisOnAskPolicy,
   parseMetisPromptContentParts,
@@ -99,6 +100,7 @@ import {
   type HostSessionRewindResponse,
   type HostSessionState,
   type HostSessionSubagentMode,
+  type HostSessionSubagentSource,
   type HostSessionSummary,
   type HostSessionTelemetrySummary,
   type HostSessionUsageSummary,
@@ -195,6 +197,7 @@ export type HostRuntimeErrorCode =
   | 'ATTACHMENT_NOT_FOUND'
   | 'SUBAGENT_READ_ONLY'
   | 'SUBAGENT_NOT_CANCELLABLE'
+  | 'SUBAGENT_UNAUTHORIZED'
   | 'UNSUPPORTED_OPERATION'
   | 'CWD_MISSING'
   | 'RUNTIME_UNAVAILABLE'
@@ -934,6 +937,7 @@ export interface AcpSessionViewLike {
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: string
+  readonly subagentSource?: string
   readonly subagentLabel?: string
   readonly subagentName?: string
   readonly subagentCanCancel?: boolean
@@ -1421,6 +1425,9 @@ function rethrowDshError(err: unknown, fallbackMessage: string): never {
     }
     if (code === 'subagent/not-resumable') {
       throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', message)
+    }
+    if (code === 'subagent/unauthorized') {
+      throw new HostRuntimeError(403, 'SUBAGENT_UNAUTHORIZED', message)
     }
     if (code === 'session/fork-unavailable') {
       throw new HostRuntimeError(400, 'UNSUPPORTED_OPERATION', message)
@@ -2695,6 +2702,7 @@ export function createDshEngineRuntime(
     }
   >()
   const lastObservedSeqBySession = new Map<string, number>()
+  const pendingDelegatedInitialPrompts = new Set<string>()
 
   function sanitizeDshSystemReminderBody(text: string): string {
     return text.replace(/<\/system-reminder\s*>/gi, '&lt;/system-reminder>')
@@ -2910,6 +2918,7 @@ export function createDshEngineRuntime(
       ...(permissionMode ? { permissionMode } : {}),
       ...(lastSeq !== undefined ? { lastSeq } : {}),
       origin,
+      ...(origin === 'subagent' ? { subagentSource: 'dsh-native' as const } : {}),
       ...(header?.parentSession ? { parentSessionId: header.parentSession } : {}),
       capabilities: DSH_RUNTIME_CAPABILITIES,
     }
@@ -2938,7 +2947,8 @@ export function createDshEngineRuntime(
             ? 'sidecar'
             : item.origin === 'subagent' ||
                 liveSession?.header?.origin === 'subagent' ||
-                isRecord(item.projections?.values?.subagent)
+                (isRecord(item.projections?.values?.subagent) &&
+                  Object.keys(item.projections.values.subagent).length > 0)
               ? 'subagent'
               : !item.parentSessionId &&
                   !liveSession?.header?.parentSession &&
@@ -3051,6 +3061,7 @@ export function createDshEngineRuntime(
           ...(proj.usage ? { usage: proj.usage } : {}),
           ...(proj.lastTelemetry ? { lastTelemetry: proj.lastTelemetry } : {}),
           origin,
+          ...(origin === 'subagent' ? { subagentSource: 'dsh-native' as const } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
           ...(subagentMode ? { subagentMode } : {}),
           ...(subagentLabel ? { subagentLabel } : {}),
@@ -3086,6 +3097,7 @@ export function createDshEngineRuntime(
         const title = s.title ?? subagentLabel ?? subagentName
         if (
           s.origin === 'subagent' &&
+          s.subagentSource === 'dsh-native' &&
           parentSessionId === s.parentSessionId &&
           subagentMode === s.subagentMode &&
           subagentLabel === s.subagentLabel &&
@@ -3097,6 +3109,7 @@ export function createDshEngineRuntime(
         return {
           ...s,
           origin: 'subagent' as const,
+          subagentSource: 'dsh-native' as const,
           ...(title ? { title } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
           ...(subagentMode ? { subagentMode } : {}),
@@ -3131,15 +3144,18 @@ export function createDshEngineRuntime(
 
   function resolveDshEventsAddress(
     sessionId: string,
-    summary: HostSessionSummary | undefined,
+    rawSummary: HostSessionSummary | undefined,
     liveSession: DshSessionLike | undefined,
   ): DshSessionEventsRequestLike['address'] {
+    if (rawSummary?.subagentSource === 'metis-delegation') {
+      return { kind: 'session', sessionId }
+    }
     const isSubagent =
-      summary?.origin === 'subagent' || liveSession?.header?.origin === 'subagent'
+      rawSummary?.origin === 'subagent' || liveSession?.header?.origin === 'subagent'
     const parentSessionId =
-      summary?.parentSessionId ?? optStr(liveSession?.header?.parentSession)
+      rawSummary?.parentSessionId ?? optStr(liveSession?.header?.parentSession)
     if (isSubagent && parentSessionId) {
-      const rawMode = summary?.subagentMode
+      const rawMode = rawSummary?.subagentMode
       const mode: 'one-shot' | 'continuable' | 'unknown' =
         rawMode === 'one-shot' || rawMode === 'continuable' || rawMode === 'unknown'
           ? rawMode
@@ -3152,6 +3168,49 @@ export function createDshEngineRuntime(
       }
     }
     return { kind: 'session', sessionId }
+  }
+
+  /**
+   * Decide whether a DSH session is a DSH-native subagent (header `origin === 'subagent'`,
+   * addressed via DSH `subagents.*`) vs a Metis-delegated child created via ordinary
+   * `sessionController.create()` (addressed via ordinary `sessionController.*`).
+   */
+  async function shouldUseDshNativeSubagentRpc(sessionId: string): Promise<boolean> {
+    const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
+    const liveSession = readLiveAgentSession(liveAgent)
+    if (liveSession?.header?.origin === 'subagent') return true
+    const rawSummary = await getDshSessionSummaryPassive(sessionId)
+    if (rawSummary) {
+      return rawSummary.origin === 'subagent' && rawSummary.subagentSource !== 'metis-delegation'
+    }
+    const binding = options.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    if (
+      binding?.origin === 'subagent' ||
+      Boolean(binding?.parentSessionId) ||
+      Boolean(binding?.delegatedRoleId)
+    ) {
+      return false
+    }
+    return true
+  }
+
+  async function archiveCreatedDshSessionBestEffort(sessionId: string): Promise<void> {
+    const workspaceController = readCtxService<DshWorkspaceControllerLike>(
+      ctx,
+      'workspaceController',
+    )
+    if (typeof workspaceController?.archiveSession === 'function') {
+      await workspaceController
+        .archiveSession({ sessionId, stopActivity: true })
+        .catch(() => {})
+      return
+    }
+    const workspaceRegistry = readCtxService<DshWorkspaceRegistryLike>(ctx, 'workspaceRegistry')
+    if (typeof workspaceRegistry?.archiveSession === 'function') {
+      await workspaceRegistry
+        .archiveSession(sessionId, { stopActivity: true })
+        .catch(() => {})
+    }
   }
 
   async function lookupDshAttachmentMetadataPassive(
@@ -3188,12 +3247,17 @@ export function createDshEngineRuntime(
     sessionId: string,
     mode: HostPermissionMode,
     signal?: AbortSignal,
+    internalOpts?: { readonly allowInitialSubagentMode?: boolean },
   ): Promise<void> {
     if (getArchivedSet().has(sessionId)) {
       throw new HostRuntimeError(409, 'SESSION_ARCHIVED', '该会话已归档，请先恢复后再修改权限模式')
     }
     const live = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
-    if (readLiveAgentSession(live)?.header?.origin === 'subagent') {
+    if (
+      readLiveAgentSession(live)?.header?.origin === 'subagent' ||
+      (!internalOpts?.allowInitialSubagentMode &&
+        options.sessionPolicyRegistry?.getSessionBinding(sessionId)?.origin === 'subagent')
+    ) {
       throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持修改权限模式')
     }
     const agent = await resolveAgent(sessionId)
@@ -3285,13 +3349,20 @@ export function createDshEngineRuntime(
 
   async function setDshConfig(
     req: HostSessionConfigRequest,
-    internalOpts?: { readonly skipSiblingPin?: boolean },
+    internalOpts?: {
+      readonly skipSiblingPin?: boolean
+      readonly allowInitialSubagentConfig?: boolean
+    },
   ): Promise<HostSessionConfigResponse> {
     const summary = await getDshSessionSummaryPassive(req.sessionId)
     if (summary?.archived) {
       throw new HostRuntimeError(409, 'SESSION_ARCHIVED', '该会话已归档，请先恢复后再修改配置')
     }
-    if (summary?.origin === 'subagent') {
+    if (
+      summary?.origin === 'subagent' ||
+      (!internalOpts?.allowInitialSubagentConfig &&
+        options.sessionPolicyRegistry?.getSessionBinding(req.sessionId)?.origin === 'subagent')
+    ) {
       throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持修改模型配置')
     }
 
@@ -3549,6 +3620,7 @@ export function createDshEngineRuntime(
       }
 
       const sessionId = created.sessionId
+      try {
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
       const liveCwd = optStr(readLiveAgentSession(liveAgent)?.header?.cwd)
       let boundCwd = liveCwd ?? cwd
@@ -3667,23 +3739,29 @@ export function createDshEngineRuntime(
           Boolean(explicitEffort) &&
           explicitEffort === optStr(resolvedRole?.runtime?.effort ?? undefined)
         try {
-          await setDshConfig({
-            sessionId,
-            ...(explicitProvider ? { provider: explicitProvider } : {}),
-            model: explicitModel,
-            ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
-          })
+          await setDshConfig(
+            {
+              sessionId,
+              ...(explicitProvider ? { provider: explicitProvider } : {}),
+              model: explicitModel,
+              ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
+            },
+            { allowInitialSubagentConfig: isDelegatedChild },
+          )
         } catch (err) {
           if (effortFromRolePreset) {
             console.warn(
               `[metis-host-runtime] role preset effort "${explicitEffort}" incompatible with model "${explicitModel}" for DSH subagent ${sessionId}; falling back to model default:`,
               err instanceof Error ? err.message : String(err),
             )
-            await setDshConfig({
-              sessionId,
-              ...(explicitProvider ? { provider: explicitProvider } : {}),
-              model: explicitModel,
-            })
+            await setDshConfig(
+              {
+                sessionId,
+                ...(explicitProvider ? { provider: explicitProvider } : {}),
+                model: explicitModel,
+              },
+              { allowInitialSubagentConfig: isDelegatedChild },
+            )
           } else {
             throw err
           }
@@ -3704,7 +3782,7 @@ export function createDshEngineRuntime(
                 ...(modelId ? { model: modelId } : {}),
                 ...(effortId ? { reasoningEffort: effortId } : {}),
               },
-              { skipSiblingPin: true },
+              { skipSiblingPin: true, allowInitialSubagentConfig: isDelegatedChild },
             )
             return true
           } catch {
@@ -3743,7 +3821,7 @@ export function createDshEngineRuntime(
               ...(explicitProvider ? { provider: explicitProvider } : {}),
               reasoningEffort: explicitEffort,
             },
-            { skipSiblingPin: true },
+            { skipSiblingPin: true, allowInitialSubagentConfig: isDelegatedChild },
           )
           presetApplied = true
         }
@@ -3756,7 +3834,7 @@ export function createDshEngineRuntime(
               ...(explicitProvider ? { provider: explicitProvider } : {}),
               reasoningEffort: explicitEffort,
             },
-            { skipSiblingPin: true },
+            { skipSiblingPin: true, allowInitialSubagentConfig: isDelegatedChild },
           )
           appliedModelOrEffort = true
         } else {
@@ -3785,7 +3863,17 @@ export function createDshEngineRuntime(
         ? 'plan'
         : clampPermissionModeForRole(req.permissionMode, resolvedRole)
       if (effectivePermissionMode) {
-        await setDshPermissionMode(sessionId, effectivePermissionMode)
+        await setDshPermissionMode(sessionId, effectivePermissionMode, undefined, {
+          allowInitialSubagentMode: isDelegatedChild,
+        })
+      }
+
+      if (
+        req.isDelegatedTurn === true &&
+        isDelegatedChild &&
+        req.subagentMode !== 'continuable'
+      ) {
+        pendingDelegatedInitialPrompts.add(sessionId)
       }
 
       const rawSession = await getDshSessionSummaryPassive(sessionId)
@@ -3814,6 +3902,22 @@ export function createDshEngineRuntime(
         ok: true,
         sessionId,
         ...(session ? { session } : {}),
+      }
+      } catch (err) {
+        // Roll back any persisted policy/subagent metadata and archive the blank DSH session
+        // so failed post-create config/permission setup never leaks a ghost subagent entry.
+        pendingDelegatedInitialPrompts.delete(sessionId)
+        try {
+          options.sessionPolicyRegistry?.unbindSession(sessionId)
+        } catch {
+          // Best-effort metadata cleanup; preserve original error and continue archiving.
+        }
+        syntheticArtifactUpdates.delete(sessionId)
+        syntheticSystemNotices.delete(sessionId)
+        syntheticSubagentUpdates.delete(sessionId)
+        lastObservedSeqBySession.delete(sessionId)
+        await archiveCreatedDshSessionBestEffort(sessionId)
+        throw err
       }
     },
 
@@ -3844,14 +3948,26 @@ export function createDshEngineRuntime(
           ]
         : baseContent
 
-      if (req.isSubagent) {
-        if (req.subagentMode === 'one-shot') {
-          throw new HostRuntimeError(
-            400,
-            'SUBAGENT_READ_ONLY',
-            '一次性子代理会话不支持继续发送消息',
-          )
-        }
+      const policyBinding = options.sessionPolicyRegistry?.getSessionBinding(req.sessionId)
+      const allowInitialOneShotPrompt =
+        pendingDelegatedInitialPrompts.has(req.sessionId) && req.isSubagent !== true
+      const isOneShotSubagent =
+        (policyBinding?.origin === 'subagent' &&
+          policyBinding.subagentMode !== 'continuable' &&
+          !allowInitialOneShotPrompt) ||
+        (req.isSubagent === true && req.subagentMode === 'one-shot')
+      if (isOneShotSubagent) {
+        throw new HostRuntimeError(
+          400,
+          'SUBAGENT_READ_ONLY',
+          '一次性子代理会话不支持继续发送消息',
+        )
+      }
+      if (allowInitialOneShotPrompt) {
+        pendingDelegatedInitialPrompts.delete(req.sessionId)
+      }
+
+      if (req.isSubagent && (await shouldUseDshNativeSubagentRpc(req.sessionId))) {
         const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
         if (typeof subagents?.prompt !== 'function') {
           throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 子代理消息服务不可用')
@@ -3975,6 +4091,17 @@ export function createDshEngineRuntime(
       const requestId = nextId()
       const signal = new AbortController().signal
 
+      const policyBinding = options.sessionPolicyRegistry?.getSessionBinding(sessionId)
+      if (
+        policyBinding?.origin === 'subagent' &&
+        policyBinding.subagentMode !== 'continuable'
+      ) {
+        throw new HostRuntimeError(
+          400,
+          'SUBAGENT_READ_ONLY',
+          '一次性子代理会话不支持继续发送消息',
+        )
+      }
       if (summary.origin === 'subagent') {
         if (summary.subagentMode !== 'continuable') {
           throw new HostRuntimeError(
@@ -4087,7 +4214,7 @@ export function createDshEngineRuntime(
     },
 
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
-      if (req.isSubagent) {
+      if (req.isSubagent && (await shouldUseDshNativeSubagentRpc(req.sessionId))) {
         const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
         if (typeof subagents?.interruptByUser !== 'function') {
           throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 子代理取消服务不可用')
@@ -4139,6 +4266,7 @@ export function createDshEngineRuntime(
           syntheticSystemNotices.delete(req.sessionId)
           syntheticSubagentUpdates.delete(req.sessionId)
           lastObservedSeqBySession.delete(req.sessionId)
+          pendingDelegatedInitialPrompts.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           if (archivedRes && Array.isArray(archivedRes.archivedSessionIds)) {
             for (const archivedId of archivedRes.archivedSessionIds) {
@@ -4146,6 +4274,7 @@ export function createDshEngineRuntime(
               syntheticSystemNotices.delete(archivedId)
               syntheticSubagentUpdates.delete(archivedId)
               lastObservedSeqBySession.delete(archivedId)
+              pendingDelegatedInitialPrompts.delete(archivedId)
               options.sessionPolicyRegistry?.clearGrants(archivedId)
             }
           }
@@ -4181,6 +4310,7 @@ export function createDshEngineRuntime(
           syntheticSystemNotices.delete(req.sessionId)
           syntheticSubagentUpdates.delete(req.sessionId)
           lastObservedSeqBySession.delete(req.sessionId)
+          pendingDelegatedInitialPrompts.delete(req.sessionId)
           options.sessionPolicyRegistry?.clearGrants(req.sessionId)
           const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
           const summary = rawSummary
@@ -4268,6 +4398,7 @@ export function createDshEngineRuntime(
       syntheticSystemNotices.delete(req.sessionId)
       syntheticSubagentUpdates.delete(req.sessionId)
       lastObservedSeqBySession.delete(req.sessionId)
+      pendingDelegatedInitialPrompts.delete(req.sessionId)
       throw new HostRuntimeError(
         400,
         'UNSUPPORTED_OPERATION',
@@ -4495,7 +4626,7 @@ export function createDshEngineRuntime(
             dshSidecarOverlayOpts,
           )
         : undefined
-      const address = resolveDshEventsAddress(query.sessionId, summary, liveSession)
+      const address = resolveDshEventsAddress(query.sessionId, rawSummary, liveSession)
 
       let rawRecords: readonly unknown[]
       let pageCursor: number | undefined
@@ -4921,7 +5052,10 @@ export function createDshEngineRuntime(
         )
       }
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(req.sessionId)
-      if (readLiveAgentSession(liveAgent)?.header?.origin === 'subagent') {
+      if (
+        readLiveAgentSession(liveAgent)?.header?.origin === 'subagent' ||
+        options.sessionPolicyRegistry?.getSessionBinding(req.sessionId)?.origin === 'subagent'
+      ) {
         throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话暂不支持斜杠命令')
       }
       if (!liveAgent) {
@@ -5456,6 +5590,9 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
     origin,
     ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(parseHostSessionSubagentSource(session.subagentSource)
+      ? { subagentSource: parseHostSessionSubagentSource(session.subagentSource) }
+      : {}),
     ...(session.subagentLabel ? { subagentLabel: session.subagentLabel } : {}),
     ...(session.subagentName ? { subagentName: session.subagentName } : {}),
     ...(typeof session.subagentCanCancel === 'boolean'
@@ -5937,6 +6074,7 @@ export function createAcpEngineRuntime(
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         ...(branch ? { branch } : {}),
       })
+      try {
       if (req.permissionMode && req.origin !== 'subagent') {
         await acpService.setPermissionMode(created.sessionId, req.permissionMode)
       }
@@ -6025,6 +6163,18 @@ export function createAcpEngineRuntime(
         ok: true,
         sessionId: created.sessionId,
         session: toAcpHostSessionSummary(latest),
+      }
+      } catch (err) {
+        pendingDelegatedInitialPrompts.delete(created.sessionId)
+        if (typeof acpService.deleteSession === 'function') {
+          await acpService.deleteSession(created.sessionId, { force: true }).catch(() => {})
+        }
+        try {
+          options?.sessionPolicyRegistry?.unbindSession(created.sessionId)
+        } catch {
+          // Best-effort metadata cleanup; preserve original error.
+        }
+        throw err
       }
     },
 
@@ -6214,6 +6364,11 @@ export function createAcpEngineRuntime(
               (id): id is string => typeof id === 'string' && id.trim().length > 0,
             )
           : undefined
+      if (affectedSessionIds) {
+        for (const affectedId of affectedSessionIds) {
+          pendingDelegatedInitialPrompts.delete(affectedId)
+        }
+      }
       const rawSession =
         isRecord(raw) && isRecord(raw.session)
           ? (raw.session as unknown as AcpSessionViewLike)
@@ -6266,6 +6421,11 @@ export function createAcpEngineRuntime(
               (id): id is string => typeof id === 'string' && id.trim().length > 0,
             )
           : undefined
+      if (affectedSessionIds) {
+        for (const affectedId of affectedSessionIds) {
+          pendingDelegatedInitialPrompts.delete(affectedId)
+        }
+      }
       return {
         ok: true,
         sessionId: req.sessionId,
@@ -7250,6 +7410,14 @@ function overlaySessionPolicySummary(
         : summary.origin
   const parentSessionId = binding?.parentSessionId ?? summary.parentSessionId
   const subagentMode = summary.subagentMode ?? binding?.subagentMode
+  const subagentSource: HostSessionSubagentSource | undefined =
+    summary.subagentSource ??
+    (origin === 'subagent' &&
+    (binding?.origin === 'subagent' ||
+      Boolean(binding?.parentSessionId) ||
+      Boolean(binding?.delegatedRoleId))
+      ? 'metis-delegation'
+      : undefined)
   const subagentLabel = summary.subagentLabel ?? binding?.subagentLabel
   const subagentName = summary.subagentName ?? binding?.subagentName
   const delegationDepth = summary.delegationDepth ?? binding?.delegationDepth
@@ -7274,6 +7442,7 @@ function overlaySessionPolicySummary(
     origin === summary.origin &&
     parentSessionId === summary.parentSessionId &&
     subagentMode === summary.subagentMode &&
+    subagentSource === summary.subagentSource &&
     subagentLabel === summary.subagentLabel &&
     subagentName === summary.subagentName &&
     delegationDepth === summary.delegationDepth &&
@@ -7292,6 +7461,7 @@ function overlaySessionPolicySummary(
     ...(origin ? { origin } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentSource ? { subagentSource } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
     ...(delegationDepth !== undefined ? { delegationDepth } : {}),
@@ -8403,24 +8573,71 @@ export class MetisHostRuntime {
 
   async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
-    const res = await runtime.deleteSession(req)
+    // Snapshot parent bindings BEFORE `runtime.deleteSession` because engine runtimes
+    // (such as `MetisAcpService.deleteSession`) may unbind sessions while deleting.
+    const prevParentBySession = new Map<string, string>()
     if (this.sessionPolicyRegistry) {
-      this.sessionPolicyRegistry.clearGrants(req.sessionId)
-      for (const affectedId of res.affectedSessionIds ?? []) {
-        this.sessionPolicyRegistry.clearGrants(affectedId)
+      const rootParentId = this.sessionPolicyRegistry.getSessionBinding(req.sessionId)?.parentSessionId
+      if (rootParentId) prevParentBySession.set(req.sessionId, rootParentId)
+      const queue: string[] = [req.sessionId]
+      const visited = new Set<string>([req.sessionId])
+      while (queue.length > 0) {
+        const currentId = queue.shift()!
+        for (const child of this.sessionPolicyRegistry.listChildSessions(currentId)) {
+          if (visited.has(child.sessionId)) continue
+          visited.add(child.sessionId)
+          prevParentBySession.set(child.sessionId, currentId)
+          queue.push(child.sessionId)
+        }
+      }
+    }
+    const res = await runtime.deleteSession(req)
+    const deletedIds = new Set<string>([req.sessionId, ...(res.affectedSessionIds ?? [])])
+    const prevParentIds = new Set<string>()
+    for (const sid of deletedIds) {
+      const snapParent = prevParentBySession.get(sid)
+      if (snapParent && !deletedIds.has(snapParent)) {
+        prevParentIds.add(snapParent)
+      }
+    }
+    if (this.sessionPolicyRegistry) {
+      for (const sid of deletedIds) {
+        const pid = this.sessionPolicyRegistry.getSessionBinding(sid)?.parentSessionId
+        if (pid && !deletedIds.has(pid)) prevParentIds.add(pid)
+      }
+      for (const sid of deletedIds) {
+        try {
+          this.sessionPolicyRegistry.unbindSession(sid)
+        } catch {
+          // Best-effort metadata cleanup after engine deletion succeeded.
+        }
       }
     }
     if (this.fileArtifactStore) {
-      await this.fileArtifactStore.deleteSessionArtifacts(req.sessionId).catch(() => {})
-      for (const affectedId of res.affectedSessionIds ?? []) {
-        await this.fileArtifactStore.deleteSessionArtifacts(affectedId).catch(() => {})
+      for (const sid of deletedIds) {
+        await this.fileArtifactStore.deleteSessionArtifacts(sid).catch(() => {})
       }
     }
-    this.delegationService?.forgetSession?.(req.sessionId)
-    for (const affectedId of res.affectedSessionIds ?? []) {
-      this.delegationService?.forgetSession?.(affectedId)
+    for (const sid of deletedIds) {
+      this.delegationService?.forgetSession?.(sid)
+    }
+    for (const parentId of prevParentIds) {
+      this.getEventBus()?.notify(parentId)
     }
     return res
+  }
+
+  /**
+   * Remove persisted session policy/delegation metadata for a rolled-back session
+   * (e.g. DSH failed spawn fallback where hard delete falls back to archive) and
+   * notify any former parent session so its child catalog stays consistent.
+   */
+  unbindSessionMeta(sessionId: string): void {
+    const prevParentId = this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.parentSessionId
+    this.sessionPolicyRegistry?.unbindSession(sessionId)
+    if (prevParentId) {
+      this.getEventBus()?.notify(prevParentId)
+    }
   }
 
   async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
@@ -10543,8 +10760,10 @@ export function createDelegationHostRuntimeAdapter(
       try {
         await hostRuntime.deleteSession({ sessionId, force: true })
       } catch {
-        // Built-in DSH runtime rejects hard delete; archive so a failed spawn does not leak active.
-        await hostRuntime.archiveSession({ sessionId }).catch(() => {})
+        // Built-in DSH runtime rejects hard delete; archive and unbind metadata so a failed
+        // spawn does not leak active or ghost subagent entries into sessions-meta.json.
+        await hostRuntime.archiveSession({ sessionId, stopActivity: true }).catch(() => {})
+        hostRuntime.unbindSessionMeta(sessionId)
       }
     },
     getSessionSummary: (sessionId) => hostRuntime.getSessionSummary(sessionId),

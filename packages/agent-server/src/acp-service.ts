@@ -562,6 +562,7 @@ export interface AcpSessionSummary {
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: AcpSubagentMode
+  readonly subagentSource?: AcpSubagentSource
   readonly subagentLabel?: string
   readonly subagentName?: string
   readonly subagentCanCancel?: boolean
@@ -5565,6 +5566,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ? { parentSessionId: optStr(params.parentSessionId) }
           : {}),
         ...(params.subagentMode ? { subagentMode: params.subagentMode } : {}),
+        ...(effectiveOrigin === 'subagent' ? { subagentSource: 'metis-delegation' as const } : {}),
         ...(optStr(params.subagentLabel) ? { subagentLabel: optStr(params.subagentLabel) } : {}),
         ...(optStr(params.subagentName) ? { subagentName: optStr(params.subagentName) } : {}),
         ...(params.origin === 'subagent' ? { subagentCanCancel: true } : {}),
@@ -5639,6 +5641,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         })
       }
       await this.ensureEnginePermissionBaseline(tracked)
+      this.flushSessionNow(tracked)
       if (tracked.origin === 'subagent' && tracked.parentSessionId) {
         const parent = this.trackedSessions.get(tracked.parentSessionId)
         if (parent && this.upsertParentSubagentChild(parent, tracked)) {
@@ -5646,7 +5649,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           this.eventBus.notify(parent.sessionId)
         }
       }
-      this.flushSessionNow(tracked)
       this.eventBus.notify(sessionKey)
       return this.toSessionSummary(tracked)
     } catch (err) {
@@ -5655,7 +5657,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       await this.cleanupSessionCapabilities(sessionKey)
       this.trackedSessions.delete(sessionKey)
-      this.sessionPolicyRegistry?.unbindSession(sessionKey)
+      try {
+        this.sessionPolicyRegistry?.unbindSession(sessionKey)
+      } catch {
+        // Best-effort metadata cleanup; preserve original error and continue closing supervisor session.
+      }
       try {
         await this.supervisor.closeSession(sessionKey)
       } catch {
@@ -7269,19 +7275,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   async deleteSession(
     sessionId: string,
     opts?: { readonly force?: boolean },
-  ): Promise<{ readonly ok: true }> {
+  ): Promise<{ readonly ok: true; readonly affectedSessionIds?: readonly string[] }> {
     await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       await this.cleanupSessionCapabilities(sessionId)
-      this.sessionPolicyRegistry?.clearGrants(sessionId)
+      this.sessionPolicyRegistry?.unbindSession(sessionId)
       try {
         await this.supervisor.closeSession(sessionId)
       } catch {
         // Idempotent delete.
       }
       await this.removePersistedSessionFile(sessionId)
-      return { ok: true }
+      return { ok: true, affectedSessionIds: [sessionId] }
     }
     const descendantIds = this.collectDescendantSessionIds(sessionId)
     const idsToDelete = [sessionId, ...descendantIds]
@@ -7341,7 +7347,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         this.eventBus.notify(parentIdToUpdate)
       }
     }
-    return { ok: true }
+    return { ok: true, affectedSessionIds: idsToDelete }
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -10548,6 +10554,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(tracked.parentSessionId ? { parentSessionId: tracked.parentSessionId } : {}),
       ...(tracked.subagentMode ? { subagentMode: tracked.subagentMode } : {}),
+      ...(tracked.subagentSource ? { subagentSource: tracked.subagentSource } : {}),
       ...(tracked.subagentLabel ? { subagentLabel: tracked.subagentLabel } : {}),
       ...(tracked.subagentName ? { subagentName: tracked.subagentName } : {}),
       ...(tracked.subagentCanCancel !== undefined

@@ -139,6 +139,8 @@ import {
 } from "./node-rpc-runtime-fallback.js";
 import {
   buildSessionAddress,
+  isDshSubagentParentMismatchError,
+  isDshSubagentRequiresParentAddressError,
   normalizeSubagentRef,
   readFirstStreamFrame,
   type NodeStreamManager,
@@ -3998,16 +4000,38 @@ export async function dispatchNodeRpc(
         return streams.unfollowSession(sessionId);
       case "chat:history": {
         if (!sessionId) return invalid("missing_session_id");
+        const address = buildSessionAddress(
+          sessionId,
+          normalizeSubagentRef(p.subagent),
+        );
         const req = compactObj({
-          address: buildSessionAddress(
-            sessionId,
-            normalizeSubagentRef(p.subagent),
-          ),
+          address,
           beforeSeq: parseIntOpt(p.beforeSeq) ?? parseIntOpt(p.cursor),
           throughSeq: parseIntOpt(p.throughSeq),
           maxMessages: finiteNum(p, "limit") ?? finiteNum(p, "maxMessages"),
         });
-        return ok(await handle.invoke("session", "events", [req]));
+        try {
+          return ok(await handle.invoke("session", "events", [req]));
+        } catch (error) {
+          if (
+            address.kind === "subagent" &&
+            isDshSubagentParentMismatchError(error)
+          ) {
+            const plainReq = compactObj({
+              ...req,
+              address: { kind: "session", sessionId },
+            });
+            try {
+              return ok(await handle.invoke("session", "events", [plainReq]));
+            } catch (retryError) {
+              if (isDshSubagentRequiresParentAddressError(retryError)) {
+                throw error;
+              }
+              throw retryError;
+            }
+          }
+          throw error;
+        }
       }
       case "chat:send":
       case "chat:queue":

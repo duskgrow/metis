@@ -6523,3 +6523,194 @@ test("sessions:updateQueue routes ACP sessions to POST /api/metis/sessions/queue
     await adapter.dispose();
   }
 });
+
+test("sessions:follow and chat:history fall back once to plain session address on DSH subagent/unauthorized while preserving native mismatch errors", async () => {
+  const emitted: StreamEvent[] = [];
+  const followAddresses: unknown[] = [];
+  const historyAddresses: unknown[] = [];
+  let plainRetryMode: "succeed" | "require-parent" = "succeed";
+
+  const makeErroredStream = (err: Error): MetisRemoteStream<unknown, unknown> => ({
+    send() {},
+    end() {},
+    dispose() {},
+    [Symbol.asyncIterator]() {
+      let thrown = false;
+      return {
+        next() {
+          if (!thrown) {
+            thrown = true;
+            return Promise.reject(err);
+          }
+          return Promise.resolve({ done: true, value: undefined });
+        },
+      };
+    },
+  });
+
+  const makeLiveStream = () => createFakeStream();
+  let lastPlainStream: ReturnType<typeof createFakeStream> | undefined;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        if (service === "session" && method === "events") {
+          const req = args[0] as { address?: { kind?: string; sessionId?: string; childSessionId?: string } };
+          historyAddresses.push(req.address);
+          if (req.address?.kind === "subagent") {
+            const err = new Error("subagent does not belong to the supplied parent") as Error & {
+              code?: string;
+            };
+            err.code = "subagent/unauthorized";
+            throw err;
+          }
+          if (plainRetryMode === "require-parent") {
+            const err = new Error("subagent Sessions require their durable parent address") as Error & {
+              code?: string;
+            };
+            err.code = "session/agent-busy";
+            throw err;
+          }
+          return { records: [{ seq: 1, type: "user/message" }], cursor: 1, hasMore: false };
+        }
+        return {};
+      },
+      openStream: (service, method, args) => {
+        if (service === "session" && method === "follow") {
+          const req = args[0] as { address?: { kind?: string } };
+          followAddresses.push(req.address);
+          if (req.address?.kind === "subagent") {
+            const err = new Error("subagent does not belong to the supplied parent") as Error & {
+              code?: string;
+            };
+            err.code = "subagent/unauthorized";
+            return makeErroredStream(err);
+          }
+          if (plainRetryMode === "require-parent") {
+            const err = new Error("subagent Sessions require their durable parent address") as Error & {
+              code?: string;
+            };
+            err.code = "session/agent-busy";
+            return makeErroredStream(err);
+          }
+          lastPlainStream = makeLiveStream();
+          return lastPlainStream.stream;
+        }
+        return createFakeStream().stream;
+      },
+      fetchJson: () => {
+        throw new Error("HTTP 404 Not Found");
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-subagent-fallback",
+    onStreamEvent: (ev) => emitted.push(ev),
+  });
+
+  try {
+    // 1. Metis-delegated DSH child: subagent follow fails with subagent/unauthorized -> retries once as plain session & succeeds
+    const followRes = await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "dsh-delegated-1",
+      subagent: { parentSessionId: "dsh-parent", mode: "one-shot" },
+    });
+    assert.equal(followRes.ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(followAddresses, [
+      {
+        kind: "subagent",
+        parentSessionId: "dsh-parent",
+        childSessionId: "dsh-delegated-1",
+        mode: "one-shot",
+      },
+      { kind: "session", sessionId: "dsh-delegated-1" },
+    ]);
+    assert.equal(
+      emitted.some((e) => e.type === "session.error"),
+      false,
+      "successful plain-session fallback must not emit spurious session.error",
+    );
+
+    // Reconnect reuses the downgraded plain session address directly
+    const fakeHandle = fakePool.handles.get("local-private")!;
+    fakeHandle.setState("reconnecting");
+    fakeHandle.setState("connected");
+    assert.deepEqual(followAddresses.at(-1), {
+      kind: "session",
+      sessionId: "dsh-delegated-1",
+    });
+
+    // 2. chat:history retries once with plain session address and succeeds
+    const histOk = await adapter.call("local-private", "chat:history", {
+      nodeId: "local-private",
+      sessionId: "dsh-delegated-1",
+      subagent: { parentSessionId: "dsh-parent", mode: "one-shot" },
+    });
+    assert.equal(histOk.ok, true);
+    assert.deepEqual(historyAddresses, [
+      {
+        kind: "subagent",
+        parentSessionId: "dsh-parent",
+        childSessionId: "dsh-delegated-1",
+        mode: "one-shot",
+      },
+      { kind: "session", sessionId: "dsh-delegated-1" },
+    ]);
+
+    // 3. Genuine DSH-native subagent belonging to another parent: plain retry rejects with require-parent -> original subagent/unauthorized surfaces
+    plainRetryMode = "require-parent";
+    emitted.length = 0;
+    followAddresses.length = 0;
+    historyAddresses.length = 0;
+
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "dsh-other-native-sub",
+      subagent: { parentSessionId: "wrong-parent", mode: "one-shot" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(followAddresses.length, 2, "must not loop beyond one fallback attempt");
+    const errEv = emitted.find((e) => e.type === "session.error");
+    assert.ok(errEv, "expected session.error when plain-session retry is rejected as native subagent");
+    assert.equal(
+      (errEv.payload as { message?: string }).message,
+      "subagent does not belong to the supplied parent",
+    );
+    assert.equal((errEv.payload as { code?: string }).code, "subagent/unauthorized");
+
+    const histFail = await adapter.call("local-private", "chat:history", {
+      nodeId: "local-private",
+      sessionId: "dsh-other-native-sub",
+      subagent: { parentSessionId: "wrong-parent", mode: "one-shot" },
+    });
+    assert.equal(histFail.ok, false);
+    assert.match(histFail.error ?? "", /subagent does not belong to the supplied parent/);
+
+    // 4. Plain-object errors (non-Error instances) are still recognized by fallback error classifiers
+    const { isDshSubagentParentMismatchError, isDshSubagentRequiresParentAddressError } =
+      await import("../src/node-rpc-streams.ts");
+    assert.equal(
+      isDshSubagentParentMismatchError({
+        message: "subagent does not belong to the supplied parent",
+      }),
+      true,
+    );
+    assert.equal(
+      isDshSubagentRequiresParentAddressError({
+        message: "subagent Sessions require their durable parent address",
+      }),
+      true,
+    );
+  } finally {
+    lastPlainStream?.stream.end();
+    await adapter.dispose();
+  }
+});

@@ -2238,3 +2238,184 @@ test("metis-agents tool calls render semantic views (SubagentDelegationBlock & S
   assert.ok(edgeHtml.includes("my-crm / "));
   assert.ok(edgeHtml.includes("CRM-42"));
 });
+
+test("createElectronBridge omits DSH subagent address for metis-delegation DSH children while preserving it for dsh-native subagents", async () => {
+  const { createElectronBridge } = await import(
+    "../renderer/bridge/electron-bridge.ts"
+  );
+
+  const followCalls: Array<{
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly subagent?: { readonly parentSessionId: string; readonly mode?: string };
+  }> = [];
+  const historyCalls: Array<{
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly subagent?: { readonly parentSessionId: string; readonly mode?: string };
+  }> = [];
+
+  const parentId = "session-parent-1";
+  const delegatedDshChildId = "session-delegated-child-1";
+  const nativeDshChildId = "session-native-child-1";
+
+  const api = {
+    workbench: {
+      snapshot: async () => ({
+        ok: true,
+        data: {
+          nodes: [
+            {
+              id: "local",
+              name: "本机",
+              local: true,
+              status: "online",
+              endpoint: "http://127.0.0.1:4100",
+            },
+          ],
+          hubConnected: false,
+        },
+      }),
+    },
+    config: { get: async () => ({ ok: true, data: {} }) },
+    view: { getZoom: async () => ({ ok: true, data: { zoomFactor: 1 } }) },
+    workspaces: {
+      list: async () => ({
+        ok: true,
+        data: [{ id: "ws-metis", name: "metis", path: "/repo/metis" }],
+      }),
+    },
+    runtime: {
+      engines: async () => ({
+        ok: true,
+        data: {
+          engines: [
+            {
+              engineId: "dsh",
+              displayName: "Metis 内置运行时",
+              protocol: "dsh",
+              available: true,
+              enabled: true,
+              capabilities: {},
+            },
+          ],
+        },
+      }),
+      sessions: async () => ({
+        ok: true,
+        data: {
+          sessions: [
+            {
+              sessionId: parentId,
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "Parent DSH",
+              state: "idle",
+              archived: false,
+              lastActivityMs: 20_000,
+              origin: "user",
+              capabilities: {},
+            },
+            {
+              sessionId: delegatedDshChildId,
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "Delegated DSH Child",
+              state: "idle",
+              archived: false,
+              lastActivityMs: 19_000,
+              origin: "subagent",
+              parentSessionId: parentId,
+              subagentMode: "one-shot",
+              subagentSource: "metis-delegation",
+              subagentLabel: "Delegated DSH Child",
+              capabilities: {},
+            },
+            {
+              sessionId: nativeDshChildId,
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "Native DSH Child",
+              state: "idle",
+              archived: false,
+              lastActivityMs: 18_000,
+              origin: "subagent",
+              parentSessionId: parentId,
+              subagentMode: "continuable",
+              subagentSource: "dsh-native",
+              subagentLabel: "Native DSH Child",
+              capabilities: {},
+            },
+          ],
+        },
+      }),
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: [] }),
+      follow: async (req: {
+        nodeId: string;
+        sessionId: string;
+        subagent?: { parentSessionId: string; mode?: string };
+      }) => {
+        followCalls.push(req);
+        return { ok: true, data: { following: true, sessionId: req.sessionId } };
+      },
+      unfollow: async () => ({ ok: true, data: { unfollowed: true } }),
+    },
+    chat: {
+      history: async (req: {
+        nodeId: string;
+        sessionId: string;
+        subagent?: { parentSessionId: string; mode?: string };
+      }) => {
+        historyCalls.push(req);
+        return { ok: true, data: { records: [], cursor: 0, hasMore: false } };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const bridge = createElectronBridge(api, {
+    followSnapshotGraceMs: 0,
+    prefetch: { enabled: false },
+  });
+
+  try {
+    await bridge.refreshLiveState();
+    const snap = await bridge.getSnapshot();
+    const delegatedItem = snap.sessions.find((s) => s.id === delegatedDshChildId);
+    const nativeItem = snap.sessions.find((s) => s.id === nativeDshChildId);
+    assert.equal(delegatedItem?.subagentSource, "metis-delegation");
+    assert.equal(nativeItem?.subagentSource, "dsh-native");
+
+    await bridge.selectSession(delegatedDshChildId);
+    await new Promise((r) => setTimeout(r, 20));
+    const delegatedFollow = followCalls.find((c) => c.sessionId === delegatedDshChildId);
+    const delegatedHist = historyCalls.find((c) => c.sessionId === delegatedDshChildId);
+    assert.ok(delegatedFollow, "expected follow call for delegated DSH child");
+    assert.equal(
+      delegatedFollow.subagent,
+      undefined,
+      "metis-delegation DSH child must NOT pass DSH-native subagent address to sessions.follow",
+    );
+    assert.ok(delegatedHist, "expected history fallback call for delegated DSH child");
+    assert.equal(
+      delegatedHist.subagent,
+      undefined,
+      "metis-delegation DSH child must NOT pass DSH-native subagent address to chat.history",
+    );
+
+    await bridge.selectSession(nativeDshChildId);
+    await new Promise((r) => setTimeout(r, 20));
+    const nativeFollow = followCalls.find((c) => c.sessionId === nativeDshChildId);
+    assert.ok(nativeFollow, "expected follow call for dsh-native subagent");
+    assert.deepEqual(nativeFollow.subagent, {
+      parentSessionId: parentId,
+      mode: "continuable",
+    });
+  } finally {
+    bridge.destroy?.();
+  }
+});

@@ -19,6 +19,7 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseHostSessionSubagentSource,
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
@@ -1790,6 +1791,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     typeof value.subagentMode === 'string' && SESSION_SUBAGENT_MODES.has(value.subagentMode)
       ? (value.subagentMode as HostSessionSubagentMode)
       : undefined
+  const subagentSource = parseHostSessionSubagentSource(value.subagentSource)
   const subagentLabel = nonEmptyString(value.subagentLabel)
   const subagentName = nonEmptyString(value.subagentName)
   const delegationDepth = nonNegativeInt(value.delegationDepth)
@@ -1851,6 +1853,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(origin !== undefined ? { origin } : {}),
     ...(parentSessionId !== undefined ? { parentSessionId } : {}),
     ...(subagentMode !== undefined ? { subagentMode } : {}),
+    ...(subagentSource !== undefined ? { subagentSource } : {}),
     ...(subagentLabel !== undefined ? { subagentLabel } : {}),
     ...(subagentName !== undefined ? { subagentName } : {}),
     ...(delegationDepth !== undefined ? { delegationDepth } : {}),

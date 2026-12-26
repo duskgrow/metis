@@ -1049,8 +1049,13 @@ export function createElectronBridge(
 
     followed = { nodeId, sessionId };
     const targetSession = state.sessions.find((s) => s.id === sessionId);
+    // Metis-delegated DSH children are ordinary top-level DSH sessions under the hood
+    // (their `origin: "subagent"` / `parentSessionId` come from Metis policy metadata,
+    // not DSH's session header); only DSH-native subagents use DSH subagent addressing.
     const subagent: SubagentSessionRef | undefined =
-      targetSession?.origin === "subagent" && targetSession.parentSessionId
+      targetSession?.origin === "subagent" &&
+      targetSession.parentSessionId &&
+      targetSession.subagentSource !== "metis-delegation"
         ? {
             parentSessionId: targetSession.parentSessionId,
             mode: targetSession.subagentMode ?? ("unknown" as const),
@@ -2754,7 +2759,9 @@ export function createElectronBridge(
 
         if (!api.chat?.history) return;
         const subagent: SubagentSessionRef | undefined =
-          target?.origin === "subagent" && target.parentSessionId
+          target?.origin === "subagent" &&
+          target.parentSessionId &&
+          target.subagentSource !== "metis-delegation"
             ? {
                 parentSessionId: target.parentSessionId,
                 mode: target.subagentMode ?? ("unknown" as const),

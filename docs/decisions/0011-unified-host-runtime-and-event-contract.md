@@ -88,7 +88,7 @@
 
 1. **跨引擎委派元数据与父子谱系重建**：
    - `HostCreateSessionRequest` 扩展可选委派创建字段：`origin`（`'subagent'`）、`parentSessionId`、`subagentMode`、`subagentLabel`、`subagentName`、`delegationDepth`、`isDelegatedTurn` 与 `systemPromptAppend`（外部 ACP 经独立 `delegatedTurnPool` 调度 `isDelegatedTurn` 轮次，避免同步等待引发并发死锁）；
-   - `HostSessionSummary`（以及 `HostSessionEventsResponse` 与 `HostSubagentChildSummary`）承载 `origin`、`parentSessionId`、`subagentMode`、`delegationDepth` 等字段；跨引擎父子委派谱系持久化于 `$METIS_HOME/sessions-meta.json`，宿主层汇总会话时据此跨 DSH 与 ACP 统一重建 `subagentChildren` 列表，摆脱单引擎原生子代理记录限制。
+   - `HostSessionSummary`（以及 `HostSessionEventsResponse` 与 `HostSubagentChildSummary`）承载 `origin`、`parentSessionId`、`subagentMode`、`subagentSource`（`'dsh-native' | 'protocol' | 'agy-brain' | 'metis-delegation'`）与 `delegationDepth` 等字段；跨引擎父子委派谱系持久化于 `$METIS_HOME/sessions-meta.json`，宿主层汇总会话时据此跨 DSH 与 ACP 统一重建 `subagentChildren` 列表，摆脱单引擎原生子代理记录限制。同时，仅当 `subagentSource` 为原生 DSH 子代理（`'dsh-native'`）时才使用 DSH 原生 `{ kind: 'subagent' }` 寻址与 `subagents.*` RPC；由 Metis 委派创建的 DSH 子会话（`'metis-delegation'`，底层为普通 DSH 会话头）统一按普通 `session` 寻址读写/取消，并在会话创建后置配置失败回滚或永久删除时同步解除 `$METIS_HOME/sessions-meta.json` 绑定与归档空壳会话，避免残留幽灵子代理。
 2. **统一会话产物溯源与宿主级 `metis-file` 合并**：
    - `MetisSessionArtifact` 新增可选委派溯源字段 `originChildSessionId` 与 `originRoleId`；
    - 宿主层通过 `MetisFileArtifactStore`（实现 `HostSessionArtifactProvider`，`source: 'metis-file'`，按需懒持久化于 `$METIS_HOME/artifacts/<session-slug>/`，参见 [ADR 0006](./0006-single-state-root-metis-home.md)）在 DSH 与 ACP 之上统一合并引擎原生来源（如 `agy-brain`）与 Metis 托管/委派镜像产物；既有 `GET /api/metis/sessions/artifacts`、`artifact_update` 事件及 `metaVersion` 指纹自动覆盖全部来源。
