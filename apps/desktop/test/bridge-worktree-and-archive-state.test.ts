@@ -1378,7 +1378,14 @@ test("sendMessage with draftGit existing-worktree reuses worktree without gitWor
   });
   await sessionActions.sendMessage(draft1!.id, "continue auth refactor");
   assert.equal(wtCreateCalls, 0);
-  assert.deepEqual(sessionCreateReqs, [{ nodeId: "local", cwd: wtPath }]);
+  assert.deepEqual(sessionCreateReqs, [
+    {
+      nodeId: "local",
+      cwd: wtPath,
+      provider: "deepseek",
+      model: "deepseek-chat",
+    },
+  ]);
   const dshSession = state.sessions.find((s) => s.id === "s-reused-dsh");
   assert.ok(dshSession);
   assert.equal(dshSession?.cwd, wtPath);
