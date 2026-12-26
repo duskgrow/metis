@@ -147,7 +147,7 @@ $METIS_HOME/work/
 | `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取文档元数据及有界原文 |
 | `GET /api/metis/work/events` | 读取不可变原始因果事件日志 |
 | `GET /api/metis/work/stream` | 按 `afterSeq` 与 `waitMs` 长轮询 `WorkHostEventBus`（`512` 槽环形缓冲）中的低频账本与决策增量事件 |
-| `POST /api/metis/work/dispatch` | **原子后台派发（Side-Dispatch）**：6 步规范路径校验已注册工作区或可选创建托管 Worktree，在单事务内完成工作区挂载 + `Work('active')` + `Run('running')` + 拉起绑定后台执行会话（角色限定 `orchestrator` / `planner` / `explorer`），中途失败自动清理回滚 |
+| `POST /api/metis/work/dispatch` | **原子后台派发（Side-Dispatch）**：6 步规范路径校验已注册工作区或可选创建托管 Worktree，在单事务内完成工作区挂载 + `Work('active')` + `Run('running')` + 拉起绑定后台执行会话（角色限定 `orchestrator` / `planner` / `explorer`），可选有界图片附件（`attachments`，上限 4 张 / 单张 3 MB / 总量 4 MB）随初始会话提示一并转发，中途失败自动清理回滚 |
 | `POST /api/metis/work/triage` | 人工裁决收件箱分拣提案（采纳/忽略 `suggested_conflict`、`suggested_merge` 或项目归属，带 `expectedRevision` CAS 保护） |
 | `POST /api/metis/work/ask` | 发起事项级就地只读追问 `Run`（立即返回同步 `recallHits` 与只读 `bootContext`；无可用执行器时诚实返回 HTTP `503 EXECUTOR_UNAVAILABLE`） |
 | `GET /api/metis/work/ask/status` | 轮询事项级只读追问 `Run` 状态、渐进/最终回答与关联事件 |
@@ -160,7 +160,7 @@ $METIS_HOME/work/
 | `POST /api/metis/work/evolve` | 汇总近期流程摩擦模式并可选幂等派生改进事项（`propose: true`） |
 | `GET /api/metis/work/sidecar/threads` | 列出最近便签问答线程（受 `30` 条未转化线程上限约束） |
 | `GET / DELETE /api/metis/work/sidecar/thread` | 按 `?id=...` 读取单条便签线程及其消息，或删除指定便签线程 |
-| `POST /api/metis/work/sidecar/ask` | 发起隔离便签问答：`L1-Ask === 'off'` 时返回 `409 FAST_ASK_DISABLED`；对 `viewportHint.snippet` 执行 `sanitizeViewportSnippet` 剥离伪造标签，注册线程级 `AbortController` 异步流式推理并立即返回 **`202 Accepted`**（含 `thread`、`userMessage`、`turnId`、`assistantMessageId`） |
+| `POST /api/metis/work/sidecar/ask` | 发起隔离便签问答：`L1-Ask === 'off'` 时返回 `409 FAST_ASK_DISABLED`；对 `viewportHint.snippet` 执行 `sanitizeViewportSnippet` 剥离伪造标签，可选有界图片附件（`attachments`，同派发上限）持久化于用户消息 `meta.attachments` 并以 OpenAI 兼容视觉内容段或 `engine_reuse` 初始提示附件送入 L1-Ask，注册线程级 `AbortController` 异步流式推理并立即返回 **`202 Accepted`**（含 `thread`、`userMessage`、`turnId`、`assistantMessageId`） |
 | `POST /api/metis/work/sidecar/cancel` | 经 `AbortController.abort('user_cancelled')` 即时中止生成中的便签问答轮次 |
 | `GET /api/metis/work/sidecar/events` | 长轮询独立 `SidecarStreamHub`（`>= 50 ms` 块合并推送 `delta` / `completed` / `cancelled` / `error`），零挤占账本事件总线 |
 | `POST /api/metis/work/sidecar/promote` | 单事务将便签问答线程原子沉淀为正式 `Work` + CAS `note` `Artifact` 并写回 `sidecar_threads.promoted_work_id` |
@@ -183,7 +183,7 @@ $METIS_HOME/work/
   2. **L1 原地节点速览（In-Place Node Peek）**：单击图谱节点零视口位移浮现速览抽屉卡，直接复用 `<WorkGlassCard />`、`<PendingEnvelopeCard />` 与活跃运行条，提供 `展开详情`、`查看文件与 Diff`（直接按 `(hostId, effectiveWorkCwd)` 打开解耦 `InspectorPane`）与 `接管会话` 三项直达动作；
   3. **L2 事项聚焦主页（`WorkItemHomeView`）**：双击节点或点击 `展开详情` 进入，集中呈现可原地编辑并支持「保存并锁定」的活规范（锁定后助手无法覆盖）、延迟关联本地目录、复用 `<WorkInteractiveDag mode="neighborhood" />` 的 1 跳交互式邻域子图（支持横向跳转并压入返回栈）、绑定对话与产出文档，以及无需创建会话即可打开的 `(hostId, effectiveWorkCwd)` 代码/Diff 审阅面板；
   4. **L3 深度执行会话与透明子代理（`ConversationPane` + `ThreadHeader` + `SubagentInstrumentBar`）**：顶栏呈现四层可点击返回面包屑（`全局总览 › <项目> › <事项> › <会话 ▾>`），配合 `workbenchNavStack`（上限 `32` 帧，`Mod+[` / `Ctrl+O` / `g m`）精确还原 L0 图谱 `{ panX, panY, zoom, projectFilter, selectedNodeId }`；新建绑定对话按事项状态预选 5 内置角色之一（`shaping` → `planner`、`review` → `reviewer`、其余 → `orchestrator`）；子代理经 `agent_spawn(work_id)` 自动继承父级 `workId` 并在 `SubagentInstrumentBar` 全程透明可钻取。
-- **非模态随手唤起（`Mod+J`）与可停靠便签问答（`Mod+Shift+J`）**：任意画布按 `Mod+J` 唤起无遮罩顶部悬浮 `QuickSummonBar`（绝不关闭 `InspectorPane`），支持 `记一笔`（`fast_capture` 乐观落盘 + 5 秒硬化 `UndoToast`）、`派后台`（原子 `POST /api/metis/work/dispatch`，零幽灵会话，离线节点硬守卫）与 `随便问`（移交视口安全的 `SidecarAskPane`，支持 `停止`、最近 30 条便签切换与一键 `转为事项`）。
+- **非模态随手唤起（`Mod+J`）与可停靠便签问答（`Mod+Shift+J`）**：任意画布按 `Mod+J` 唤起无遮罩顶部悬浮 `QuickSummonBar`（绝不关闭 `InspectorPane`），支持 `记一笔`（`fast_capture` 乐观落盘 + 5 秒硬化 `UndoToast`）、`派后台`（原子 `POST /api/metis/work/dispatch`，零幽灵会话，离线节点硬守卫）与 `随便问`（移交视口安全的 `SidecarAskPane`，支持 `停止`、最近 30 条便签切换与一键 `转为事项`）；随手唤起与便签问答均复用主输入区的图片附件管线，支持粘贴、拖拽或图片按钮添加图片并随对应接口转发（`记一笔` 保持纯文字并提示切换模式）。
 - **内置能力包（按需启停，未来插件化）**：支持从事项账本或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
   - 关闭**代码工作区**后，侧栏与工作台自动隐藏「文件」「变更」面板标签与底部「终端」入口（保留「文档/产物」视图），适配纯知识整理或非编程工作流；
   - 开启**间隔复习**或**周期习惯**后，对应事项主页即时呈现复习评分条（忘了 / 有点难 / 记住了 / 很熟）或每日打卡条（今天完成 / 今天跳过），保持主界面零冗余噪音。

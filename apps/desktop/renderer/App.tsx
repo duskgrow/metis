@@ -1964,6 +1964,9 @@ function DesktopWorkspace({
         question: payload.question,
         viewportHint: payload.viewportHint,
         includeViewport: payload.includeViewport,
+        ...(payload.attachments && payload.attachments.length > 0
+          ? { attachments: payload.attachments }
+          : {}),
       });
       setSidecarOpen(true);
       setBottomDockActiveTab("sidecar");

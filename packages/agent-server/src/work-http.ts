@@ -26,8 +26,10 @@ import {
   WORK_STATUSES,
   WORK_TRIAGE_ACTIONS,
   WORK_WORKSPACE_DRIVER_KINDS,
+  PROMPT_IMAGE_ATTACHMENT_LIMITS,
   isTerminalWorkStatus,
   parseCapabilityPackId,
+  parseMetisPromptImageAttachments,
   parseWorkActionType,
   parseWorkArtifactKind,
   parseWorkArtifactLayer,
@@ -52,6 +54,7 @@ import {
   type HostQuestionItem,
   type HostSessionSummary,
   type HostSessionsListResponse,
+  type MetisPromptImageAttachment,
   type SidecarAskRequest,
   type SidecarAskResponse,
   type SidecarCancelRequest,
@@ -204,10 +207,14 @@ import {
 
 /** Dedicated 2 MiB JSON request body cap for Metis Work OS HTTP routes. */
 export const MAX_WORK_HTTP_BODY_BYTES = 2 * 1024 * 1024
+/** Larger body cap reserved for multimodal Work routes (dispatch / sidecar ask), matching the host runtime prompt budget. */
+export const MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES = 20 * 1024 * 1024
 
 export interface WorkRouteDef {
   readonly path: string
   readonly methods: readonly string[]
+  /** Optional per-route body cap override (defaults to MAX_WORK_HTTP_BODY_BYTES). */
+  readonly maxBodyBytes?: number
 }
 
 /** Exact static route table & allowed methods for Metis Work OS (31 routes). */
@@ -235,11 +242,19 @@ export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
   { path: METIS_WORK_ROUTES.coordinator, methods: ['GET', 'POST'] },
   { path: METIS_WORK_ROUTES.packs, methods: ['GET', 'POST'] },
   { path: METIS_WORK_ROUTES.stream, methods: ['GET'] },
-  { path: METIS_WORK_ROUTES.dispatch, methods: ['POST'] },
+  {
+    path: METIS_WORK_ROUTES.dispatch,
+    methods: ['POST'],
+    maxBodyBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
+  },
   { path: METIS_WORK_ROUTES.triage, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.sidecarThreads, methods: ['GET'] },
   { path: METIS_WORK_ROUTES.sidecarThread, methods: ['GET', 'DELETE'] },
-  { path: METIS_WORK_ROUTES.sidecarAsk, methods: ['POST'] },
+  {
+    path: METIS_WORK_ROUTES.sidecarAsk,
+    methods: ['POST'],
+    maxBodyBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
+  },
   { path: METIS_WORK_ROUTES.sidecarCancel, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.sidecarEvents, methods: ['GET'] },
   { path: METIS_WORK_ROUTES.sidecarPromote, methods: ['POST'] },
@@ -276,6 +291,7 @@ export interface MetisWorkWorkspaceGitServiceLike {
 export interface SidecarAskRunnerContext {
   readonly thread: SidecarThreadDto
   readonly question: string
+  readonly attachments?: readonly MetisPromptImageAttachment[]
   readonly viewportHint: SidecarViewportHintDto | null
   readonly turnId: string
   readonly assistantMessageId: string
@@ -4732,6 +4748,14 @@ export class MetisWorkService {
     if (!title) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: title')
     }
+    const parsedAttachments = parseMetisPromptImageAttachments(
+      req.attachments,
+      PROMPT_IMAGE_ATTACHMENT_LIMITS,
+    )
+    if (!parsedAttachments.ok) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', parsedAttachments.error)
+    }
+    const dispatchAttachments = parsedAttachments.attachments
 
     const roleId: WorkDispatchRoleId =
       req.roleId !== undefined
@@ -5040,6 +5064,7 @@ export class MetisWorkService {
       .sendPrompt({
         sessionId,
         text: promptText,
+        ...(dispatchAttachments.length > 0 ? { attachments: dispatchAttachments } : {}),
         mode: 'send',
       })
       .catch(onAsyncStartFailure)
@@ -5676,6 +5701,14 @@ export class MetisWorkService {
     if (!question) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: question')
     }
+    const parsedAttachments = parseMetisPromptImageAttachments(
+      req.attachments,
+      PROMPT_IMAGE_ATTACHMENT_LIMITS,
+    )
+    if (!parsedAttachments.ok) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', parsedAttachments.error)
+    }
+    const askAttachments = parsedAttachments.attachments
 
     const { kernel } = this.ensureOpen()
     const sanitizedViewport =
@@ -5712,7 +5745,10 @@ export class MetisWorkService {
       threadId: threadRecord.id,
       role: 'user',
       contentMd: question,
-      meta: sanitizedViewport ? { viewport: sanitizedViewport } : {},
+      meta: {
+        ...(sanitizedViewport ? { viewport: sanitizedViewport } : {}),
+        ...(askAttachments.length > 0 ? { attachments: askAttachments } : {}),
+      },
     })
     const turnId = `scturn_${randomUUID().replace(/-/g, '').slice(0, 12)}`
     const assistantMessageRecord = kernel.appendSidecarMessage({
@@ -5761,6 +5797,7 @@ export class MetisWorkService {
           const out = await runner({
             thread: threadDto,
             question,
+            ...(askAttachments.length > 0 ? { attachments: askAttachments } : {}),
             viewportHint: sanitizedViewport,
             turnId,
             assistantMessageId: assistantMessageRecord.id,
@@ -5810,6 +5847,15 @@ export class MetisWorkService {
               includeViewport: req.includeViewport,
               history: priorHistory,
               threadTitle: threadDto.title,
+              ...(askAttachments.length > 0
+                ? {
+                    images: askAttachments.map((att) => ({
+                      mediaType: att.mediaType,
+                      dataBase64: att.data,
+                      ...(att.name ? { name: att.name } : {}),
+                    })),
+                  }
+                : {}),
             },
             (delta: string) => {
               if (!turn.controller.signal.aborted && !this.disposed) {
@@ -6337,9 +6383,12 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
 
 async function readJsonObject(
   request: Request,
-  options?: { readonly allowEmpty?: boolean },
+  options?: { readonly allowEmpty?: boolean; readonly maxBytes?: number },
 ): Promise<Record<string, unknown>> {
-  const rawText = await readBoundedText(request, MAX_WORK_HTTP_BODY_BYTES)
+  const rawText = await readBoundedText(
+    request,
+    options?.maxBytes ?? MAX_WORK_HTTP_BODY_BYTES,
+  )
   if (options?.allowEmpty && rawText.trim().length === 0) {
     return {}
   }
@@ -7373,7 +7422,9 @@ export function createWorkFetchHandler(
 
       // 24. POST /api/metis/work/dispatch
       if (pathname === METIS_WORK_ROUTES.dispatch && method === 'POST') {
-        const body = await readJsonObject(request)
+        const body = await readJsonObject(request, {
+          maxBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
+        })
         const title = optStr(body.title)
         if (!title) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: title')
@@ -7381,6 +7432,13 @@ export function createWorkFetchHandler(
         const cwd = optStr(body.cwd)
         if (!cwd) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: cwd')
+        }
+        const parsedAttachments = parseMetisPromptImageAttachments(
+          body.attachments,
+          PROMPT_IMAGE_ATTACHMENT_LIMITS,
+        )
+        if (!parsedAttachments.ok) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', parsedAttachments.error)
         }
         const roleId =
           body.roleId !== undefined ? parseWorkDispatchRoleId(body.roleId) : undefined
@@ -7394,6 +7452,9 @@ export function createWorkFetchHandler(
           title,
           cwd,
           ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+          ...(parsedAttachments.attachments.length > 0
+            ? { attachments: parsedAttachments.attachments }
+            : {}),
           ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
           ...(typeof body.livingSpec === 'string' ? { livingSpec: body.livingSpec } : {}),
           ...(optStr(body.workId) ? { workId: optStr(body.workId) as WorkId } : {}),
@@ -7501,13 +7562,25 @@ export function createWorkFetchHandler(
 
       // 28. POST /api/metis/work/sidecar/ask (202 Accepted)
       if (pathname === METIS_WORK_ROUTES.sidecarAsk && method === 'POST') {
-        const body = await readJsonObject(request)
+        const body = await readJsonObject(request, {
+          maxBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
+        })
         const question = optStr(body.question)
         if (!question) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: question')
         }
+        const parsedAttachments = parseMetisPromptImageAttachments(
+          body.attachments,
+          PROMPT_IMAGE_ATTACHMENT_LIMITS,
+        )
+        if (!parsedAttachments.ok) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', parsedAttachments.error)
+        }
         const askReq: SidecarAskRequest = {
           question,
+          ...(parsedAttachments.attachments.length > 0
+            ? { attachments: parsedAttachments.attachments }
+            : {}),
           ...(optStr(body.threadId) ? { threadId: optStr(body.threadId) } : {}),
           ...(optStr(body.title) ? { title: optStr(body.title) } : {}),
           ...(isRecord(body.viewportHint)

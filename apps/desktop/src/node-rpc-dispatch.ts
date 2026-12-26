@@ -22,6 +22,8 @@ import {
   parseMetisElicitationAction,
   parseMetisOnAskPolicy,
   parseMetisPromptContentParts,
+  parseMetisPromptImageAttachments,
+  PROMPT_IMAGE_ATTACHMENT_LIMITS,
   parseWorkActionType,
   parseWorkArtifactKind,
   parseWorkArtifactLayer,
@@ -1652,10 +1654,18 @@ async function dispatchWork(
         roleId = parsed;
       }
       const acceptance = parseOptionalStringList(p.acceptance);
+      const parsedAttachments = parseMetisPromptImageAttachments(
+        p.attachments,
+        PROMPT_IMAGE_ATTACHMENT_LIMITS,
+      );
+      if (!parsedAttachments.ok) return invalid(parsedAttachments.error);
       const req: WorkDispatchRequest = {
         title,
         cwd,
         ...(typeof p.prompt === "string" ? { prompt: p.prompt } : {}),
+        ...(parsedAttachments.attachments.length > 0
+          ? { attachments: parsedAttachments.attachments }
+          : {}),
         ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
         ...(typeof p.livingSpec === "string" ? { livingSpec: p.livingSpec } : {}),
         ...(strTrim(p, "workId") ? { workId: strTrim(p, "workId") as WorkId } : {}),
@@ -1782,9 +1792,17 @@ async function dispatchWork(
     case "work:sidecarAsk": {
       const question = strTrim(p, "question");
       if (!question) return invalid("missing_sidecar_question");
+      const sidecarAttachments = parseMetisPromptImageAttachments(
+        p.attachments,
+        PROMPT_IMAGE_ATTACHMENT_LIMITS,
+      );
+      if (!sidecarAttachments.ok) return invalid(sidecarAttachments.error);
       const viewportHint = sanitizeSidecarViewportHint(p.viewportHint);
       const req: SidecarAskRequest = {
         question,
+        ...(sidecarAttachments.attachments.length > 0
+          ? { attachments: sidecarAttachments.attachments }
+          : {}),
         ...(strTrim(p, "threadId") ? { threadId: strTrim(p, "threadId") } : {}),
         ...(strTrim(p, "title") ? { title: strTrim(p, "title") } : {}),
         ...(viewportHint !== undefined ? { viewportHint } : {}),

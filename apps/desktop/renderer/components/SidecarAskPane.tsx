@@ -5,6 +5,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
@@ -32,8 +34,17 @@ import type {
   SidecarThreadDto,
   SidecarViewportHintDto,
 } from '../bridge/types'
+import type { MetisPromptImageAttachment } from '@metis/protocol/runtime'
 import { MarkdownBody } from './MarkdownBody'
 import { formatViewportSummary } from './QuickSummonBar'
+import {
+  InputImageAttachButton,
+  InputImageAttachmentTray,
+  MessageImageAttachments,
+  extractImageFilesFromClipboard,
+  extractImageFilesFromDataTransfer,
+  useInputImageAttachments,
+} from './InputImageAttachments'
 import {
   useOptionalKeyboard,
   useRegisterOverlay,
@@ -45,6 +56,7 @@ export type SidecarDockPosition = 'bottom' | 'right' | 'floating'
 export interface SidecarPendingAsk {
   readonly id: string
   readonly question: string
+  readonly attachments?: readonly MetisPromptImageAttachment[]
   readonly threadId?: string
   readonly viewportHint?: SidecarViewportHintDto | null
   readonly includeViewport?: boolean
@@ -252,6 +264,18 @@ export function SidecarAskPane({
     readonly workId: string
     readonly title: string
   } | null>(null)
+  const {
+    attachments: imageAttachments,
+    error: imageError,
+    busy: imageBusy,
+    addFiles: addImageFiles,
+    removeAttachment: removeImageAttachment,
+    clearAttachments: clearImageAttachments,
+    setError: setImageError,
+    toPromptAttachments,
+  } = useInputImageAttachments({ disabled: !open || activeTurn !== null })
+  const [isImageDragOver, setIsImageDragOver] = useState<boolean>(false)
+  const imageDragDepthRef = useRef<number>(0)
 
   const inputRef = useRef<HTMLInputElement | null>(null)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
@@ -305,7 +329,11 @@ export function SidecarAskPane({
     setCancelling(false)
     setPromoting(false)
     setPromotedNotice(null)
-  }, [nodeId])
+    clearImageAttachments()
+    setImageError(null)
+    setIsImageDragOver(false)
+    imageDragDepthRef.current = 0
+  }, [clearImageAttachments, nodeId, setImageError])
 
   useEffect(() => {
     setInternalHeightPx(clampUserHeight(userHeightPx))
@@ -437,8 +465,10 @@ export function SidecarAskPane({
     setPromotedNotice(null)
     setFastAskDisabled(false)
     setHistoryOpen(false)
+    clearImageAttachments()
+    setImageError(null)
     inputRef.current?.focus({ preventScroll: true })
-  }, [])
+  }, [clearImageAttachments, setImageError])
 
   const handleDeleteThread = useCallback(
     async (threadId: string, e?: ReactMouseEvent<HTMLButtonElement>) => {
@@ -481,6 +511,7 @@ export function SidecarAskPane({
         readonly forceNewThread?: boolean
         readonly viewportHint?: SidecarViewportHintDto | null
         readonly includeViewport?: boolean
+        readonly attachments?: readonly MetisPromptImageAttachment[]
       },
     ) => {
       const question = rawQuestion.trim()
@@ -489,6 +520,8 @@ export function SidecarAskPane({
         setErrorMessage('当前节点暂不支持便签问答。')
         return
       }
+      const requestAttachments =
+        opts?.attachments !== undefined ? opts.attachments : toPromptAttachments()
 
       const targetNodeId = nodeId
       const reqSeq = ++askSeqRef.current
@@ -496,6 +529,7 @@ export function SidecarAskPane({
 
       setFastAskDisabled(false)
       setErrorMessage(null)
+      setImageError(null)
       setStatusNotice(null)
       setPromotedNotice(null)
       setCancelling(false)
@@ -522,6 +556,9 @@ export function SidecarAskPane({
         const res = await bridge.askSidecar(targetNodeId, {
           ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
           question,
+          ...(requestAttachments.length > 0
+            ? { attachments: requestAttachments }
+            : {}),
           viewportHint: useViewport ? resolvedViewport : null,
           includeViewport: useViewport,
         })
@@ -544,6 +581,8 @@ export function SidecarAskPane({
         const { thread, userMessage, turnId, assistantMessageId } = res.data
         activeThreadNodeIdRef.current = targetNodeId
         setDraft('')
+        clearImageAttachments()
+        setImageError(null)
         setActiveThread(thread)
         setThreads((prev) => upsertRollingThread(prev, thread))
         setMessages((prev) => {
@@ -588,7 +627,16 @@ export function SidecarAskPane({
         )
       }
     },
-    [bridge, nodeId, includeViewport, viewportHint, activeThread],
+    [
+      bridge,
+      nodeId,
+      includeViewport,
+      viewportHint,
+      activeThread,
+      toPromptAttachments,
+      clearImageAttachments,
+      setImageError,
+    ],
   )
 
   // Auto-consume handoff asks from QuickSummonBar.
@@ -602,6 +650,7 @@ export function SidecarAskPane({
       forceNewThread: !pendingAsk.threadId,
       viewportHint: pendingAsk.viewportHint,
       includeViewport: pendingAsk.includeViewport,
+      attachments: pendingAsk.attachments ?? [],
     })
   }, [open, pendingAsk, onPendingAskConsumed, submitQuestion])
 
@@ -910,15 +959,78 @@ export function SidecarAskPane({
         !e.altKey
       ) {
         e.preventDefault()
+        if (imageBusy) return
         void submitQuestion(draft)
       }
     },
-    [draft, submitQuestion],
+    [draft, imageBusy, submitQuestion],
+  )
+
+  const handleImagePaste = useCallback(
+    (e: ReactClipboardEvent<HTMLElement>) => {
+      if (activeTurn !== null) return
+      const files = extractImageFilesFromClipboard(e.clipboardData)
+      if (files.length === 0) return
+      e.preventDefault()
+      void addImageFiles(files)
+    },
+    [activeTurn, addImageFiles],
+  )
+
+  const handleImageDragEnter = useCallback(
+    (e: ReactDragEvent<HTMLElement>) => {
+      if (activeTurn !== null) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current += 1
+      setIsImageDragOver(true)
+    },
+    [activeTurn],
+  )
+
+  const handleImageDragOver = useCallback(
+    (e: ReactDragEvent<HTMLElement>) => {
+      if (activeTurn !== null) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      if (!isImageDragOver) setIsImageDragOver(true)
+    },
+    [activeTurn, isImageDragOver],
+  )
+
+  const handleImageDragLeave = useCallback(
+    (e: ReactDragEvent<HTMLElement>) => {
+      if (activeTurn !== null) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current = Math.max(0, imageDragDepthRef.current - 1)
+      if (imageDragDepthRef.current === 0) setIsImageDragOver(false)
+    },
+    [activeTurn],
+  )
+
+  const handleImageDrop = useCallback(
+    (e: ReactDragEvent<HTMLElement>) => {
+      if (activeTurn !== null) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current = 0
+      setIsImageDragOver(false)
+      const files = extractImageFilesFromDataTransfer(e.dataTransfer)
+      if (files.length > 0) {
+        void addImageFiles(files)
+      } else {
+        setImageError('仅支持图片（PNG / JPEG / WebP / GIF）')
+      }
+    },
+    [activeTurn, addImageFiles, setImageError],
   )
 
   if (!open) return null
 
   const isStreaming = activeTurn !== null
+  const displayedError = errorMessage ?? imageError
   const canPromote =
     Boolean(activeThread) &&
     messages.length > 0 &&
@@ -943,6 +1055,11 @@ export function SidecarAskPane({
       data-streaming={isStreaming ? 'true' : 'false'}
       style={paneStyle}
       onKeyDown={handlePaneKeyDown}
+      onPaste={handleImagePaste}
+      onDragEnter={handleImageDragEnter}
+      onDragOver={handleImageDragOver}
+      onDragLeave={handleImageDragLeave}
+      onDrop={handleImageDrop}
     >
       {dockPosition === 'bottom' && (
         <div
@@ -1150,14 +1267,14 @@ export function SidecarAskPane({
         </div>
       )}
 
-      {errorMessage && !fastAskDisabled && (
+      {displayedError && !fastAskDisabled && (
         <div
           className="sidecar-error-banner"
           role="alert"
           data-testid="sidecar-error-banner"
         >
           <AlertTriangle size={12} aria-hidden="true" />
-          <span>{errorMessage}</span>
+          <span>{displayedError}</span>
         </div>
       )}
 
@@ -1205,7 +1322,15 @@ export function SidecarAskPane({
                       <span className="sidecar-thinking">（无正文内容）</span>
                     )
                   ) : (
-                    <p className="sidecar-user-text">{msg.contentMd}</p>
+                    <>
+                      {msg.contentMd ? (
+                        <p className="sidecar-user-text">{msg.contentMd}</p>
+                      ) : null}
+                      <MessageImageAttachments
+                        meta={msg.meta}
+                        testId={`sidecar-msg-images-${msg.id}`}
+                      />
+                    </>
                   )}
                 </div>
               </article>
@@ -1220,7 +1345,20 @@ export function SidecarAskPane({
         <div ref={messagesEndRef} />
       </div>
 
-      <footer className="sidecar-composer">
+      {imageAttachments.length > 0 && (
+        <div className="sidecar-image-tray-wrap">
+          <InputImageAttachmentTray
+            attachments={imageAttachments}
+            {...(isStreaming ? {} : { onRemove: removeImageAttachment })}
+            testId="sidecar-image-tray"
+            variant="plain"
+          />
+        </div>
+      )}
+
+      <footer
+        className={`sidecar-composer${isImageDragOver ? ' is-image-drag-over' : ''}`}
+      >
         {viewportSummary && (
           <button
             type="button"
@@ -1243,6 +1381,12 @@ export function SidecarAskPane({
             </span>
           </button>
         )}
+        <InputImageAttachButton
+          onFiles={(files) => void addImageFiles(files)}
+          disabled={isStreaming || imageBusy}
+          testId="sidecar-attach-image-btn"
+          className="icon-btn icon-btn-sm sidecar-attach-btn"
+        />
         <input
           ref={inputRef}
           type="text"
@@ -1253,14 +1397,17 @@ export function SidecarAskPane({
           placeholder="继续追问或开启一个新问题…"
           aria-label="便签问答输入框"
           disabled={isStreaming}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            setImageError(null)
+          }}
           onKeyDown={handleComposerKeyDown}
         />
         <button
           type="button"
           className="sidecar-send-btn"
           data-testid="sidecar-send-btn"
-          disabled={isStreaming || draft.trim().length === 0}
+          disabled={isStreaming || imageBusy || draft.trim().length === 0}
           onClick={() => void submitQuestion(draft)}
         >
           <Send size={12} aria-hidden="true" />

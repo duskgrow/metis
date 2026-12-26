@@ -3988,7 +3988,10 @@ export function createMockWorkActions(
         threadId: entry.thread.id,
         role: "user",
         contentMd: req.question,
-        meta: {},
+        meta:
+          req.attachments && req.attachments.length > 0
+            ? { attachments: req.attachments }
+            : {},
         createdAt: nowIso,
       };
       const assistantMessageId = `scm_${sidecarSeq++}`;

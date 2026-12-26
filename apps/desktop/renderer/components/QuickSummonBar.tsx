@@ -4,6 +4,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from 'react'
@@ -26,6 +28,7 @@ import {
   WORK_DISPATCH_ROLE_IDS,
   type WorkDispatchRoleId,
 } from '@metis/protocol/work'
+import type { MetisPromptImageAttachment } from '@metis/protocol/runtime'
 import {
   createQuickSummonModeCommands,
   formatBinding,
@@ -54,6 +57,13 @@ import {
   type GenericUndoToastItem,
   type QueuedCaptureUndoController,
 } from './UndoToast'
+import {
+  InputImageAttachButton,
+  InputImageAttachmentTray,
+  extractImageFilesFromClipboard,
+  extractImageFilesFromDataTransfer,
+  useInputImageAttachments,
+} from './InputImageAttachments'
 
 export type QuickSummonMode = FastSlotIntent
 
@@ -129,6 +139,7 @@ export interface QuickSummonAskPayload {
   readonly question: string
   readonly viewportHint: SidecarViewportHintDto | null
   readonly includeViewport: boolean
+  readonly attachments?: readonly MetisPromptImageAttachment[]
 }
 
 export interface QuickSummonBarProps {
@@ -359,6 +370,23 @@ export function QuickSummonBar({
     useState<FastSlotsSuggestionDto | null>(null)
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [inlineError, setInlineError] = useState<string | null>(null)
+  const {
+    attachments: imageAttachments,
+    error: imageError,
+    busy: imageBusy,
+    addFiles: addImageFiles,
+    removeAttachment: removeImageAttachment,
+    clearAttachments: clearImageAttachments,
+    setError: setImageError,
+    toPromptAttachments,
+  } = useInputImageAttachments({ disabled: !open || submitting })
+  const [isImageDragOver, setIsImageDragOver] = useState<boolean>(false)
+  const imageDragDepthRef = useRef<number>(0)
+  const switchToImageMode = useCallback((nextMode: QuickSummonMode) => {
+    setMode(nextMode)
+    setInlineError(null)
+    setImageError(null)
+  }, [setImageError])
 
   const inputRef = useRef<HTMLInputElement | null>(null)
   const tabRefs = useRef<Record<QuickSummonMode, HTMLButtonElement | null>>({
@@ -472,6 +500,7 @@ export function QuickSummonBar({
             : null
       }
       setInlineError(null)
+      setImageError(null)
       setSubmitting(false)
 
       const now = nowMsRef.current()
@@ -483,10 +512,12 @@ export function QuickSummonBar({
 
       if (initialDraft !== undefined && initialDraft.length > 0) {
         setText(initialDraft)
+        clearImageAttachments()
         closedAtMsRef.current = null
       } else if (draftExpired) {
         setText('')
         setSlotSuggestion(null)
+        clearImageAttachments()
         closedAtMsRef.current = null
       }
 
@@ -524,6 +555,8 @@ export function QuickSummonBar({
       } else {
         closedAtMsRef.current = nowMsRef.current()
       }
+      setIsImageDragOver(false)
+      imageDragDepthRef.current = 0
     }
   }, [
     open,
@@ -534,6 +567,8 @@ export function QuickSummonBar({
     activeWorkspace?.cwd,
     activeWorkspace?.worktreePath,
     viewportHint?.workspace,
+    clearImageAttachments,
+    setImageError,
   ])
 
   // Keep selectedCwd aligned when user switches node in dispatch mode.
@@ -622,20 +657,17 @@ export function QuickSummonBar({
     return registerCommands(
       createQuickSummonModeCommands({
         onSelectCapture: () => {
-          setMode('capture')
-          setInlineError(null)
+          switchToImageMode('capture')
         },
         onSelectDispatch: () => {
-          setMode('dispatch')
-          setInlineError(null)
+          switchToImageMode('dispatch')
         },
         onSelectAsk: () => {
-          setMode('ask')
-          setInlineError(null)
+          switchToImageMode('ask')
         },
       }),
     )
-  }, [registerCommands])
+  }, [registerCommands, switchToImageMode])
 
   const nextRequestId = useCallback((): string => {
     if (createClientRequestId) return createClientRequestId()
@@ -646,11 +678,18 @@ export function QuickSummonBar({
     async (overrideMode?: QuickSummonMode) => {
       const targetMode = overrideMode ?? mode
       const trimmed = text.trim()
-      if (!trimmed || submitting) return
+      if (!trimmed || submitting || imageBusy) return
 
       setInlineError(null)
+      setImageError(null)
 
       if (targetMode === 'capture') {
+        if (imageAttachments.length > 0) {
+          setInlineError(
+            '「记一笔」仅支持纯文字；请切换到「派后台」或「随便问」发送图片。',
+          )
+          return
+        }
         const clientRequestId = nextRequestId()
         const targetNodeId = effectiveNodeId || activeNodeId
         const projectKey = selectedProjectKey || null
@@ -779,12 +818,16 @@ export function QuickSummonBar({
         setSubmitting(true)
         try {
           const clientRequestId = nextRequestId()
+          const promptAttachments = toPromptAttachments()
           const res = await bridge.dispatchWork(effectiveNodeId, {
             title: trimmed.length > 72 ? trimmed.slice(0, 72) : trimmed,
             prompt: trimmed,
             projectKey: effectiveWorkspace?.project ?? selectedProjectKey ?? null,
             cwd: effectiveCwd,
             roleId: selectedRoleId,
+            ...(promptAttachments.length > 0
+              ? { attachments: promptAttachments }
+              : {}),
             ...(createWorktree ? { createWorktree: true } : {}),
             clientRequestId,
           })
@@ -797,6 +840,7 @@ export function QuickSummonBar({
           closedAtMsRef.current = null
           setText('')
           setSlotSuggestion(null)
+          clearImageAttachments()
           onDispatched?.({ nodeId: effectiveNodeId, response: res.data })
           onClose()
           restorePriorFocus()
@@ -811,17 +855,20 @@ export function QuickSummonBar({
       }
 
       // targetMode === 'ask'
+      const askAttachments = toPromptAttachments()
       const askPayload: QuickSummonAskPayload = {
         nodeId: effectiveNodeId || activeNodeId,
         question: trimmed,
         viewportHint: includeViewport ? (viewportHint ?? null) : null,
         includeViewport,
+        ...(askAttachments.length > 0 ? { attachments: askAttachments } : {}),
       }
       clearedBySubmitRef.current = true
       resetModeOnNextOpenRef.current = true
       closedAtMsRef.current = null
       setText('')
       setSlotSuggestion(null)
+      clearImageAttachments()
       onClose({ skipRestoreFocus: true })
       if (onSubmitAsk) {
         onSubmitAsk(askPayload)
@@ -830,6 +877,9 @@ export function QuickSummonBar({
           question: askPayload.question,
           viewportHint: askPayload.viewportHint,
           includeViewport: askPayload.includeViewport,
+          ...(askPayload.attachments
+            ? { attachments: askPayload.attachments }
+            : {}),
         })
       }
     },
@@ -837,6 +887,11 @@ export function QuickSummonBar({
       mode,
       text,
       submitting,
+      imageBusy,
+      imageAttachments.length,
+      toPromptAttachments,
+      clearImageAttachments,
+      setImageError,
       nextRequestId,
       effectiveNodeId,
       activeNodeId,
@@ -866,6 +921,7 @@ export function QuickSummonBar({
 
   const handleInputChange = useCallback((nextRaw: string) => {
     setInlineError(null)
+    setImageError(null)
     const parsed = parseLeadingQuickSummonPrefix(nextRaw)
     if (parsed) {
       setMode(parsed.mode)
@@ -873,7 +929,7 @@ export function QuickSummonBar({
       return
     }
     setText(nextRaw)
-  }, [])
+  }, [setImageError])
 
   const handleContainerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -893,17 +949,17 @@ export function QuickSummonBar({
       if (hasMod && !e.shiftKey && !e.altKey) {
         if (e.key === '1') {
           e.preventDefault()
-          setMode('capture')
+          switchToImageMode('capture')
           return
         }
         if (e.key === '2') {
           e.preventDefault()
-          setMode('dispatch')
+          switchToImageMode('dispatch')
           return
         }
         if (e.key === '3') {
           e.preventDefault()
-          setMode('ask')
+          switchToImageMode('ask')
           return
         }
       }
@@ -913,7 +969,7 @@ export function QuickSummonBar({
         toggleIncludeViewport()
       }
     },
-    [handleCloseWithDraft, resolvedIsMac, toggleIncludeViewport],
+    [handleCloseWithDraft, resolvedIsMac, toggleIncludeViewport, switchToImageMode],
   )
 
   const handleTabKeyDown = useCallback(
@@ -926,11 +982,11 @@ export function QuickSummonBar({
           (currentIndex + delta + QUICK_SUMMON_MODES.length) %
           QUICK_SUMMON_MODES.length
         const nextMode = QUICK_SUMMON_MODES[nextIndex]!
-        setMode(nextMode)
+        switchToImageMode(nextMode)
         tabRefs.current[nextMode]?.focus({ preventScroll: true })
       }
     },
-    [],
+    [switchToImageMode],
   )
 
   const handleInputKeyDown = useCallback(
@@ -958,6 +1014,67 @@ export function QuickSummonBar({
       }
     },
     [resolvedIsMac, handleSubmit],
+  )
+
+  const handleContainerPaste = useCallback(
+    (e: ReactClipboardEvent<HTMLDivElement>) => {
+      if (submitting) return
+      const files = extractImageFilesFromClipboard(e.clipboardData)
+      if (files.length === 0) return
+      e.preventDefault()
+      void addImageFiles(files)
+    },
+    [addImageFiles, submitting],
+  )
+
+  const handleImageDragEnter = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (submitting) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current += 1
+      setIsImageDragOver(true)
+    },
+    [submitting],
+  )
+
+  const handleImageDragOver = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (submitting) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      if (!isImageDragOver) setIsImageDragOver(true)
+    },
+    [isImageDragOver, submitting],
+  )
+
+  const handleImageDragLeave = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (submitting) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current = Math.max(0, imageDragDepthRef.current - 1)
+      if (imageDragDepthRef.current === 0) setIsImageDragOver(false)
+    },
+    [submitting],
+  )
+
+  const handleImageDrop = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (submitting) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      imageDragDepthRef.current = 0
+      setIsImageDragOver(false)
+      const files = extractImageFilesFromDataTransfer(e.dataTransfer)
+      if (files.length > 0) {
+        void addImageFiles(files)
+      } else {
+        setImageError('仅支持图片（PNG / JPEG / WebP / GIF）')
+      }
+    },
+    [addImageFiles, setImageError, submitting],
   )
 
   const handleSwitchToOnlineNode = useCallback(() => {
@@ -1026,8 +1143,11 @@ export function QuickSummonBar({
 
   const activeMeta = MODE_META[mode]
   const dispatchBlocked = mode === 'dispatch' && isSelectedNodeOffline
+  const imageModeBlocked = mode === 'capture' && imageAttachments.length > 0
   const submitDisabled =
     submitting ||
+    imageBusy ||
+    imageModeBlocked ||
     text.trim().length === 0 ||
     dispatchBlocked ||
     (mode === 'dispatch' && !effectiveCwd)
@@ -1035,17 +1155,33 @@ export function QuickSummonBar({
   const dispatchShortcutLabel = formatBinding('mod+enter', resolvedIsMac)
   const askShortcutLabel = formatBinding('alt+enter', resolvedIsMac)
   const viewportShortcutLabel = formatBinding('mod+shift+c', resolvedIsMac)
+  const dispatchModeShortcutLabel = formatBinding('mod+2', resolvedIsMac)
+  const askModeShortcutLabel = formatBinding('mod+3', resolvedIsMac)
 
   return (
     <div
-      className="quick-summon-bar"
+      className={`quick-summon-bar${isImageDragOver ? ' is-image-drag-over' : ''}`}
       role="region"
       aria-label="随手唤起"
       data-focus-region="quick-summon"
       data-testid="quick-summon-bar"
       data-mode={mode}
       onKeyDown={handleContainerKeyDown}
+      onPaste={handleContainerPaste}
+      onDragEnter={handleImageDragEnter}
+      onDragOver={handleImageDragOver}
+      onDragLeave={handleImageDragLeave}
+      onDrop={handleImageDrop}
     >
+      {isImageDragOver && (
+        <div
+          className="qs-image-drop-overlay"
+          data-testid="quick-summon-image-drop-overlay"
+          aria-hidden="true"
+        >
+          释放以添加图片
+        </div>
+      )}
       <div className="qs-header">
         <div
           className="qs-mode-tablist"
@@ -1069,8 +1205,7 @@ export function QuickSummonBar({
                 className={`qs-mode-tab${active ? ' is-active' : ''}`}
                 data-testid={`quick-summon-tab-${m}`}
                 onClick={() => {
-                  setMode(m)
-                  setInlineError(null)
+                  switchToImageMode(m)
                 }}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
               >
@@ -1114,6 +1249,12 @@ export function QuickSummonBar({
           onChange={(e) => handleInputChange(e.target.value)}
           onKeyDown={handleInputKeyDown}
         />
+        <InputImageAttachButton
+          onFiles={(files) => void addImageFiles(files)}
+          disabled={submitting || imageBusy}
+          testId="quick-summon-attach-image-btn"
+          className="icon-btn icon-btn-sm qs-attach-btn"
+        />
         <button
           type="button"
           className="qs-submit-btn"
@@ -1125,6 +1266,29 @@ export function QuickSummonBar({
           <span>{submitting ? '提交中…' : activeMeta.submitLabel}</span>
         </button>
       </div>
+
+      <InputImageAttachmentTray
+        attachments={imageAttachments}
+        {...(submitting ? {} : { onRemove: removeImageAttachment })}
+        testId="quick-summon-image-tray"
+      />
+
+      {imageModeBlocked && (
+        <div
+          className="qs-image-mode-hint"
+          role="status"
+          data-testid="quick-summon-image-mode-hint"
+        >
+          <AlertTriangle size={12} aria-hidden="true" />
+          <span>
+            「记一笔」仅支持纯文字；请切换到「派后台」（
+            <kbd className="qs-kbd mono">{dispatchModeShortcutLabel}</kbd>
+            ）或「随便问」（
+            <kbd className="qs-kbd mono">{askModeShortcutLabel}</kbd>
+            ）发送图片。
+          </span>
+        </div>
+      )}
 
       <div className="qs-context-bar" data-testid="quick-summon-context-bar">
         {mode === 'capture' && (
@@ -1368,6 +1532,17 @@ export function QuickSummonBar({
         >
           <AlertTriangle size={12} aria-hidden="true" />
           <span>{inlineError}</span>
+        </div>
+      )}
+
+      {imageError && (
+        <div
+          className="qs-inline-error"
+          role="alert"
+          data-testid="quick-summon-image-error"
+        >
+          <AlertTriangle size={12} aria-hidden="true" />
+          <span>{imageError}</span>
         </div>
       )}
 

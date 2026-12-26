@@ -4078,3 +4078,484 @@ test('P1 #6: executeGoalScopedHandoff aborts with warning toast and NEVER clobbe
   assert.equal(focused, 1)
   assert.equal(successes3.length, 1)
 })
+
+// ---------------------------------------------------------------------------
+// QuickSummonBar / SidecarAskPane image attachments (reuse composer pipeline)
+// ---------------------------------------------------------------------------
+
+const INPUT_IMAGE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+test('Input image helpers reuse the composer media pipeline and validate persisted sidecar attachments', async () => {
+  const {
+    extractImageFilesFromClipboard,
+    composerAttachmentsToPromptImages,
+    parseMessageImageAttachments,
+    MessageImageAttachments,
+  } = await import('../renderer/components/InputImageAttachments.tsx')
+
+  const pngFile = new File(
+    [Buffer.from(INPUT_IMAGE_PNG_BASE64, 'base64')],
+    'shot.png',
+    { type: 'image/png' },
+  )
+  const textFile = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+
+  const pasted = extractImageFilesFromClipboard({
+    items: [
+      { kind: 'file', getAsFile: () => pngFile },
+      { kind: 'file', getAsFile: () => textFile },
+      { kind: 'string', getAsFile: () => null },
+    ],
+    files: [pngFile, textFile],
+  })
+  assert.equal(pasted.length, 1, 'clipboard extraction must keep only image files')
+  assert.equal(pasted[0]!.name, 'shot.png')
+  assert.equal(
+    extractImageFilesFromClipboard({
+      items: [{ kind: 'file', getAsFile: () => textFile }],
+    }).length,
+    0,
+  )
+
+  const mapped = composerAttachmentsToPromptImages([
+    {
+      id: 'img-1',
+      kind: 'image',
+      label: 'shot.png',
+      fileName: 'shot.png',
+      mediaType: 'image/png',
+      dataBase64: INPUT_IMAGE_PNG_BASE64,
+      previewUrl: `data:image/png;base64,${INPUT_IMAGE_PNG_BASE64}`,
+    },
+    {
+      id: 'file-1',
+      kind: 'uploaded_file',
+      label: 'notes.txt',
+      fileName: 'notes.txt',
+      mediaType: 'text/plain',
+      dataBase64: 'aGVsbG8=',
+    },
+    {
+      id: 'img-empty',
+      kind: 'image',
+      label: 'empty.png',
+      mediaType: 'image/png',
+    },
+  ])
+  assert.deepEqual(mapped, [
+    {
+      type: 'image',
+      mediaType: 'image/png',
+      data: INPUT_IMAGE_PNG_BASE64,
+      name: 'shot.png',
+    },
+  ])
+
+  const parsed = parseMessageImageAttachments({
+    attachments: [
+      {
+        type: 'image',
+        mediaType: 'image/png',
+        data: INPUT_IMAGE_PNG_BASE64,
+        name: 'dot.png',
+      },
+      { type: 'image', mediaType: 'image/svg+xml', data: 'AAAA' },
+      { type: 'file', mediaType: 'text/plain', data: 'aGVsbG8=' },
+    ],
+  })
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0]!.name, 'dot.png')
+
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as HTMLElement)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(MessageImageAttachments, {
+          meta: {
+            attachments: [
+              {
+                type: 'image',
+                mediaType: 'image/png',
+                data: INPUT_IMAGE_PNG_BASE64,
+                name: 'dot.png',
+              },
+            ],
+          },
+          testId: 'msg-images',
+        }),
+      )
+    })
+    const tray = container.querySelector('[data-testid="msg-images"]')
+    assert.ok(tray, 'valid persisted attachments must render a thumbnail tray')
+    const img = container.querySelector('img')
+    assert.ok(img)
+    assert.equal(img.getAttribute('alt'), 'dot.png')
+    assert.ok(
+      img.getAttribute('src')?.startsWith('data:image/png;base64,'),
+      'thumbnail must use a safe raster data URL',
+    )
+
+    await act(async () => {
+      root.render(
+        React.createElement(MessageImageAttachments, {
+          meta: {
+            attachments: [
+              { type: 'image', mediaType: 'image/png', data: 'bad!!' },
+            ],
+          },
+          testId: 'msg-images',
+        }),
+      )
+    })
+    assert.equal(
+      container.querySelector('[data-testid="msg-images"]'),
+      null,
+      'malformed persisted image meta must be dropped',
+    )
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('QuickSummonBar accepts image file selection, blocks capture mode with a switch hint, and forwards images on dispatch/ask', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as HTMLElement)
+
+  const dispatchCalls: Array<{ nodeId: string; req: WorkDispatchRequest }> = []
+  const askPayloads: unknown[] = []
+  const bridge = createStubBridge({
+    dispatchWork: async (nodeId, req) => {
+      dispatchCalls.push({ nodeId, req })
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          work: makeWorkRecord('wrk_img_1', req.title, req.projectKey ?? null),
+          run: {
+            id: 'run_img_1',
+            workId: 'wrk_img_1' as WorkId,
+            kind: 'execute',
+            executorId: 'sess_img_1',
+            status: 'running',
+            inputsDelivered: 1,
+            inputsRead: 0,
+            spawnsUsed: 0,
+            contextWatermark: 0,
+            summary: req.title,
+            startedAt: '2026-12-26T00:00:00.000Z',
+            endedAt: null,
+          },
+          sessionId: 'sess_img_1',
+          cwd: req.cwd,
+        },
+      }
+    },
+  })
+
+  const hosts: HostNode[] = [
+    makeHost('local', '本机工作站', 'online', [
+      { project: 'metis', cwd: '/repo/metis' },
+    ]),
+  ]
+
+  async function selectImage(file: File): Promise<void> {
+    const attachInput = container.querySelector(
+      '[data-testid="quick-summon-attach-image-btn-input"]',
+    )!
+    assert.ok(attachInput, 'hidden image file input must render')
+    await act(async () => {
+      ;(attachInput as unknown as { files: File[] }).files = [file]
+      attachInput.dispatchEvent(
+        new MiniEvent('change', { bubbles: true, cancelable: true }),
+      )
+      await flushMicrotasks(10)
+      await new Promise((r) => setTimeout(r, 0))
+      await flushMicrotasks(10)
+    })
+  }
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(QuickSummonBar, {
+          open: true,
+          bridge,
+          hosts,
+          activeNodeId: 'local',
+          activeWorkspace: {
+            hostId: 'local',
+            project: 'metis',
+            cwd: '/repo/metis',
+          },
+          onClose: () => {},
+          onSubmitAsk: (payload) => {
+            askPayloads.push(payload)
+          },
+        }),
+      )
+    })
+
+    const bar = container.querySelector('[data-testid="quick-summon-bar"]')!
+    const attachInput = container.querySelector(
+      '[data-testid="quick-summon-attach-image-btn-input"]',
+    )
+    assert.ok(attachInput, 'hidden image file input must render')
+    assert.equal(
+      attachInput.getAttribute('accept'),
+      'image/png,image/jpeg,image/webp,image/gif',
+    )
+    assert.ok(
+      container.querySelector('[data-testid="quick-summon-attach-image-btn"]'),
+      'QuickSummonBar must expose an image attach button',
+    )
+
+    const pngFile = new File(
+      [Buffer.from(INPUT_IMAGE_PNG_BASE64, 'base64')],
+      'shot.png',
+      { type: 'image/png' },
+    )
+    await selectImage(pngFile)
+
+    const tray = container.querySelector('[data-testid="quick-summon-image-tray"]')
+    assert.ok(tray, 'selected image must appear in the attachment tray')
+    const thumb = (tray as unknown as MiniElement).querySelector('img')
+    assert.ok(thumb)
+    assert.ok(thumb.getAttribute('src')?.startsWith('data:image/png;base64,'))
+
+    let input = container.querySelector('[data-testid="quick-summon-input"]')!
+    await act(async () => {
+      setInputValue(input, '按截图修复问题')
+    })
+    let submitBtn = container.querySelector(
+      '[data-testid="quick-summon-submit-btn"]',
+    )!
+    assert.equal(bar.getAttribute('data-mode'), 'capture')
+    assert.equal(
+      submitBtn.disabled,
+      true,
+      'capture mode must block submitting with images attached',
+    )
+    const modeHint = container.querySelector(
+      '[data-testid="quick-summon-image-mode-hint"]',
+    )
+    assert.ok(modeHint, 'capture mode must explain how to send images')
+
+    // Switch to dispatch: image stays attached and is forwarded to dispatchWork.
+    input = container.querySelector('[data-testid="quick-summon-input"]')!
+    await act(async () => {
+      dispatchKey(input, { key: '2', ctrlKey: true })
+    })
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-bar"]')!.getAttribute('data-mode'),
+      'dispatch',
+    )
+    submitBtn = container.querySelector(
+      '[data-testid="quick-summon-submit-btn"]',
+    )!
+    assert.equal(submitBtn.disabled, false)
+    await act(async () => {
+      submitBtn.click()
+      await flushMicrotasks(10)
+    })
+    assert.equal(dispatchCalls.length, 1)
+    const sent = dispatchCalls[0]!
+    assert.equal(sent.nodeId, 'local')
+    assert.equal(sent.req.prompt, '按截图修复问题')
+    assert.deepEqual(sent.req.attachments, [
+      {
+        type: 'image',
+        mediaType: 'image/png',
+        data: INPUT_IMAGE_PNG_BASE64,
+        name: 'shot.png',
+      },
+    ])
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-image-tray"]'),
+      null,
+      'successful dispatch must clear attachments',
+    )
+
+    // Attach again in ask mode and verify the handoff payload carries images.
+    await selectImage(pngFile)
+    input = container.querySelector('[data-testid="quick-summon-input"]')!
+    input.focus()
+    await act(async () => {
+      dispatchKey(input, { key: '3', ctrlKey: true })
+    })
+    input = container.querySelector('[data-testid="quick-summon-input"]')!
+    await act(async () => {
+      setInputValue(input, '这张图是什么？')
+      await flushMicrotasks()
+    })
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-bar"]')!.getAttribute('data-mode'),
+      'ask',
+    )
+    const askBtn = container.querySelector(
+      '[data-testid="quick-summon-submit-btn"]',
+    )!
+    assert.ok(
+      container.querySelector('[data-testid="quick-summon-image-tray"]'),
+      'second attachment should appear before ask submit',
+    )
+    assert.equal(input.value, '这张图是什么？')
+    assert.equal(askBtn.disabled, false)
+    await act(async () => {
+      askBtn.click()
+      await flushMicrotasks(10)
+    })
+    assert.equal(askPayloads.length, 1)
+    const askSent = askPayloads[0] as {
+      question: string
+      attachments?: Array<{ mediaType?: string; data?: string }>
+    }
+    assert.equal(askSent.question, '这张图是什么？')
+    assert.equal(askSent.attachments?.[0]?.mediaType, 'image/png')
+    assert.equal(askSent.attachments?.[0]?.data, INPUT_IMAGE_PNG_BASE64)
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('SidecarAskPane forwards pendingAsk image attachments and renders persisted user image thumbnails', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as HTMLElement)
+
+  const askCalls: SidecarAskRequest[] = []
+  const attachment = {
+    type: 'image' as const,
+    mediaType: 'image/png',
+    data: INPUT_IMAGE_PNG_BASE64,
+    name: 'dot.png',
+  }
+  const bridge = createStubBridge({
+    askSidecar: async (_nodeId, req: SidecarAskRequest) => {
+      askCalls.push(req)
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          accepted: true,
+          thread: {
+            id: 'sc_img_1',
+            title: '识别图片',
+            modelLabel: 'mock-vision',
+            viewport: null,
+            promotedWorkId: null,
+            messageCount: 2,
+            createdAt: '2026-12-26T00:00:00.000Z',
+            updatedAt: '2026-12-26T00:00:02.000Z',
+          },
+          userMessage: {
+            seq: 1,
+            id: 'scm_u_img_1',
+            threadId: 'sc_img_1',
+            role: 'user',
+            contentMd: req.question,
+            meta: req.attachments
+              ? { attachments: req.attachments }
+              : {},
+            createdAt: '2026-12-26T00:00:00.000Z',
+          },
+          turnId: 'sct_img_1',
+          assistantMessageId: 'scm_a_img_1',
+        },
+      }
+    },
+    getSidecarEvents: async () => ({
+      ok: true,
+      supported: true,
+      data: {
+        ok: true,
+        events: [
+          {
+            seq: 1,
+            kind: 'completed',
+            threadId: 'sc_img_1',
+            turnId: 'sct_img_1',
+            messageId: 'scm_a_img_1',
+            contentMd: '图中是一个单像素点。',
+            ts: '2026-12-26T00:00:02.000Z',
+          },
+        ],
+        latestSeq: 1,
+        activeTurnId: null,
+      },
+    }),
+  })
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(SidecarAskPane, {
+          open: true,
+          nodeId: 'local',
+          bridge,
+          pendingAsk: {
+            id: 'ask_img_1',
+            question: '这张图是什么？',
+            attachments: [attachment],
+            includeViewport: false,
+          },
+          pollIntervalMs: 10,
+          eventsWaitMs: 10,
+          onPendingAskConsumed: () => {},
+          onClose: () => {},
+        }),
+      )
+      await flushMicrotasks(10)
+    })
+
+    assert.equal(askCalls.length, 1)
+    assert.deepEqual(askCalls[0]!.attachments, [attachment])
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+      await flushMicrotasks(10)
+    })
+
+    const pane = container.querySelector('[data-testid="sidecar-ask-pane"]')!
+    assert.ok(
+      pane.querySelector('[data-testid="sidecar-attach-image-btn"]'),
+      'SidecarAskPane must expose an image attach button',
+    )
+    const userMsg = container.querySelector('[data-testid="sidecar-msg-user"]')!
+    assert.ok(userMsg)
+    const images = userMsg.querySelector(
+      '[data-testid="sidecar-msg-images-scm_u_img_1"]',
+    )
+    assert.ok(images, 'persisted user image attachments must render in the sidecar transcript')
+    const thumb = images.querySelector('img')
+    assert.ok(thumb)
+    assert.equal(thumb.getAttribute('alt'), 'dot.png')
+    assert.ok(
+      thumb.getAttribute('src')?.startsWith('data:image/png;base64,'),
+    )
+    assert.ok(
+      pane.textContent?.includes('图中是一个单像素点。'),
+      'assistant answer should render after streamed completion',
+    )
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})

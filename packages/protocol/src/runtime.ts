@@ -532,12 +532,47 @@ export function parseHostPromptDeliveryMode(value: unknown): HostPromptDeliveryM
   return HOST_PROMPT_DELIVERY_MODES.find((mode) => mode === normalized)
 }
 
+export const METIS_PROMPT_IMAGE_MEDIA_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const
+
 export interface MetisPromptImageAttachment {
   readonly type: 'image'
   readonly mediaType: string
   readonly data: string
   readonly name?: string
 }
+
+export interface PromptImageAttachmentLimits {
+  readonly maxImages: number
+  readonly maxImageBytes: number
+  readonly maxTotalBytes: number
+}
+
+/**
+ * Bounded image budget shared by Work quick-summon dispatch / Sidecar Ask
+ * requests (and enforced client-side before upload). Kept under the Work HTTP
+ * 20 MiB body budget after base64 expansion.
+ */
+export const PROMPT_IMAGE_ATTACHMENT_LIMITS: PromptImageAttachmentLimits = {
+  maxImages: 4,
+  maxImageBytes: 3 * 1024 * 1024,
+  maxTotalBytes: 4 * 1024 * 1024,
+}
+
+/** Lenient cap used when re-reading persisted Sidecar Ask message history. */
+export const PERSISTED_PROMPT_IMAGE_ATTACHMENT_LIMITS: PromptImageAttachmentLimits = {
+  maxImages: 8,
+  maxImageBytes: 10 * 1024 * 1024,
+  maxTotalBytes: 16 * 1024 * 1024,
+}
+
+export type ParsePromptImageAttachmentsResult =
+  | { readonly ok: true; readonly attachments: readonly MetisPromptImageAttachment[] }
+  | { readonly ok: false; readonly error: string }
 
 export interface MetisPromptFileAttachment {
   readonly type: 'file'
@@ -940,6 +975,120 @@ export function parseMetisPromptContentParts(
     }
   }
   return out.length > 0 ? out : undefined
+}
+
+const PROMPT_IMAGE_MEDIA_TYPE_SET: ReadonlySet<string> = new Set(
+  METIS_PROMPT_IMAGE_MEDIA_TYPES,
+)
+
+function isValidStrictBase64Payload(raw: string): boolean {
+  if (raw.length === 0 || raw.length % 4 === 1) return false
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return false
+  if (raw.includes('=') && raw.length % 4 !== 0) return false
+  return true
+}
+
+function decodedBase64PayloadBytes(raw: string): number {
+  return Math.floor((raw.replace(/=+$/, '').length * 3) / 4)
+}
+
+function formatPromptImageBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Fail-closed validation for image attachments carried by Work control-plane
+ * requests. Rejects unknown shapes, non-image attachments, unsupported MIME
+ * types, invalid base64, and per-image / aggregate size overruns instead of
+ * silently dropping entries.
+ */
+export function parseMetisPromptImageAttachments(
+  value: unknown,
+  limits: Partial<PromptImageAttachmentLimits> = PROMPT_IMAGE_ATTACHMENT_LIMITS,
+): ParsePromptImageAttachmentsResult {
+  const maxImages =
+    typeof limits.maxImages === 'number' && Number.isFinite(limits.maxImages) && limits.maxImages >= 0
+      ? Math.floor(limits.maxImages)
+      : PROMPT_IMAGE_ATTACHMENT_LIMITS.maxImages
+  const maxImageBytes =
+    typeof limits.maxImageBytes === 'number' &&
+    Number.isFinite(limits.maxImageBytes) &&
+    limits.maxImageBytes > 0
+      ? Math.floor(limits.maxImageBytes)
+      : PROMPT_IMAGE_ATTACHMENT_LIMITS.maxImageBytes
+  const maxTotalBytes =
+    typeof limits.maxTotalBytes === 'number' &&
+    Number.isFinite(limits.maxTotalBytes) &&
+    limits.maxTotalBytes > 0
+      ? Math.floor(limits.maxTotalBytes)
+      : PROMPT_IMAGE_ATTACHMENT_LIMITS.maxTotalBytes
+
+  if (value === undefined || value === null) {
+    return { ok: true, attachments: [] }
+  }
+  if (!Array.isArray(value)) {
+    return { ok: false, error: '图片附件格式无效，请重新选择图片' }
+  }
+  if (value.length > maxImages) {
+    return { ok: false, error: `单条消息最多附加 ${maxImages} 张图片` }
+  }
+
+  const attachments: MetisPromptImageAttachment[] = []
+  let totalBytes = 0
+  for (const raw of value) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return { ok: false, error: '图片附件格式无效，请重新选择图片' }
+    }
+    const item = raw as Record<string, unknown>
+    if (item.type !== 'image') {
+      return { ok: false, error: '仅支持图片附件（PNG / JPEG / WebP / GIF）' }
+    }
+    const rawMediaType =
+      typeof item.mediaType === 'string'
+        ? item.mediaType.split(';')[0]?.trim().toLowerCase() ?? ''
+        : ''
+    const mediaType = rawMediaType === 'image/jpg' ? 'image/jpeg' : rawMediaType
+    if (!PROMPT_IMAGE_MEDIA_TYPE_SET.has(mediaType)) {
+      return {
+        ok: false,
+        error: '不支持的图片格式，仅支持 PNG / JPEG / WebP / GIF',
+      }
+    }
+    const data = typeof item.data === 'string' ? item.data.trim() : ''
+    if (!isValidStrictBase64Payload(data)) {
+      return { ok: false, error: '图片数据无效，请重新选择图片' }
+    }
+    const bytes = decodedBase64PayloadBytes(data)
+    if (bytes <= 0) {
+      return { ok: false, error: '图片数据无效，请重新选择图片' }
+    }
+    if (bytes > maxImageBytes) {
+      return {
+        ok: false,
+        error: `单张图片超过大小上限（${formatPromptImageBytes(maxImageBytes)}）`,
+      }
+    }
+    totalBytes += bytes
+    if (totalBytes > maxTotalBytes) {
+      return {
+        ok: false,
+        error: `图片总大小超过上限（${formatPromptImageBytes(maxTotalBytes)}）`,
+      }
+    }
+    const name =
+      typeof item.name === 'string' && item.name.trim().length > 0
+        ? item.name.trim().slice(0, 200)
+        : undefined
+    attachments.push({
+      type: 'image',
+      mediaType,
+      data,
+      ...(name !== undefined ? { name } : {}),
+    })
+  }
+  return { ok: true, attachments }
 }
 
 export interface MetisMessageAttachment {

@@ -514,6 +514,7 @@ import {
 import {
   MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES,
   MAX_WORK_HTTP_BODY_BYTES,
+  MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
   OWNER_UNDO_GRACE_WINDOW_MS,
@@ -662,6 +663,7 @@ export {
 export {
   MAX_SIDECAR_VIEWPORT_SNIPPET_BYTES,
   MAX_WORK_HTTP_BODY_BYTES,
+  MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
   METIS_WORK_ROUTE_DEFS,
   MetisWorkService,
   OWNER_UNDO_GRACE_WINDOW_MS,
@@ -2249,7 +2251,7 @@ export function apply(
               res,
               def.path,
               workFetchHandler,
-              MAX_WORK_HTTP_BODY_BYTES,
+              def.maxBodyBytes ?? MAX_WORK_HTTP_BODY_BYTES,
             );
           },
         }),

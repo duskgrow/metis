@@ -9,7 +9,7 @@
  * - Every route in `METIS_WORK_ROUTES` is an exact static path (no `:id` params)
  */
 
-import type { HostQuestionItem } from './runtime.js'
+import type { HostQuestionItem, MetisPromptImageAttachment } from './runtime.js'
 
 // ---------------------------------------------------------------------------
 // Canonical Exact-Path HTTP Routes
@@ -1672,6 +1672,8 @@ export function parseWorkDispatchRoleId(value: unknown): WorkDispatchRoleId | un
 export interface WorkDispatchRequest {
   readonly title: string
   readonly prompt?: string
+  /** Optional image attachments forwarded to the initial session prompt. */
+  readonly attachments?: readonly MetisPromptImageAttachment[]
   readonly summary?: string
   readonly livingSpec?: string
   readonly workId?: WorkId
@@ -1867,6 +1869,8 @@ export interface SidecarThreadDeleteResponse {
 export interface SidecarAskRequest {
   readonly threadId?: string
   readonly question: string
+  /** Optional image attachments interpreted alongside the current question. */
+  readonly attachments?: readonly MetisPromptImageAttachment[]
   readonly title?: string
   readonly viewportHint?: SidecarViewportHintDto | null
   readonly includeViewport?: boolean

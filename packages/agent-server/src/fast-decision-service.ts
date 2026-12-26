@@ -37,8 +37,11 @@ import {
   type HostSessionMutationResponse,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
+  type MetisPromptAttachment,
   type MetisSessionEvent,
   type SidecarViewportHintDto,
+  PROMPT_IMAGE_ATTACHMENT_LIMITS,
+  parseMetisPromptImageAttachments,
 } from '@metis/protocol'
 import type {
   Clock,
@@ -189,12 +192,20 @@ export interface FastAskHistoryMessage {
   readonly contentMd: string
 }
 
+export interface FastAskImageInput {
+  readonly mediaType: string
+  readonly dataBase64: string
+  readonly name?: string
+}
+
 export interface FastAskRequest {
   readonly question: string
   readonly viewportHint?: SidecarViewportHintDto | null
   readonly includeViewport?: boolean
   readonly history?: readonly FastAskHistoryMessage[]
   readonly threadTitle?: string
+  /** Optional current-turn image attachments (validated against the bounded work image budget). */
+  readonly images?: readonly FastAskImageInput[]
 }
 
 export interface FastAskResult {
@@ -973,9 +984,24 @@ function buildChatCompletionsUrl(baseUrl: URL): string {
   return `${normalized}/chat/completions`
 }
 
+type OpenAiChatContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image_url'; readonly image_url: { readonly url: string } }
+
 interface OpenAiChatMessage {
   readonly role: 'system' | 'user' | 'assistant'
-  readonly content: string
+  readonly content: string | readonly OpenAiChatContentPart[]
+}
+
+function openAiMessageText(content: OpenAiChatMessage['content']): string {
+  if (typeof content === 'string') return content
+  return content
+    .filter(
+      (part): part is { readonly type: 'text'; readonly text: string } =>
+        part.type === 'text',
+    )
+    .map((part) => part.text)
+    .join('\n')
 }
 
 function extractTextFromChoiceContent(content: unknown): string {
@@ -1708,7 +1734,54 @@ function formatViewportContextBlock(viewport: SidecarViewportHintDto | null): st
   return `<PASSIVE_VIEWPORT_CONTEXT>\n${lines.join('\n')}\n</PASSIVE_VIEWPORT_CONTEXT>`
 }
 
-function buildSidecarAskMessages(req: FastAskRequest): readonly OpenAiChatMessage[] {
+function normalizeFastAskImages(raw: unknown): readonly FastAskImageInput[] {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    throw new FastDecisionError(
+      400,
+      'ERR_FAST_MODEL_INVALID_CONFIG',
+      'Sidecar Ask image attachments must be an array',
+    )
+  }
+  if (raw.length === 0) return []
+  const parsed = parseMetisPromptImageAttachments(
+    raw.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry
+      const item = entry as Record<string, unknown>
+      return {
+        type: 'image',
+        mediaType: item.mediaType,
+        data: item.dataBase64,
+        ...(typeof item.name === 'string' ? { name: item.name } : {}),
+      }
+    }),
+    PROMPT_IMAGE_ATTACHMENT_LIMITS,
+  )
+  if (!parsed.ok) {
+    throw new FastDecisionError(400, 'ERR_FAST_MODEL_INVALID_CONFIG', parsed.error)
+  }
+  return parsed.attachments.map((att) => ({
+    mediaType: att.mediaType,
+    dataBase64: att.data,
+    ...(att.name ? { name: att.name } : {}),
+  }))
+}
+
+function toEngineReuseAttachments(
+  images: readonly FastAskImageInput[],
+): readonly MetisPromptAttachment[] {
+  return images.map((img) => ({
+    type: 'image',
+    mediaType: img.mediaType,
+    data: img.dataBase64,
+    ...(img.name ? { name: img.name } : {}),
+  }))
+}
+
+function buildSidecarAskMessages(
+  req: FastAskRequest,
+  images: readonly FastAskImageInput[] = [],
+): readonly OpenAiChatMessage[] {
   const sanitizedViewport =
     req.includeViewport === false ? null : sanitizeViewportHintForPrompt(req.viewportHint)
   const viewportBlock = formatViewportContextBlock(sanitizedViewport)
@@ -1735,19 +1808,37 @@ function buildSidecarAskMessages(req: FastAskRequest): readonly OpenAiChatMessag
   const userContent = viewportBlock
     ? `${viewportBlock}\n\n${req.question.trim()}`
     : req.question.trim()
-  messages.push({ role: 'user', content: userContent })
+  if (images.length > 0) {
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: userContent },
+        ...images.map(
+          (img): OpenAiChatContentPart => ({
+            type: 'image_url',
+            image_url: {
+              url: `data:${img.mediaType};base64,${img.dataBase64}`,
+            },
+          }),
+        ),
+      ],
+    })
+  } else {
+    messages.push({ role: 'user', content: userContent })
+  }
   return messages
 }
 
 function buildEngineReusePromptText(messages: readonly OpenAiChatMessage[]): string {
   const sections: string[] = []
   for (const msg of messages) {
+    const text = openAiMessageText(msg.content)
     if (msg.role === 'system') {
-      sections.push(`[System Guidance]\n${msg.content}`)
+      sections.push(`[System Guidance]\n${text}`)
     } else if (msg.role === 'assistant') {
-      sections.push(`[Previous Assistant]\n${msg.content}`)
+      sections.push(`[Previous Assistant]\n${text}`)
     } else {
-      sections.push(msg.content)
+      sections.push(text)
     }
   }
   return sections.join('\n\n')
@@ -2154,7 +2245,8 @@ export class FastDecisionService implements FastDecisionPort {
     }
 
     const timeoutMs = resolved.timeoutMs ?? this.defaultAskTimeoutMs
-    const messages = buildSidecarAskMessages({ ...req, question })
+    const images = normalizeFastAskImages(req.images)
+    const messages = buildSidecarAskMessages({ ...req, question }, images)
     const modelLabel = formatSlotModelLabel(resolved)
 
     if (resolved.tier === 'engine_reuse') {
@@ -2165,6 +2257,9 @@ export class FastDecisionService implements FastDecisionPort {
         timeoutMs,
         signal,
         onDelta,
+        ...(images.length > 0
+          ? { attachments: toEngineReuseAttachments(images) }
+          : {}),
       })
       return {
         contentMd,
@@ -2703,6 +2798,7 @@ export class FastDecisionService implements FastDecisionPort {
     readonly timeoutMs: number
     readonly signal?: AbortSignal
     readonly onDelta?: (delta: string) => void
+    readonly attachments?: readonly MetisPromptAttachment[]
   }): Promise<string> {
     if (!this.hostRuntime) {
       throw new FastDecisionError(
@@ -2776,6 +2872,9 @@ export class FastDecisionService implements FastDecisionPort {
         {
           sessionId: activeSessionId,
           text: params.promptText,
+          ...(params.attachments && params.attachments.length > 0
+            ? { attachments: params.attachments }
+            : {}),
           mode: 'send',
           requestId: `sidecar_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
         },

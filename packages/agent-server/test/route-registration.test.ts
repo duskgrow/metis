@@ -11,6 +11,8 @@ import {
   ACP_ROUTES,
   INTERNAL_CAPABILITIES_BASE_PATH,
   MAX_WORK_HTTP_BODY_BYTES,
+  MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
+  METIS_WORK_ROUTE_DEFS,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
   WORKSPACE_FILE_PATH,
@@ -358,6 +360,30 @@ test('fallback ctx.webServer.register enforces 401/403 owner auth and 2 MiB body
     const tooLargePayload = JSON.parse(tooLarge.body) as { ok: boolean; code: string }
     assert.equal(tooLargePayload.ok, false)
     assert.equal(tooLargePayload.code, 'PAYLOAD_TOO_LARGE')
+
+    // 6. Multimodal Work routes (dispatch / sidecar ask) opt into the larger body cap
+    const dispatchDef = METIS_WORK_ROUTE_DEFS.find(
+      (def) => def.path === METIS_WORK_ROUTES.dispatch,
+    )
+    const sidecarAskDef = METIS_WORK_ROUTE_DEFS.find(
+      (def) => def.path === METIS_WORK_ROUTES.sidecarAsk,
+    )
+    assert.equal(dispatchDef?.maxBodyBytes, MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES)
+    assert.equal(sidecarAskDef?.maxBodyBytes, MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES)
+    const aboveDefaultCap = await invokeRoute(METIS_WORK_ROUTES.dispatch, 'POST', [
+      Buffer.from(
+        JSON.stringify({
+          title: 'multimodal dispatch',
+          cwd: '/tmp/not-registered',
+          padding: 'a'.repeat(MAX_WORK_HTTP_BODY_BYTES + 1024),
+        }),
+      ),
+    ])
+    assert.notEqual(
+      aboveDefaultCap.status,
+      413,
+      'dispatch must accept bodies above the 2 MiB default cap through the fallback webServer adapter',
+    )
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME
