@@ -309,14 +309,18 @@ export class MetisHostExecutorDriver implements ExecutorPort {
   async start(req: ExecutorStartRequest): Promise<ExecutorRunHandle> {
     const target = this.resolveTarget(req.modelTier, req.role, req.bootContext.runKind)
     const provider = target.provider || this.defaultProvider
-    const isDsh = !provider.startsWith('acp:')
+    const requestedIsDsh = !provider.startsWith('acp:')
 
     const mcpRole = resolveWorkMcpRoleForStart(req)
     // Fail closed for read-only runs targeting DSH without a per-session policy hook:
     // unlike ACP (which spawns an isolated `--role ask` stdio MCP server per session),
     // DSH shares the host-global `metis-work` server and relies on `onDshSessionPolicy`
     // to enforce read-only restrictions.
-    if (isDsh && (mcpRole === 'ask' || !req.allowWorkspaceWrite) && !this.onDshSessionPolicy) {
+    if (
+      requestedIsDsh &&
+      (mcpRole === 'ask' || !req.allowWorkspaceWrite) &&
+      !this.onDshSessionPolicy
+    ) {
       throw new Error(
         `Cannot start read-only Work run '${req.bootContext.runKind}' on DSH provider '${provider}' without onDshSessionPolicy configured`,
       )
@@ -355,12 +359,23 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
     })
     const sessionId = created.sessionId
+    // The host runtime may route a role-preset run onto an ACP engine even when
+    // the driver requested its default DSH provider.
+    const createdEngine = created.session?.engineId?.trim()
+    const createdProvider = created.session?.provider?.trim()
+    const effectiveProvider =
+      createdEngine && createdEngine.startsWith('acp:')
+        ? createdEngine
+        : createdProvider && createdProvider.startsWith('acp:')
+          ? createdProvider
+          : provider
+    const isDsh = !effectiveProvider.startsWith('acp:')
     this.completedTearDowns.delete(req.runId)
 
     const run: ActiveDriverRun = {
       runId: req.runId,
       sessionId,
-      provider,
+      provider: effectiveProvider,
       maxContextWatermark: req.maxContextWatermark,
       onEvent: req.onEvent,
       abortController: new AbortController(),

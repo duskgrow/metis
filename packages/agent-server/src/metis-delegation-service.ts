@@ -111,6 +111,9 @@ export interface DelegationHostRuntimeLike {
   createSession(
     request: HostCreateSessionRequest,
   ): Promise<{ readonly session?: HostSessionSummary; readonly sessionId?: string }>
+  resolveRoleModelTarget?(
+    roleId: string,
+  ): Promise<{ readonly provider?: string; readonly model?: string } | undefined>
   sendPrompt(sessionId: string, text: string): Promise<void>
   sendWakeupNotification?(
     sessionId: string,
@@ -3588,10 +3591,22 @@ export class MetisDelegationService {
           targetModel = stripped && stripped.toLowerCase() !== 'default' ? stripped : undefined
         }
       }
-      const targetEngine =
+      let targetEngine =
         qualifiedAcpEngine ??
         optTrimmedStr(targetRole.runtime?.engineAffinity ?? undefined) ??
         optTrimmedStr(callerMeta.engine)
+      // Legacy bare ACP model IDs (e.g. `gemini-4-neon`) carry no provider prefix.
+      // Ask the host runtime to resolve them against enabled ACP engine catalogs so
+      // a DSH parent does not route the child onto DSH's fallback DeepSeek model.
+      if (requestedModel === undefined && typeof this.hostRuntime.resolveRoleModelTarget === 'function') {
+        const resolvedTarget = await this.hostRuntime
+          .resolveRoleModelTarget(targetRole.id)
+          .catch(() => undefined)
+        if (resolvedTarget?.provider) {
+          targetEngine = resolvedTarget.provider
+          if (resolvedTarget.model !== undefined) targetModel = resolvedTarget.model
+        }
+      }
       const targetEffort =
         requestedModel !== undefined
           ? undefined

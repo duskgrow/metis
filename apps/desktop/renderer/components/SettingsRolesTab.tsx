@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Pencil, Plus, RotateCcw, Trash2, X } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import {
+  canonicalizeRolePreferredModelForCatalog,
   findCatalogModelForRoleDraft,
   formatRolePresetModelOptionValue,
   isEngineAffinityCompatibleWithProvider,
@@ -1510,17 +1511,25 @@ export function SettingsRolesTab({
     roleTimerRef.current = window.setTimeout(() => { roleTimerRef.current = null; setSavedRoleMessage(null); }, 2200);
   };
 
-  const handleSaveRoleDraft = async (draft: RoleEditorDraft, isCreate: boolean) => {
+  const handleSaveRoleDraft = async (rawDraft: RoleEditorDraft, isCreate: boolean) => {
     if (savingRole || !bridge.saveRole) return;
-    const id = draft.id.trim().toLowerCase();
-    const name = draft.name.trim();
+    const id = rawDraft.id.trim().toLowerCase();
+    const name = rawDraft.name.trim();
     if (!ROLE_ID_RE.test(id)) {
       setFormError("角色 ID 需为小写字母或数字开头，仅允许小写字母、数字、- 与 _（最长 48 位）");
       return;
     }
     if (!name) { setFormError("请填写角色名称"); return; }
-    if (!draft.description.trim()) { setFormError("请填写角色说明"); return; }
-    if (draft.capabilities.length === 0) { setFormError("请至少勾选 1 项开放能力"); return; }
+    if (!rawDraft.description.trim()) { setFormError("请填写角色说明"); return; }
+    if (rawDraft.capabilities.length === 0) { setFormError("请至少勾选 1 项开放能力"); return; }
+
+    const canonicalModel = canonicalizeRolePreferredModelForCatalog(
+      rawDraft.model,
+      modelCatalog,
+      rawDraft.engine.trim() || undefined,
+    );
+    const draft =
+      canonicalModel === rawDraft.model ? rawDraft : { ...rawDraft, model: canonicalModel };
 
     setSavingRole(true);
     setFormError(null);

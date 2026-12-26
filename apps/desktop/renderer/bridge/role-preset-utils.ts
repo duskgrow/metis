@@ -202,7 +202,7 @@ export function resolveRolePresetSyncTarget(params: {
         qualProvider &&
         qualModel &&
         matchesEngineAffinity(qualProvider, engineAffinity) &&
-        pool.some((m) => m.provider === qualProvider)
+        (isAcpProvider(qualProvider) || pool.some((m) => m.provider === qualProvider))
       ) {
         return {
           provider: qualProvider,
@@ -220,6 +220,27 @@ export function resolveRolePresetSyncTarget(params: {
       if (affineEntry) {
         return {
           provider: affineEntry.provider,
+          model: rawPreferred,
+          ...(rawEffort ? { effort: rawEffort } : {}),
+        };
+      }
+      if (isAcpProvider(engineAffinity)) {
+        return {
+          provider: engineAffinity,
+          model: rawPreferred,
+          ...(rawEffort ? { effort: rawEffort } : {}),
+        };
+      }
+    }
+    // Unprobed/custom bare ACP model: when exactly one ACP provider is present in the
+    // catalog, route there instead of silently falling back to the default DSH model.
+    if (!engineAffinity && !hasExplicitProviderPrefix && !rawPreferred.includes("/")) {
+      const acpProviders = [
+        ...new Set(pool.filter((m) => isAcpProvider(m.provider)).map((m) => m.provider)),
+      ];
+      if (acpProviders.length === 1) {
+        return {
+          provider: acpProviders[0]!,
           model: rawPreferred,
           ...(rawEffort ? { effort: rawEffort } : {}),
         };
@@ -297,6 +318,23 @@ export function formatRolePresetModelOptionValue(
     0,
   );
   return duplicateCount > 1 ? `${entry.provider}/${entry.id}` : entry.id;
+}
+
+/**
+ * Canonicalize a saved role `preferredModel` before persisting it. Legacy bare ACP
+ * model IDs (e.g. `gemini-4-neon`) become `acp:<driver>/<model>` when the catalog
+ * identifies their owner, so presets survive restarts and unprobed engine catalogs.
+ */
+export function canonicalizeRolePreferredModelForCatalog(
+  preferredModel: string | null | undefined,
+  catalog: readonly ModelCatalogEntry[],
+  engineAffinity?: string | null,
+): string {
+  const raw = preferredModel?.trim() ?? "";
+  if (!raw) return "";
+  const matched = findCatalogModelForRoleDraft(raw, catalog, engineAffinity);
+  if (!matched) return raw;
+  return formatRolePresetModelOptionValue(matched, catalog);
 }
 
 /**

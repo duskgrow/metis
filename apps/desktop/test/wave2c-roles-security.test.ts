@@ -1718,4 +1718,76 @@ test("Role default model applies on New Session, setDraftRole, saveRole, hydrati
   assert.equal(reconcileRoleDraftEffortForModel("xhigh", matchedCarbon), "");
   assert.equal(reconcileRoleDraftEffortForModel("HIGH", matchedCarbon), "high");
   assert.equal(reconcileRoleDraftEffortForModel("high", noReasonModel), "");
+
+  // (f) Unprobed ACP catalogs: role presets must still resolve to the ACP provider instead of
+  // silently falling back to the default DSH model (DeepSeek Flash regression).
+  const neonLike = {
+    ...carbonLike,
+    id: "gemini-4-neon",
+    displayName: "Gemini Neon",
+    reasoning: {
+      kind: "levels" as const,
+      levels: [
+        { id: "high", label: "High" },
+        { id: "xhigh", label: "XHigh" },
+      ],
+      defaultLevel: "high",
+    },
+  };
+  assert.deepEqual(
+    resolveRolePresetSyncTarget({
+      role: {
+        ...DEFAULT_MOCK_ROLES[0]!,
+        runtime: {
+          engineAffinity: "acp:agy",
+          preferredModel: "gemini-4-neon",
+          effort: "xhigh",
+        },
+      },
+      models: [],
+      activeProvider: "deepseek-official",
+      activeModel: "deepseek-flash",
+      effortByModel: {},
+    }),
+    { provider: "acp:agy", model: "gemini-4-neon", effort: "xhigh" },
+  );
+  assert.deepEqual(
+    resolveRolePresetSyncTarget({
+      role: {
+        ...DEFAULT_MOCK_ROLES[0]!,
+        runtime: { preferredModel: "acp:agy/gemini-4-neon", effort: "xhigh" },
+      },
+      models: [],
+      activeProvider: "deepseek-official",
+      activeModel: "deepseek-flash",
+      effortByModel: {},
+    }),
+    { provider: "acp:agy", model: "gemini-4-neon", effort: "xhigh" },
+  );
+  const otherAcpLike = { ...carbonLike, id: "other-agy-model" };
+  assert.deepEqual(
+    resolveRolePresetSyncTarget({
+      role: {
+        ...DEFAULT_MOCK_ROLES[0]!,
+        runtime: { preferredModel: "gemini-4-neon", effort: "xhigh" },
+      },
+      models: [otherAcpLike],
+      activeProvider: "deepseek-official",
+      activeModel: "deepseek-flash",
+      effortByModel: {},
+    }),
+    { provider: "acp:agy", model: "gemini-4-neon", effort: "xhigh" },
+  );
+  const { canonicalizeRolePreferredModelForCatalog } = await import(
+    "../renderer/bridge/role-preset-utils.ts"
+  );
+  assert.equal(
+    canonicalizeRolePreferredModelForCatalog("gemini-4-neon", [neonLike]),
+    "acp:agy/gemini-4-neon",
+  );
+  assert.equal(
+    canonicalizeRolePreferredModelForCatalog("acp:agy/gemini-4-neon", [neonLike]),
+    "acp:agy/gemini-4-neon",
+  );
+  assert.equal(canonicalizeRolePreferredModelForCatalog("gemini-4-neon", []), "gemini-4-neon");
 });

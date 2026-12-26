@@ -275,6 +275,14 @@ export interface HostEngineRuntime {
   ownsProvider(provider?: string): boolean
   ownsEngine?(engineId: string): boolean
   listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]>
+  /**
+   * Resolve a role/model preference to the engine provider that owns the model.
+   * ACP engines match bare model IDs against their probed catalogs and accept
+   * `acp:<driver>/<model>` directly.
+   */
+  resolveModelProvider?(
+    modelId: string,
+  ): Promise<{ readonly provider: string; readonly model: string } | undefined>
   listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
   getQuotaRevision?(): number
   refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
@@ -787,6 +795,7 @@ export interface AcpEngineSummaryLike {
   readonly authStatus?: HostEngineAuthStatus
   readonly maxMcpSchemaBytes?: number
   readonly defaultMcpServerNames?: readonly string[]
+  readonly models?: readonly { readonly id: string }[]
 }
 
 export interface AcpConfigOptionChoiceLike {
@@ -5625,6 +5634,38 @@ export function createAcpEngineRuntime(
       return false
     },
 
+    async resolveModelProvider(
+      modelId: string,
+    ): Promise<{ readonly provider: string; readonly model: string } | undefined> {
+      const trimmed = modelId.trim()
+      if (!trimmed) return undefined
+      const lower = trimmed.toLowerCase()
+      if (lower.startsWith('acp:')) {
+        const slashIdx = trimmed.indexOf('/')
+        if (slashIdx <= 4) return undefined
+        const provider = trimmed.slice(0, slashIdx).trim()
+        const model = trimmed.slice(slashIdx + 1).trim()
+        if (!provider || !model) return undefined
+        return { provider, model }
+      }
+      // Bare model IDs containing `/` are DSH `provider/model` specs, not ACP model IDs.
+      if (trimmed.includes('/') || lower === 'default') return undefined
+      if (typeof acpService.listEngines !== 'function') return undefined
+      try {
+        const engines = await acpService.listEngines({ probe: false })
+        const matches = engines.filter(
+          (engine) =>
+            engine.enabled &&
+            Array.isArray(engine.models) &&
+            engine.models.some((model) => model.id === trimmed),
+        )
+        if (matches.length !== 1) return undefined
+        return { provider: `acp:${matches[0]!.id}`, model: trimmed }
+      } catch {
+        return undefined
+      }
+    },
+
     async listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]> {
       if (typeof acpService.listEngines !== 'function') return []
       const engines = await acpService.listEngines({ probe: false })
@@ -7942,6 +7983,77 @@ export class MetisHostRuntime {
     )
   }
 
+  /**
+   * Resolve a bare or qualified ACP model ID to its owning ACP provider.
+   * Returns undefined for DSH `provider/model` specs and unknown models.
+   */
+  private async resolveAcpModelTarget(
+    modelId: string,
+  ): Promise<{ readonly provider: string; readonly model: string } | undefined> {
+    const trimmed = modelId.trim()
+    if (!trimmed) return undefined
+    const lower = trimmed.toLowerCase()
+    if (lower.startsWith('acp:')) {
+      const slashIdx = trimmed.indexOf('/')
+      if (slashIdx <= 4) return undefined
+      const provider = trimmed.slice(0, slashIdx).trim()
+      const model = trimmed.slice(slashIdx + 1).trim()
+      if (!provider || !model) return undefined
+      return { provider, model }
+    }
+    if (trimmed.includes('/') || lower === 'default') return undefined
+    for (const runtime of this.runtimes) {
+      if (typeof runtime.resolveModelProvider !== 'function') continue
+      try {
+        const resolved = await runtime.resolveModelProvider(trimmed)
+        if (
+          resolved &&
+          this.runtimes.some((candidate) => candidate.ownsProvider(resolved.provider))
+        ) {
+          return resolved
+        }
+      } catch {
+        // Best-effort only; unresolved role presets fall through to legacy behavior.
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Resolve a role's configured ACP model (bare legacy ID, `engineAffinity`,
+   * or qualified `acp:<driver>/<model>`) to a concrete provider/model target.
+   * Returns undefined for DSH-only roles or when no owning ACP runtime is registered.
+   */
+  async resolveRoleModelTarget(
+    roleId: string,
+  ): Promise<{ readonly provider?: string; readonly model?: string } | undefined> {
+    const role = this.roleRegistry?.getRole(roleId)
+    const runtimeSpec = role?.runtime
+    if (!runtimeSpec) return undefined
+    const preferredModel = optStr(runtimeSpec.preferredModel ?? undefined)
+    const affinity = optStr(runtimeSpec.engineAffinity ?? undefined)
+    let provider: string | undefined
+    let model: string | undefined = preferredModel
+    if (preferredModel && preferredModel.toLowerCase().startsWith('acp:')) {
+      const target = await this.resolveAcpModelTarget(preferredModel)
+      if (target) {
+        provider = target.provider
+        model = target.model
+      }
+    } else if (affinity && affinity.toLowerCase().startsWith('acp:')) {
+      provider = affinity
+    } else if (preferredModel) {
+      const target = await this.resolveAcpModelTarget(preferredModel)
+      if (target) {
+        provider = target.provider
+        model = target.model
+      }
+    }
+    if (!provider) return undefined
+    if (!this.runtimes.some((runtime) => runtime.ownsProvider(provider))) return undefined
+    return { provider, ...(model ? { model } : {}) }
+  }
+
   async createSession(req: HostCreateSessionRequest = {}): Promise<HostCreateSessionResponse> {
     const rawCwd = optStr(req.cwd)
     const isSidecar =
@@ -7974,7 +8086,7 @@ export class MetisHostRuntime {
       mkdirSync(targetSidecarDir, { recursive: true, mode: 0o700 })
       sidecarCwd = targetSidecarDir
     }
-    const effectiveReq: HostCreateSessionRequest = isSidecar
+    const baseReq: HostCreateSessionRequest = isSidecar
       ? {
           ...req,
           origin: 'sidecar',
@@ -7989,6 +8101,29 @@ export class MetisHostRuntime {
       : roleId && roleId !== req.roleId
         ? { ...req, roleId }
         : req
+    // Role-aware provider routing: Work dispatch/executor and other internal
+    // callers omit provider/model, relying on the role preset. Without this,
+    // an ACP model (even a legacy bare ID) is sent to the DSH runtime, which
+    // cannot apply it and silently falls back to the default DeepSeek model.
+    let effectiveReq: HostCreateSessionRequest = baseReq
+    if (!isSidecar && roleId) {
+      const explicitModel = optStr(baseReq.model)
+      const explicitProvider = optStr(baseReq.provider)
+      if (!explicitModel) {
+        const roleTarget = await this.resolveRoleModelTarget(roleId)
+        if (roleTarget?.provider) {
+          effectiveReq = { ...baseReq, provider: roleTarget.provider }
+        }
+      } else if (!explicitProvider) {
+        const modelTarget = await this.resolveAcpModelTarget(explicitModel)
+        if (
+          modelTarget &&
+          this.runtimes.some((runtime) => runtime.ownsProvider(modelTarget.provider))
+        ) {
+          effectiveReq = { ...baseReq, provider: modelTarget.provider }
+        }
+      }
+    }
     const parentSessionId = optStr(effectiveReq.parentSessionId)
     const isDelegatedChild = effectiveReq.origin === 'subagent' || parentSessionId !== undefined
     if (isSidecar && parentSessionId !== undefined) {
@@ -10388,6 +10523,7 @@ export function createDelegationHostRuntimeAdapter(
 ): DelegationHostRuntimeLike {
   return {
     createSession: (request) => hostRuntime.createSession(request),
+    resolveRoleModelTarget: (roleId) => hostRuntime.resolveRoleModelTarget(roleId),
     sendPrompt: async (sessionId, text) => {
       await hostRuntime.sendDelegatedPrompt(sessionId, text)
     },

@@ -3249,6 +3249,136 @@ test('createSession resolves role preset provider/model and effort in a single c
   }
 })
 
+test('createSession routes a bare ACP role preferredModel to its owning ACP engine (Work dispatch regression)', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'metis-role-acp-route-'))
+  try {
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(rootDir, 'roles'),
+      hostConfigDir: rootDir,
+    })
+    // Legacy user config shape: bare model ID with no engineAffinity and no provider prefix.
+    roleRegistry.saveRole({
+      patch: {
+        schemaVersion: 1,
+        id: 'orchestrator',
+        extendsBuiltin: true,
+        runtime: { preferredModel: 'gemini-4-neon', effort: 'xhigh' },
+      },
+    })
+
+    const acpCreated: Array<{ driverId: string; model?: string }> = []
+    const acpConfigs: Array<{ configId: string; value: string | boolean }> = []
+    const acpService: AcpEngineServiceLike = {
+      hasSession: (sid) => sid.startsWith('acp-agy-'),
+      getSessionSummary: (sid) =>
+        sid.startsWith('acp-agy-')
+          ? {
+              sessionId: sid,
+              driverId: 'agy',
+              lastActivityMs: Date.now(),
+              archived: false,
+              permissionMode: 'default',
+            }
+          : undefined,
+      listSessions: () => [],
+      listEngines: async () => [
+        {
+          id: 'agy',
+          displayName: 'AGY',
+          enabled: true,
+          status: 'ready',
+          models: [{ id: 'gemini-4-neon' }, { id: 'gemini-helium' }],
+        },
+      ],
+      createSession: async (params) => {
+        acpCreated.push({ driverId: params.driverId, ...(params.model ? { model: params.model } : {}) })
+        return {
+          sessionId: 'acp-agy-role-route-1',
+          driverId: params.driverId,
+          lastActivityMs: Date.now(),
+          archived: false,
+          permissionMode: 'default',
+        }
+      },
+      setConfigOption: async (params) => {
+        acpConfigs.push({ configId: params.configId, value: params.value })
+        return {
+          sessionId: 'acp-agy-role-route-1',
+          driverId: 'agy',
+          lastActivityMs: Date.now(),
+          archived: false,
+          permissionMode: 'default',
+        }
+      },
+    }
+
+    const dshCreateCalls: Array<Record<string, unknown>> = []
+    const dshCtx: DshHostContextLike = {
+      agentDefaultModel: {
+        currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }),
+      },
+      agents: {
+        get: (id) => ({
+          id,
+          model: { current: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) },
+        }),
+        list: () => [],
+      },
+      commands: { list: () => [], execute: async () => ({ commandId: 'cmd', result: { kind: 'success', text: 'ok' } }) },
+      sessionController: {
+        create: async (req) => {
+          dshCreateCalls.push(req as Record<string, unknown>)
+          return { sessionId: 'dsh-role-fallback-1', agent: { id: 'dsh-role-fallback-1' } }
+        },
+        selectModel: async (req) => ({
+          selected: { provider: 'deepseek-official', model: req.model },
+        }),
+      },
+    }
+
+    const hostRuntime = new MetisHostRuntime(
+      [
+        createAcpEngineRuntime(acpService, { roleRegistry }),
+        createDshEngineRuntime(dshCtx, { roleRegistry }),
+      ],
+      { roleRegistry },
+    )
+
+    // 1. Work dispatch / QuickSummon omits provider+model and passes only roleId.
+    await hostRuntime.createSession({ cwd: rootDir, roleId: 'orchestrator' })
+    assert.equal(acpCreated.length, 1)
+    assert.equal(acpCreated[0]?.driverId, 'agy')
+    assert.equal(acpCreated[0]?.model, 'gemini-4-neon')
+    assert.deepEqual(acpConfigs, [
+      { configId: 'model', value: 'gemini-4-neon' },
+      { configId: 'effort', value: 'xhigh' },
+    ])
+    assert.equal(dshCreateCalls.length, 0)
+
+    // 2. Background Work executor passes provider: 'dsh' but no model; role preset still wins.
+    await hostRuntime.createSession({ cwd: rootDir, roleId: 'orchestrator', provider: 'dsh' })
+    assert.equal(acpCreated.length, 2)
+    assert.equal(dshCreateCalls.length, 0)
+
+    // 3. Explicit provider+model override is respected (manual model selection).
+    await hostRuntime.createSession({
+      cwd: rootDir,
+      roleId: 'orchestrator',
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+    })
+    assert.equal(acpCreated.length, 2)
+    assert.equal(dshCreateCalls.length, 1)
+
+    assert.deepEqual(await hostRuntime.resolveRoleModelTarget('orchestrator'), {
+      provider: 'acp:agy',
+      model: 'gemini-4-neon',
+    })
+  } finally {
+    safeRemoveTree(rootDir)
+  }
+})
+
 test('ACP runtime advertises supportsQueue=true/supportsSteer=false, forwards prompt mode, rejects steer, and routes POST /api/metis/sessions/queue', async () => {
   assert.equal(ACP_RUNTIME_CAPABILITIES.supportsQueue, true)
   assert.equal(ACP_RUNTIME_CAPABILITIES.supportsSteer, false)

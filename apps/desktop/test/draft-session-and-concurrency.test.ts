@@ -2298,6 +2298,8 @@ test("draft worktree mode calls gitWorktreeCreate before session creation and ne
   assert.deepEqual(callOrder[1]!.req, {
     nodeId: "local",
     cwd: "/work/.worktrees/metis-wt-1",
+    provider: "anthropic",
+    model: "claude-sonnet-4-6",
   });
   assert.equal(state.draftSession, null);
   assert.equal(state.activeSessionId, "real-wt-s1");

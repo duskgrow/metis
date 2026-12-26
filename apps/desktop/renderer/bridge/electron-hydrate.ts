@@ -796,10 +796,6 @@ export async function hydrateNodeModelsAndSettings(
         ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
         : Promise.resolve(undefined),
     ]);
-  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
-    if (!state.rolesByNode) state.rolesByNode = {};
-    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
-  }
   const routableProviders = new Set<string>();
   let failuresByProvider: Record<string, string> = {};
   const externalModelEntries = await applyAcpEnginesAndQuotas(
@@ -870,6 +866,12 @@ export async function hydrateNodeModelsAndSettings(
     hydration.modelsLoaded = true;
     if (!state.activeProvider)
       state.activeProvider = externalModelEntries[0]?.provider;
+  }
+  // Publish roles only after the external (ACP) model catalog is merged so an
+  // immediate New Session / Work dispatch resolves role presets with ACP models.
+  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
+    if (!state.rolesByNode) state.rolesByNode = {};
+    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
   }
   syncDraftSessionWithRolePreset(state, nodeId);
   if (settingsRes?.ok && settingsRes.data !== undefined) {
@@ -1699,11 +1701,6 @@ export async function hydrateNodeTier2(
       : Promise.resolve(undefined),
   ]);
 
-  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
-    if (!state.rolesByNode) state.rolesByNode = {};
-    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
-  }
-
   if (mcpCatalogRes?.ok && mcpCatalogRes.data) {
     if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};
     state.mcpCatalogByNode[nodeId] = mcpCatalogRes.data;
@@ -1759,6 +1756,10 @@ export async function hydrateNodeTier2(
     if (!state.activeProvider && externalModelEntries.length > 0) {
       state.activeProvider = externalModelEntries[0]?.provider;
     }
+  }
+  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
+    if (!state.rolesByNode) state.rolesByNode = {};
+    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
   }
   syncDraftSessionWithRolePreset(state, nodeId);
 

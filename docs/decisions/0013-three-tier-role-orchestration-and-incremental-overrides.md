@@ -52,6 +52,7 @@
   - **兼容历史全量覆写**：仍完整支持既有全量 `.md` 文件（显式完全自定义 Prompt 场景）；在读取历史全量覆写且正文与旧版内置提示词完全一致（即用户当年仅改了模型/委派）时，UI 提供清晰提示与一键转为增量覆写的能力，避免锁死内置升级。
 - **开箱即用模型与思考强度透传**：
   - 统一在主会话创建（`host-runtime.ts`）、跨引擎委派（`metis-delegation-service.ts`）及 Desktop 草稿切换角色时消费 `role.runtime?.preferredModel` 与 `role.runtime?.effort`（显式请求参数优先于角色偏好，角色偏好优先于引擎默认）。
+  - 角色模型路由先于引擎默认选择：`acp:<driver>/<model>` 限定、`engineAffinity` 或已启用 ACP 引擎模型目录可将裸模型 ID（如 `gemini-4-neon`）路由到对应 ACP 引擎；无模型/未限定 provider 的 `QuickSummonBar` 后台派发与 Work 执行器同样生效，不再把 ACP 模型交给 DSH 后静默回退到默认模型。Desktop 保存角色时把已知归属的裸 ACP 模型规范化为 `acp:<driver>/<model>`。
 
 ### 3. 动态 Prompt 编译器与三层边界闭环
 

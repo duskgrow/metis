@@ -3330,6 +3330,13 @@ export function createElectronSessionActions(
                   ? { nodeId, cwd: draft.cwd }
                   : { nodeId }),
             ...(draft.roleId ? { roleId: draft.roleId } : {}),
+            ...(draft.provider && draft.model
+              ? {
+                  provider: draft.provider,
+                  model: draft.model,
+                  ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
+                }
+              : {}),
             ...(draft.onAsk ? { onAsk: draft.onAsk } : {}),
             ...(dshAdditionalDirs.length > 0
               ? { additionalDirectories: dshAdditionalDirs }

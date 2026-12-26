@@ -77,6 +77,12 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
   eventBus?: SessionEventBus
   private nextId = 1
   onCreateSession?: (request: HostCreateSessionRequest) => void | Promise<void>
+  onResolveRoleModelTarget?: (
+    roleId: string,
+  ) =>
+    | Promise<{ readonly provider?: string; readonly model?: string } | undefined>
+    | { readonly provider?: string; readonly model?: string }
+    | undefined
   onPrompt?: (sessionId: string, text: string, state: MockChildRuntimeState) => void | Promise<void>
   onSendWakeup?: (
     sessionId: string,
@@ -117,6 +123,12 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
       lastActivityMs: Date.now(),
     }
     this.eventBus?.notify(sessionId)
+  }
+
+  async resolveRoleModelTarget(
+    roleId: string,
+  ): Promise<{ readonly provider?: string; readonly model?: string } | undefined> {
+    return await this.onResolveRoleModelTarget?.(roleId)
   }
 
   async createSession(
@@ -1699,6 +1711,42 @@ describe('MetisDelegationService', () => {
       assert.equal(qualReq.provider, 'acp:agy')
       assert.equal(qualReq.model, 'gemini-4-neon')
       assert.equal(qualReq.reasoningEffort, 'high')
+
+      // Legacy bare ACP preferredModel from a DSH parent resolves via the host runtime catalog
+      // instead of routing the child onto DSH's fallback model.
+      roleRegistry.saveRole({
+        patch: {
+          schemaVersion: 1,
+          id: 'explorer',
+          extendsBuiltin: true,
+          runtime: { preferredModel: 'gemini-helium', effort: 'high' },
+        },
+      })
+      sessionMetaStore.set({
+        sessionId: 'dsh-root',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      hostRuntime.onResolveRoleModelTarget = async (roleId) =>
+        roleId === 'explorer'
+          ? { provider: 'acp:agy', model: 'gemini-helium' }
+          : undefined
+      try {
+        const legacyRes = await service.callTool(
+          { sessionId: 'dsh-root', cwd: workspace },
+          'agent_spawn',
+          { role: 'explorer', prompt: 'Inspect legacy preset', wait: true },
+        )
+        assert.equal(legacyRes.isError, undefined)
+        const legacyReq = hostRuntime.createdRequests.at(-1)!
+        assert.equal(legacyReq.provider, 'acp:agy')
+        assert.equal(legacyReq.model, 'gemini-helium')
+        assert.equal(legacyReq.reasoningEffort, 'high')
+      } finally {
+        hostRuntime.onResolveRoleModelTarget = undefined
+      }
     } finally {
       safeRemoveTree(root)
     }
