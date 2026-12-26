@@ -116,13 +116,13 @@ export interface WorkLedgerViewProps {
   readonly onSelectWorkId: (workId: WorkId | null, hostId?: string) => void;
   readonly onBackFromWork?: () => void;
   readonly onFocusProjectInGraph?: (projectKey: string) => void;
-  readonly onSelectSession: (sessionId: string) => void;
+  readonly onSelectSession: (sessionId: string, hostId?: string) => void;
   readonly onCreateWorkSession?: (
     work: WorkRecordDto,
     cwd?: string | null,
     hostId?: string,
   ) => Promise<void> | void;
-  readonly onOpenSubagent?: (subagentId: string) => void;
+  readonly onOpenSubagent?: (subagentId: string, hostId?: string) => void;
   readonly onOpenWorkInspector?: (target: WorkInspectorTarget) => void;
   readonly onOpenPacks?: (hostId?: string) => void;
   readonly onAskMetis?: (req: WorkLedgerAskRequest) => void;
@@ -1120,17 +1120,47 @@ export function WorkLedgerView({
     if (!peekedWork) return [];
     return visiblePending.filter((p) => p.source.workId === peekedWork.id);
   }, [peekedWork, visiblePending]);
-  const peekedBoundSessions = useMemo(() => {
-    if (!peekedWork) return [];
+  const peekedBoundSessionIds = useMemo(() => {
+    if (!peekedWork) return [] as readonly string[];
     const bindings = bridgeData.sessionBindings ?? {};
-    const boundIds = new Set<string>();
+    const boundIds: string[] = [];
+    const seen = new Set<string>();
+    const add = (sid: string | undefined) => {
+      const trimmed = sid?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      boundIds.push(trimmed);
+    };
     for (const [sid, wid] of Object.entries(bindings)) {
-      if (wid === peekedWork.id) boundIds.add(sid);
+      if (wid === peekedWork.id) add(sid);
+    }
+    for (const node of bridgeData.standaloneWorks ?? []) {
+      if (node.work.id === peekedWork.id) {
+        for (const s of node.boundSessions ?? []) add(s.sessionId);
+      }
+    }
+    for (const cluster of bridgeData.connectedClusters ?? []) {
+      for (const node of cluster.nodes ?? []) {
+        if (node.work.id === peekedWork.id) {
+          for (const s of node.boundSessions ?? []) add(s.sessionId);
+        }
+      }
     }
     for (const s of hostSessions) {
-      if (s.pendingWorkId === peekedWork.id) boundIds.add(s.id);
+      if (s.pendingWorkId === peekedWork.id) add(s.id);
     }
-    const list = hostSessions.filter((s) => boundIds.has(s.id));
+    return boundIds;
+  }, [
+    bridgeData.connectedClusters,
+    bridgeData.sessionBindings,
+    bridgeData.standaloneWorks,
+    hostSessions,
+    peekedWork,
+  ]);
+  const peekedBoundSessions = useMemo(() => {
+    if (!peekedWork || peekedBoundSessionIds.length === 0) return [];
+    const boundSet = new Set(peekedBoundSessionIds);
+    const list = hostSessions.filter((s) => boundSet.has(s.id));
     const priority = (s: SessionItem) =>
       s.status === "approval"
         ? 0
@@ -1143,7 +1173,7 @@ export function WorkLedgerView({
       (a, b) =>
         priority(a) - priority(b) || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0),
     );
-  }, [bridgeData.sessionBindings, hostSessions, peekedWork]);
+  }, [hostSessions, peekedBoundSessionIds, peekedWork]);
   const peekedActiveSession = useMemo(
     () =>
       peekedBoundSessions.find(
@@ -1868,7 +1898,7 @@ export function WorkLedgerView({
                 <button
                   type="button"
                   className="bridge-unbound-session-main"
-                  onClick={() => onSelectSession(s.id)}
+                  onClick={() => onSelectSession(s.id, s.hostId)}
                 >
                   <span
                     className={`bridge-session-dot is-${s.status}`}
@@ -1883,7 +1913,7 @@ export function WorkLedgerView({
                   <button
                     type="button"
                     className="work-btn work-btn-xs work-btn-secondary"
-                    onClick={() => onSelectSession(s.id)}
+                    onClick={() => onSelectSession(s.id, s.hostId)}
                   >
                     <MessageSquare size={11} aria-hidden="true" />
                     <span>打开对话</span>
@@ -1915,8 +1945,10 @@ export function WorkLedgerView({
         item={item}
         busy={busyWorkId !== null && item.source.workId === busyWorkId}
         onOpenWork={(id) => onSelectWorkId(id, effectiveHostId)}
-        onOpenSession={onSelectSession}
-        onOpenSubagent={onOpenSubagent ?? onSelectSession}
+        onOpenSession={(sid) => onSelectSession(sid, effectiveHostId)}
+        onOpenSubagent={(sid) =>
+          (onOpenSubagent ?? onSelectSession)(sid, effectiveHostId)
+        }
         onResolveWorkAction={handleResolveWorkPending}
         onResolveApproval={handleResolveApproval}
         onAnswerQuestion={handleAnswerQuestion}
@@ -1978,7 +2010,12 @@ export function WorkLedgerView({
           {peekedActiveSession && (
             <WorkActiveRunStrip
               session={peekedActiveSession}
-              onOpenSession={onSelectSession}
+              onOpenSession={(sid) =>
+                onSelectSession(
+                  sid,
+                  peekedActiveSession.hostId || effectiveHostId,
+                )
+              }
             />
           )}
 
@@ -2054,7 +2091,12 @@ export function WorkLedgerView({
             className="work-btn work-btn-sm work-btn-secondary"
             onClick={() => {
               if (primaryTakeoverSession) {
-                onSelectSession(primaryTakeoverSession.id);
+                onSelectSession(
+                  primaryTakeoverSession.id,
+                  primaryTakeoverSession.hostId || effectiveHostId,
+                );
+              } else if (peekedBoundSessionIds[0]) {
+                onSelectSession(peekedBoundSessionIds[0], effectiveHostId);
               } else if (onCreateWorkSession) {
                 void onCreateWorkSession(
                   peekedWork,

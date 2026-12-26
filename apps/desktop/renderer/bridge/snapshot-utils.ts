@@ -9,6 +9,7 @@ import type {
   DraftGitConfig,
   MessageItem,
   SessionItem,
+  WorkHostSnapshotState,
   WorkspaceGitWorktreeEntry,
   WorkspaceGitWorktreesResult,
 } from "./types";
@@ -500,6 +501,74 @@ export function resolveHostTerminalSessionId(
   }
 
   return activeSession.id;
+}
+
+export function findSessionHostInWorkByNode(
+  workByNode: Readonly<Record<string, WorkHostSnapshotState>> | undefined,
+  sessionId: string,
+): string | undefined {
+  if (!workByNode || !sessionId) return undefined;
+  for (const [nodeId, hostWork] of Object.entries(workByNode)) {
+    const bridge = hostWork?.bridge;
+    if (!bridge) continue;
+    if (
+      bridge.sessionBindings &&
+      Object.prototype.hasOwnProperty.call(bridge.sessionBindings, sessionId)
+    ) {
+      return nodeId;
+    }
+    if (bridge.coordinatorSessions) {
+      for (const coordSid of Object.values(bridge.coordinatorSessions)) {
+        if (coordSid === sessionId) return nodeId;
+      }
+    }
+    for (const item of bridge.pendingInteractions ?? []) {
+      if (
+        item?.source?.sessionId === sessionId ||
+        item?.source?.subagentId === sessionId
+      ) {
+        return nodeId;
+      }
+    }
+    for (const node of bridge.standaloneWorks ?? []) {
+      if (
+        node?.boundSessions?.some((s) => s?.sessionId === sessionId) ||
+        node?.activeSubagents?.some(
+          (sub) =>
+            sub?.sessionId === sessionId || sub?.parentSessionId === sessionId,
+        )
+      ) {
+        return nodeId;
+      }
+    }
+    for (const cluster of bridge.connectedClusters ?? []) {
+      if (
+        cluster?.boundSessions?.some((s) => s?.sessionId === sessionId) ||
+        cluster?.activeSubagents?.some(
+          (sub) =>
+            sub?.sessionId === sessionId || sub?.parentSessionId === sessionId,
+        )
+      ) {
+        return nodeId;
+      }
+      for (const node of cluster?.nodes ?? []) {
+        if (
+          node?.boundSessions?.some((s) => s?.sessionId === sessionId) ||
+          node?.activeSubagents?.some(
+            (sub) =>
+              sub?.sessionId === sessionId ||
+              sub?.parentSessionId === sessionId,
+          )
+        ) {
+          return nodeId;
+        }
+      }
+    }
+    for (const feed of bridge.recentAutonomousFeed ?? []) {
+      if (feed?.sessionId === sessionId) return nodeId;
+    }
+  }
+  return undefined;
 }
 
 export function nextSeqFor(messages: readonly MessageItem[]): number {

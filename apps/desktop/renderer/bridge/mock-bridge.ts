@@ -189,7 +189,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async connectSshNode() {
       return { ok: false, error: "预览模式不支持 SSH 连接" };
     },
-    async selectSession(sessionId) {
+    async selectSession(sessionId, _opts) {
       if (state.draftSession) {
         delete state.messagesBySession[state.draftSession.id];
         state.draftSession = null;

@@ -1250,7 +1250,10 @@ function DesktopWorkspace({
         return;
       }
       setCanvasMode("session");
-      void bridge.selectSession(stop.sessionId);
+      void bridge.selectSession(
+        stop.sessionId,
+        stop.hostId ? { hostId: stop.hostId } : undefined,
+      );
     },
     [bridge, hostScope, setCanvasMode, snapshot.hosts],
   );
@@ -1778,13 +1781,13 @@ function DesktopWorkspace({
   );
 
   const selectSession = useCallback(
-    (id: string) => {
+    (id: string, hostId?: string) => {
       workSessionCreateSeqRef.current += 1;
       if (canvasModeRef.current !== "session" || activeSession?.id !== id) {
         pushCurrentNavStop();
       }
       selectPrimaryTab("sessions");
-      void bridge.selectSession(id);
+      void bridge.selectSession(id, hostId ? { hostId } : undefined);
     },
     [activeSession?.id, bridge, pushCurrentNavStop, selectPrimaryTab],
   );

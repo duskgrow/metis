@@ -915,6 +915,7 @@ export interface DesktopSnapshot {
   sessions: SessionItem[];
   draftSession: SessionItem | null;
   activeSessionId: string | null;
+  pendingSessionHostId?: string | null;
   activeWorkspace: ActiveWorkspaceContext | null;
   messagesBySession: Record<string, MessageItem[]>;
   pendingApprovalsBySession: Record<string, PendingApproval>;
@@ -971,10 +972,14 @@ export interface PendingInteractionTarget {
   readonly nodeId?: string;
 }
 
+export interface SelectSessionOptions {
+  readonly hostId?: string;
+}
+
 export interface RendererBridge {
   getSnapshot(): Promise<DesktopSnapshot>;
   refreshLiveState(): Promise<void>;
-  selectSession(sessionId: string): Promise<void>;
+  selectSession(sessionId: string, opts?: SelectSessionOptions): Promise<void>;
   /**
    * Hydrate messages for a non-active session (e.g. an expanded child subagent) in the
    * background without changing `activeSessionId` or switching the user's current view.

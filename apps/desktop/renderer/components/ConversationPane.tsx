@@ -63,6 +63,7 @@ import { classifySlashCommandCategory } from "../bridge/tool-call-classifier";
 import { resolveSessionQuotaSnapshot } from "../bridge/quota-store";
 import {
   emitInfoToast,
+  findSessionHostInWorkByNode,
   resolveHostTerminalSessionId,
 } from "../bridge/snapshot-utils";
 import type {
@@ -274,7 +275,7 @@ export interface ConversationPaneProps {
   activeWorkspace?: ActiveWorkspaceContext | null;
   sidebarOpen: boolean;
   onRenameSession: (id: string, title: string) => void;
-  onSelectSession?: (id: string) => void;
+  onSelectSession?: (id: string, hostId?: string) => void;
   onArchiveToggle: (id: string) => void;
   onRestoreSession?: (
     id: string,
@@ -2537,20 +2538,32 @@ export function ConversationPane({
         snapshot.sessionErrorsBySession?.[pendingSessionId] ?? null;
       const pendingHistoryStatus =
         snapshot.historyStatusBySession?.[pendingSessionId];
+      const knownPendingNodeId =
+        snapshot.pendingSessionHostId ??
+        findSessionHostInWorkByNode(snapshot.workByNode, pendingSessionId) ??
+        null;
       const fallbackPendingNodeId =
+        knownPendingNodeId ??
         activeWorkspace?.hostId ??
         snapshot.activeWorkspace?.hostId ??
         null;
       const pendingHost = fallbackPendingNodeId
         ? snapshot.hosts.find((h) => h.id === fallbackPendingNodeId) ?? null
         : null;
-      const isPendingHostOffline = Boolean(
-        pendingHost && pendingHost.status === "offline",
-      );
       const isPendingError =
         Boolean(pendingError) || pendingHistoryStatus === "error";
       const isPendingMissing =
         !isPendingError && pendingHistoryStatus === "ready";
+      const hasAnyOnlineVisibleHost = snapshot.hosts.some(
+        (h) => h.status === "online" && h.lifecycle !== "hidden",
+      );
+      const isPendingHostOffline = Boolean(
+        pendingHost &&
+          (pendingHost.status === "offline" ||
+            pendingHost.status === "degraded") &&
+          (knownPendingNodeId !== null ||
+            (!isPendingError && !hasAnyOnlineVisibleHost)),
+      );
 
       if (isPendingHostOffline || isPendingError || isPendingMissing) {
         return (
@@ -2578,7 +2591,9 @@ export function ConversationPane({
               </div>
               <div className="session-empty-sub session-error-detail">
                 {isPendingHostOffline
-                  ? `节点「${pendingHost?.name ?? fallbackPendingNodeId}」已离线，恢复连接后可查看此会话。`
+                  ? pendingHost?.status === "degraded"
+                    ? `节点「${pendingHost?.name ?? fallbackPendingNodeId}」连接异常，恢复连接后可查看此会话。`
+                    : `节点「${pendingHost?.name ?? fallbackPendingNodeId}」已离线，恢复连接后可查看此会话。`
                   : (pendingError ??
                     "未能获取该会话详情，可能尚未就绪或已被清理。")}
               </div>
@@ -2597,7 +2612,14 @@ export function ConversationPane({
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => void bridge.selectSession(pendingSessionId)}
+                    onClick={() =>
+                      void bridge.selectSession(
+                        pendingSessionId,
+                        knownPendingNodeId
+                          ? { hostId: knownPendingNodeId }
+                          : undefined,
+                      )
+                    }
                     data-testid="session-error-retry-btn"
                   >
                     <RefreshCw size={13} aria-hidden="true" />
@@ -3684,7 +3706,11 @@ export function ConversationPane({
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => void bridge.selectSession(session.id)}
+                    onClick={() =>
+                      void bridge.selectSession(session.id, {
+                        hostId: session.hostId,
+                      })
+                    }
                     data-testid="session-error-retry-btn"
                   >
                     <RefreshCw size={13} aria-hidden="true" />
@@ -3697,8 +3723,12 @@ export function ConversationPane({
                       onClick={() => {
                         const parentId = session.parentSessionId;
                         if (!parentId) return;
-                        if (onSelectSession) onSelectSession(parentId);
-                        else void bridge.selectSession(parentId);
+                        if (onSelectSession)
+                          onSelectSession(parentId, session.hostId);
+                        else
+                          void bridge.selectSession(parentId, {
+                            hostId: session.hostId,
+                          });
                       }}
                     >
                       <ArrowLeft size={13} aria-hidden="true" />
@@ -4244,7 +4274,11 @@ export function ConversationPane({
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={() => void bridge.selectSession(session.id)}
+                  onClick={() =>
+                    void bridge.selectSession(session.id, {
+                      hostId: session.hostId,
+                    })
+                  }
                 >
                   重试
                 </button>
@@ -4441,8 +4475,12 @@ export function ConversationPane({
                     onClick={() => {
                       const parentId = session.parentSessionId;
                       if (!parentId) return;
-                      if (onSelectSession) onSelectSession(parentId);
-                      else void bridge.selectSession(parentId);
+                      if (onSelectSession)
+                        onSelectSession(parentId, session.hostId);
+                      else
+                        void bridge.selectSession(parentId, {
+                          hostId: session.hostId,
+                        });
                     }}
                     title="返回父会话 (g p)"
                     data-testid="subagent-back-parent-btn"

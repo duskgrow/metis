@@ -11,6 +11,7 @@ import type {
   WorkBridgeResponse,
   WorkCompiledBootContextDto,
   WorkDigestQuery,
+  WorkDispatchResponse,
   WorkGlassBoxCardDto,
   WorkHostSnapshotState,
   WorkLensQuery,
@@ -98,6 +99,23 @@ export interface ElectronWorkActionsOptions {
     fetchStartedAtMs: number,
     bridge: WorkBridgeResponse,
   ) => WorkBridgeResponse;
+  /**
+   * Invoked after `work:dispatch` succeeds so the bridge can immediately record
+   * session-to-host ownership and hydrate the target host's session list.
+   */
+  readonly onWorkDispatched?: (
+    nodeId: string,
+    response: WorkDispatchResponse,
+  ) => void;
+  /**
+   * Invoked after `work:bind` (bind or unbind) succeeds so optimistic binding
+   * hints stay synchronized and never resurrect unbound/rebound sessions.
+   */
+  readonly onSessionBindingMutated?: (
+    nodeId: string,
+    sessionId: string,
+    workId: string | null,
+  ) => void;
 }
 
 export function createElectronWorkActions(
@@ -676,6 +694,11 @@ export function createElectronWorkActions(
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "更新事项关联失败") };
       }
+      actionOpts?.onSessionBindingMutated?.(
+        nodeId,
+        res.data.sessionId,
+        res.data.bound ? res.data.workId : null,
+      );
       const latest = getNodeWorkState(nodeId);
       if (latest?.bridge) {
         setNodeWorkState(nodeId, {
@@ -830,6 +853,7 @@ export function createElectronWorkActions(
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "派发后台任务失败") };
       }
+      actionOpts?.onWorkDispatched?.(nodeId, res.data);
       return { ok: true, data: res.data };
     },
 

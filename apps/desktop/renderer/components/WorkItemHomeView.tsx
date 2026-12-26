@@ -77,8 +77,8 @@ export interface WorkItemHomeViewProps {
   readonly onBack: () => void;
   readonly onFocusProjectInGraph?: (projectKey: string) => void;
   readonly onSelectWork: (workId: WorkId) => void;
-  readonly onSelectSession?: (sessionId: string) => void;
-  readonly onOpenSubagent?: (subagentId: string) => void;
+  readonly onSelectSession?: (sessionId: string, hostId?: string) => void;
+  readonly onOpenSubagent?: (subagentId: string, hostId?: string) => void;
   readonly onCreateWorkSession?: (
     work: WorkRecordDto,
     cwd?: string | null,
@@ -791,9 +791,9 @@ export function WorkItemHomeView({
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       await onUpdated?.();
       if (onSelectSession) {
-        onSelectSession(created.id);
+        onSelectSession(created.id, targetNodeId);
       } else {
-        await bridge.selectSession(created.id);
+        await bridge.selectSession(created.id, { hostId: targetNodeId });
       }
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -1439,8 +1439,10 @@ export function WorkItemHomeView({
                             className="bridge-session-link"
                             onClick={() =>
                               onSelectSession
-                                ? onSelectSession(s.sessionId)
-                                : void bridge.selectSession(s.sessionId)
+                                ? onSelectSession(s.sessionId, nodeId)
+                                : void bridge.selectSession(s.sessionId, {
+                                    hostId: nodeId,
+                                  })
                             }
                           >
                             <span
@@ -1481,7 +1483,10 @@ export function WorkItemHomeView({
                                 type="button"
                                 className={`bridge-subagent-chip is-${sub.status}`}
                                 onClick={() =>
-                                  (onOpenSubagent ?? onSelectSession)?.(sub.id)
+                                  (onOpenSubagent ?? onSelectSession)?.(
+                                    sub.id,
+                                    nodeId,
+                                  )
                                 }
                               >
                                 <span
