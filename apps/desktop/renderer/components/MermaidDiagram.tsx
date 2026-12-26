@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -22,6 +23,8 @@ import {
 import {
   PeleError,
   detectType,
+  registered,
+  render as renderSync,
   renderAsync,
   type DiagramType,
   type RenderOptions,
@@ -51,7 +54,11 @@ export interface MermaidDiagramProps {
 
 interface RenderedSnapshot extends MermaidRenderOutput {
   readonly source: string;
+  readonly idPrefix: string;
 }
+
+const useIsomorphicLayoutEffect =
+  typeof document !== "undefined" ? useLayoutEffect : useEffect;
 
 const STREAM_DEBOUNCE_MS = 160;
 const ERROR_SETTLE_MS = 220;
@@ -253,6 +260,37 @@ function parseSanitizedSvgElement(
   return imported as unknown as SVGSVGElement;
 }
 
+function tryRenderMermaidSvgSync(
+  code: string,
+  options?: { readonly idPrefix?: string },
+): MermaidRenderOutput | null {
+  const trimmed = code.trim();
+  if (!trimmed) return null;
+  const detected = safeDetectDiagramType(trimmed);
+  if (!detected || !registered(detected)) return null;
+
+  const renderOpts: RenderOptions = options?.idPrefix
+    ? { ...MERMAID_RENDER_OPTIONS, idPrefix: options.idPrefix }
+    : { ...MERMAID_RENDER_OPTIONS };
+
+  try {
+    const result = renderSync(code, renderOpts);
+    const svg = sanitizeSvgMarkup(result.svg);
+    if (!svg.startsWith("<svg") || !svg.endsWith("</svg>")) {
+      return null;
+    }
+    return {
+      svg,
+      width: result.width,
+      height: result.height,
+      type: result.type,
+      mermaidType: result.mermaidType,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function renderMermaidSvg(
   code: string,
   options?: { readonly idPrefix?: string },
@@ -322,7 +360,7 @@ function SafeSvgHost({
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const svgEl = parseSanitizedSvgElement(svg, host.ownerDocument);
@@ -362,6 +400,7 @@ function MermaidLightbox({
   useRegisterOverlay(open);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const panelPointerDownRef = useRef(false);
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -394,13 +433,23 @@ function MermaidLightbox({
     setScale((prev) => clampZoom(prev * factor));
   }, []);
 
+  const layoutKey = rendered
+    ? `${rendered.source}\0${naturalWidth}x${naturalHeight}`
+    : null;
+
   useEffect(() => {
-    if (!open || !rendered) return;
+    if (!open) {
+      panelPointerDownRef.current = false;
+      dragRef.current = null;
+      setDragging(false);
+      return;
+    }
+    if (!layoutKey) return;
     const rafId = window.requestAnimationFrame(() => {
       resetView();
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [open, rendered, resetView]);
+  }, [open, layoutKey, resetView]);
 
   useEffect(() => {
     if (!open) return;
@@ -508,11 +557,30 @@ function MermaidLightbox({
       aria-modal="true"
       aria-label="放大查看 Mermaid 图表"
       data-testid="mermaid-lightbox"
-      onClick={onClose}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) {
+          panelPointerDownRef.current = false;
+        }
+      }}
+      onClick={(e) => {
+        if (panelPointerDownRef.current) {
+          panelPointerDownRef.current = false;
+          return;
+        }
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div
         className="md-mermaid-lightbox-panel"
-        onClick={(e) => e.stopPropagation()}
+        onPointerDown={() => {
+          panelPointerDownRef.current = true;
+        }}
+        onClick={(e) => {
+          panelPointerDownRef.current = false;
+          e.stopPropagation();
+        }}
       >
         <div className="md-mermaid-lightbox-bar">
           <div className="md-mermaid-lightbox-title">
@@ -614,15 +682,25 @@ export function MermaidDiagram({
   const cleanCode = code.replace(/\n$/, "");
   const trimmedCode = cleanCode.trim();
 
-  const [rendered, setRendered] = useState<RenderedSnapshot | null>(null);
+  // Desktop is a client-only createRoot SPA (no hydrateRoot SSR hydration), so
+  // synchronously priming already-registered pele diagram types when `document`
+  // exists eliminates initial raw-code flicker while keeping Node SSR tests pending.
+  const [rendered, setRendered] = useState<RenderedSnapshot | null>(() => {
+    if (typeof document === "undefined" || streaming || !trimmedCode) {
+      return null;
+    }
+    const syncResult = tryRenderMermaidSvgSync(cleanCode, { idPrefix });
+    return syncResult ? { ...syncResult, source: cleanCode, idPrefix } : null;
+  });
   const [settledError, setSettledError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"diagram" | "source">("diagram");
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const copyTimerRef = useRef<number | undefined>(undefined);
-  const hasAttemptedRef = useRef(false);
   const renderSeqRef = useRef(0);
+  const renderedRef = useRef<RenderedSnapshot | null>(rendered);
+  renderedRef.current = rendered;
 
   useEffect(
     () => () => {
@@ -637,6 +715,16 @@ export function MermaidDiagram({
     if (!trimmedCode) {
       setRendered(null);
       setSettledError(null);
+      setExpanded(false);
+      return;
+    }
+
+    if (
+      renderedRef.current !== null &&
+      renderedRef.current.source === cleanCode &&
+      renderedRef.current.idPrefix === idPrefix
+    ) {
+      setSettledError(null);
       return;
     }
 
@@ -649,12 +737,22 @@ export function MermaidDiagram({
     let errorTimer: number | undefined;
 
     const runRender = () => {
-      hasAttemptedRef.current = true;
       const seq = ++renderSeqRef.current;
       void renderMermaidSvg(cleanCode, { idPrefix }).then(
         (result) => {
           if (cancelled || seq !== renderSeqRef.current) return;
-          setRendered({ ...result, source: cleanCode });
+          setRendered((prev) =>
+            prev &&
+            prev.source === cleanCode &&
+            prev.idPrefix === idPrefix &&
+            prev.svg === result.svg &&
+            prev.width === result.width &&
+            prev.height === result.height &&
+            prev.type === result.type &&
+            prev.mermaidType === result.mermaidType
+              ? prev
+              : { ...result, source: cleanCode, idPrefix },
+          );
           setSettledError(null);
         },
         (err: unknown) => {
@@ -663,6 +761,12 @@ export function MermaidDiagram({
           const message = formatMermaidError(err);
           errorTimer = window.setTimeout(() => {
             if (cancelled || seq !== renderSeqRef.current) return;
+            const keepsCurrent =
+              renderedRef.current !== null &&
+              renderedRef.current.source === cleanCode;
+            if (!keepsCurrent) {
+              setExpanded(false);
+            }
             setRendered((prev) =>
               prev && prev.source === cleanCode ? prev : null,
             );
@@ -672,7 +776,8 @@ export function MermaidDiagram({
       );
     };
 
-    const delayMs = streaming || hasAttemptedRef.current ? STREAM_DEBOUNCE_MS : 0;
+    const delayMs =
+      streaming || renderedRef.current !== null ? STREAM_DEBOUNCE_MS : 0;
     if (delayMs > 0) {
       renderTimer = window.setTimeout(runRender, delayMs);
     } else {

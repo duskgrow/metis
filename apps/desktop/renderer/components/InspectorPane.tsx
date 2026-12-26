@@ -43,6 +43,7 @@ export type InspectorTab = "diff" | "files" | "artifacts";
 
 const BASE_INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
 const ARTIFACTS_ONLY_TABS: readonly InspectorTab[] = ["artifacts"];
+const EMPTY_ARTIFACTS: readonly MetisSessionArtifact[] = [];
 
 export function resolveVisibleInspectorTabs(
   artifactCount: number,
@@ -380,7 +381,7 @@ export function InspectorPane({
     isLocalHost ??
     (effectiveHost ? effectiveHost.isLocal : effectiveNodeId === "local-private");
   const effectiveArtifacts: readonly MetisSessionArtifact[] =
-    artifacts ?? matchedSession?.artifacts ?? [];
+    artifacts ?? matchedSession?.artifacts ?? EMPTY_ARTIFACTS;
   const effectiveArtifactCount =
     effectiveArtifacts.length > 0
       ? effectiveArtifacts.length

@@ -649,6 +649,18 @@ export function ArtifactsPane({
     };
   }, [onOpenFile, effectiveCwd, activeArtifactBaseDir]);
 
+  const imageArtifactsSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const art of sortedArtifacts) {
+      if (art.kind !== "image") continue;
+      parts.push(`${art.id}\0${art.relativePath}\0${art.revision}`);
+    }
+    return parts.join("\n");
+  }, [sortedArtifacts]);
+
+  const sortedArtifactsRef = useRef(sortedArtifacts);
+  sortedArtifactsRef.current = sortedArtifacts;
+
   const markdownImageResolver = useMemo(() => {
     const workspaceResolver = createMarkdownImageResolver({
       bridge,
@@ -658,7 +670,7 @@ export function ArtifactsPane({
       sessionId,
     });
     const imageArtifactsByPath = new Map<string, MetisSessionArtifact>();
-    for (const art of sortedArtifacts) {
+    for (const art of sortedArtifactsRef.current) {
       if (art.kind !== "image") continue;
       const norm = art.relativePath
         .replace(/\\/g, "/")
@@ -698,7 +710,7 @@ export function ArtifactsPane({
     effectiveCwd,
     activeArtifactBaseDir,
     sessionId,
-    sortedArtifacts,
+    imageArtifactsSignature,
   ]);
 
   const effectiveContent = useMemo(

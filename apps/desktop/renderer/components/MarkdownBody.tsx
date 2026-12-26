@@ -15,6 +15,7 @@ import {
 import Markdown, {
   defaultUrlTransform,
   type Components,
+  type ExtraProps,
   type Options as ReactMarkdownOptions,
   type UrlTransform,
 } from "react-markdown";
@@ -589,8 +590,17 @@ function CodeBlock({ language, code }: CodeBlockProps) {
   );
 }
 
+interface MarkdownCallbacksContextValue {
+  readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
+}
+
+const DEFAULT_MARKDOWN_CALLBACKS: MarkdownCallbacksContextValue = {};
 const InsideLinkContext = createContext(false);
 const MarkdownStreamingContext = createContext(false);
+const MarkdownCallbacksContext = createContext<MarkdownCallbacksContextValue>(
+  DEFAULT_MARKDOWN_CALLBACKS,
+);
 
 function MarkdownMermaidBlock({ code }: { code: string }) {
   const streaming = useContext(MarkdownStreamingContext);
@@ -857,207 +867,240 @@ function findScopedElementById(
   return null;
 }
 
-function createMarkdownComponents(
-  onOpenFile?: (target: ParsedFileReference) => void,
-  resolveImageSrc?: (rawSrc: string) => Promise<string | null>,
-  inline = false,
-): Components {
-  return {
-    ...(inline ? { p: ({ children }) => <>{children}</> } : {}),
-    pre({ children }) {
-      if (
-        isValidElement<{ className?: string; children?: ReactNode }>(children)
-      ) {
-        const className = children.props.className ?? "";
-        const match = /(?:^|\s)language-([^\s]+)/i.exec(className);
-        const language = match?.[1] ?? "";
-        const rawCode = extractText(children.props.children);
-        if (language.toLowerCase() === "mermaid") {
-          return <MarkdownMermaidBlock code={rawCode} />;
-        }
-        return <CodeBlock language={language} code={rawCode} />;
-      }
-      return <CodeBlock language="" code={extractText(children)} />;
-    },
-    code({ className, children, node: _node, ...props }) {
-      return (
-        <InlineCode
-          className={className}
-          onOpenFile={onOpenFile}
-          {...props}
-        >
-          {children}
-        </InlineCode>
-      );
-    },
-    blockquote({ children }) {
-      const alert = parseAlertBlockquote(children);
-      if (alert) {
-        const meta = ALERT_META[alert.kind];
-        return (
-          <aside
-            className={`md-callout md-callout-${alert.kind}`}
-            data-testid={`md-callout-${alert.kind}`}
-            data-callout-kind={alert.kind}
-            aria-label={meta.label}
-          >
-            <div className="md-callout-title">
-              {renderAlertIcon(alert.kind)}
-              <span>{meta.label}</span>
-            </div>
-            {alert.body.length > 0 && (
-              <div className="md-callout-body">{alert.body}</div>
-            )}
-          </aside>
-        );
-      }
-      return <blockquote>{children}</blockquote>;
-    },
-    table({ children }) {
-      return (
-        <div className="md-table-wrap">
-          <table>{children}</table>
-        </div>
-      );
-    },
-    a({
-      href,
-      children,
-      className,
-      title,
-      onClick,
-      target: _target,
-      rel: _rel,
-      node: _node,
-      ...props
-    }) {
-      const parsed =
-        onOpenFile && href ? parseFileReferenceHref(href) : null;
-      if (parsed && onOpenFile) {
-        return (
-          <a
-            href={href}
-            className={`md-file-link ${className ?? ""}`.trim()}
-            title={title ?? formatFileRefTooltip(parsed)}
-            data-file-ref={parsed.rawPath}
-            onClick={(e) => {
-              e.preventDefault();
-              onClick?.(e);
-              onOpenFile(parsed);
-            }}
-            {...props}
-          >
-            <InsideLinkContext.Provider value={true}>
-              {children}
-            </InsideLinkContext.Provider>
-          </a>
-        );
-      }
-      const isHashAnchor = Boolean(href && href.startsWith("#"));
-      return (
-        <a
-          href={href}
-          className={className}
-          title={title}
-          target={isHashAnchor ? undefined : "_blank"}
-          rel={isHashAnchor ? undefined : "noreferrer noopener"}
-          onClick={(e) => {
-            onClick?.(e);
-            if (!isHashAnchor || !href || e.defaultPrevented) return;
-            const rawId = href.slice(1);
-            if (!rawId) return;
-            let decodedId = rawId;
-            try {
-              decodedId = decodeURIComponent(rawId);
-            } catch {
-              decodedId = rawId;
-            }
-            const scope = e.currentTarget.closest(".md-body");
-            const target =
-              findScopedElementById(scope, decodedId) ??
-              findScopedElementById(scope, rawId) ??
-              findScopedElementById(scope, slugifyHeading(decodedId)) ??
-              (typeof document !== "undefined"
-                ? (document.getElementById(decodedId) ??
-                  document.getElementById(rawId))
-                : null);
-            if (target) {
-              e.preventDefault();
-              target.scrollIntoView({ behavior: "smooth", block: "start" });
-            }
-          }}
-          {...props}
-        >
-          <InsideLinkContext.Provider value={true}>
-            {children}
-          </InsideLinkContext.Provider>
-        </a>
-      );
-    },
-    img({ src, alt, title }) {
-      const rawSrc = typeof src === "string" ? src.trim() : "";
-      const safeAlt = alt ?? "";
-      if (!rawSrc) {
-        if (!safeAlt) return null;
-        return (
-          <span
-            className="md-image-fallback"
-            data-testid="md-image-fallback"
-            role="img"
-            aria-label={safeAlt}
-            title={title || undefined}
-          >
-            <ImageOff
-              size={13}
-              className="md-image-fallback-icon"
-              aria-hidden="true"
-            />
-            <span className="md-image-fallback-label">{safeAlt}</span>
-          </span>
-        );
-      }
-      if (isDirectRenderableImageSrc(rawSrc)) {
-        return (
-          <img
-            className="md-image"
-            src={rawSrc}
-            alt={safeAlt}
-            title={title || undefined}
-            loading="lazy"
-          />
-        );
-      }
-      if (isLocalImageSrc(rawSrc) && resolveImageSrc) {
-        return (
-          <MarkdownLocalImage
-            rawSrc={rawSrc}
-            alt={safeAlt}
-            title={title}
-            resolveImageSrc={resolveImageSrc}
-          />
-        );
-      }
-      const fallbackLabel = safeAlt || rawSrc;
-      return (
-        <span
-          className="md-image-fallback"
-          data-testid="md-image-fallback"
-          data-raw-src={rawSrc}
-          role="img"
-          aria-label={fallbackLabel}
-          title={title ?? rawSrc}
-        >
-          <ImageOff
-            size={13}
-            className="md-image-fallback-icon"
-            aria-hidden="true"
-          />
-          <span className="md-image-fallback-label">{fallbackLabel}</span>
-        </span>
-      );
-    },
-  };
+function MarkdownInlineParagraph({
+  children,
+}: ComponentPropsWithoutRef<"p"> & ExtraProps) {
+  return <>{children}</>;
 }
+
+function MarkdownPre({
+  children,
+}: ComponentPropsWithoutRef<"pre"> & ExtraProps) {
+  if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+    const className = children.props.className ?? "";
+    const match = /(?:^|\s)language-([^\s]+)/i.exec(className);
+    const language = match?.[1] ?? "";
+    const rawCode = extractText(children.props.children);
+    if (language.toLowerCase() === "mermaid") {
+      return <MarkdownMermaidBlock code={rawCode} />;
+    }
+    return <CodeBlock language={language} code={rawCode} />;
+  }
+  return <CodeBlock language="" code={extractText(children)} />;
+}
+
+function MarkdownCode({
+  className,
+  children,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"code"> & ExtraProps) {
+  const { onOpenFile } = useContext(MarkdownCallbacksContext);
+  return (
+    <InlineCode className={className} onOpenFile={onOpenFile} {...props}>
+      {children}
+    </InlineCode>
+  );
+}
+
+function MarkdownBlockquote({
+  children,
+}: ComponentPropsWithoutRef<"blockquote"> & ExtraProps) {
+  const alert = parseAlertBlockquote(children);
+  if (alert) {
+    const meta = ALERT_META[alert.kind];
+    return (
+      <aside
+        className={`md-callout md-callout-${alert.kind}`}
+        data-testid={`md-callout-${alert.kind}`}
+        data-callout-kind={alert.kind}
+        aria-label={meta.label}
+      >
+        <div className="md-callout-title">
+          {renderAlertIcon(alert.kind)}
+          <span>{meta.label}</span>
+        </div>
+        {alert.body.length > 0 && (
+          <div className="md-callout-body">{alert.body}</div>
+        )}
+      </aside>
+    );
+  }
+  return <blockquote>{children}</blockquote>;
+}
+
+function MarkdownTable({
+  children,
+}: ComponentPropsWithoutRef<"table"> & ExtraProps) {
+  return (
+    <div className="md-table-wrap">
+      <table>{children}</table>
+    </div>
+  );
+}
+
+function MarkdownAnchor({
+  href,
+  children,
+  className,
+  title,
+  onClick,
+  target: _target,
+  rel: _rel,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & ExtraProps) {
+  const { onOpenFile } = useContext(MarkdownCallbacksContext);
+  const parsed = onOpenFile && href ? parseFileReferenceHref(href) : null;
+  if (parsed && onOpenFile) {
+    return (
+      <a
+        href={href}
+        className={`md-file-link ${className ?? ""}`.trim()}
+        title={title ?? formatFileRefTooltip(parsed)}
+        data-file-ref={parsed.rawPath}
+        onClick={(e) => {
+          e.preventDefault();
+          onClick?.(e);
+          onOpenFile(parsed);
+        }}
+        {...props}
+      >
+        <InsideLinkContext.Provider value={true}>
+          {children}
+        </InsideLinkContext.Provider>
+      </a>
+    );
+  }
+  const isHashAnchor = Boolean(href && href.startsWith("#"));
+  return (
+    <a
+      href={href}
+      className={className}
+      title={title}
+      target={isHashAnchor ? undefined : "_blank"}
+      rel={isHashAnchor ? undefined : "noreferrer noopener"}
+      onClick={(e) => {
+        onClick?.(e);
+        if (!isHashAnchor || !href || e.defaultPrevented) return;
+        const rawId = href.slice(1);
+        if (!rawId) return;
+        let decodedId = rawId;
+        try {
+          decodedId = decodeURIComponent(rawId);
+        } catch {
+          decodedId = rawId;
+        }
+        const scope = e.currentTarget.closest(".md-body");
+        const target =
+          findScopedElementById(scope, decodedId) ??
+          findScopedElementById(scope, rawId) ??
+          findScopedElementById(scope, slugifyHeading(decodedId)) ??
+          (typeof document !== "undefined"
+            ? (document.getElementById(decodedId) ??
+              document.getElementById(rawId))
+            : null);
+        if (target) {
+          e.preventDefault();
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }}
+      {...props}
+    >
+      <InsideLinkContext.Provider value={true}>
+        {children}
+      </InsideLinkContext.Provider>
+    </a>
+  );
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  title,
+}: ComponentPropsWithoutRef<"img"> & ExtraProps) {
+  const { resolveImageSrc } = useContext(MarkdownCallbacksContext);
+  const rawSrc = typeof src === "string" ? src.trim() : "";
+  const safeAlt = alt ?? "";
+  if (!rawSrc) {
+    if (!safeAlt) return null;
+    return (
+      <span
+        className="md-image-fallback"
+        data-testid="md-image-fallback"
+        role="img"
+        aria-label={safeAlt}
+        title={title || undefined}
+      >
+        <ImageOff
+          size={13}
+          className="md-image-fallback-icon"
+          aria-hidden="true"
+        />
+        <span className="md-image-fallback-label">{safeAlt}</span>
+      </span>
+    );
+  }
+  if (isDirectRenderableImageSrc(rawSrc)) {
+    return (
+      <img
+        className="md-image"
+        src={rawSrc}
+        alt={safeAlt}
+        title={title || undefined}
+        loading="lazy"
+      />
+    );
+  }
+  if (isLocalImageSrc(rawSrc) && resolveImageSrc) {
+    return (
+      <MarkdownLocalImage
+        rawSrc={rawSrc}
+        alt={safeAlt}
+        title={title}
+        resolveImageSrc={resolveImageSrc}
+      />
+    );
+  }
+  const fallbackLabel = safeAlt || rawSrc;
+  return (
+    <span
+      className="md-image-fallback"
+      data-testid="md-image-fallback"
+      data-raw-src={rawSrc}
+      role="img"
+      aria-label={fallbackLabel}
+      title={title ?? rawSrc}
+    >
+      <ImageOff
+        size={13}
+        className="md-image-fallback-icon"
+        aria-hidden="true"
+      />
+      <span className="md-image-fallback-label">{fallbackLabel}</span>
+    </span>
+  );
+}
+
+/**
+ * Module-level component maps ensure React never sees a changing component
+ * identity when callback props (`onOpenFile`, `resolveImageSrc`) change, so
+ * stateful subtrees like `<MermaidDiagram>` (and its lightbox) and `<CodeBlock>`
+ * update in place instead of unmounting and flickering.
+ */
+const MARKDOWN_COMPONENTS_BLOCK: Components = {
+  pre: MarkdownPre,
+  code: MarkdownCode,
+  blockquote: MarkdownBlockquote,
+  table: MarkdownTable,
+  a: MarkdownAnchor,
+  img: MarkdownImage,
+};
+
+const MARKDOWN_COMPONENTS_INLINE: Components = {
+  ...MARKDOWN_COMPONENTS_BLOCK,
+  p: MarkdownInlineParagraph,
+};
 
 /**
  * Escape leading CommonMark block-trigger prefixes on each line so `inline={true}`
@@ -1126,17 +1169,22 @@ export function MarkdownBody({
   inline = false,
   lang,
 }: MarkdownBodyProps) {
-  const components = useMemo(
-    () => createMarkdownComponents(onOpenFile, resolveImageSrc, inline),
-    [onOpenFile, resolveImageSrc, inline],
+  const allowFileHref = Boolean(onOpenFile);
+  const allowLocalImageSrc = Boolean(resolveImageSrc);
+  const components = inline
+    ? MARKDOWN_COMPONENTS_INLINE
+    : MARKDOWN_COMPONENTS_BLOCK;
+  const callbacks = useMemo<MarkdownCallbacksContextValue>(
+    () => ({ onOpenFile, resolveImageSrc }),
+    [onOpenFile, resolveImageSrc],
   );
   const urlTransform = useMemo(
     () =>
       createMarkdownUrlTransform({
-        allowFileHref: Boolean(onOpenFile),
-        allowLocalImageSrc: Boolean(resolveImageSrc),
+        allowFileHref,
+        allowLocalImageSrc,
       }),
-    [onOpenFile, resolveImageSrc],
+    [allowFileHref, allowLocalImageSrc],
   );
   const processedContent = useMemo(() => {
     const normalized = normalizeLatexDelimiters(content);
@@ -1153,8 +1201,8 @@ export function MarkdownBody({
     ? REMARK_PLUGINS_COMPACT
     : REMARK_PLUGINS_DEFAULT;
 
-  const rendered = (
-    <MarkdownStreamingContext.Provider value={Boolean(streaming)}>
+  const markdownTree = useMemo(
+    () => (
       <Markdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={REHYPE_PLUGINS}
@@ -1163,7 +1211,16 @@ export function MarkdownBody({
       >
         {processedContent}
       </Markdown>
-    </MarkdownStreamingContext.Provider>
+    ),
+    [remarkPlugins, urlTransform, components, processedContent],
+  );
+
+  const rendered = (
+    <MarkdownCallbacksContext.Provider value={callbacks}>
+      <MarkdownStreamingContext.Provider value={Boolean(streaming)}>
+        {markdownTree}
+      </MarkdownStreamingContext.Provider>
+    </MarkdownCallbacksContext.Provider>
   );
 
   if (inline) {
