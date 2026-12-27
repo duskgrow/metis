@@ -331,9 +331,18 @@ describe('Metis Work OS v2.1 Kernel Stage Stamping & Honest Acceptance Checks', 
     }
   })
 
-  it('keeps MCP tool schema strictly under 2,048 bytes', () => {
-    const bytes = getWorkMcpToolsByteSize('execute')
-    assert.ok(bytes <= 2048, `Expected MCP tool schema <= 2048 bytes, got ${bytes}`)
+  it('keeps MCP tool schema strictly within 2,350 B (< 2,560 B) with monotonic 5-role budgets', () => {
+    const explorerBytes = getWorkMcpToolsByteSize('explorer')
+    const reviewerBytes = getWorkMcpToolsByteSize('reviewer')
+    const workerBytes = getWorkMcpToolsByteSize('worker')
+    const plannerBytes = getWorkMcpToolsByteSize('planner')
+    const orchBytes = getWorkMcpToolsByteSize('orchestrator')
+    assert.ok(explorerBytes < reviewerBytes, `explorer (${explorerBytes}) < reviewer (${reviewerBytes})`)
+    assert.ok(reviewerBytes < workerBytes, `reviewer (${reviewerBytes}) < worker (${workerBytes})`)
+    assert.ok(workerBytes < plannerBytes, `worker (${workerBytes}) < planner (${plannerBytes})`)
+    assert.ok(plannerBytes <= 1850, `planner (${plannerBytes}) <= 1850`)
+    assert.ok(orchBytes <= 2350, `orchestrator (${orchBytes}) <= 2350`)
+    assert.ok(orchBytes < 2560, `orchestrator (${orchBytes}) < 2560`)
   })
 
   it('P0-4 regression: deriveWorkAcceptanceChecks is fail-closed, latest-per-kind, never cross-falls-back, and narrows automated keywords', async () => {

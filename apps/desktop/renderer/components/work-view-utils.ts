@@ -1,3 +1,9 @@
+import {
+  METIS_BUILTIN_ROLE_LABELS,
+  formatMetisRoleLabel,
+  resolveCanonicalRoleId,
+  type MetisRoleLabelCatalog,
+} from "@metis/protocol/roles";
 import type {
   TurnDeliverable,
   WorkActionType,
@@ -13,6 +19,21 @@ import type {
   WorkRiskLevel,
   WorkStatus,
 } from "../bridge/types";
+
+/**
+ * Structural role catalog entry compatible with full `MetisRoleSpec` and
+ * lightweight role summaries. Never assumes a closed 5-role union.
+ */
+export interface WorkRoleCatalogItem {
+  readonly id: string;
+  readonly name?: string | null;
+  readonly description?: string;
+  readonly capabilities?: readonly string[];
+  readonly permissions?: { readonly sandbox?: string };
+  readonly runtime?: { readonly workRole?: string | null };
+  readonly isDefault?: boolean;
+  readonly source?: "builtin" | "user";
+}
 
 export function isEvolutionMetaWork(work: WorkRecordDto): boolean {
   return work.traits.metaWork === true || work.traits.lens === "evolution";
@@ -155,8 +176,8 @@ export const WORK_CADENCE_LABEL: Readonly<Record<WorkCadence, string>> = {
 };
 
 export const WORK_AUTONOMY_LABEL: Readonly<Record<WorkAutonomyLevel, string>> = {
-  off: "手动",
-  observe: "观察",
+  off: "纯手动",
+  observe: "人工把关",
   auto: "自动推进",
 };
 
@@ -249,31 +270,210 @@ export function formatWorkRunStatusLabel(
   return WORK_RUN_STATUS_LABEL[key] ?? status;
 }
 
-export const WORK_ROLE_LABEL: Readonly<Record<string, string>> = {
-  orchestrator: "编排主管",
-  planner: "方案规划",
-  worker: "执行代理",
-  explorer: "只读探索",
-  reviewer: "独立复核",
-  "image-gen": "图像生成",
-};
+/** Canonical built-in Chinese role fallback labels (SSOT from `@metis/protocol`). */
+export const WORK_ROLE_LABEL: Readonly<Record<string, string>> =
+  METIS_BUILTIN_ROLE_LABELS;
 
 export function formatWorkRoleLabel(
   roleId: string | undefined | null,
+  rolesCatalog?: MetisRoleLabelCatalog | null,
 ): string {
-  if (!roleId) return "";
-  const key = roleId.trim().toLowerCase();
-  return WORK_ROLE_LABEL[key] ?? roleId;
+  return formatMetisRoleLabel(roleId, rolesCatalog);
+}
+
+function findRoleInCatalog(
+  roleId: string | null | undefined,
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): WorkRoleCatalogItem | undefined {
+  if (!roleId || !rolesCatalog || rolesCatalog.length === 0) return undefined;
+  const trimmed = roleId.trim();
+  if (!trimmed) return undefined;
+  const direct = rolesCatalog.find((r) => r.id.trim() === trimmed);
+  if (direct) return direct;
+  const canonical = resolveCanonicalRoleId(trimmed);
+  return rolesCatalog.find((r) => resolveCanonicalRoleId(r.id.trim()) === canonical);
+}
+
+/**
+ * Extensible read-only role check driven by live role metadata first
+ * (`permissions.sandbox === 'read-only'`, `runtime.workRole` in `plan|ask|audit`,
+ * or capabilities lacking `fs.write`), falling back to built-in read-only IDs
+ * (`planner | explorer | reviewer`) when the role catalog is unavailable.
+ */
+export function isReadOnlyRoleSpec(
+  roleId: string | null | undefined,
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): boolean {
+  const catalogRole = findRoleInCatalog(roleId, rolesCatalog);
+  if (catalogRole) {
+    if (catalogRole.permissions?.sandbox === "read-only") return true;
+    const workRole = catalogRole.runtime?.workRole?.trim().toLowerCase();
+    if (workRole === "plan" || workRole === "ask" || workRole === "audit") {
+      return true;
+    }
+    if (
+      Array.isArray(catalogRole.capabilities) &&
+      catalogRole.capabilities.length > 0 &&
+      !catalogRole.capabilities.includes("fs.write")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const canonical =
+    typeof roleId === "string" && roleId.trim().length > 0
+      ? resolveCanonicalRoleId(roleId.trim().toLowerCase())
+      : "";
+  return (
+    canonical === "planner" ||
+    canonical === "explorer" ||
+    canonical === "reviewer"
+  );
+}
+
+/**
+ * Extensible read-only Work session check compatible with any built-in or
+ * future custom role.
+ */
+export function isReadOnlyWorkSession(
+  session:
+    | {
+        readonly roleId?: string | null;
+        readonly permission?: string | null;
+        readonly permissionMode?: string | null;
+      }
+    | null
+    | undefined,
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): boolean {
+  if (!session) return false;
+  if (typeof session.roleId === "string" && session.roleId.trim().length > 0) {
+    return isReadOnlyRoleSpec(session.roleId, rolesCatalog);
+  }
+  return session.permissionMode === "plan" || session.permission === "plan";
+}
+
+export function isWriteCapableWorkSession(
+  session:
+    | {
+        readonly roleId?: string | null;
+        readonly permission?: string | null;
+        readonly permissionMode?: string | null;
+      }
+    | null
+    | undefined,
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): boolean {
+  return Boolean(session) && !isReadOnlyWorkSession(session, rolesCatalog);
+}
+
+/**
+ * Resolve the recommended default role ID when creating a new conversation on a Work item.
+ */
+export function resolveRecommendedRoleIdForWork(
+  work: Pick<WorkRecordDto, "status" | "traits"> | null | undefined,
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): string {
+  if (work?.status === "shaping") {
+    return "planner";
+  }
+  if (work?.status === "active" && work.traits?.researchOnly === true) {
+    return "explorer";
+  }
+  if (rolesCatalog && rolesCatalog.length > 0) {
+    if (rolesCatalog.some((r) => r.id === "orchestrator")) {
+      return "orchestrator";
+    }
+    const defaultRole = rolesCatalog.find((r) => r.isDefault);
+    if (defaultRole) return defaultRole.id;
+  }
+  return "orchestrator";
+}
+
+const DEFAULT_FALLBACK_ROLE_CATALOG: readonly WorkRoleCatalogItem[] = [
+  {
+    id: "orchestrator",
+    name: METIS_BUILTIN_ROLE_LABELS.orchestrator,
+    description: "默认任务主控与工程编排角色，支持读写工作区与委派子代理",
+    capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
+    permissions: { sandbox: "workspace-write" },
+    isDefault: true,
+    source: "builtin",
+  },
+  {
+    id: "planner",
+    name: METIS_BUILTIN_ROLE_LABELS.planner,
+    description: "立项与架构规划角色，先调研再输出可执行方案与验收标准",
+    capabilities: ["fs.read", "search.code"],
+    permissions: { sandbox: "read-only" },
+    runtime: { workRole: "plan" },
+    source: "builtin",
+  },
+  {
+    id: "explorer",
+    name: METIS_BUILTIN_ROLE_LABELS.explorer,
+    description: "严格只读调研专员，并行检索代码与文档并产出证据报告",
+    capabilities: ["fs.read", "search.code"],
+    permissions: { sandbox: "read-only" },
+    runtime: { workRole: "ask" },
+    source: "builtin",
+  },
+  {
+    id: "worker",
+    name: METIS_BUILTIN_ROLE_LABELS.worker,
+    description: "单目标执行与验证子代理，专注局部实现与测试",
+    capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
+    permissions: { sandbox: "workspace-write" },
+    source: "builtin",
+  },
+  {
+    id: "reviewer",
+    name: METIS_BUILTIN_ROLE_LABELS.reviewer,
+    description: "独立只读对抗审查顾问，对照验收标准与变更证据出具结论",
+    capabilities: ["fs.read", "search.code"],
+    permissions: { sandbox: "read-only" },
+    runtime: { workRole: "audit" },
+    source: "builtin",
+  },
+];
+
+/**
+ * List all selectable non-internal roles from a live node role catalog
+ * (preserving every built-in override and user-defined custom role).
+ */
+export function listSelectableWorkRoles(
+  rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
+): readonly WorkRoleCatalogItem[] {
+  if (rolesCatalog && rolesCatalog.length > 0) {
+    const filtered = rolesCatalog.filter((role) => {
+      const id = role.id.trim().toLowerCase();
+      if (!id) return false;
+      if (id === "sidecar" || id.startsWith("_") || id.startsWith("internal:")) {
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length > 0) return filtered;
+  }
+  return DEFAULT_FALLBACK_ROLE_CATALOG;
 }
 
 export function formatWorkExecutorLabel(
   executorId: string | undefined | null,
+  rolesCatalog?: MetisRoleLabelCatalog | null,
 ): string {
   if (!executorId) return "后台执行器";
   const trimmed = executorId.trim();
   if (!trimmed) return "后台执行器";
   const lower = trimmed.toLowerCase();
-  if (WORK_ROLE_LABEL[lower]) return WORK_ROLE_LABEL[lower]!;
+  const canonical = resolveCanonicalRoleId(lower);
+  if (Object.prototype.hasOwnProperty.call(METIS_BUILTIN_ROLE_LABELS, canonical)) {
+    return formatMetisRoleLabel(canonical, rolesCatalog);
+  }
+  if (rolesCatalog) {
+    const resolved = formatMetisRoleLabel(trimmed, rolesCatalog);
+    if (resolved && resolved !== trimmed) return resolved;
+  }
   if (
     lower.startsWith("ses_") ||
     lower.startsWith("s-") ||

@@ -4380,4 +4380,99 @@ describe('FastModel runtime client methods and sidecar origin support', () => {
     )
     assert.equal(calls.length, callCountBeforeReject)
   })
+
+  it('forwards optional workId on createSession and preserves workId + workContextMeta in session summaries', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>
+        return {
+          ok: true,
+          sessionId: 'sess-work-1',
+          session: {
+            sessionId: 'sess-work-1',
+            engineId: 'dsh',
+            protocol: 'dsh',
+            cwd: '/repo/metis',
+            state: 'idle',
+            archived: false,
+            workId: body.workId,
+            workContextMeta: {
+              workId: body.workId,
+              injected: false,
+              deliveryMode: 'pending_first_turn',
+              injectedRevision: 0,
+              currentWorkRevision: 4,
+              currentStage: 'active',
+              byteLength: 1820,
+              sections: ['WORK_HEADER', 'LIVING_SPEC', 'STAGE_DIRECTIVE'],
+              artifactCount: 2,
+              blockerCount: 0,
+            },
+            capabilities: {},
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && !init) {
+        return {
+          sessions: [
+            {
+              sessionId: 'sess-work-1',
+              engineId: 'dsh',
+              protocol: 'dsh',
+              cwd: '/repo/metis',
+              state: 'idle',
+              archived: false,
+              workId: 'wrk_ctx_1',
+              workContextMeta: {
+                workId: 'wrk_ctx_1',
+                injected: true,
+                deliveryMode: 'injected_execution_context',
+                injectedRevision: 4,
+                currentWorkRevision: 4,
+                currentStage: 'active',
+                deliveredStage: 'active',
+                lastDeliveryKind: 'work_snapshot',
+                stale: false,
+                byteLength: 1820,
+                sections: ['WORK_HEADER', 'LIVING_SPEC', 'STAGE_DIRECTIVE'],
+                artifactCount: 2,
+                blockerCount: 0,
+                updatedAtMs: 1700000000000,
+              },
+              capabilities: {},
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected call: ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    const created = await client.createSession({
+      cwd: '/repo/metis',
+      roleId: 'orchestrator',
+      workId: 'wrk_ctx_1',
+    })
+    assert.equal(created.session?.workId, 'wrk_ctx_1')
+    assert.equal(created.session?.workContextMeta?.deliveryMode, 'pending_first_turn')
+    assert.equal(created.session?.workContextMeta?.injected, false)
+    assert.equal(created.session?.workContextMeta?.currentWorkRevision, 4)
+    const sent = JSON.parse(String(calls[0]?.init?.body ?? '{}')) as Record<string, unknown>
+    assert.equal(sent.workId, 'wrk_ctx_1')
+
+    const listed = await client.listSessions()
+    assert.equal(listed.sessions[0]?.workId, 'wrk_ctx_1')
+    assert.equal(listed.sessions[0]?.workContextMeta?.deliveryMode, 'injected_execution_context')
+    assert.equal(listed.sessions[0]?.workContextMeta?.lastDeliveryKind, 'work_snapshot')
+    assert.deepEqual(listed.sessions[0]?.workContextMeta?.sections, [
+      'WORK_HEADER',
+      'LIVING_SPEC',
+      'STAGE_DIRECTIVE',
+    ])
+
+    await assert.rejects(
+      () => client.createSession({ cwd: '/repo/metis', workId: '   ' }),
+      /workId must be a non-empty string/,
+    )
+  })
 })

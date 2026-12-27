@@ -9,6 +9,7 @@ import {
   parseMcpToolCall,
   parseMetisOnAskPolicy,
   parseMetisSessionGrant,
+  parseWorkExecutionContextKind,
   resolveCanonicalRoleId,
   stripMcpSyntheticInputKeys,
   type HostSessionOrigin,
@@ -20,6 +21,7 @@ import {
   type MetisPermissionEvaluationResult,
   type MetisRoleSpec,
   type MetisSessionGrant,
+  type WorkExecutionContextKind,
 } from '@metis/protocol'
 import type { DelegationSessionMeta } from './metis-delegation-service.ts'
 import {
@@ -36,6 +38,16 @@ import type { MetisHostDshSessionPolicy } from './work-executor-driver.ts'
 
 export { normalizeEvalPathAgainstCwd }
 
+/** Compact persisted cursor (~120 B) tracking the last Work execution context delivered to a session. */
+export interface SessionWorkDeliveryCursor {
+  readonly lastDeliveredWorkRevision?: number
+  readonly lastDeliveredWorkHash?: string
+  readonly lastDeliveredWorkStage?: string
+  readonly lastDeliveryKind?: WorkExecutionContextKind
+  readonly lastDeliveryByteLength?: number
+  readonly lastDeliveryUpdatedAtMs?: number
+}
+
 export interface PersistedSessionMetaEntry {
   readonly roleId?: string
   readonly onAsk?: MetisOnAskPolicy
@@ -50,6 +62,12 @@ export interface PersistedSessionMetaEntry {
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
   readonly workId?: string
+  readonly lastDeliveredWorkRevision?: number
+  readonly lastDeliveredWorkHash?: string
+  readonly lastDeliveredWorkStage?: string
+  readonly lastDeliveryKind?: WorkExecutionContextKind
+  readonly lastDeliveryByteLength?: number
+  readonly lastDeliveryUpdatedAtMs?: number
   readonly workAllowedMcpVerbs?: readonly string[]
   readonly allowWorkspaceWrite?: boolean
   readonly updatedAtMs?: number
@@ -75,8 +93,12 @@ export interface SessionPolicyBinding {
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
   readonly workId?: string
-  /** In-memory only: optional Work OS context appended to prompt stack; NEVER persisted. */
-  readonly workContext?: string
+  readonly lastDeliveredWorkRevision?: number
+  readonly lastDeliveredWorkHash?: string
+  readonly lastDeliveredWorkStage?: string
+  readonly lastDeliveryKind?: WorkExecutionContextKind
+  readonly lastDeliveryByteLength?: number
+  readonly lastDeliveryUpdatedAtMs?: number
   /** In-memory only: optional delegated turn prompt append; NEVER persisted. */
   readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy
@@ -96,7 +118,12 @@ export interface BindSessionRoleInput {
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
   readonly workId?: string | null
-  readonly workContext?: string | null
+  readonly lastDeliveredWorkRevision?: number | null
+  readonly lastDeliveredWorkHash?: string | null
+  readonly lastDeliveredWorkStage?: string | null
+  readonly lastDeliveryKind?: WorkExecutionContextKind | null
+  readonly lastDeliveryByteLength?: number | null
+  readonly lastDeliveryUpdatedAtMs?: number | null
   readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy | null
 }
@@ -141,6 +168,7 @@ export interface AgentBaseSessionPolicyProviderLike {
   readonly getDeniedToolNames: (sessionId: string) => readonly string[] | undefined
   readonly getSessionCapabilities: (sessionId: string) => readonly string[] | undefined
   readonly getSessionOrigin?: (sessionId: string) => HostSessionOrigin | undefined
+  readonly onPolicyChanged?: (listener: (sessionId: string) => void) => () => void
 }
 
 export interface MetisSessionPolicyRegistryOptions {
@@ -710,6 +738,27 @@ export class MetisSessionPolicyRegistry {
           : undefined
         const delegatedFromEngine = optStr(rawEntry.delegatedFromEngine)
         const workId = optStr(rawEntry.workId)
+        const lastDeliveredWorkRevision =
+          typeof rawEntry.lastDeliveredWorkRevision === 'number' &&
+          Number.isInteger(rawEntry.lastDeliveredWorkRevision) &&
+          rawEntry.lastDeliveredWorkRevision >= 0
+            ? rawEntry.lastDeliveredWorkRevision
+            : undefined
+        const lastDeliveredWorkHash = optStr(rawEntry.lastDeliveredWorkHash)
+        const lastDeliveredWorkStage = optStr(rawEntry.lastDeliveredWorkStage)
+        const lastDeliveryKind = parseWorkExecutionContextKind(rawEntry.lastDeliveryKind)
+        const lastDeliveryByteLength =
+          typeof rawEntry.lastDeliveryByteLength === 'number' &&
+          Number.isInteger(rawEntry.lastDeliveryByteLength) &&
+          rawEntry.lastDeliveryByteLength >= 0
+            ? rawEntry.lastDeliveryByteLength
+            : undefined
+        const lastDeliveryUpdatedAtMs =
+          typeof rawEntry.lastDeliveryUpdatedAtMs === 'number' &&
+          Number.isFinite(rawEntry.lastDeliveryUpdatedAtMs) &&
+          rawEntry.lastDeliveryUpdatedAtMs > 0
+            ? rawEntry.lastDeliveryUpdatedAtMs
+            : undefined
         const verbs = Array.isArray(rawEntry.workAllowedMcpVerbs)
           ? rawEntry.workAllowedMcpVerbs.filter(
               (v): v is 'work_query' | 'work_recall' | 'work_signal' | 'work_mutate' =>
@@ -755,6 +804,12 @@ export class MetisSessionPolicyRegistry {
           ...(delegatedRoleId ? { delegatedRoleId } : {}),
           ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
           ...(workId ? { workId } : {}),
+          ...(lastDeliveredWorkRevision !== undefined ? { lastDeliveredWorkRevision } : {}),
+          ...(lastDeliveredWorkHash ? { lastDeliveredWorkHash } : {}),
+          ...(lastDeliveredWorkStage ? { lastDeliveredWorkStage } : {}),
+          ...(lastDeliveryKind ? { lastDeliveryKind } : {}),
+          ...(lastDeliveryByteLength !== undefined ? { lastDeliveryByteLength } : {}),
+          ...(lastDeliveryUpdatedAtMs !== undefined ? { lastDeliveryUpdatedAtMs } : {}),
           ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
         })
       } catch (entryErr) {
@@ -788,6 +843,22 @@ export class MetisSessionPolicyRegistry {
           ? { delegatedFromEngine: binding.delegatedFromEngine }
           : {}),
         ...(binding.workId ? { workId: binding.workId } : {}),
+        ...(binding.lastDeliveredWorkRevision !== undefined
+          ? { lastDeliveredWorkRevision: binding.lastDeliveredWorkRevision }
+          : {}),
+        ...(binding.lastDeliveredWorkHash
+          ? { lastDeliveredWorkHash: binding.lastDeliveredWorkHash }
+          : {}),
+        ...(binding.lastDeliveredWorkStage
+          ? { lastDeliveredWorkStage: binding.lastDeliveredWorkStage }
+          : {}),
+        ...(binding.lastDeliveryKind ? { lastDeliveryKind: binding.lastDeliveryKind } : {}),
+        ...(binding.lastDeliveryByteLength !== undefined
+          ? { lastDeliveryByteLength: binding.lastDeliveryByteLength }
+          : {}),
+        ...(binding.lastDeliveryUpdatedAtMs !== undefined
+          ? { lastDeliveryUpdatedAtMs: binding.lastDeliveryUpdatedAtMs }
+          : {}),
         ...(binding.dshWorkPolicy
           ? {
               workAllowedMcpVerbs: [...binding.dshWorkPolicy.allowedMcpVerbs],
@@ -851,12 +922,55 @@ export class MetisSessionPolicyRegistry {
         : input.workId !== undefined
           ? optStr(input.workId)
           : existing?.workId
-    const workContext =
-      input.workContext === null
+    const workIdChanged = input.workId !== undefined && workId !== existing?.workId
+    const lastDeliveredWorkRevision =
+      input.lastDeliveredWorkRevision === null
         ? undefined
-        : input.workContext !== undefined
-          ? optStr(input.workContext)
-          : existing?.workContext
+        : input.lastDeliveredWorkRevision !== undefined
+          ? input.lastDeliveredWorkRevision
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveredWorkRevision
+    const lastDeliveredWorkHash =
+      input.lastDeliveredWorkHash === null
+        ? undefined
+        : input.lastDeliveredWorkHash !== undefined
+          ? optStr(input.lastDeliveredWorkHash)
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveredWorkHash
+    const lastDeliveredWorkStage =
+      input.lastDeliveredWorkStage === null
+        ? undefined
+        : input.lastDeliveredWorkStage !== undefined
+          ? optStr(input.lastDeliveredWorkStage)
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveredWorkStage
+    const lastDeliveryKind =
+      input.lastDeliveryKind === null
+        ? undefined
+        : input.lastDeliveryKind !== undefined
+          ? input.lastDeliveryKind
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveryKind
+    const lastDeliveryByteLength =
+      input.lastDeliveryByteLength === null
+        ? undefined
+        : input.lastDeliveryByteLength !== undefined
+          ? input.lastDeliveryByteLength
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveryByteLength
+    const lastDeliveryUpdatedAtMs =
+      input.lastDeliveryUpdatedAtMs === null
+        ? undefined
+        : input.lastDeliveryUpdatedAtMs !== undefined
+          ? input.lastDeliveryUpdatedAtMs
+          : workIdChanged
+            ? undefined
+            : existing?.lastDeliveryUpdatedAtMs
     const systemPromptAppend =
       input.systemPromptAppend !== undefined
         ? optStr(input.systemPromptAppend)
@@ -886,7 +1000,12 @@ export class MetisSessionPolicyRegistry {
       ...(delegatedRoleId ? { delegatedRoleId } : {}),
       ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
       ...(workId ? { workId } : {}),
-      ...(workContext !== undefined ? { workContext } : {}),
+      ...(lastDeliveredWorkRevision !== undefined ? { lastDeliveredWorkRevision } : {}),
+      ...(lastDeliveredWorkHash ? { lastDeliveredWorkHash } : {}),
+      ...(lastDeliveredWorkStage ? { lastDeliveredWorkStage } : {}),
+      ...(lastDeliveryKind ? { lastDeliveryKind } : {}),
+      ...(lastDeliveryByteLength !== undefined ? { lastDeliveryByteLength } : {}),
+      ...(lastDeliveryUpdatedAtMs !== undefined ? { lastDeliveryUpdatedAtMs } : {}),
       ...(systemPromptAppend !== undefined ? { systemPromptAppend } : {}),
       ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
     }
@@ -894,6 +1013,71 @@ export class MetisSessionPolicyRegistry {
     this.persist()
     this.emitPolicyChanged(sessionId)
     return next
+  }
+
+  /**
+   * Read the persisted compact Work execution context delivery cursor for a session.
+   */
+  getWorkDeliveryCursor(sessionId: string): SessionWorkDeliveryCursor | undefined {
+    const binding = this.getSessionBinding(sessionId)
+    if (!binding) return undefined
+    if (
+      binding.lastDeliveredWorkRevision === undefined &&
+      !binding.lastDeliveredWorkHash &&
+      !binding.lastDeliveredWorkStage &&
+      !binding.lastDeliveryKind
+    ) {
+      return undefined
+    }
+    return {
+      ...(binding.lastDeliveredWorkRevision !== undefined
+        ? { lastDeliveredWorkRevision: binding.lastDeliveredWorkRevision }
+        : {}),
+      ...(binding.lastDeliveredWorkHash
+        ? { lastDeliveredWorkHash: binding.lastDeliveredWorkHash }
+        : {}),
+      ...(binding.lastDeliveredWorkStage
+        ? { lastDeliveredWorkStage: binding.lastDeliveredWorkStage }
+        : {}),
+      ...(binding.lastDeliveryKind ? { lastDeliveryKind: binding.lastDeliveryKind } : {}),
+      ...(binding.lastDeliveryByteLength !== undefined
+        ? { lastDeliveryByteLength: binding.lastDeliveryByteLength }
+        : {}),
+      ...(binding.lastDeliveryUpdatedAtMs !== undefined
+        ? { lastDeliveryUpdatedAtMs: binding.lastDeliveryUpdatedAtMs }
+        : {}),
+    }
+  }
+
+  /**
+   * Atomically update (or clear when `null`) the compact Work execution context
+   * delivery cursor persisted for `sessionId`.
+   */
+  updateWorkDeliveryCursor(
+    sessionId: string,
+    cursor: SessionWorkDeliveryCursor | null,
+    workId?: string,
+  ): SessionPolicyBinding {
+    if (cursor === null) {
+      return this.bindSessionRole(sessionId, {
+        ...(workId ? { workId } : {}),
+        lastDeliveredWorkRevision: null,
+        lastDeliveredWorkHash: null,
+        lastDeliveredWorkStage: null,
+        lastDeliveryKind: null,
+        lastDeliveryByteLength: null,
+        lastDeliveryUpdatedAtMs: null,
+      })
+    }
+    return this.bindSessionRole(sessionId, {
+      ...(workId ? { workId } : {}),
+      lastDeliveredWorkRevision: cursor.lastDeliveredWorkRevision ?? null,
+      lastDeliveredWorkHash: cursor.lastDeliveredWorkHash ?? null,
+      lastDeliveredWorkStage: cursor.lastDeliveredWorkStage ?? null,
+      lastDeliveryKind: cursor.lastDeliveryKind ?? null,
+      lastDeliveryByteLength: cursor.lastDeliveryByteLength ?? null,
+      lastDeliveryUpdatedAtMs: cursor.lastDeliveryUpdatedAtMs ?? this.now(),
+    })
   }
 
   setDshWorkPolicy(sessionId: string, policy: MetisHostDshSessionPolicy | null): void {
@@ -904,7 +1088,6 @@ export class MetisSessionPolicyRegistry {
       if (
         !existing.roleId &&
         !existing.onAsk &&
-        !existing.workContext &&
         !existing.systemPromptAppend &&
         !existing.origin &&
         !existing.parentSessionId &&
@@ -956,6 +1139,7 @@ export class MetisSessionPolicyRegistry {
     readonly origin?: HostSessionOrigin
     readonly subagentMode?: HostSessionSubagentMode
     readonly delegationDepth?: number
+    readonly workId?: string
   }): MetisPromptDelegationContext {
     this.ensureLoaded()
     const isSubagent = params.origin === 'subagent' || Boolean(optStr(params.parentSessionId))
@@ -1018,6 +1202,7 @@ export class MetisSessionPolicyRegistry {
       ...(mappedMode ? { subagentMode: mappedMode } : {}),
       currentDepth,
       effectiveMaxDepth,
+      ...(optStr(params.workId) ? { workBound: true } : {}),
     }
   }
 
@@ -1800,6 +1985,7 @@ export class MetisSessionPolicyRegistry {
           ...(binding.delegationDepth !== undefined
             ? { delegationDepth: binding.delegationDepth }
             : {}),
+          ...(binding.workId ? { workId: binding.workId } : {}),
         })
         const effectiveModelId =
           optStr(agent?.model) ?? optStr(role.runtime?.preferredModel ?? undefined)
@@ -1810,7 +1996,6 @@ export class MetisSessionPolicyRegistry {
           delegationContext,
           ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
           ...(this.brandName ? { brandName: this.brandName } : {}),
-          ...(binding.workContext ? { workContext: binding.workContext } : {}),
           includeIdentity: false,
         })
         if (binding.systemPromptAppend) {
@@ -1961,6 +2146,8 @@ export class MetisSessionPolicyRegistry {
         }
         return binding?.origin
       },
+
+      onPolicyChanged: (listener) => this.addPolicyChangeListener(listener),
     }
   }
 }

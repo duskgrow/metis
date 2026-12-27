@@ -20,6 +20,8 @@ import {
   parseHostSessionConfigOptionType,
   parseHostSessionState,
   parseHostSessionSubagentSource,
+  parseHostWorkContextDeliveryMode,
+  parseWorkExecutionContextKind,
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
@@ -118,6 +120,7 @@ import {
   type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
   type HostSessionRewindRequest,
+  type HostSessionWorkContextMeta,
   type HostSessionRewindResponse,
   type HostSessionSubagentMode,
   type HostSessionSummary,
@@ -1737,6 +1740,44 @@ function normalizeSessionArtifactContent(
   }
 }
 
+function normalizeSessionWorkContextMeta(raw: unknown): HostSessionWorkContextMeta | undefined {
+  if (!isRecord(raw)) return undefined
+  const workId = nonEmptyString(raw.workId)
+  if (!workId) return undefined
+  const deliveryMode = parseHostWorkContextDeliveryMode(raw.deliveryMode)
+  if (!deliveryMode) return undefined
+  const injected = typeof raw.injected === 'boolean' ? raw.injected : deliveryMode === 'injected_execution_context'
+  const injectedRevision = nonNegativeInt(raw.injectedRevision) ?? 0
+  const currentWorkRevision = nonNegativeInt(raw.currentWorkRevision)
+  const currentStage = nonEmptyString(raw.currentStage)
+  const deliveredStage = nonEmptyString(raw.deliveredStage)
+  const lastDeliveryKind = parseWorkExecutionContextKind(raw.lastDeliveryKind)
+  const stale = typeof raw.stale === 'boolean' ? raw.stale : undefined
+  const byteLength = nonNegativeInt(raw.byteLength) ?? 0
+  const sections = Array.isArray(raw.sections)
+    ? raw.sections.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : []
+  const artifactCount = nonNegativeInt(raw.artifactCount) ?? 0
+  const blockerCount = nonNegativeInt(raw.blockerCount) ?? 0
+  const updatedAtMs = finiteNumber(raw.updatedAtMs)
+  return {
+    workId,
+    injected,
+    deliveryMode,
+    injectedRevision,
+    ...(currentWorkRevision !== undefined ? { currentWorkRevision } : {}),
+    ...(currentStage !== undefined ? { currentStage } : {}),
+    ...(deliveredStage !== undefined ? { deliveredStage } : {}),
+    ...(lastDeliveryKind !== undefined ? { lastDeliveryKind } : {}),
+    ...(stale !== undefined ? { stale } : {}),
+    byteLength,
+    sections,
+    artifactCount,
+    blockerCount,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  }
+}
+
 function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
   if (!isRecord(value)) return undefined
   const sessionId = nonEmptyString(value.sessionId)
@@ -1748,6 +1789,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const engineDisplayName = nonEmptyString(value.engineDisplayName)
   const cwd = typeof value.cwd === 'string' ? value.cwd : ''
   const workspaceId = nonEmptyString(value.workspaceId)
+  const workId = nonEmptyString(value.workId)
+  const workContextMeta = normalizeSessionWorkContextMeta(value.workContextMeta)
   const title = nonEmptyString(value.title)
   const state = parseHostSessionState(value.state) ?? (value.archived === true ? 'archived' : 'idle')
   const archived = typeof value.archived === 'boolean' ? value.archived : state === 'archived'
@@ -1818,6 +1861,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     protocol,
     cwd,
     ...(workspaceId !== undefined ? { workspaceId } : {}),
+    ...(workId !== undefined ? { workId } : {}),
+    ...(workContextMeta !== undefined ? { workContextMeta } : {}),
     ...(title !== undefined ? { title } : {}),
     state,
     archived,
@@ -3450,6 +3495,13 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
           throw new Error('metis-client: createSession systemPromptAppend must be a string')
         }
         payload.systemPromptAppend = req.systemPromptAppend
+      }
+      if (req.workId !== undefined) {
+        const workId = nonEmptyString(req.workId)
+        if (!workId) {
+          throw new Error('metis-client: createSession workId must be a non-empty string')
+        }
+        payload.workId = workId
       }
 
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions, jsonPostInit(payload))

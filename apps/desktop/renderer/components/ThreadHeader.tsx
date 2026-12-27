@@ -27,6 +27,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { formatMetisRoleLabel } from "@metis/protocol/roles";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpSessionId } from "../bridge/electron-acp";
 import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
@@ -1091,6 +1092,8 @@ export function ThreadHeader({
       readonly title: string;
       readonly status: SessionItem["status"];
       readonly relation: "parent" | "sibling" | "subagent" | "work_peer";
+      readonly roleId?: string;
+      readonly roleName?: string;
       readonly shortcut?: string;
     }> = [];
     const seen = new Set<string>();
@@ -1107,6 +1110,8 @@ export function ThreadHeader({
         title: s.subagentLabel || s.subagentName || s.title,
         status: s.status,
         relation,
+        ...(s.roleId ? { roleId: s.roleId } : {}),
+        ...(s.roleName ? { roleName: s.roleName } : {}),
         ...(shortcut ? { shortcut } : {}),
       });
     };
@@ -1134,6 +1139,7 @@ export function ThreadHeader({
           if (s.origin === "subagent") continue;
           if (
             bindings[s.id] === linkedWork.id ||
+            s.workId === linkedWork.id ||
             s.pendingWorkId === linkedWork.id
           ) {
             push(s, "work_peer");
@@ -1228,7 +1234,7 @@ export function ThreadHeader({
               </>
             )}
 
-            {!isDraft && linkedWork && (
+            {linkedWork && (
               <>
                 <ChevronRight
                   size={11}
@@ -1261,7 +1267,7 @@ export function ThreadHeader({
                     disabled={workBindBusy}
                     onClick={() => void handleUnbindWork()}
                     aria-label="取消关联"
-                    title="取消关联到事项"
+                    title={isDraft ? "取消事项关联，转为独立草稿" : "取消关联到事项"}
                     data-testid="thread-work-unbind-btn"
                   >
                     <X size={10} aria-hidden="true" />
@@ -1437,6 +1443,10 @@ export function ThreadHeader({
                 <div className="thread-work-bind-list">
                   {siblingSwitchCandidates.map((cand) => {
                     const isCurrent = cand.id === session.id;
+                    const roleLabel = formatMetisRoleLabel(
+                      cand.roleId,
+                      cand.roleName ?? snapshot?.rolesByNode?.[session.hostId],
+                    );
                     return (
                       <button
                         key={cand.id}
@@ -1454,6 +1464,14 @@ export function ThreadHeader({
                         <span className="thread-work-bind-option-title">
                           {cand.relation === "subagent" ? `↳ ${cand.title}` : cand.title}
                         </span>
+                        {roleLabel && (
+                          <span
+                            className="thread-sibling-role-badge"
+                            data-testid={`thread-sibling-role-${cand.id}`}
+                          >
+                            {roleLabel}
+                          </span>
+                        )}
                         {isCurrent ? (
                           <span className="work-muted-hint">当前</span>
                         ) : cand.shortcut ? (

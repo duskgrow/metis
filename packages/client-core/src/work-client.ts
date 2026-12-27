@@ -303,6 +303,15 @@ export function buildWorkItemPath(query: WorkItemQuery | WorkId): string {
   )
   const params = new URLSearchParams()
   params.set('id', id)
+  if (typeof query !== 'string') {
+    if (query.includeContextPreview === true) {
+      params.set('includeContextPreview', '1')
+    }
+    const previewRoleId = nonEmptyString(query.previewRoleId)
+    if (previewRoleId) {
+      params.set('previewRoleId', previewRoleId)
+    }
+  }
   return appendQuery(METIS_WORK_ROUTES.item, params)
 }
 
@@ -759,7 +768,13 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
 
     async dispatch(req: WorkDispatchRequest): Promise<WorkDispatchResponse> {
       const title = requireNonEmptyField(req.title, 'title', 'dispatch')
-      const cwd = requireNonEmptyField(req.cwd, 'cwd', 'dispatch')
+      const workId = nonEmptyString(req.workId)
+      const cwd =
+        workId !== undefined
+          ? nonEmptyString(req.cwd)
+          : requireNonEmptyField(req.cwd, 'cwd', 'dispatch')
+      const handoffFromSessionId = nonEmptyString(req.handoffFromSessionId)
+      const handoffSummary = nonEmptyString(req.handoffSummary)
       let roleId = req.roleId
       if (roleId !== undefined) {
         const parsed = parseWorkDispatchRoleId(roleId)
@@ -780,12 +795,21 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
         }
         isolation = parsed
       }
+      const {
+        cwd: _ignoredCwd,
+        handoffFromSessionId: _ignoredHandoffSession,
+        handoffSummary: _ignoredHandoffSummary,
+        ...rest
+      } = req
       const raw = await transport.fetchJson(
         METIS_WORK_ROUTES.dispatch,
         jsonPostInit({
-          ...req,
+          ...rest,
           title,
-          cwd,
+          ...(workId !== undefined ? { workId } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(handoffFromSessionId !== undefined ? { handoffFromSessionId } : {}),
+          ...(handoffSummary !== undefined ? { handoffSummary } : {}),
           ...(roleId !== undefined ? { roleId } : {}),
           ...(isolation !== undefined ? { isolation } : {}),
         }),

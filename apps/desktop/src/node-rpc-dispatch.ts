@@ -984,8 +984,21 @@ async function dispatchWork(
         | WorkId
         | undefined;
       if (!id) return invalid("missing_work_id");
+      const includeContextPreview =
+        typeof p.includeContextPreview === "boolean"
+          ? p.includeContextPreview
+          : undefined;
+      const previewRoleId = strTrim(p, "previewRoleId");
       try {
-        return ok(await workClient.getItem({ id }));
+        return ok(
+          await workClient.getItem({
+            id,
+            ...(includeContextPreview !== undefined
+              ? { includeContextPreview }
+              : {}),
+            ...(previewRoleId ? { previewRoleId } : {}),
+          }),
+        );
       } catch (error) {
         if (isRuntimeRouteNotFound(error)) {
           return buildUnsupportedWorkWriteError();
@@ -1738,7 +1751,10 @@ async function dispatchWork(
     case "work:dispatch": {
       const title = strTrim(p, "title");
       const cwd = strTrim(p, "cwd");
-      if (!title || !cwd) return invalid("missing_work_dispatch_fields");
+      const workId = strTrim(p, "workId") as WorkId | undefined;
+      if (!title || (!cwd && !workId)) {
+        return invalid("missing_work_dispatch_fields");
+      }
       let roleId: WorkDispatchRequest["roleId"];
       if (p.roleId !== undefined) {
         const parsed = parseWorkDispatchRoleId(p.roleId);
@@ -1757,16 +1773,21 @@ async function dispatchWork(
         PROMPT_IMAGE_ATTACHMENT_LIMITS,
       );
       if (!parsedAttachments.ok) return invalid(parsedAttachments.error);
+      const handoffFromSessionId = strTrim(p, "handoffFromSessionId");
+      const handoffSummary =
+        typeof p.handoffSummary === "string" && p.handoffSummary.trim()
+          ? p.handoffSummary.trim()
+          : undefined;
       const req: WorkDispatchRequest = {
         title,
-        cwd,
+        ...(cwd ? { cwd } : {}),
         ...(typeof p.prompt === "string" ? { prompt: p.prompt } : {}),
         ...(parsedAttachments.attachments.length > 0
           ? { attachments: parsedAttachments.attachments }
           : {}),
         ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
         ...(typeof p.livingSpec === "string" ? { livingSpec: p.livingSpec } : {}),
-        ...(strTrim(p, "workId") ? { workId: strTrim(p, "workId") as WorkId } : {}),
+        ...(workId ? { workId } : {}),
         ...(p.projectKey === null || typeof p.projectKey === "string"
           ? {
               projectKey:
@@ -1787,6 +1808,8 @@ async function dispatchWork(
         ...(strTrim(p, "baseBranch")
           ? { baseBranch: strTrim(p, "baseBranch") }
           : {}),
+        ...(handoffFromSessionId ? { handoffFromSessionId } : {}),
+        ...(handoffSummary ? { handoffSummary } : {}),
         ...(strTrim(p, "provider") ? { provider: strTrim(p, "provider") } : {}),
         ...(strTrim(p, "model") ? { model: strTrim(p, "model") } : {}),
         ...(strTrim(p, "reasoningEffort")
@@ -2724,6 +2747,7 @@ export async function dispatchNodeRpc(
           }
         }
         const roleId = strTrim(p, "roleId");
+        const workId = strTrim(p, "workId");
         let onAsk: MetisOnAskPolicy | undefined;
         if (p.onAsk !== undefined) {
           onAsk = parseMetisOnAskPolicy(p.onAsk);
@@ -2740,6 +2764,7 @@ export async function dispatchNodeRpc(
               ...(cwd ? { cwd } : {}),
               ...(workspaceId ? { workspaceId } : {}),
               ...(sessionId ? { sessionId } : {}),
+              ...(workId ? { workId } : {}),
               ...(agentPreset ? { agentPreset } : {}),
               ...(title ? { title } : {}),
               ...(permissionMode ? { permissionMode } : {}),
@@ -2761,6 +2786,22 @@ export async function dispatchNodeRpc(
           if (!isRuntimeRouteNotFound(error)) {
             return toAcpHttpError(error);
           }
+          const tryLegacyWorkBind = async (
+            targetSessionId: string,
+          ): Promise<boolean> => {
+            if (!workId) return false;
+            try {
+              const workClient = createHandleWorkClient(handle);
+              await workClient.bindSession({
+                action: "bind",
+                sessionId: targetSessionId,
+                workId: workId as WorkId,
+              });
+              return true;
+            } catch {
+              return false;
+            }
+          };
           if (isAcpTarget) {
             const driverId = provider!.slice("acp:".length).trim();
             if (!driverId || !rawCwd) {
@@ -2818,19 +2859,27 @@ export async function dispatchNodeRpc(
                   );
                   if (!cfgRes.ok) return cfgRes;
                 }
+                const boundWork = await tryLegacyWorkBind(createdSessionId);
                 const converted = legacySessionRaw
-                  ? convertLegacyAcpSessionSummary({
-                      ...legacySessionRaw,
-                      driverId: strTrim(legacySessionRaw, "driverId") ?? driverId,
-                      ...(permissionMode ? { permissionMode } : {}),
-                      ...(model && model !== "default" ? { model } : {}),
-                      ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-                    })
+                  ? {
+                      ...convertLegacyAcpSessionSummary({
+                        ...legacySessionRaw,
+                        driverId:
+                          strTrim(legacySessionRaw, "driverId") ?? driverId,
+                        ...(permissionMode ? { permissionMode } : {}),
+                        ...(model && model !== "default" ? { model } : {}),
+                        ...(reasoningEffort
+                          ? { effort: reasoningEffort }
+                          : {}),
+                      }),
+                      ...(boundWork && workId ? { workId } : {}),
+                    }
                   : undefined;
                 return ok({
                   ok: true,
                   sessionId: createdSessionId,
                   ...(converted ? { session: converted } : {}),
+                  ...(boundWork && workId ? { workId } : {}),
                 });
               }
               return ok(legacyRes);
@@ -2848,6 +2897,7 @@ export async function dispatchNodeRpc(
           const createdSessionId = isRecord(created)
             ? strTrim(created, "sessionId")
             : undefined;
+          let boundWork = false;
           if (createdSessionId) {
             if (provider && provider.toLowerCase() !== "dsh" && model) {
               await handle.invoke("session", "selectModel", [
@@ -2867,6 +2917,10 @@ export async function dispatchNodeRpc(
               );
               if (!permRes.ok) return permRes;
             }
+            boundWork = await tryLegacyWorkBind(createdSessionId);
+          }
+          if (boundWork && workId && isRecord(created)) {
+            return ok({ ...created, workId });
           }
           return ok(created);
         }

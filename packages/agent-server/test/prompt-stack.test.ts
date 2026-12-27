@@ -23,40 +23,49 @@ describe('Metis 3-layer engine-neutral prompt stack', () => {
     assert.equal(detectModelPromptTrait(''), 'generic')
   })
 
-  it('composes Layer 1 (identity + REFUSAL_IS_FINAL), Layer 2 (role + trait delta), runtime boundaries, and optional Layer 3 without upstream branding', () => {
+  it('composes strictly static Layer 1/2A/2B without volatile Work Context, and excludes reviewer from Work-bound DELEGATION_ROSTER (D2)', () => {
     const orchestrator = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
 
-    const geminiStack = composeMetisPromptStack({
+    const standaloneStack = composeMetisPromptStack({
       role: orchestrator,
       availableRoles: BUILTIN_METIS_ROLES,
       modelId: 'gemini-3-pro',
-      workContext: 'Work item wrk_42: implement permission engine.',
     })
     assert.deepEqual(
-      geminiStack.sections.map((s) => s.id),
-      ['metis-identity', 'metis-role', 'metis-runtime-boundaries', 'metis-work-context'],
+      standaloneStack.sections.map((s) => s.id),
+      ['metis-identity', 'metis-role', 'metis-runtime-boundaries'],
     )
-    assert.match(geminiStack.sections[0]!.content, /Metis/)
-    assert.match(geminiStack.sections[0]!.content, /METIS_HOME/)
-    assert.match(geminiStack.sections[0]!.content, /REFUSAL_IS_FINAL/)
-    assert.match(geminiStack.sections[1]!.content, /<TOOL_CALL_MANDATE>/)
-    assert.match(geminiStack.sections[2]!.content, /<ROLE_BOUNDARIES>/)
-    assert.match(geminiStack.sections[2]!.content, /<DELEGATION_ROSTER>/)
-    // Non-delegatable chief must NOT appear in orchestrator's delegation roster
-    assert.equal(geminiStack.sections[2]!.content.includes('| `chief` |'), false)
-    assert.ok(geminiStack.sections[2]!.content.includes('| `worker` |'))
-    assert.ok(geminiStack.sections[2]!.content.includes('| `explorer` |'))
-    assert.match(geminiStack.sections[2]!.content, /wait_ms/)
-    assert.match(geminiStack.sections[2]!.content, /notify_on_complete/)
-    assert.match(geminiStack.sections[2]!.content, /<METIS_CHILD_NOTIFICATION>/)
-    assert.match(geminiStack.sections[3]!.content, /wrk_42/)
-    assert.equal(/DeepSeek Harness/i.test(geminiStack.combinedText), false)
+    assert.equal(standaloneStack.combinedText.includes('# Work Context'), false)
+    assert.match(standaloneStack.sections[0]!.content, /Metis/)
+    assert.match(standaloneStack.sections[0]!.content, /METIS_HOME/)
+    assert.match(standaloneStack.sections[0]!.content, /REFUSAL_IS_FINAL/)
+    assert.match(standaloneStack.sections[1]!.content, /<TOOL_CALL_MANDATE>/)
+    assert.match(standaloneStack.sections[2]!.content, /<ROLE_BOUNDARIES>/)
+    assert.match(standaloneStack.sections[2]!.content, /<DELEGATION_ROSTER>/)
+    // Standalone non-Work orchestrator retains reviewer, worker, explorer, planner
+    assert.equal(standaloneStack.sections[2]!.content.includes('| `chief` |'), false)
+    assert.ok(standaloneStack.sections[2]!.content.includes('| `worker` |'))
+    assert.ok(standaloneStack.sections[2]!.content.includes('| `explorer` |'))
+    assert.ok(standaloneStack.sections[2]!.content.includes('| `reviewer` |'))
+    assert.match(standaloneStack.sections[2]!.content, /wait_ms/)
+    assert.match(standaloneStack.sections[2]!.content, /notify_on_complete/)
+    assert.match(standaloneStack.sections[2]!.content, /<METIS_CHILD_NOTIFICATION>/)
+    assert.equal(/DeepSeek Harness/i.test(standaloneStack.combinedText), false)
 
-    // Without workContext -> Layer 3 omitted
+    // D2: Work-bound orchestrator structurally omits reviewer from DELEGATION_ROSTER
+    const workBoundStack = composeMetisPromptStack({
+      role: orchestrator,
+      availableRoles: BUILTIN_METIS_ROLES,
+      delegationContext: { workBound: true },
+      modelId: 'gemini-3-pro',
+    })
+    assert.equal(workBoundStack.sections[2]!.content.includes('| `reviewer` |'), false)
+    assert.ok(workBoundStack.sections[2]!.content.includes('| `worker` |'))
+    assert.ok(workBoundStack.sections[2]!.content.includes('| `explorer` |'))
+
     const gptStack = composeMetisPromptStack({
       role: orchestrator,
       modelId: 'openai/gpt-5-codex',
-      workContext: '   ',
     })
     assert.deepEqual(
       gptStack.sections.map((s) => s.id),

@@ -101,6 +101,7 @@ import type {
   CreateSessionOptions,
   DesktopSnapshot,
   DraftGitConfig,
+  HostSessionWorkContextMeta,
   MessageItem,
   MetisCommandCategory,
   MetisOnAskPolicy,
@@ -174,6 +175,7 @@ export interface ElectronSessionActionDeps {
     nodeId: string,
     sessionId: string,
     workId: WorkId,
+    opts?: { readonly alreadyBound?: boolean },
   ) => Promise<void> | void;
 }
 
@@ -183,6 +185,7 @@ export type ElectronSessionActions = Pick<
   | "setDraftGitConfig"
   | "setDraftAdditionalDirectories"
   | "setDraftRole"
+  | "setDraftPendingWorkId"
   | "renameSession"
   | "toggleArchiveSession"
   | "archiveSession"
@@ -242,6 +245,8 @@ function extractCreatedSessionSummary(
   readonly onAsk?: MetisOnAskPolicy;
   readonly delegationDepth?: number;
   readonly sessionGrants?: readonly MetisSessionGrant[];
+  readonly workId?: WorkId;
+  readonly workContextMeta?: HostSessionWorkContextMeta;
 } {
   if (typeof data !== "object" || data === null) return {};
   const rec = data as Record<string, unknown>;
@@ -285,6 +290,36 @@ function extractCreatedSessionSummary(
   const sessionGrants = Array.isArray(sessionRec.sessionGrants)
     ? (sessionRec.sessionGrants as MetisSessionGrant[]).map((g) => ({ ...g }))
     : undefined;
+  const rawWorkId =
+    typeof sessionRec.workId === "string" && sessionRec.workId.trim()
+      ? sessionRec.workId.trim()
+      : typeof rec.workId === "string" && rec.workId.trim()
+        ? rec.workId.trim()
+        : undefined;
+  const workId = rawWorkId ? (rawWorkId as WorkId) : undefined;
+  const rawWcm =
+    typeof sessionRec.workContextMeta === "object" &&
+    sessionRec.workContextMeta !== null &&
+    !Array.isArray(sessionRec.workContextMeta)
+      ? (sessionRec.workContextMeta as Record<string, unknown>)
+      : undefined;
+  const workContextMeta: HostSessionWorkContextMeta | undefined =
+    rawWcm &&
+    typeof rawWcm.workId === "string" &&
+    typeof rawWcm.injected === "boolean" &&
+    typeof rawWcm.deliveryMode === "string" &&
+    typeof rawWcm.injectedRevision === "number" &&
+    typeof rawWcm.byteLength === "number" &&
+    Array.isArray(rawWcm.sections) &&
+    typeof rawWcm.artifactCount === "number" &&
+    typeof rawWcm.blockerCount === "number"
+      ? {
+          ...(rawWcm as unknown as HostSessionWorkContextMeta),
+          sections: rawWcm.sections.filter(
+            (s): s is string => typeof s === "string",
+          ),
+        }
+      : undefined;
   return {
     ...(additionalDirectories && additionalDirectories.length > 0
       ? { additionalDirectories }
@@ -295,6 +330,8 @@ function extractCreatedSessionSummary(
     ...(onAsk ? { onAsk } : {}),
     ...(delegationDepth !== undefined ? { delegationDepth } : {}),
     ...(sessionGrants !== undefined ? { sessionGrants } : {}),
+    ...(workId ? { workId } : {}),
+    ...(workContextMeta ? { workContextMeta } : {}),
   };
 }
 
@@ -1658,6 +1695,17 @@ export function createElectronSessionActions(
       if (modelChanged) {
         onRefreshCommands?.(draft);
       }
+    },
+    setDraftPendingWorkId(sessionId, workId) {
+      const draft = state.draftSession;
+      if (!draft || draft.id !== sessionId) return;
+      if (workId && workId.trim()) {
+        state.draftSession = { ...draft, pendingWorkId: workId.trim() as WorkId };
+      } else {
+        const { pendingWorkId: _drop, ...rest } = draft;
+        state.draftSession = rest;
+      }
+      emit();
     },
     async renameSession(sessionId, title) {
       const nodeId = nodeIdFor(sessionId);
@@ -3029,6 +3077,7 @@ export function createElectronSessionActions(
                 nodeId,
                 provider: targetProvider!,
                 cwd,
+                ...(draft.pendingWorkId ? { workId: draft.pendingWorkId } : {}),
                 ...(effectiveDraftModel ? { model: effectiveDraftModel } : {}),
                 ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
                 ...(draft.roleId ? { roleId: draft.roleId } : {}),
@@ -3174,6 +3223,10 @@ export function createElectronSessionActions(
               ...(createdMeta.sessionGrants !== undefined
                 ? { sessionGrants: createdMeta.sessionGrants }
                 : {}),
+              ...(createdMeta.workId ? { workId: createdMeta.workId } : {}),
+              ...(createdMeta.workContextMeta
+                ? { workContextMeta: createdMeta.workContextMeta }
+                : {}),
               updatedLabel: "刚刚",
               updatedAtMs: Date.now(),
               status: preparedSlashLine ? "idle" : "running",
@@ -3210,10 +3263,12 @@ export function createElectronSessionActions(
             }
             emit();
             if (draftPendingWorkId) {
+              const alreadyBound = createdMeta.workId === draftPendingWorkId;
               void onDraftMaterializedForWork?.(
                 nodeId,
                 newAcpId,
                 draftPendingWorkId,
+                { alreadyBound },
               );
             }
             onRefreshCommands?.(realSession);
@@ -3329,6 +3384,7 @@ export function createElectronSessionActions(
                 : draft.cwd && isFilesystemPath(draft.cwd)
                   ? { nodeId, cwd: draft.cwd }
                   : { nodeId }),
+            ...(draft.pendingWorkId ? { workId: draft.pendingWorkId } : {}),
             ...(draft.roleId ? { roleId: draft.roleId } : {}),
             ...(draft.provider && draft.model
               ? {
@@ -3509,6 +3565,10 @@ export function createElectronSessionActions(
             ...(createdDshMeta.sessionGrants !== undefined
               ? { sessionGrants: createdDshMeta.sessionGrants }
               : {}),
+            ...(createdDshMeta.workId ? { workId: createdDshMeta.workId } : {}),
+            ...(createdDshMeta.workContextMeta
+              ? { workContextMeta: createdDshMeta.workContextMeta }
+              : {}),
             project: effectiveProject,
             ...(worktreeResult
               ? {
@@ -3591,10 +3651,12 @@ export function createElectronSessionActions(
           }
           emit();
           if (draftPendingWorkId) {
+            const alreadyBound = createdDshMeta.workId === draftPendingWorkId;
             void onDraftMaterializedForWork?.(
               nodeId,
               realSessionId,
               draftPendingWorkId,
+              { alreadyBound },
             );
           }
           onRefreshCommands?.(realSession);

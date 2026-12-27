@@ -105,3 +105,24 @@
   - `WorkLifecycleReactor`、`WorkLeaseCoordinator`、`WorkArtifactBridge` 与 `work-auto-deps` 引入了更丰富的宿主机内协作状态（会话事件游标、审计去重快照、单飞调度锁），需依赖高覆盖率的确定性注入时钟/定时器单测锁死并发与边界条件；
   - Schema v4 迁移重建 `artifacts` 表以放宽 `kind` 约束并补充多模态列，在包含大量历史制品的账本首次打开时会执行一次事务内迁移与 FTS5 重建（存量低版本进程打开 v4 库时由 `ERR_SCHEMA_TOO_NEW` fail-closed 保护）；
   - 本期不实现 SVN/Review Board 驱动，非 Git 普通目录仅支持原地读写租约（`isolationKind: 'none'`），若需隔离检出仍须在后续阶段按 `WorkspacePort` 契约插拔对应驱动。
+
+## 修订注记（2026-12-27：执行上下文注入、角色重塑、自动验收闭环与 Tool Call 统一收口）
+
+在真实多项目连续运行验证后，对上述实现做以下不破坏 Schema v4 与 8 态状态机的架构收口：
+
+1. **三层正交提示词与统一执行上下文注入取代静态 System Prompt 承载 Work**：
+   - 将易变的 Work 上下文彻底移出 `composeMetisPromptStack`、AGY `compileRole` 与 DSH `getPromptSections`，System Prompt 仅保留核心不可变身份、权限硬边界与精简角色定义；领域规范沉淀至 Skills；
+   - 新增经 `MetisHostRuntime.sendPrompt` / `sendSystemExecutionTurn` 汇流的 DSH & ACP 同构执行上下文注入通道（`<METIS_EXECUTION_CONTEXT kind="work_snapshot|work_transition|work_delta|review_feedback|missing_outputs_nudge">` + 人类轮次外层 `<USER_MESSAGE>` 边界），支持 `POST /api/metis/sessions` 携带 `workId` 原子预绑定、跨重启游标恢复、零用户聊天气泡 XML 泄漏，以及内嵌于 `35px` `WorkStageBar(variant="thread")` 的 `WorkContextCapsule` / `WorkContextPopover` 透明可检视面板（经 `GET /api/metis/work/item?includeContextPreview=1` 按需拉取原文）。
+2. **角色定位重塑与 Work 绑定会话结构化排除 `reviewer` 委派**：
+   - 精简 5 内置角色 System Prompt，`planner.delegation.allow` 收敛为 `['explorer']`，`explorer` 可直接主理只读调研类 `active` 事项；
+   - 在 `prompt-stack.ts` 编译 `<DELEGATION_ROSTER>` 与 `MetisDelegationService` 校验委派目标时，凡当前会话已绑定至 Work 事项，程序层直接**结构化排除审查类角色**（`runtime.workRole === 'audit' || id === 'reviewer'`），让独立验收完全由反应器自动闭环主导，同时保留非 Work 独立会话按需委派 `reviewer` 的能力。
+3. **主线流转收敛、`QuickSummonBar` 二段起点与统一阶段交接**：
+   - `QuickSummonBar`「派后台」移除「直接执行」与隔离分支开关，收敛为 **`先出方案`（默认，`planner → shaping`）** 与 **`只读调研`（`explorer → active`）**，消除 `planFirst × roleId` 死锁；隔离分支迁至 `shaping/ready → active` 的显式阶段交接入口；
+   - 以 `resolveWorkStagePrimaryAction` 统一 `WorkStageBar`、`WorkInlineDecisionStrip`、`WorkStageDrawer` 与 `WorkItemHomeView` 的阶段交接动作，修复只读会话遮蔽执行交接入口问题；解耦显式角色补充对话 **`+ 新建对话 · <推荐角色> ▾`**（动态读取节点全量角色目录），全端统一消费 `@metis/protocol` `METIS_BUILTIN_ROLE_LABELS` 兜底词表，并将总览 `Autopilot` 胶囊升级为含中性空心点 **`默认人工把关`** 的诚实四态。
+4. **执行 ↔ 验收自动乒乓闭环、全量合格事项自动通过与 `in_place` Diff 归属过滤**：
+   - 严控 `active → review` 门控：`observe`/`off` 下仅显式 `stage_ready(review)` 或人工提交才进入验收（杜绝讨论轮次误推）；`explorer` 调研事项支持显式 `stage_ready(review)` 跳过 Diff 直接入审；
+   - 独立 `reviewer` 审查、返工（上限提升至 `DEFAULT_MAX_AUTO_REWORK = 3`）与缺产出追问统一走 `sendSystemExecutionTurn` 注入系统执行上下文（零伪造人类消息）；独立 `reviewer` 给出 `approved` 且满足预期产出与安全护栏时，**面向全部合格事项自动流转 `review → done`**；
+   - `in_place` 共享目录引入运行起点 `InPlaceGitBaselineSnapshot` 与主/子会话触达路径归属过滤，彻底隔离并发事项脏树串扰。
+5. **可扩展能力驱动的扁平 4 动词 Work Tool Call 单一事实源**：
+   - `packages/work-core/src/mcp/tools.ts` 成为 ACP Shim 与 DSH `@metis/agent-base` 的唯一 Schema 事实源，以开放策略 `WorkToolPolicySpec` 按任意内置或自定义角色的能力/沙箱/`workRole` 动态生成裁剪 Schema（不写死闭集 5 角色），统一字节预算计量 `measureWorkMcpToolsBytes` 严守 `<= 2,560 B` 硬上限；
+   - 将 `work_signal` 移出 DSH 写审批组，退役全部 V1 僵尸 `op`，拍平 `data`/`payload` 黑盒，收敛为 6 个扁平 V2 信号（含 `report_artifact` 单事务真落盘 CAS 与 `planner` `shaping` 回写 `update_spec`），并同步升级桌面端 `ToolCallCards` 语义化中文轨迹动词。

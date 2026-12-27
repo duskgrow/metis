@@ -58,7 +58,9 @@ test('maps permission modes to mutating tool approval requirements', () => {
   assert.equal(toolRequiresMetisApproval('default', 'mcp__metis-work__work_query'), false)
   assert.equal(toolRequiresMetisApproval('auto-edit', 'mcp__metis-work__work_recall'), false)
   assert.equal(toolRequiresMetisApproval('default', 'mcp__metis-work__work_mutate'), true)
-  assert.equal(toolRequiresMetisApproval('auto-edit', 'mcp__metis-work__work_signal'), true)
+  // work_signal is classified as non-write signal tool (role-enforced inside MetisWorkService.callTool)
+  assert.equal(toolRequiresMetisApproval('auto-edit', 'mcp__metis-work__work_signal'), false)
+  assert.equal(toolRequiresMetisApproval('default', 'work_signal'), false)
 })
 
 test('parses DSH MCP tool names across prefixes and call_mcp_tool wrappers', () => {
@@ -132,7 +134,7 @@ test('classifies MCP access with destructiveHint precedence and fail-closed defa
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_query' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_recall' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_mutate' }), 'write')
-  assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_signal' }), 'write')
+  assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_signal' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis-work', mcpTool: 'work_other' }), 'unknown')
 })
 
@@ -143,20 +145,20 @@ test('decides permissions for MCP tools across all four permission modes', () =>
   assert.equal(decideMetisDshToolPermission('plan', 'mcp__github__create_issue'), 'deny')
   assert.equal(decideMetisDshToolPermission('full-access', 'mcp__github__create_issue'), 'allow')
 
-  // Built-in metis-work read verbs auto-allow in all modes
+  // Built-in metis-work read and signal verbs auto-allow in all modes (role-gated inside MetisWorkService)
   for (const mode of ['plan', 'default', 'auto-edit', 'full-access'] as const) {
     assert.equal(decideMetisDshToolPermission(mode, 'mcp__metis-work__work_query'), 'allow')
     assert.equal(decideMetisDshToolPermission(mode, 'mcp__metis-work__work_recall'), 'allow')
     assert.equal(decideMetisDshToolPermission(mode, 'mcp_metis_work_work_query'), 'allow')
+    assert.equal(decideMetisDshToolPermission(mode, 'mcp__metis-work__work_signal'), 'allow')
+    assert.equal(decideMetisDshToolPermission(mode, 'work_signal'), 'allow')
   }
 
-  // Built-in metis-work write verbs require approval or deny in plan
-  for (const tool of ['mcp__metis-work__work_mutate', 'mcp__metis-work__work_signal']) {
-    assert.equal(decideMetisDshToolPermission('default', tool), 'ask')
-    assert.equal(decideMetisDshToolPermission('auto-edit', tool), 'ask')
-    assert.equal(decideMetisDshToolPermission('plan', tool), 'deny')
-    assert.equal(decideMetisDshToolPermission('full-access', tool), 'allow')
-  }
+  // Built-in metis-work write verb (work_mutate) requires approval or deny in plan
+  assert.equal(decideMetisDshToolPermission('default', 'mcp__metis-work__work_mutate'), 'ask')
+  assert.equal(decideMetisDshToolPermission('auto-edit', 'mcp__metis-work__work_mutate'), 'ask')
+  assert.equal(decideMetisDshToolPermission('plan', 'mcp__metis-work__work_mutate'), 'deny')
+  assert.equal(decideMetisDshToolPermission('full-access', 'mcp__metis-work__work_mutate'), 'allow')
 
   // Annotated MCP tools via exec.annotations / tool / definition / schema / toolSet
   const directReadAnnotatedExec: ToolExecutionLike = {
@@ -290,13 +292,13 @@ test('pre-execute gate asks for tools allowed by the active preset mode', async 
   assert.equal((await listener(exec('mcp__metis-work__work_query'), allowNext)).kind, 'allow')
   assert.equal((await listener(exec('mcp__metis-work__work_recall'), allowNext)).kind, 'allow')
   assert.equal((await listener(exec('mcp__metis-work__work_mutate'), allowNext)).kind, 'ask')
-  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'ask')
+  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'allow')
 
-  // auto-edit must NOT auto-approve external MCP or metis-work mutations
+  // auto-edit must NOT auto-approve external MCP or metis-work work_mutate (work_signal passes through)
   currentPreset = 'auto-edit'
   assert.equal((await listener(exec('mcp__github__create_issue'), allowNext)).kind, 'ask')
   assert.equal((await listener(exec('mcp__metis-work__work_mutate'), allowNext)).kind, 'ask')
-  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'ask')
+  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'allow')
   assert.equal((await listener(exec('mcp__metis-work__work_query'), allowNext)).kind, 'allow')
 
   // plan must fail-closed IMMEDIATELY (without invoking downstream next()) for non-read-only MCP
@@ -315,7 +317,7 @@ test('pre-execute gate asks for tools allowed by the active preset mode', async 
   })
 
   assert.equal((await listener(exec('mcp__metis-work__work_mutate'), allowNext)).kind, 'deny')
-  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'deny')
+  assert.equal((await listener(exec('mcp__metis-work__work_signal'), allowNext)).kind, 'allow')
   assert.equal((await listener(exec('mcp__metis-work__work_query'), allowNext)).kind, 'allow')
   assert.equal((await listener(exec('mcp__metis-work__work_recall'), allowNext)).kind, 'allow')
 
@@ -559,20 +561,14 @@ test('detects and gates vendor-prefixed and mixed-case MCP tools across all perm
   const metisWorkWriteCases: ReadonlyArray<{
     readonly name: string
     readonly arguments?: unknown
-    readonly expectedTool: 'work_mutate' | 'work_signal'
+    readonly expectedTool: 'work_mutate'
   }> = [
     { name: 'mcp__metis_work__work_mutate', expectedTool: 'work_mutate' },
-    { name: 'MCP__METIS-WORK__WORK_SIGNAL', expectedTool: 'work_signal' },
     { name: 'default_api:mcp_METIS_WORK_WORK_MUTATE', expectedTool: 'work_mutate' },
     {
       name: 'default_api:call_mcp_tool',
       arguments: { ServerName: 'metis_work', ToolName: 'WORK_MUTATE' },
       expectedTool: 'work_mutate',
-    },
-    {
-      name: 'tools/call_mcp_tool',
-      arguments: { ServerName: 'METIS_WORK', ToolName: 'Work_Signal' },
-      expectedTool: 'work_signal',
     },
   ]
 
@@ -596,11 +592,33 @@ test('detects and gates vendor-prefixed and mixed-case MCP tools across all perm
     )
   }
 
+  // Mixed-case metis-work work_signal variants parse cleanly and auto-allow (role-gated inside MetisWorkService)
+  for (const item of [
+    { name: 'MCP__METIS-WORK__WORK_SIGNAL', arguments: undefined },
+    {
+      name: 'tools/call_mcp_tool',
+      arguments: { ServerName: 'METIS_WORK', ToolName: 'Work_Signal' },
+    },
+  ]) {
+    assert.deepEqual(
+      parseDshMcpTool(item.name, item.arguments),
+      { mcpServer: 'metis-work', mcpTool: 'work_signal' },
+      item.name,
+    )
+    const exec: ToolExecutionLike = {
+      name: item.name,
+      ...(item.arguments !== undefined ? { arguments: item.arguments } : {}),
+    }
+    for (const mode of ['plan', 'default', 'auto-edit', 'full-access'] as const) {
+      assert.equal(decideMetisDshToolPermission(mode, exec), 'allow', `${mode}:${item.name}`)
+    }
+  }
+
   // Direct classifyDshMcpAccess calls also normalize metis-work server/tool casing
   assert.equal(classifyDshMcpAccess({ mcpServer: 'METIS_WORK', mcpTool: 'WORK_QUERY' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'Metis-Work', mcpTool: 'Work_Recall' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis_work', mcpTool: 'WORK_MUTATE' }), 'write')
-  assert.equal(classifyDshMcpAccess({ mcpServer: 'METIS-WORK', mcpTool: 'Work_Signal' }), 'write')
+  assert.equal(classifyDshMcpAccess({ mcpServer: 'METIS-WORK', mcpTool: 'Work_Signal' }), 'read')
 })
 
 test('registers engine-neutral metis-identity section with REFUSAL_IS_FINAL using real DSH PromptSection contract', () => {
@@ -2088,4 +2106,251 @@ test('registers in-process METIS_WORK_TOOL_SPECS scoped by work capabilities and
   )
   assert.equal(sidecarRunCodePreExec.kind, 'deny')
   assert.match(sidecarRunCodePreExec.reason, /sidecar/i)
+})
+
+test('agent/created prefers dynamic workService.getToolDefinitionsForSession and keeps flat V2 METIS_WORK_TOOL_SPECS fallback aligned', () => {
+  // 1. Verify flat V2 fallback schema has all 6 V2 work_signal ops and zero opaque data/payload black boxes
+  const signalSpec = METIS_WORK_TOOL_SPECS.find((s) => s.name === 'work_signal')
+  assert.ok(signalSpec)
+  const signalProps = (signalSpec.parameters as { properties: Record<string, { enum?: string[] }> })
+    .properties
+  assert.deepEqual(signalProps.op?.enum, [
+    'stage_ready',
+    'needs_input',
+    'propose_split',
+    'report_blocker',
+    'report_artifact',
+    'update_spec',
+  ])
+  assert.equal('payload' in signalProps, false)
+  const mutateSpec = METIS_WORK_TOOL_SPECS.find((s) => s.name === 'work_mutate')
+  assert.ok(mutateSpec)
+  const mutateProps = (mutateSpec.parameters as { properties: Record<string, unknown> }).properties
+  assert.equal('data' in mutateProps, false)
+
+  // 2. Dynamic getToolDefinitionsForSession overrides fallback with role-trimmed definitions
+  const customReviewerDefs = [
+    {
+      name: 'work_query' as const,
+      description: 'Query work, list, frontier, or graph.',
+      inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['show'] } }, required: ['op'] },
+    },
+    {
+      name: 'work_signal' as const,
+      description: 'Emit work signal or artifact.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['stage_ready', 'needs_input', 'report_artifact'] },
+          artifactKind: { type: 'string', enum: ['review', 'proof', 'note'] },
+          verdict: { type: 'string', enum: ['approved', 'changes_requested', 'ambiguous'] },
+        },
+        required: ['op'],
+      },
+    },
+  ]
+
+  let agentCreatedListener: ((payload: unknown) => void) | undefined
+  const workService: MetisWorkServiceLike = {
+    async callTool() {
+      return { result: { ok: true } }
+    },
+    getToolDefinitionsForSession(sid) {
+      if (sid === 'sess-reviewer') return customReviewerDefs
+      if (sid === 'sess-zero-cap') return []
+      if (sid === 'sess-throw') throw new Error('boom')
+      return undefined
+    },
+  }
+
+  apply({
+    metisWorkService: workService,
+    on(event, listener) {
+      if (event === 'agent/created') agentCreatedListener = listener
+    },
+  })
+  assert.ok(agentCreatedListener)
+
+  const registerFor = (sid: string): Map<string, DshNativeToolDefinitionLike> => {
+    const map = new Map<string, DshNativeToolDefinitionLike>()
+    agentCreatedListener!({
+      agent: {
+        id: sid,
+        session: { id: sid },
+        ctx: {
+          tools: {
+            register: (def: DshNativeToolDefinitionLike) => {
+              map.set(def.name, def)
+            },
+          },
+        },
+      },
+    })
+    return map
+  }
+
+  const reviewerTools = registerFor('sess-reviewer')
+  assert.deepEqual([...reviewerTools.keys()], ['work_query', 'work_signal'])
+  assert.deepEqual(reviewerTools.get('work_signal')?.parameters, customReviewerDefs[1]!.inputSchema)
+  assert.equal(reviewerTools.get('work_query')?.isConcurrencySafe?.({}), true)
+
+  // Empty array from dynamic provider registers zero work tools (no unintended fallback)
+  const zeroCapTools = registerFor('sess-zero-cap')
+  assert.deepEqual([...zeroCapTools.keys()], [])
+
+  // Undefined or throwing provider safely falls back to METIS_WORK_TOOL_SPECS
+  const fallbackTools = registerFor('sess-default')
+  assert.deepEqual(
+    [...fallbackTools.keys()],
+    ['work_query', 'work_mutate', 'work_recall', 'work_signal'],
+  )
+  const thrownFallbackTools = registerFor('sess-throw')
+  assert.deepEqual(
+    [...thrownFallbackTools.keys()],
+    ['work_query', 'work_mutate', 'work_recall', 'work_signal'],
+  )
+})
+
+test('agent/created reconciles live agent Work/delegation/config tools and restrictions when bindSessionRole fires onPolicyChanged afterwards', () => {
+  type BoundRole = 'orchestrator' | 'planner' | 'reviewer' | 'sidecar'
+  const bindings = new Map<string, BoundRole>()
+  const policyListeners = new Set<(sessionId: string) => void>()
+
+  const policyProvider: MetisSessionPolicyProvider = {
+    getSessionOrigin(sid) {
+      return bindings.get(sid) === 'sidecar' ? 'sidecar' : undefined
+    },
+    getSessionCapabilities(sid) {
+      const role = bindings.get(sid)
+      if (!role) return undefined
+      if (role === 'sidecar') return []
+      if (role === 'orchestrator') return ['work.read', 'work.signal', 'work.mutate', 'agents.delegate', 'metis.config']
+      if (role === 'planner') return ['work.read', 'work.signal', 'agents.delegate']
+      return ['work.read', 'work.signal']
+    },
+    getDeniedToolNames(sid) {
+      const role = bindings.get(sid)
+      if (!role || role === 'orchestrator') return undefined
+      if (role === 'sidecar') return ['read', 'write', 'bash']
+      return ['write', 'bash']
+    },
+    onPolicyChanged(listener) {
+      policyListeners.add(listener)
+      return () => policyListeners.delete(listener)
+    },
+  }
+
+  const workService: MetisWorkServiceLike = {
+    async callTool() {
+      return { result: { ok: true } }
+    },
+    getToolDefinitionsForSession(sid) {
+      const role = bindings.get(sid)
+      if (role === 'sidecar') return []
+      if (role === 'orchestrator') {
+        return [
+          { name: 'work_query', description: 'query', inputSchema: { type: 'object', properties: { op: { enum: ['show'] } } } },
+          { name: 'work_mutate', description: 'mutate', inputSchema: { type: 'object', properties: { op: { enum: ['create'] } } } },
+          { name: 'work_recall', description: 'recall', inputSchema: { type: 'object', properties: { op: { enum: ['search'] } } } },
+          { name: 'work_signal', description: 'signal', inputSchema: { type: 'object', properties: { op: { enum: ['stage_ready'] } } } },
+        ]
+      }
+      if (role === 'planner') {
+        return [
+          { name: 'work_query', description: 'query', inputSchema: { type: 'object', properties: { op: { enum: ['show'] } } } },
+          { name: 'work_recall', description: 'recall', inputSchema: { type: 'object', properties: { op: { enum: ['search'] } } } },
+          { name: 'work_signal', description: 'planner signal', inputSchema: { type: 'object', properties: { op: { enum: ['stage_ready', 'update_spec'] } } } },
+        ]
+      }
+      if (role === 'reviewer') {
+        return [
+          { name: 'work_query', description: 'query', inputSchema: { type: 'object', properties: { op: { enum: ['show'] } } } },
+          { name: 'work_signal', description: 'reviewer signal', inputSchema: { type: 'object', properties: { op: { enum: ['report_artifact'] }, verdict: { enum: ['approved', 'changes_requested'] } } } },
+        ]
+      }
+      // Unbound fail-closed explorer fallback (mirrors MetisWorkService before bindSessionRole)
+      return [
+        { name: 'work_query', description: 'explorer query', inputSchema: { type: 'object', properties: { op: { enum: ['show'] } } } },
+        { name: 'work_recall', description: 'explorer recall', inputSchema: { type: 'object', properties: { op: { enum: ['search'] } } } },
+        { name: 'work_signal', description: 'explorer signal', inputSchema: { type: 'object', properties: { op: { enum: ['needs_input'] } } } },
+      ]
+    },
+  }
+
+  let onAgentCreated: ((payload: unknown) => void) | undefined
+  apply({
+    metisSessionPolicy: policyProvider,
+    metisWorkService: workService,
+    metisDelegationService: { async callTool() { return { result: { ok: true } } } },
+    metisConfigService: { async callTool() { return { result: { ok: true } } } },
+    on(event, listener) {
+      if (event === 'agent/created') onAgentCreated = listener
+    },
+  })
+  assert.ok(onAgentCreated)
+
+  const spawnAgentThenBind = (sid: string, role: BoundRole) => {
+    const activeTools = new Map<string, DshNativeToolDefinitionLike>()
+    const activeRestrictions = new Set<string>()
+    const agent = {
+      id: sid,
+      session: { id: sid },
+      ctx: {
+        tools: {
+          view: () => ({ restrictableNames: new Set(['read', 'write', 'bash']) }),
+          register: (def: DshNativeToolDefinitionLike) => {
+            activeTools.set(def.name, def)
+            return () => {
+              if (activeTools.get(def.name) === def) activeTools.delete(def.name)
+            }
+          },
+          restrict: (filter: { readonly deny?: readonly string[] }) => {
+            const added = [...(filter.deny ?? [])]
+            for (const name of added) activeRestrictions.add(name)
+            return () => {
+              for (const name of added) activeRestrictions.delete(name)
+            }
+          },
+        },
+      },
+    }
+    // 1. Fire agent/created BEFORE bindSessionRole (reproduces DSH controller.create ordering!)
+    onAgentCreated!({ agent })
+    // Provisionally downgraded to explorer (no work_mutate)
+    assert.equal(activeTools.has('work_mutate'), false)
+
+    // 2. Now bindSessionRole fires onPolicyChanged(sid)
+    bindings.set(sid, role)
+    for (const listener of policyListeners) listener(sid)
+    return { activeTools, activeRestrictions }
+  }
+
+  // Orchestrator regains work_mutate + delegation + config tools
+  const orch = spawnAgentThenBind('dsh-orch', 'orchestrator')
+  assert.equal(orch.activeTools.has('work_mutate'), true)
+  assert.equal(orch.activeTools.has('agent_spawn'), true)
+  assert.equal(orch.activeTools.has('config_read'), true)
+  assert.equal(orch.activeRestrictions.size, 0)
+
+  // Planner regains update_spec, drops config_read, restricts write/bash
+  const plan = spawnAgentThenBind('dsh-plan', 'planner')
+  assert.equal(plan.activeTools.has('work_mutate'), false)
+  assert.equal(plan.activeTools.has('config_read'), false)
+  const planSignalOps = (plan.activeTools.get('work_signal')?.parameters as { properties: { op: { enum: string[] } } })
+    .properties.op.enum
+  assert.ok(planSignalOps.includes('update_spec'))
+  assert.equal(plan.activeRestrictions.has('write'), true)
+  assert.equal(plan.activeRestrictions.has('bash'), true)
+
+  // Reviewer regains verdict schema & drops agent_spawn/config_read
+  const rev = spawnAgentThenBind('dsh-rev', 'reviewer')
+  assert.equal(rev.activeTools.has('agent_spawn'), false)
+  assert.equal(rev.activeTools.has('work_mutate'), false)
+  const revProps = (rev.activeTools.get('work_signal')?.parameters as { properties: Record<string, unknown> }).properties
+  assert.ok('verdict' in revProps)
+
+  // Sidecar disposes ALL provisionally registered native tools and restricts global tools
+  const sidecar = spawnAgentThenBind('dsh-sidecar', 'sidecar')
+  assert.equal(sidecar.activeTools.size, 0, 'sidecar must dispose all provisional native tools on bind')
+  assert.deepEqual([...sidecar.activeRestrictions].sort(), ['bash', 'read', 'write'])
 })

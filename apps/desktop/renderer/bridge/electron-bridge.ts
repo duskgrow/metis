@@ -1829,7 +1829,37 @@ export function createElectronBridge(
       prefetchScheduler.preempt(reason);
     },
     onMessagesMutated: markMessagesDirty,
-    onDraftMaterializedForWork: (nodeId, sessionId, workId) => {
+    onDraftMaterializedForWork: (nodeId, sessionId, workId, opts) => {
+      if (opts?.alreadyBound) {
+        let nodeHints = optimisticWorkBindingsByNode.get(nodeId);
+        if (!nodeHints) {
+          nodeHints = new Map();
+          optimisticWorkBindingsByNode.set(nodeId, nodeHints);
+        }
+        nodeHints.set(sessionId, {
+          workId,
+          recordedAt: now(),
+        });
+        const nodeWork = state.workByNode?.[nodeId];
+        if (nodeWork?.bridge) {
+          state.workByNode = {
+            ...state.workByNode,
+            [nodeId]: {
+              ...nodeWork,
+              bridge: {
+                ...nodeWork.bridge,
+                sessionBindings: {
+                  ...nodeWork.bridge.sessionBindings,
+                  [sessionId]: workId,
+                },
+              },
+            },
+          };
+          emit();
+        }
+        void workActions.loadWorkBridge?.(nodeId);
+        return;
+      }
       if (!workActions.bindSessionToWork) return;
       void workActions
         .bindSessionToWork(nodeId, {

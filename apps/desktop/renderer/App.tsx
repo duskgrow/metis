@@ -33,7 +33,10 @@ import {
   type OpenFileReferenceOptions,
   type ParsedFileReference,
 } from "./bridge/path-utils";
-import { resolveHostTerminalSessionId } from "./bridge/snapshot-utils";
+import {
+  emitInfoToast,
+  resolveHostTerminalSessionId,
+} from "./bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
   CanvasMode,
@@ -52,6 +55,7 @@ import type {
   WorkActionResponse,
   WorkConflictResolution,
   WorkGlassBoxCardDto,
+  WorkHandoffDispatchOptions,
   WorkId,
   WorkRecordDto,
   WorkStatus,
@@ -805,9 +809,12 @@ function DesktopWorkspace({
   const activeWorkTitle =
     canvasMode === "work_item" ? (selectedWorkRecord?.title ?? null) : null;
   const activeSessionLinkedWork = useMemo(() => {
-    if (!activeSession || activeSession.isDraft) return null;
+    if (!activeSession) return null;
     const hostWorkState = snapshot.workByNode?.[activeSession.hostId];
-    const boundWorkId = hostWorkState?.bridge?.sessionBindings?.[activeSession.id];
+    const boundWorkId = activeSession.isDraft
+      ? activeSession.pendingWorkId
+      : (hostWorkState?.bridge?.sessionBindings?.[activeSession.id] ??
+        activeSession.workId);
     if (!boundWorkId) return null;
     return collectHostWorkMap(hostWorkState).get(boundWorkId) ?? null;
   }, [activeSession, snapshot.workByNode]);
@@ -2465,6 +2472,7 @@ function DesktopWorkspace({
       work: WorkRecordDto,
       cwd?: string | null,
       hostIdOverride?: string,
+      explicitRoleId?: string | null,
     ) => {
       const seq = ++workSessionCreateSeqRef.current;
       const targetHostId =
@@ -2482,12 +2490,14 @@ function DesktopWorkspace({
         ) ?? undefined;
       const workspaceArg =
         matchedWs?.id || matchedWs?.project || cleanCwd || cleanProject || "";
+      const trimmedExplicitRole = explicitRoleId?.trim() || "";
       const recommendedRoleId =
-        work.status === "shaping"
+        trimmedExplicitRole ||
+        (work.status === "shaping"
           ? "planner"
           : work.status === "review"
             ? "reviewer"
-            : "orchestrator";
+            : "orchestrator");
       if (canvasModeRef.current !== "session") {
         pushCurrentNavStop();
       }
@@ -2504,6 +2514,7 @@ function DesktopWorkspace({
       if (
         !created.isDraft &&
         !created.id.startsWith("draft:") &&
+        created.workId !== work.id &&
         bridge.bindSessionToWork
       ) {
         await bridge.bindSessionToWork(targetHostId, {
@@ -2521,6 +2532,76 @@ function DesktopWorkspace({
       focusComposer,
       pushCurrentNavStop,
       selectPrimaryTab,
+      snapshot.hosts,
+    ],
+  );
+  const handleHandoffWorkDispatch = useCallback(
+    async (
+      work: WorkRecordDto,
+      cwd?: string | null,
+      opts?: WorkHandoffDispatchOptions,
+      hostIdOverride?: string,
+    ) => {
+      const targetHostId =
+        hostIdOverride ||
+        activeSession?.hostId ||
+        selectedWorkHostId ||
+        activeNodeId ||
+        snapshot.hosts[0]?.id ||
+        "";
+      if (!targetHostId || !bridge.dispatchWork) {
+        emitInfoToast("当前节点暂不支持移交执行");
+        return;
+      }
+      const targetHost = snapshot.hosts.find((h) => h.id === targetHostId);
+      const cleanCwd = (opts?.cwd ?? cwd ?? "").trim();
+      const cleanProject = work.projectKey?.trim() || "";
+      const matchedWs =
+        !cleanCwd && cleanProject
+          ? targetHost?.workspaceEntries?.find(
+              (ws) => ws.project.toLowerCase() === cleanProject.toLowerCase(),
+            )
+          : undefined;
+      const effectiveCwd =
+        cleanCwd ||
+        matchedWs?.cwd?.trim() ||
+        (!work.workspaceMountId ? activeSession?.cwd?.trim() || "" : "");
+      const res = await bridge.dispatchWork(targetHostId, {
+        title: work.title,
+        workId: work.id,
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        roleId: opts?.roleId ?? "orchestrator",
+        ...(opts?.isolation ? { isolation: opts.isolation } : {}),
+        ...(opts?.createWorktree !== undefined
+          ? { createWorktree: opts.createWorktree }
+          : {}),
+        ...(opts?.handoffFromSessionId
+          ? { handoffFromSessionId: opts.handoffFromSessionId }
+          : {}),
+        ...(opts?.handoffSummary ? { handoffSummary: opts.handoffSummary } : {}),
+        ...(work.projectKey ? { projectKey: work.projectKey } : {}),
+      });
+      if (!res?.ok || !res.data) {
+        emitInfoToast(res?.error ?? "移交执行失败，请稍后重试");
+        return;
+      }
+      await Promise.allSettled([
+        bridge.loadWorkDigest?.(targetHostId),
+        bridge.loadWorkBridge?.(targetHostId),
+      ]);
+      setThreadWorkDockRefreshSeq((n) => n + 1);
+      setWorkExternalRefreshNonce((n) => n + 1);
+      if (opts?.openSessionAfterDispatch !== false && res.data.sessionId) {
+        selectSession(res.data.sessionId, targetHostId);
+      }
+    },
+    [
+      activeNodeId,
+      activeSession?.cwd,
+      activeSession?.hostId,
+      bridge,
+      selectSession,
+      selectedWorkHostId,
       snapshot.hosts,
     ],
   );
@@ -2853,6 +2934,7 @@ function DesktopWorkspace({
         !s.archived &&
         s.hostId === threadLinkedWorkHostId &&
         (bindings[s.id] === activeSessionLinkedWork.id ||
+          s.workId === activeSessionLinkedWork.id ||
           s.pendingWorkId === activeSessionLinkedWork.id),
     );
   }, [
@@ -3135,8 +3217,8 @@ function DesktopWorkspace({
                 : null
             }
             onFocusLiveActivityInGraph={handleFocusLiveActivityInGraph}
-            onCreateWorkSession={(work, cwd, hostId) =>
-              void handleCreateWorkSession(work, cwd, hostId)
+            onCreateWorkSession={(work, cwd, hostId, explicitRoleId) =>
+              void handleCreateWorkSession(work, cwd, hostId, explicitRoleId)
             }
             onOpenPacks={() => handleOpenPacks(activeNodeId)}
             installedPacksCount={installedPacksCount}
@@ -3301,6 +3383,14 @@ function DesktopWorkspace({
                     handleFocusProjectInGraph(projectKey)
                   }
                   onGoalHandoff={handleGoalHandoff}
+                  onHandoffWorkDispatch={(work, cwd, opts) =>
+                    handleHandoffWorkDispatch(
+                      work,
+                      cwd,
+                      opts,
+                      activeSession?.hostId,
+                    )
+                  }
                 />
               )}
             </div>

@@ -6,6 +6,8 @@ import {
   createWorkKernel,
   createWorkMcpServer,
   getWorkMcpToolsByteSize,
+  MAX_MCP_TOOLS_LIST_BYTES,
+  measureWorkMcpToolsBytes,
   SCHEMA_SQL,
   WorkKernelError,
 } from '../src/index.ts'
@@ -17,10 +19,25 @@ import {
 } from './helpers.ts'
 
 describe('Work OS v2 Hardening Regressions (work-core P0/P1/P2)', () => {
-  it('P0-1: rejects cross-Work work_signal injection across all ops on a bound MCP server and preserves exact byte budgets', async (t) => {
-    // Hard invariant: exact MCP schema byte sizes untouched
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
+  it('P0-1: rejects cross-Work work_signal injection across all ops on a bound MCP server and preserves monotonic byte budgets', async (t) => {
+    // Hard invariant: monotonic 5-role budgets + exact 10 B mcp_envelope vs tools_array relationship
+    const explorerBytes = measureWorkMcpToolsBytes('explorer')
+    const reviewerBytes = measureWorkMcpToolsBytes('reviewer')
+    const workerBytes = measureWorkMcpToolsBytes('worker')
+    const plannerBytes = measureWorkMcpToolsBytes('planner')
+    const orchBytes = measureWorkMcpToolsBytes('orchestrator')
+    assert.ok(explorerBytes < reviewerBytes)
+    assert.ok(reviewerBytes < workerBytes)
+    assert.ok(workerBytes < plannerBytes)
+    assert.ok(plannerBytes <= 1850)
+    assert.ok(orchBytes <= 2350 && orchBytes < MAX_MCP_TOOLS_LIST_BYTES)
+    assert.equal(getWorkMcpToolsByteSize('execute'), orchBytes)
+    assert.equal(getWorkMcpToolsByteSize('ask'), explorerBytes)
+    assert.equal(
+      measureWorkMcpToolsBytes('orchestrator', { format: 'mcp_envelope' }) -
+        measureWorkMcpToolsBytes('orchestrator', { format: 'tools_array' }),
+      10,
+    )
 
     const cleanup = createLifoCleanup(t)
     const dataDir = createTempDir(cleanup)

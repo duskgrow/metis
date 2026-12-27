@@ -2,9 +2,12 @@ import {
   isLazyMcpToolName,
   isSubagentDelegationToolName,
   mergeSubagentToolViewPayload,
+  parseExecutionContextEnvelope,
   parseMetisCommandCategory,
   parseMetisPromptContentParts,
+  unwrapMetisUserMessageEnvelope,
   type MetisPromptContentPart,
+  type ParsedExecutionContextEnvelope,
 } from "@metis/protocol/runtime";
 import {
   expandInlineContextTagsInContentParts,
@@ -1194,6 +1197,210 @@ export function applyToolResultToMessages(
   return false;
 }
 
+const WORK_STAGE_CN_LABELS: Readonly<Record<string, string>> = {
+  shaping: "立项",
+  ready: "就绪",
+  active: "执行",
+  review: "验收",
+  blocked: "受阻",
+  done: "完成",
+  superseded: "已替代",
+  composted: "已放弃",
+};
+
+function formatWorkStageCn(stage: string | undefined): string {
+  if (!stage) return "";
+  const key = stage.trim().toLowerCase();
+  return WORK_STAGE_CN_LABELS[key] ?? stage.trim();
+}
+
+function summarizeExecutionContextBody(body: string, fallback: string): string {
+  const withoutComments = body.replace(/<!--[\s\S]*?-->/g, "").trim();
+  if (!withoutComments) return fallback;
+  const lines = withoutComments
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return fallback;
+  const joined = lines.slice(0, 6).join("\n");
+  return joined.length > 400 ? `${joined.slice(0, 397)}…` : joined;
+}
+
+function buildExecutionContextSystemNote(
+  env: ParsedExecutionContextEnvelope,
+): SystemContextNote {
+  let label = "事项上下文";
+  if (env.kind === "work_transition") {
+    const fromLabel = formatWorkStageCn(env.from);
+    const toLabel = formatWorkStageCn(env.to ?? env.stage);
+    label =
+      fromLabel && toLabel
+        ? `阶段转移 · ${fromLabel} → ${toLabel}`
+        : toLabel
+          ? `阶段转移 · ${toLabel}`
+          : "阶段转移";
+  } else if (env.kind === "review_feedback") {
+    label = env.round ? `审查返工 (${env.round})` : "审查返工";
+  } else if (env.kind === "missing_outputs_nudge") {
+    label = "产出补齐";
+  } else if (env.kind === "work_delta") {
+    label =
+      env.revision !== undefined
+        ? `事项变更同步 · v${env.revision}`
+        : "事项变更同步";
+  } else if (env.kind === "work_snapshot") {
+    label =
+      env.stage === "review" && env.role === "reviewer"
+        ? "独立审查上下文"
+        : env.revision !== undefined
+          ? `事项上下文 · v${env.revision}`
+          : "事项上下文";
+  }
+  const detail = summarizeExecutionContextBody(env.body, label);
+  return {
+    label,
+    detail,
+    form: "notice",
+  };
+}
+
+const SYSTEM_REMINDER_BLOCK_RE =
+  /<system-reminder>([\s\S]*?)<\/system-reminder>/gi;
+
+interface ParsedDshExecutionContextTurn {
+  readonly strippedExecutionContext: boolean;
+  readonly envelopes: readonly ParsedExecutionContextEnvelope[];
+  readonly visibleNotices: readonly SystemContextNote[];
+  readonly userText: string;
+}
+
+function parseDshExecutionContextTurn(
+  rawText: string,
+): ParsedDshExecutionContextTurn {
+  const envelopes: ParsedExecutionContextEnvelope[] = [];
+  let strippedExecutionContext = false;
+
+  SYSTEM_REMINDER_BLOCK_RE.lastIndex = 0;
+  let remaining = rawText.replace(
+    SYSTEM_REMINDER_BLOCK_RE,
+    (fullMatch, innerRaw: string) => {
+      const parsed = parseExecutionContextEnvelope(innerRaw ?? "");
+      if (!parsed) return fullMatch;
+      envelopes.push(parsed);
+      strippedExecutionContext = true;
+      return "";
+    },
+  );
+
+  // Also handle direct (non-<system-reminder>-wrapped) pure execution context envelopes.
+  if (!strippedExecutionContext) {
+    const direct = parseExecutionContextEnvelope(rawText);
+    if (direct) {
+      envelopes.push(direct);
+      strippedExecutionContext = true;
+      remaining = "";
+    }
+  }
+
+  if (!strippedExecutionContext) {
+    return {
+      strippedExecutionContext: false,
+      envelopes: [],
+      visibleNotices: [],
+      userText: rawText,
+    };
+  }
+
+  const trimmedRemaining = remaining.trim();
+  const unwrappedUserText =
+    trimmedRemaining.length > 0
+      ? unwrapMetisUserMessageEnvelope(trimmedRemaining)
+      : "";
+  const isSystemOnlyTurn = unwrappedUserText.trim().length === 0;
+  const visibleNotices: SystemContextNote[] = [];
+  for (const env of envelopes) {
+    const isSilentWithUser =
+      env.kind === "work_snapshot" || env.kind === "work_delta";
+    if (isSystemOnlyTurn || !isSilentWithUser) {
+      visibleNotices.push(buildExecutionContextSystemNote(env));
+    }
+  }
+
+  return {
+    strippedExecutionContext: true,
+    envelopes,
+    visibleNotices,
+    userText: unwrappedUserText,
+  };
+}
+
+function extractUnwrappedExecutionContextTextFromRawBlocks(
+  rawContent: unknown,
+): string | undefined {
+  if (!Array.isArray(rawContent)) return undefined;
+  const textBlocks: string[] = [];
+  let unwrappedFirst = false;
+  for (const block of rawContent) {
+    const rawText =
+      typeof block === "string"
+        ? block
+        : isRec(block) &&
+            (block.type === "text" || block.type === undefined) &&
+            typeof block.text === "string"
+          ? block.text
+          : undefined;
+    if (rawText === undefined) continue;
+    SYSTEM_REMINDER_BLOCK_RE.lastIndex = 0;
+    const stripped = rawText
+      .replace(SYSTEM_REMINDER_BLOCK_RE, (fullMatch, innerRaw: string) =>
+        parseExecutionContextEnvelope(innerRaw ?? "") ? "" : fullMatch,
+      )
+      .trim();
+    if (!stripped) continue;
+    if (parseExecutionContextEnvelope(stripped)) continue;
+    let textOut = stripped;
+    if (!unwrappedFirst) {
+      unwrappedFirst = true;
+      textOut = unwrapMetisUserMessageEnvelope(stripped);
+    }
+    if (textOut.length > 0) {
+      textBlocks.push(textOut);
+    }
+  }
+  return textBlocks.length > 0 ? textBlocks.join("\n") : undefined;
+}
+
+function cleanExecutionContextUserContentParts(
+  parts: readonly MetisPromptContentPart[] | undefined,
+): MetisPromptContentPart[] | undefined {
+  if (!parts || parts.length === 0) return undefined;
+  const cleaned: MetisPromptContentPart[] = [];
+  let unwrappedFirstText = false;
+  for (const part of parts) {
+    if (part.type !== "text") {
+      cleaned.push(part);
+      continue;
+    }
+    SYSTEM_REMINDER_BLOCK_RE.lastIndex = 0;
+    const stripped = part.text
+      .replace(SYSTEM_REMINDER_BLOCK_RE, (fullMatch, innerRaw: string) =>
+        parseExecutionContextEnvelope(innerRaw ?? "") ? "" : fullMatch,
+      )
+      .trim();
+    if (!stripped) continue;
+    if (parseExecutionContextEnvelope(stripped)) continue;
+    let textOut = stripped;
+    if (!unwrappedFirstText) {
+      unwrappedFirstText = true;
+      textOut = unwrapMetisUserMessageEnvelope(stripped);
+    }
+    if (textOut.length > 0) {
+      cleaned.push({ type: "text", text: textOut });
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 function buildSystemContextNote(
   data: Rec,
   msgObj: Rec,
@@ -1740,14 +1947,14 @@ function extractOrderedUserContentParts(
   return expanded;
 }
 
-export function normalizeWireEventMessage(
+export function normalizeWireEventMessages(
   entry: unknown,
   fallbackSeq: number,
   opts?: ExtractContentTextOptions,
-): MessageItem | null {
+): MessageItem[] {
   const ev = unwrapEvent(entry);
-  if (!isRec(entry) || !ev) return null;
-  if (isNonAppendSurfaceEvent(ev)) return null;
+  if (!isRec(entry) || !ev) return [];
+  if (isNonAppendSurfaceEvent(ev)) return [];
   const kind = str(ev.type) ?? str(ev.kind) ?? "",
     data = isRec(ev.data) ? ev.data : ev;
   const msgObj = isRec(data.message)
@@ -1765,7 +1972,7 @@ export function normalizeWireEventMessage(
           : str(msgObj.role) === "assistant" || str(ev.role) === "assistant"
             ? "assistant"
             : null;
-  if (!role) return null;
+  if (!role) return [];
   const rawUserOrAssistantContent =
     msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text;
   const { text, thinking, tools, blocks, mediaAttachments } = extractContentText(
@@ -1786,7 +1993,7 @@ export function normalizeWireEventMessage(
     mediaAttachments.length === 0 &&
     (!userContentParts || userContentParts.length === 0)
   )
-    return null;
+    return [];
   if (role === "assistant") {
     const usage = isRec(data.usage)
       ? data.usage
@@ -1821,20 +2028,102 @@ export function normalizeWireEventMessage(
         : undefined,
     timestamp = formatClockTime(rawTime) || "";
   if (role === "user") {
+    const execTurn = parseDshExecutionContextTurn(text);
+    if (execTurn.strippedExecutionContext) {
+      const cleanedParts = cleanExecutionContextUserContentParts(userContentParts);
+      const cleanedPartsText = cleanedParts
+        ? cleanedParts
+            .filter((p): p is Extract<MetisPromptContentPart, { type: "text" }> => p.type === "text")
+            .map((p) => p.text)
+            .join("\n")
+        : "";
+      const unwrappedRawBlockText =
+        extractUnwrappedExecutionContextTextFromRawBlocks(
+          rawUserOrAssistantContent,
+        );
+      const effectiveUserText =
+        cleanedPartsText.length > 0
+          ? cleanedPartsText
+          : (unwrappedRawBlockText ?? execTurn.userText);
+      const hasUserPayload =
+        effectiveUserText.trim().length > 0 ||
+        mediaAttachments.length > 0 ||
+        Boolean(cleanedParts && cleanedParts.some((p) => p.type !== "text"));
+      const noticeMsgs: MessageItem[] = execTurn.visibleNotices.map(
+        (note, idx) => ({
+          id:
+            !hasUserPayload && execTurn.visibleNotices.length === 1
+              ? id
+              : `${id}-ctx-${idx}`,
+          seq,
+          role: "assistant",
+          content: "",
+          systemContext: note,
+          timestamp,
+          ...(createdAt ? { createdAt } : {}),
+        }),
+      );
+      if (!hasUserPayload) {
+        return noticeMsgs;
+      }
+      const parsed = parseSerializedPromptContext(effectiveUserText);
+      const effectiveContentParts =
+        cleanedParts && cleanedParts.length > 0 ? cleanedParts : undefined;
+      const hasInlineStructured = Boolean(
+        effectiveContentParts?.some(
+          (p) =>
+            p.type === "pasted_text" ||
+            p.type === "file_ref" ||
+            p.type === "quote" ||
+            p.type === "resource_link",
+        ),
+      );
+      const hasInterleavedMedia = Boolean(
+        effectiveContentParts &&
+          effectiveContentParts.some(
+            (p) => p.type === "image" || p.type === "file",
+          ) &&
+          effectiveContentParts.some((p) => p.type === "text") &&
+          parsed.attachments.length === 0,
+      );
+      const preserveContentParts =
+        Boolean(msgObj.contentParts ?? data.contentParts ?? ev.contentParts) ||
+        hasInlineStructured ||
+        hasInterleavedMedia;
+      const userMsg: MessageItem = {
+        id,
+        seq,
+        role: "user",
+        content: parsed.text,
+        ...(parsed.attachments.length > 0
+          ? { attachments: parsed.attachments }
+          : {}),
+        ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+        ...(preserveContentParts && effectiveContentParts
+          ? { contentParts: effectiveContentParts }
+          : {}),
+        timestamp,
+        ...(createdAt ? { createdAt } : {}),
+      };
+      return [...noticeMsgs, userMsg];
+    }
+
     const sysNote =
       mediaAttachments.length === 0
         ? buildSystemContextNote(data, msgObj, text)
         : null;
     if (sysNote)
-      return {
-        id,
-        seq,
-        role: "assistant",
-        content: "",
-        systemContext: sysNote,
-        timestamp,
-        ...(createdAt ? { createdAt } : {}),
-      };
+      return [
+        {
+          id,
+          seq,
+          role: "assistant",
+          content: "",
+          systemContext: sysNote,
+          timestamp,
+          ...(createdAt ? { createdAt } : {}),
+        },
+      ];
     const parsed = parseSerializedPromptContext(text);
     const effectiveContentParts =
       userContentParts && userContentParts.length > 0
@@ -1865,36 +2154,50 @@ export function normalizeWireEventMessage(
       Boolean(msgObj.contentParts ?? data.contentParts ?? ev.contentParts) ||
       hasInlineStructured ||
       hasInterleavedMedia;
-    return {
+    return [
+      {
+        id,
+        seq,
+        role: "user",
+        content: parsed.text,
+        ...(parsed.attachments.length > 0
+          ? { attachments: parsed.attachments }
+          : {}),
+        ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+        ...(preserveContentParts && effectiveContentParts
+          ? { contentParts: effectiveContentParts }
+          : {}),
+        timestamp,
+        ...(createdAt ? { createdAt } : {}),
+      },
+    ];
+  }
+  return [
+    {
       id,
       seq,
-      role: "user",
-      content: parsed.text,
-      ...(parsed.attachments.length > 0
-        ? { attachments: parsed.attachments }
-        : {}),
+      role,
+      content: text,
+      ...(thinking ? { thinking } : {}),
+      ...(role === "assistant" && blocks.length > 0 ? { blocks } : {}),
       ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
-      ...(preserveContentParts && effectiveContentParts
-        ? { contentParts: effectiveContentParts }
-        : {}),
       timestamp,
       ...(createdAt ? { createdAt } : {}),
-    };
-  }
-  return {
-    id,
-    seq,
-    role,
-    content: text,
-    ...(thinking ? { thinking } : {}),
-    ...(role === "assistant" && blocks.length > 0 ? { blocks } : {}),
-    ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
-    timestamp,
-    ...(createdAt ? { createdAt } : {}),
-    ...(tools.length > 0
-      ? { tools, toolCalls: tools.map((t) => ({ ...t })) }
-      : {}),
-  };
+      ...(tools.length > 0
+        ? { tools, toolCalls: tools.map((t) => ({ ...t })) }
+        : {}),
+    },
+  ];
+}
+
+export function normalizeWireEventMessage(
+  entry: unknown,
+  fallbackSeq: number,
+  opts?: ExtractContentTextOptions,
+): MessageItem | null {
+  const msgs = normalizeWireEventMessages(entry, fallbackSeq, opts);
+  if (msgs.length === 0) return null;
+  return msgs[msgs.length - 1] ?? null;
 }
 
 export function stampTurnChangesOnAssistant(
@@ -2205,14 +2508,14 @@ export function normalizeChatHistory(
       const d = isRec(ev.data) ? ev.data : ev;
       if (isRec(d.usage)) accumulateUsageToTelemetry(telemetry, d.usage);
     }
-    const msg = normalizeWireEventMessage(
+    const msgs = normalizeWireEventMessages(
       item,
       seq,
       opts?.knownMcpServers
         ? { knownMcpServers: opts.knownMcpServers }
         : undefined,
     );
-    if (msg) {
+    for (const msg of msgs) {
       if (msg.role === "assistant") {
         const msgTime =
           num(ev?.time) ??

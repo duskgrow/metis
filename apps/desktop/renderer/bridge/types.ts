@@ -75,6 +75,8 @@ import type {
   HostSessionRewindRequest,
   HostSessionRewindResponse,
   HostSessionState,
+  HostSessionWorkContextMeta,
+  HostWorkContextDeliveryMode,
   MetisCommandCategory,
   MetisElicitationAction,
   MetisNoticeSeverity,
@@ -98,6 +100,7 @@ import type {
   SlashCommandExecuteResult,
   SlashCommandListResponse,
   SlashCommandSource,
+  WorkExecutionContextKind,
 } from "@metis/protocol/runtime";
 import type {
   BridgePendingActionDto,
@@ -161,6 +164,7 @@ import type {
   WorkCompiledBootContextDto,
   WorkConcurrencyPoolDto,
   WorkConflictResolution,
+  WorkContextPreviewDto,
   WorkCoordinatorQuery,
   WorkCoordinatorRequest,
   WorkCoordinatorResponse,
@@ -198,6 +202,7 @@ import type {
   WorkHygieneResponse,
   WorkId,
   WorkIntakeOutcomeKind,
+  WorkItemQuery,
   WorkLearningDecayBucket,
   WorkLearningDeckItemDto,
   WorkLearningLensStatsDto,
@@ -234,6 +239,7 @@ import type {
   WorkRunId,
   WorkSessionBindRequest,
   WorkSessionBindResponse,
+  WorkStageReadyHintDto,
   WorkStatus,
   WorkStreamEventDto,
   WorkStreamQuery,
@@ -418,6 +424,8 @@ export type {
   HostSessionRewindRequest,
   HostSessionRewindResponse,
   HostSessionState,
+  HostSessionWorkContextMeta,
+  HostWorkContextDeliveryMode,
   MetisCommandCategory,
   MetisElicitationAction,
   MetisNoticeSeverity,
@@ -441,6 +449,7 @@ export type {
   SlashCommandExecuteResult,
   SlashCommandListResponse,
   SlashCommandSource,
+  WorkExecutionContextKind,
 };
 
 export type {
@@ -505,6 +514,7 @@ export type {
   WorkCompiledBootContextDto,
   WorkConcurrencyPoolDto,
   WorkConflictResolution,
+  WorkContextPreviewDto,
   WorkCoordinatorQuery,
   WorkCoordinatorRequest,
   WorkCoordinatorResponse,
@@ -542,6 +552,7 @@ export type {
   WorkHygieneResponse,
   WorkId,
   WorkIntakeOutcomeKind,
+  WorkItemQuery,
   WorkLearningDecayBucket,
   WorkLearningDeckItemDto,
   WorkLearningLensStatsDto,
@@ -578,6 +589,7 @@ export type {
   WorkRunId,
   WorkSessionBindRequest,
   WorkSessionBindResponse,
+  WorkStageReadyHintDto,
   WorkStatus,
   WorkStreamEventDto,
   WorkStreamQuery,
@@ -840,12 +852,24 @@ export interface HostNode {
 
 export type HostInfo = HostNode;
 
+export interface WorkHandoffDispatchOptions {
+  readonly roleId?: "orchestrator" | "planner" | "explorer";
+  readonly isolation?: "in_place" | "isolated";
+  readonly createWorktree?: boolean;
+  readonly handoffFromSessionId?: string;
+  readonly handoffSummary?: string;
+  readonly cwd?: string | null;
+  readonly openSessionAfterDispatch?: boolean;
+}
+
 export interface SessionItem {
   id: string;
   readonly isDraft?: boolean;
   /** Internal draft flag: true once the user explicitly overrides the role's preset model on this draft. */
   draftModelOverridden?: boolean;
   readonly pendingWorkId?: WorkId;
+  readonly workId?: WorkId;
+  readonly workContextMeta?: HostSessionWorkContextMeta;
   title: string;
   hostId: string;
   hostName: string;
@@ -1106,6 +1130,7 @@ export interface RendererBridge {
   setDraftGitConfig(config: DraftGitConfig): void;
   setDraftAdditionalDirectories?(sessionId: string, dirs: readonly string[]): void;
   setDraftRole?(sessionId: string, roleId: string): void;
+  setDraftPendingWorkId?(sessionId: string, workId: WorkId | null): void;
   acknowledgeBranchDrift(sessionId: string): void;
   renameSession(sessionId: string, title: string): Promise<void>;
   toggleArchiveSession(sessionId: string): Promise<void>;
@@ -1637,6 +1662,10 @@ export interface RendererBridge {
   getWorkDetail?(
     nodeId: string,
     workId: WorkId,
+    opts?: {
+      readonly includeContextPreview?: boolean;
+      readonly previewRoleId?: string;
+    },
   ): Promise<{
     ok: boolean;
     detail?: WorkDetailResponse;

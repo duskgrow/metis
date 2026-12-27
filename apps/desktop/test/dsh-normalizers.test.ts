@@ -1809,3 +1809,303 @@ test("normalizeQuestionPayload & applyElectronStreamBatch handle DSH nested ques
   assert.equal(sessions[0]?.status, "question");
   assert.equal(sessions[0]?.hostState, "question");
 });
+
+test("Stream C: DSH normalizers absorb work_snapshot/work_delta, unwrap paired <USER_MESSAGE> without harming literal tags, and render transition/review_feedback/nudge as concise Chinese notices", async () => {
+  const { normalizeChatHistory, normalizeWireEventMessage } = await import(
+    "../renderer/bridge/dsh-event-normalizers.ts"
+  );
+
+  // 1. work_snapshot + <USER_MESSAGE> -> silently absorbed, pure user text, zero XML
+  const snapshotTurn = normalizeChatHistory([
+    {
+      seq: 1,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-snap",
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="work_snapshot" work_id="wrk_1" stage="active" revision="3" role="orchestrator">\n<!-- 系统注入 -->\n[WORK_HEADER]\nwork_id=wrk_1\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+            },
+            {
+              type: "text",
+              text: "<USER_MESSAGE>\n请帮我实现方案 A\n</USER_MESSAGE>",
+            },
+          ],
+        },
+      },
+    },
+  ]);
+  assert.equal(snapshotTurn.length, 1);
+  assert.equal(snapshotTurn[0]?.role, "user");
+  assert.equal(snapshotTurn[0]?.content, "请帮我实现方案 A");
+  assert.equal(snapshotTurn[0]?.content.includes("METIS_EXECUTION_CONTEXT"), false);
+  assert.equal(snapshotTurn[0]?.content.includes("<USER_MESSAGE>"), false);
+
+  // 2. work_delta + <USER_MESSAGE> -> silently absorbed
+  const deltaMsg = normalizeWireEventMessage(
+    {
+      seq: 2,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-delta",
+          role: "user",
+          content:
+            '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="work_delta" work_id="wrk_1" stage="active" revision="4">\nlivingSpec updated\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>\n\n<USER_MESSAGE>\n继续推进\n</USER_MESSAGE>',
+        },
+      },
+    },
+    2,
+  );
+  assert.equal(deltaMsg?.role, "user");
+  assert.equal(deltaMsg?.content, "继续推进");
+
+  // 3. work_transition + <USER_MESSAGE> -> clean Chinese transition notice + clean user message
+  const transitionMsgs = normalizeChatHistory([
+    {
+      seq: 3,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-trans",
+          role: "user",
+          content:
+            '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="work_transition" work_id="wrk_1" from="shaping" to="active" stage="active" revision="5">\n<!-- comment -->\nStage transitioned: shaping -> active\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>\n\n<USER_MESSAGE>\n按定稿开始实现\n</USER_MESSAGE>',
+        },
+      },
+    },
+  ]);
+  assert.equal(transitionMsgs.length, 2);
+  assert.equal(transitionMsgs[0]?.role, "assistant");
+  assert.equal(transitionMsgs[0]?.systemContext?.label, "阶段转移 · 立项 → 执行");
+  assert.equal(
+    transitionMsgs[0]?.systemContext?.detail.includes("METIS_EXECUTION_CONTEXT"),
+    false,
+  );
+  assert.equal(transitionMsgs[1]?.role, "user");
+  assert.equal(transitionMsgs[1]?.content, "按定稿开始实现");
+
+  // 4. System-only review_feedback & missing_outputs_nudge -> concise Chinese systemContext, zero fake user bubble
+  const reviewFeedbackMsg = normalizeWireEventMessage(
+    {
+      seq: 4,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-rework",
+          role: "user",
+          content:
+            '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="review_feedback" work_id="wrk_1" stage="active" round="1/3">\nCritical: missing null check in auth.ts\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+        },
+      },
+    },
+    4,
+  );
+  assert.equal(reviewFeedbackMsg?.role, "assistant");
+  assert.equal(reviewFeedbackMsg?.systemContext?.label, "审查返工 (1/3)");
+  assert.ok(
+    reviewFeedbackMsg?.systemContext?.detail.includes("missing null check"),
+  );
+  assert.equal(
+    reviewFeedbackMsg?.systemContext?.detail.includes("METIS_EXECUTION_CONTEXT"),
+    false,
+  );
+
+  const nudgeMsg = normalizeWireEventMessage(
+    {
+      seq: 5,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-nudge",
+          role: "user",
+          content:
+            '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="missing_outputs_nudge" work_id="wrk_1" stage="active">\n请补齐 docs/report.md\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+        },
+      },
+    },
+    5,
+  );
+  assert.equal(nudgeMsg?.role, "assistant");
+  assert.equal(nudgeMsg?.systemContext?.label, "产出补齐");
+
+  // 5. Literal <USER_MESSAGE> typed by user without paired <METIS_EXECUTION_CONTEXT> must NOT be unwrapped
+  const literalUserMsg = normalizeWireEventMessage(
+    {
+      seq: 6,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-literal",
+          role: "user",
+          content: "<USER_MESSAGE>\n字面量测试\n</USER_MESSAGE>",
+        },
+      },
+    },
+    6,
+  );
+  assert.equal(literalUserMsg?.role, "user");
+  assert.equal(literalUserMsg?.content, "<USER_MESSAGE>\n字面量测试\n</USER_MESSAGE>");
+});
+
+test("Stream C: tool-display-utils supports flat V2 Work args and legacy data/payload envelopes, and mock-work mirrors dispatchWork + includeContextPreview", async () => {
+  const {
+    extractWorkToolDisplayArgs,
+    resolveWorkToolActionVerb,
+    resolveWorkToolDisplaySubtitle,
+  } = await import("../renderer/bridge/tool-display-utils.ts");
+  const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
+
+  // Flat V2 top-level Work args
+  const flatReview = {
+    op: "report_artifact",
+    artifactKind: "review",
+    verdict: "approved",
+    title: "独立验收通过",
+    path: ".metis/review.md",
+    summary: "全部验收标准已核查",
+    workId: "wrk_1",
+  };
+  assert.equal(resolveWorkToolActionVerb("work_signal", flatReview), "提交审查结论");
+  assert.equal(resolveWorkToolDisplaySubtitle("work_signal", flatReview), "独立验收通过");
+  assert.equal(extractWorkToolDisplayArgs(flatReview).verdict, "approved");
+
+  assert.equal(
+    resolveWorkToolActionVerb("work_signal", { op: "stage_ready", targetStage: "review", summary: "自测通过" }),
+    "宣告阶段就绪",
+  );
+  assert.equal(
+    resolveWorkToolActionVerb("work_signal", { op: "update_spec", summary: "更新方案" }),
+    "更新立项方案",
+  );
+  assert.equal(
+    resolveWorkToolActionVerb("work_signal", { op: "report_blocker", nonBlocking: true, summary: "顺手记一项" }),
+    "登记跟进发现",
+  );
+
+  // Legacy data.*/payload.* fallback still works
+  const legacyRecall = extractWorkToolDisplayArgs({
+    op: "search",
+    payload: { q: "legacy query", id: "wrk_legacy" },
+  });
+  assert.equal(legacyRecall.query, "legacy query");
+  assert.equal(legacyRecall.workId, "wrk_legacy");
+  assert.equal(resolveWorkToolDisplaySubtitle("work_recall", { op: "search", data: { q: "diff baseline" } }), "diff baseline");
+
+  // Mock work mirrors new dispatchWork & includeContextPreview
+  const bridge = createMockBridge("normal");
+  const snap = await bridge.getSnapshot();
+  const hostId = snap.hosts[0]!.id;
+
+  const planDispatch = await bridge.dispatchWork!(hostId, {
+    title: "规划新模块",
+    cwd: "/repo/metis",
+    roleId: "planner",
+    planFirst: true,
+    isolation: "in_place",
+  });
+  assert.equal(planDispatch.ok, true);
+  assert.equal(planDispatch.data?.work.status, "shaping");
+
+  const researchDispatch = await bridge.dispatchWork!(hostId, {
+    title: "只读排查鉴权",
+    cwd: "/repo/metis",
+    roleId: "explorer",
+    planFirst: false,
+    isolation: "in_place",
+  });
+  assert.equal(researchDispatch.ok, true);
+  assert.equal(researchDispatch.data?.work.status, "active");
+  assert.equal(researchDispatch.data?.work.traits.researchOnly, true);
+
+  const normalizedOrchPlanFirst = await bridge.dispatchWork!(hostId, {
+    title: "旧载荷归一测试",
+    cwd: "/repo/metis",
+    roleId: "orchestrator",
+    planFirst: true,
+  });
+  assert.equal(normalizedOrchPlanFirst.ok, true);
+  assert.equal(normalizedOrchPlanFirst.data?.work.status, "shaping");
+
+  const conflictDispatch = await bridge.dispatchWork!(hostId, {
+    title: "语义冲突",
+    cwd: "/repo/metis",
+    roleId: "explorer",
+    planFirst: true,
+  });
+  assert.equal(conflictDispatch.ok, false);
+  assert.equal(conflictDispatch.code, "ERR_INVALID_INPUT");
+
+  const detailRes = await bridge.getWorkDetail!(
+    hostId,
+    planDispatch.data!.work.id,
+    { includeContextPreview: true, previewRoleId: "planner" },
+  );
+  assert.equal(detailRes.ok, true);
+  assert.equal(detailRes.detail?.contextPreview?.roleId, "planner");
+  assert.ok(detailRes.detail?.contextPreview?.text.includes("[WORK_HEADER]"));
+
+  // Multi-text-block DSH user/message with execution context unwraps first <USER_MESSAGE> cleanly with zero XML leak
+  const multiBlockMsgs = normalizeChatHistory({
+    events: [
+      {
+        seq: 7,
+        type: "user/message",
+        data: {
+          message: {
+            id: "u-dsh-multi",
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="work_snapshot" work_id="wrk_m" stage="active" revision="1">\n[WORK_HEADER]\nwork_id: wrk_m\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+              },
+              { type: "text", text: "<USER_MESSAGE>\n第一行\n</USER_MESSAGE>" },
+              { type: "text", text: "第二行" },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  const multiUserMsg = multiBlockMsgs.find((m) => m.role === "user");
+  assert.ok(multiUserMsg);
+  assert.equal(multiUserMsg.content, "第一行\n第二行");
+  assert.equal(multiUserMsg.content.includes("<USER_MESSAGE>"), false);
+
+  // Text + image DSH user/message with execution context unwraps <USER_MESSAGE> in both content and contentParts
+  const imgBlockMsgs = normalizeChatHistory({
+    events: [
+      {
+        seq: 8,
+        type: "user/message",
+        data: {
+          message: {
+            id: "u-dsh-img",
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="work_snapshot" work_id="wrk_m" stage="active" revision="1">\n[WORK_HEADER]\nwork_id: wrk_m\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+              },
+              { type: "text", text: "<USER_MESSAGE>\n请看截图\n</USER_MESSAGE>" },
+              { type: "image", attachment: { attachmentId: "att-1", name: "shot.png", mediaType: "image/png", bytes: 42 } },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  const imgUserMsg = imgBlockMsgs.find((m) => m.role === "user");
+  assert.ok(imgUserMsg);
+  assert.equal(imgUserMsg.content, "请看截图");
+  assert.equal(imgUserMsg.content.includes("<USER_MESSAGE>"), false);
+  assert.equal(imgUserMsg.contentParts?.[0]?.type, "text");
+  assert.equal(
+    imgUserMsg.contentParts?.[0]?.type === "text" ? imgUserMsg.contentParts[0].text : "",
+    "请看截图",
+  );
+});

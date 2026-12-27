@@ -439,6 +439,63 @@ export interface HostQueuedMessageItem {
   readonly createdAt: number
 }
 
+/** Canonical kinds for Metis dynamic Work execution context injection envelopes. */
+export const WORK_EXECUTION_CONTEXT_KINDS = [
+  'work_snapshot',
+  'work_transition',
+  'work_delta',
+  'review_feedback',
+  'missing_outputs_nudge',
+] as const
+
+export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
+
+/** Narrow an arbitrary value to a canonical `WorkExecutionContextKind`. */
+export function parseWorkExecutionContextKind(
+  value: unknown,
+): WorkExecutionContextKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_EXECUTION_CONTEXT_KINDS.find((kind) => kind === normalized)
+}
+
+/** Canonical delivery states for per-session Work execution context injection. */
+export const HOST_WORK_CONTEXT_DELIVERY_MODES = [
+  'pending_first_turn',
+  'injected_execution_context',
+  'transition_or_delta_queued',
+  'unbound',
+] as const
+
+export type HostWorkContextDeliveryMode = (typeof HOST_WORK_CONTEXT_DELIVERY_MODES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostWorkContextDeliveryMode`. */
+export function parseHostWorkContextDeliveryMode(
+  value: unknown,
+): HostWorkContextDeliveryMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_WORK_CONTEXT_DELIVERY_MODES.find((mode) => mode === normalized)
+}
+
+/** Lightweight observability metadata describing a session's Work execution context injection state. */
+export interface HostSessionWorkContextMeta {
+  readonly workId: string
+  readonly injected: boolean
+  readonly deliveryMode: HostWorkContextDeliveryMode
+  readonly injectedRevision: number
+  readonly currentWorkRevision?: number
+  readonly currentStage?: string
+  readonly deliveredStage?: string
+  readonly lastDeliveryKind?: WorkExecutionContextKind
+  readonly stale?: boolean
+  readonly byteLength: number
+  readonly sections: readonly string[]
+  readonly artifactCount: number
+  readonly blockerCount: number
+  readonly updatedAtMs?: number
+}
+
 export interface HostSessionSummary {
   readonly sessionId: string
   readonly engineId: string
@@ -446,6 +503,8 @@ export interface HostSessionSummary {
   readonly protocol: HostEngineProtocol
   readonly cwd: string
   readonly workspaceId?: string
+  readonly workId?: string
+  readonly workContextMeta?: HostSessionWorkContextMeta
   readonly title?: string
   readonly state: HostSessionState
   readonly archived: boolean
@@ -531,6 +590,7 @@ export interface HostCreateSessionRequest {
   readonly delegationDepth?: number
   readonly isDelegatedTurn?: boolean
   readonly systemPromptAppend?: string
+  readonly workId?: string
   readonly workContext?: string
 }
 
@@ -4297,6 +4357,184 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
     rawArgs,
     line,
   }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Work Execution Context & User Message Wire Envelope Helpers
+// ---------------------------------------------------------------------------
+
+export interface ExecutionContextEnvelopeInput {
+  readonly kind: WorkExecutionContextKind
+  readonly workId: string
+  readonly stage?: string
+  readonly revision?: number
+  readonly role?: string
+  readonly from?: string
+  readonly to?: string
+  readonly round?: string
+  readonly reviewArtifactId?: string
+  readonly body: string
+}
+
+export interface ParsedExecutionContextEnvelope {
+  readonly kind: WorkExecutionContextKind
+  readonly workId?: string
+  readonly stage?: string
+  readonly revision?: number
+  readonly role?: string
+  readonly from?: string
+  readonly to?: string
+  readonly round?: string
+  readonly reviewArtifactId?: string
+  readonly attrs: Readonly<Record<string, string>>
+  readonly body: string
+  readonly raw: string
+}
+
+const ESCAPABLE_EXEC_CTX_CLOSE_TAG_RE =
+  /<(\\*)\/(\s*)(METIS_EXECUTION_CONTEXT|USER_MESSAGE|system-reminder)(\s*)>/gi
+const ESCAPABLE_EXEC_CTX_OPEN_TAG_RE =
+  /<(\\*)(METIS_EXECUTION_CONTEXT|USER_MESSAGE|system-reminder)(?=[\s/>])/gi
+
+/**
+ * Neutralize embedded closing/opening envelope tags inside execution context
+ * bodies so untrusted Work text (specs, titles, comments) can never break out
+ * of `<METIS_EXECUTION_CONTEXT>`, `<USER_MESSAGE>`, or `<system-reminder>`.
+ */
+export function sanitizeExecutionContextBody(text: string): string {
+  return text
+    .replace(ESCAPABLE_EXEC_CTX_CLOSE_TAG_RE, '<$1\\/$2$3$4>')
+    .replace(ESCAPABLE_EXEC_CTX_OPEN_TAG_RE, '<$1\\$2')
+}
+
+function unescapeExecutionContextAttr(value: string): string {
+  return value
+    .replace(/&#10;/g, '\n')
+    .replace(/&#13;/g, '\r')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+}
+
+/**
+ * Format a `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>` wire
+ * block with attribute escaping and body tag sanitization.
+ */
+export function formatExecutionContextEnvelope(input: ExecutionContextEnvelopeInput): string {
+  const attrs = formatInlineContextAttrs([
+    ['kind', input.kind],
+    ['work_id', input.workId],
+    ['stage', input.stage],
+    [
+      'revision',
+      input.revision !== undefined && Number.isFinite(input.revision)
+        ? String(Math.trunc(input.revision))
+        : undefined,
+    ],
+    ['role', input.role],
+    ['from', input.from],
+    ['to', input.to],
+    ['round', input.round],
+    ['review_artifact_id', input.reviewArtifactId],
+  ])
+  const sanitizedBody = sanitizeExecutionContextBody(input.body.trim())
+  const headerComment = '<!-- System-injected Metis execution context; not a human message -->'
+  const inner = sanitizedBody.length > 0 ? `${headerComment}\n${sanitizedBody}` : headerComment
+  return `<METIS_EXECUTION_CONTEXT${attrs}>\n${inner}\n</METIS_EXECUTION_CONTEXT>`
+}
+
+/**
+ * Wrap a real user message in `<USER_MESSAGE>...</USER_MESSAGE>` when paired
+ * with a `<METIS_EXECUTION_CONTEXT>` block on the wire.
+ */
+export function wrapMetisUserMessageEnvelope(userText: string): string {
+  return `<USER_MESSAGE>\n${userText}\n</USER_MESSAGE>`
+}
+
+const EXEC_CTX_ENVELOPE_RE =
+  /^<METIS_EXECUTION_CONTEXT\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/METIS_EXECUTION_CONTEXT>$/
+const EXEC_CTX_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"/g
+
+/**
+ * Strictly parse a `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>`
+ * wire block (ignoring outer whitespace). Returns `undefined` if not a valid envelope.
+ */
+export function parseExecutionContextEnvelope(
+  raw: string,
+): ParsedExecutionContextEnvelope | undefined {
+  const trimmed = raw.trim()
+  const match = EXEC_CTX_ENVELOPE_RE.exec(trimmed)
+  if (!match) return undefined
+
+  const attrStr = match[1] ?? ''
+  const rawBody = match[2] ?? ''
+  const attrs: Record<string, string> = {}
+  EXEC_CTX_ATTR_RE.lastIndex = 0
+  let attrMatch: RegExpExecArray | null = EXEC_CTX_ATTR_RE.exec(attrStr)
+  while (attrMatch !== null) {
+    const key = attrMatch[1]
+    const val = attrMatch[2]
+    if (key && val !== undefined) {
+      attrs[key] = unescapeExecutionContextAttr(val)
+    }
+    attrMatch = EXEC_CTX_ATTR_RE.exec(attrStr)
+  }
+
+  const kind = parseWorkExecutionContextKind(attrs.kind)
+  if (!kind) return undefined
+
+  const revNum = attrs.revision !== undefined ? Number(attrs.revision) : undefined
+  const revision =
+    revNum !== undefined && Number.isFinite(revNum) && Number.isInteger(revNum)
+      ? revNum
+      : undefined
+
+  return {
+    kind,
+    ...(attrs.work_id ? { workId: attrs.work_id } : {}),
+    ...(attrs.stage ? { stage: attrs.stage } : {}),
+    ...(revision !== undefined ? { revision } : {}),
+    ...(attrs.role ? { role: attrs.role } : {}),
+    ...(attrs.from ? { from: attrs.from } : {}),
+    ...(attrs.to ? { to: attrs.to } : {}),
+    ...(attrs.round ? { round: attrs.round } : {}),
+    ...(attrs.review_artifact_id ? { reviewArtifactId: attrs.review_artifact_id } : {}),
+    attrs,
+    body: rawBody,
+    raw: trimmed,
+  }
+}
+
+const USER_MESSAGE_OPEN_TAG = '<USER_MESSAGE>'
+const USER_MESSAGE_CLOSE_TAG = '</USER_MESSAGE>'
+
+/**
+ * Strictly unwrap ONE outermost `<USER_MESSAGE>...</USER_MESSAGE>` envelope,
+ * stripping at most one leading newline after `<USER_MESSAGE>` and one trailing
+ * newline before `</USER_MESSAGE>` so arbitrary inner user text (including literal
+ * nested tags) round-trips losslessly.
+ *
+ * Callers MUST only invoke this when a paired `<METIS_EXECUTION_CONTEXT>` was
+ * stripped from the same wire message so literal user prose is never altered.
+ */
+export function unwrapMetisUserMessageEnvelope(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith(USER_MESSAGE_OPEN_TAG) || !trimmed.endsWith(USER_MESSAGE_CLOSE_TAG)) {
+    return text
+  }
+  let inner = trimmed.slice(USER_MESSAGE_OPEN_TAG.length, trimmed.length - USER_MESSAGE_CLOSE_TAG.length)
+  if (inner.startsWith('\r\n')) {
+    inner = inner.slice(2)
+  } else if (inner.startsWith('\n')) {
+    inner = inner.slice(1)
+  }
+  if (inner.endsWith('\r\n')) {
+    inner = inner.slice(0, -2)
+  } else if (inner.endsWith('\n')) {
+    inner = inner.slice(0, -1)
+  }
+  return inner
 }
 
 export * from './transport-errors.js'

@@ -41,7 +41,6 @@ export interface CompileAgyRoleOptions {
   readonly availableRoles?: readonly MetisRoleSpec[]
   readonly delegationContext?: MetisPromptDelegationContext
   readonly modelId?: string
-  readonly workContext?: string
   readonly attachedMcpServers?: readonly string[]
   readonly extraSystemPromptAppend?: string
   readonly origin?: HostSessionOrigin
@@ -738,7 +737,6 @@ export class AgyRoleCompiler {
       ...(options.delegationContext ? { delegationContext: options.delegationContext } : {}),
       ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
       ...(this.brandName ? { brandName: this.brandName } : {}),
-      ...(options.workContext ? { workContext: options.workContext } : {}),
       includeIdentity: true,
     })
 

@@ -42,9 +42,10 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         false,
         `built-in role "${role.id}" must not include media.generate_image`,
       )
+      const promptLineCount = role.prompt.split('\n').length
       assert.ok(
-        role.prompt.split('\n').length >= 8,
-        `built-in role "${role.id}" should carry an operational discipline prompt`,
+        promptLineCount >= 5 && promptLineCount <= 10,
+        `built-in role "${role.id}" should carry a slim 5-10 line core prompt (got ${promptLineCount})`,
       )
       for (const banned of ['账本', '制品']) {
         assert.equal(
@@ -93,7 +94,7 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
     assert.deepEqual(planner.permissions.rules?.[0]?.match?.paths, ['.metis/plans/**', 'docs/**'])
     assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
     assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
-    assert.deepEqual(planner.delegation?.allow, ['explorer', 'reviewer'])
+    assert.deepEqual(planner.delegation?.allow, ['explorer'])
     assert.equal(planner.delegation?.allowedSubagents, undefined)
     assert.equal(planner.delegation?.maxDepth, 1)
     assert.equal(planner.runtime?.workRole, 'plan')

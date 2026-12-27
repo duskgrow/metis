@@ -6,18 +6,27 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Edit3,
   FileDiff,
   FileText,
+  GitBranch,
   GitMerge,
   Lock,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Sparkles,
   Sprout,
   Unlock,
   X,
 } from "lucide-react";
+import type {
+  HostSessionWorkContextMeta,
+  WorkContextPreviewDto,
+  WorkStageReadyHintDto,
+} from "@metis/protocol";
 import { useMetisBridge } from "../bridge/context";
 import { buildSafeImageDataUrl } from "../bridge/media-attachments";
 import type { ParsedFileReference } from "../bridge/path-utils";
@@ -36,6 +45,7 @@ import type {
   WorkRecordDto,
   WorkStatus,
 } from "../bridge/types";
+import { useRegisterOverlay } from "../keyboard/context";
 import { DeliverablesCard } from "./DeliverablesCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkStatusMark } from "./WorkStatusMark";
@@ -50,8 +60,11 @@ import {
   formatRelativeIso,
   formatWorkEdgeSourceLabel,
   formatWorkRoleLabel,
+  isReadOnlyWorkSession,
+  isWriteCapableWorkSession,
   resolveMainlineStageIndex,
   type WorkMainlineStage,
+  type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
 // ---------------------------------------------------------------------------
@@ -332,6 +345,869 @@ export function formatArtifactStageGroupLabel(
 }
 
 // ---------------------------------------------------------------------------
+// Unified Stage Handoff Options & Primary Action Resolver (§4.3.A)
+// ---------------------------------------------------------------------------
+
+export interface WorkHandoffDispatchOptions {
+  readonly roleId?: "orchestrator" | "planner" | "explorer";
+  readonly isolation?: "in_place" | "isolated";
+  readonly createWorktree?: boolean;
+  readonly handoffFromSessionId?: string;
+  readonly handoffSummary?: string;
+  readonly cwd?: string | null;
+  readonly openSessionAfterDispatch?: boolean;
+}
+
+export type WorkStageActionKind =
+  | "handoff_execute"
+  | "start_planning"
+  | "mark_ready"
+  | "transition_active"
+  | "enter_session"
+  | "submit_review"
+  | "retry_execute"
+  | "approve"
+  | "send_back"
+  | "override_block"
+  | "resolve_conflict"
+  | "reopen"
+  | "reawaken"
+  | "auditing_status";
+
+export interface ResolvedWorkStageAction {
+  readonly kind: WorkStageActionKind;
+  readonly label: string;
+  readonly targetRoleId?: "orchestrator" | "planner" | "explorer";
+  readonly targetStatus?: WorkStatus;
+  readonly sessionId?: string;
+  readonly highlight?: boolean;
+  readonly supportsIsolationToggle?: boolean;
+  readonly showConcurrentInPlaceWarning?: boolean;
+  readonly secondaryLabel?: string;
+  readonly secondaryKind?: WorkStageActionKind;
+  readonly secondaryTargetRoleId?: "orchestrator" | "planner" | "explorer";
+  readonly secondarySessionId?: string;
+  readonly splitOption?: {
+    readonly kind: WorkStageActionKind;
+    readonly label: string;
+    readonly description: string;
+    readonly targetStatus?: WorkStatus;
+  };
+  readonly statusBadge?: {
+    readonly label: string;
+    readonly tone: "accent" | "warn" | "ok" | "muted";
+  };
+}
+
+export interface ResolveWorkStagePrimaryActionInput {
+  readonly work: WorkRecordDto;
+  readonly boundTopLevelSessions?: readonly SessionItem[];
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
+  readonly isConflict?: boolean;
+  readonly supportsIsolatedCheckout?: boolean;
+  readonly hasConcurrentInPlaceWritePeer?: boolean;
+  readonly surface?: "bar" | "surface";
+}
+
+export function isWorkAutoPassed(
+  work: Pick<WorkRecordDto, "status" | "traits" | "liveExecution">,
+): boolean {
+  if (work.status !== "done") return false;
+  const traits = work.traits ?? {};
+  if (traits.autoPassed === true) return true;
+  if (traits.autoPassActor === "system:auto_pass") return true;
+  if (traits.doneReason === "independent_review_approved") return true;
+  if (
+    typeof work.liveExecution?.summary === "string" &&
+    work.liveExecution.summary.includes("自动通过")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function readWorkAutoReworkProgress(
+  work: Pick<WorkRecordDto, "traits">,
+): { readonly count: number; readonly max: number } | null {
+  const traits = work.traits ?? {};
+  const count =
+    typeof traits.autoReworkCount === "number" &&
+    Number.isFinite(traits.autoReworkCount)
+      ? Math.max(0, Math.trunc(traits.autoReworkCount))
+      : 0;
+  if (count <= 0) return null;
+  const max =
+    typeof traits.maxAutoRework === "number" &&
+    Number.isFinite(traits.maxAutoRework) &&
+    traits.maxAutoRework > 0
+      ? Math.trunc(traits.maxAutoRework)
+      : 3;
+  return { count, max };
+}
+
+function isStageReadyHintValidForWorkStatus(
+  status: WorkStatus,
+  hint: WorkStageReadyHintDto,
+): boolean {
+  if (
+    status === "review" ||
+    status === "done" ||
+    status === "superseded" ||
+    status === "composted"
+  ) {
+    return false;
+  }
+  const isShapingReadyCarryover =
+    status === "ready" &&
+    (hint.fromStage == null || hint.fromStage === "shaping");
+  if (hint.fromStage && hint.fromStage !== status && !isShapingReadyCarryover) {
+    return false;
+  }
+  if (
+    hint.targetStage &&
+    hint.targetStage === status &&
+    !isShapingReadyCarryover
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function readWorkStageReadyHint(
+  work: WorkRecordDto,
+): WorkStageReadyHintDto | null {
+  const direct = (work as WorkRecordDto & { readonly stageReady?: WorkStageReadyHintDto | null })
+    .stageReady;
+  if (direct && typeof direct === "object" && typeof direct.summary === "string") {
+    return isStageReadyHintValidForWorkStatus(work.status, direct)
+      ? direct
+      : null;
+  }
+  const traitRaw = work.traits?.lastStageReady;
+  if (
+    traitRaw &&
+    typeof traitRaw === "object" &&
+    typeof (traitRaw as Record<string, unknown>).summary === "string"
+  ) {
+    const candidate = traitRaw as WorkStageReadyHintDto;
+    return isStageReadyHintValidForWorkStatus(work.status, candidate)
+      ? candidate
+      : null;
+  }
+  return null;
+}
+
+/**
+ * Single authoritative stage CTA resolver unifying `WorkStageBar`,
+ * `WorkInlineDecisionStrip`, `WorkStageDrawer`, and `WorkItemHomeView` (§4.3.A).
+ */
+export function resolveWorkStagePrimaryAction(
+  input: ResolveWorkStagePrimaryActionInput,
+): ResolvedWorkStageAction {
+  const {
+    work,
+    boundTopLevelSessions = [],
+    rolesCatalog,
+    isConflict = false,
+    supportsIsolatedCheckout = false,
+    hasConcurrentInPlaceWritePeer = false,
+    surface = "bar",
+  } = input;
+
+  const topSessions = boundTopLevelSessions.filter(
+    (s) => !s.archived && s.origin !== "subagent" && s.origin !== "sidecar",
+  );
+  const writeSessions = topSessions.filter((s) =>
+    isWriteCapableWorkSession(s, rolesCatalog),
+  );
+  const readOnlySessions = topSessions.filter((s) =>
+    isReadOnlyWorkSession(s, rolesCatalog),
+  );
+  const primaryWriteSession =
+    writeSessions.find((s) => s.roleId === "orchestrator" && s.status === "running") ??
+    writeSessions.find((s) => s.roleId === "orchestrator") ??
+    writeSessions[0] ??
+    null;
+  const plannerSession =
+    readOnlySessions.find((s) => s.roleId === "planner") ??
+    readOnlySessions[0] ??
+    null;
+  const explorerSession =
+    topSessions.find((s) => s.roleId === "explorer") ?? null;
+  const primaryAnySession =
+    primaryWriteSession ?? plannerSession ?? explorerSession ?? topSessions[0] ?? null;
+
+  const stageReady = readWorkStageReadyHint(work);
+  const hasStageReady = Boolean(stageReady);
+  const isResearchOnly = work.traits?.researchOnly === true;
+  const liveState = work.liveExecution?.state;
+  const reworkProgress = readWorkAutoReworkProgress(work);
+  const autoReworkBadge = reworkProgress
+    ? {
+        label: `自动返工 (${reworkProgress.count}/${reworkProgress.max})`,
+        tone: "warn" as const,
+      }
+    : undefined;
+
+  if (isConflict) {
+    if (surface === "surface" && primaryAnySession) {
+      return {
+        kind: "enter_session",
+        label: "进入主对话 →",
+        sessionId: primaryAnySession.id,
+        secondaryKind: "resolve_conflict",
+        secondaryLabel: "解决分歧",
+      };
+    }
+    return {
+      kind: "resolve_conflict",
+      label: "解决分歧",
+      highlight: true,
+    };
+  }
+
+  switch (work.status) {
+    case "shaping": {
+      const markReadyOption = {
+        kind: "mark_ready" as const,
+        label: "仅标记就绪（稍后执行）",
+        description: "方案定稿后先流转至「就绪」，稍后再移交任务编排",
+        targetStatus: "ready" as const,
+      };
+      if (topSessions.length === 0) {
+        return {
+          kind: "start_planning",
+          label: "开始立项规划",
+          targetRoleId: "planner",
+          secondaryKind: "handoff_execute",
+          secondaryLabel: "直接移交执行",
+          secondaryTargetRoleId: "orchestrator",
+          supportsIsolationToggle: supportsIsolatedCheckout,
+          showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+          splitOption: markReadyOption,
+        };
+      }
+      if (hasStageReady) {
+        return {
+          kind: "handoff_execute",
+          label: "定稿并移交执行 →",
+          targetRoleId: "orchestrator",
+          targetStatus: "active",
+          highlight: true,
+          supportsIsolationToggle: supportsIsolatedCheckout,
+          showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+          splitOption: markReadyOption,
+          ...(surface === "surface" && primaryAnySession
+            ? {
+                secondaryKind: "enter_session" as const,
+                secondaryLabel: "查看规划对话",
+                secondarySessionId: primaryAnySession.id,
+              }
+            : {}),
+        };
+      }
+      if (surface === "surface" && primaryAnySession) {
+        return {
+          kind: "enter_session",
+          label: "进入规划对话 →",
+          sessionId: primaryAnySession.id,
+          secondaryKind: "handoff_execute",
+          secondaryLabel: "定稿并移交执行",
+          secondaryTargetRoleId: "orchestrator",
+          supportsIsolationToggle: supportsIsolatedCheckout,
+          showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+          splitOption: markReadyOption,
+        };
+      }
+      return {
+        kind: "handoff_execute",
+        label: "定稿并移交执行",
+        targetRoleId: "orchestrator",
+        targetStatus: "active",
+        supportsIsolationToggle: supportsIsolatedCheckout,
+        showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+        splitOption: markReadyOption,
+      };
+    }
+
+    case "ready": {
+      if (primaryWriteSession) {
+        if (surface === "surface") {
+          return {
+            kind: "enter_session",
+            label: "进入编排对话 →",
+            sessionId: primaryWriteSession.id,
+            secondaryKind: "transition_active",
+            secondaryLabel: "开始执行 →",
+          };
+        }
+        return {
+          kind: "transition_active",
+          label: "开始执行 →",
+          targetStatus: "active",
+        };
+      }
+      // 0 sessions OR only read-only (planner/explorer) sessions -> never mask handoff CTA!
+      return {
+        kind: "handoff_execute",
+        label: "移交编排执行 →",
+        targetRoleId: "orchestrator",
+        targetStatus: "active",
+        highlight: true,
+        supportsIsolationToggle: supportsIsolatedCheckout,
+        showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+        ...(primaryAnySession
+          ? {
+              secondaryKind: "enter_session" as const,
+              secondaryLabel: "查看规划对话",
+              secondarySessionId: primaryAnySession.id,
+            }
+          : {}),
+      };
+    }
+
+    case "active": {
+      const hasEffectiveExecutor =
+        Boolean(primaryWriteSession) ||
+        (isResearchOnly && Boolean(explorerSession));
+      const executorSession =
+        primaryWriteSession ?? (isResearchOnly ? explorerSession : null);
+
+      if (!hasEffectiveExecutor && readOnlySessions.length > 0) {
+        // Historic empty transition where only a read-only planner/explorer session exists
+        return {
+          kind: "handoff_execute",
+          label: "补建编排执行 →",
+          targetRoleId: "orchestrator",
+          targetStatus: "active",
+          highlight: true,
+          supportsIsolationToggle: supportsIsolatedCheckout,
+          showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          ...(surface === "surface"
+            ? {
+                secondaryKind: "enter_session" as const,
+                secondaryLabel: "查看规划对话",
+                secondarySessionId: readOnlySessions[0]!.id,
+              }
+            : {
+                secondaryKind: "submit_review" as const,
+                secondaryLabel: "提交验收",
+              }),
+        };
+      }
+
+      if (!hasEffectiveExecutor) {
+        const isRetry = liveState === "failed" || liveState === "stalled";
+        return {
+          kind: isRetry ? "retry_execute" : "handoff_execute",
+          label: isRetry ? "重试执行" : "移交编排执行 →",
+          targetRoleId: isResearchOnly ? "explorer" : "orchestrator",
+          targetStatus: "active",
+          supportsIsolationToggle: !isResearchOnly && supportsIsolatedCheckout,
+          showConcurrentInPlaceWarning:
+            !isResearchOnly && hasConcurrentInPlaceWritePeer,
+          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          secondaryKind: "submit_review",
+          secondaryLabel: "提交验收",
+        };
+      }
+
+      if (surface === "surface" && executorSession) {
+        const isRetry = liveState === "failed" || liveState === "stalled";
+        return {
+          kind: "enter_session",
+          label: "进入主对话 →",
+          sessionId: executorSession.id,
+          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          ...(isRetry
+            ? {
+                secondaryKind: "retry_execute" as const,
+                secondaryLabel: "重试执行",
+                secondaryTargetRoleId: (isResearchOnly
+                  ? "explorer"
+                  : "orchestrator") as "orchestrator" | "explorer",
+              }
+            : {}),
+        };
+      }
+
+      if (liveState === "failed" || liveState === "stalled") {
+        return {
+          kind: "retry_execute",
+          label: "重试执行",
+          targetRoleId: isResearchOnly ? "explorer" : "orchestrator",
+          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          secondaryKind: "submit_review",
+          secondaryLabel: "提交验收",
+        };
+      }
+
+      return {
+        kind: "submit_review",
+        label: "提交验收",
+        targetStatus: "review",
+        ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+      };
+    }
+
+    case "blocked": {
+      if (surface === "surface" && primaryAnySession) {
+        return {
+          kind: "enter_session",
+          label: "进入主对话 →",
+          sessionId: primaryAnySession.id,
+          secondaryKind: "override_block",
+          secondaryLabel: "忽略误阻塞",
+        };
+      }
+      return {
+        kind: "override_block",
+        label: "忽略误阻塞",
+      };
+    }
+
+    case "review": {
+      if (liveState === "auditing") {
+        const auditSessionId =
+          work.liveExecution?.sessionId ?? primaryAnySession?.id;
+        if (surface === "surface" && auditSessionId) {
+          return {
+            kind: "enter_session",
+            label: "查看审查进度 →",
+            sessionId: auditSessionId,
+            statusBadge: { label: "独立审查验收中…", tone: "accent" },
+          };
+        }
+        return {
+          kind: "auditing_status",
+          label: "独立审查验收中…",
+          statusBadge: { label: "独立审查验收中…", tone: "accent" },
+        };
+      }
+      return {
+        kind: "approve",
+        label: "确认通过",
+        ...(surface === "surface" && primaryAnySession
+          ? {
+              secondaryKind: "enter_session" as const,
+              secondaryLabel: "进入主对话 →",
+              secondarySessionId: primaryAnySession.id,
+            }
+          : {
+              secondaryKind: "send_back" as const,
+              secondaryLabel: "退回",
+            }),
+      };
+    }
+
+    case "done":
+    case "superseded":
+    case "composted": {
+      const autoPassed = isWorkAutoPassed(work);
+      const statusBadge = autoPassed
+        ? { label: "独立审查已自动通过", tone: "ok" as const }
+        : undefined;
+      const isRecurring = work.status === "done" && work.cadence !== "once";
+      const terminalActionKind: WorkStageActionKind = isRecurring
+        ? "reawaken"
+        : "reopen";
+      const terminalActionLabel = isRecurring ? "立即唤醒" : "重新打开";
+
+      if (surface === "surface" && primaryAnySession) {
+        return {
+          kind: "enter_session",
+          label: "回看主对话 →",
+          sessionId: primaryAnySession.id,
+          secondaryKind: terminalActionKind,
+          secondaryLabel: terminalActionLabel,
+          ...(statusBadge ? { statusBadge } : {}),
+        };
+      }
+      return {
+        kind: terminalActionKind,
+        label: terminalActionLabel,
+        ...(statusBadge ? { statusBadge } : {}),
+      };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Execution Context Injection Capsule & Popover (Embedded in 35px WorkStageBar)
+// ---------------------------------------------------------------------------
+
+export interface WorkContextCapsulePresentation {
+  readonly tone: "pending" | "synced" | "stale";
+  readonly label: string;
+  readonly modeSummary: string;
+  readonly title: string;
+  readonly stageChanged: boolean;
+}
+
+const CONTEXT_SECTION_LABELS: Readonly<Record<string, string>> = {
+  WORK_HEADER: "事项概览",
+  LIVING_SPEC: "方案说明",
+  ACCEPTANCE_AND_OUTPUTS: "验收标准",
+  ARTIFACTS_L1: "阶段产物指针",
+  ARTIFACTS: "阶段产物指针",
+  HANDOFF_AND_GRAPH: "交接与阻塞",
+  STAGE_DIRECTIVE: "阶段行为指引",
+};
+
+function formatByteSizeKb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 KB";
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+export function resolveWorkContextCapsulePresentation(
+  meta: HostSessionWorkContextMeta | null | undefined,
+  work: Pick<WorkRecordDto, "status" | "revision">,
+  isDraftSession = false,
+): WorkContextCapsulePresentation {
+  if (
+    isDraftSession ||
+    !meta ||
+    meta.deliveryMode === "pending_first_turn" ||
+    meta.deliveryMode === "unbound" ||
+    !meta.injected
+  ) {
+    return {
+      tone: "pending",
+      label: "✦ 待首轮注入",
+      modeSummary: "首轮待注入",
+      title:
+        "首轮发送时将以执行上下文注入方案说明、验收标准与产物指针，不占用系统提示词",
+      stageChanged: false,
+    };
+  }
+
+  const effectiveCurrentStage = meta.currentStage ?? work.status;
+  const stageChanged = Boolean(
+    meta.deliveredStage &&
+      effectiveCurrentStage &&
+      meta.deliveredStage !== effectiveCurrentStage,
+  );
+  const currentRev = meta.currentWorkRevision ?? work.revision;
+  const revAdvanced =
+    meta.injectedRevision > 0 && currentRev > meta.injectedRevision;
+
+  if (
+    meta.deliveryMode === "transition_or_delta_queued" ||
+    meta.stale === true ||
+    stageChanged ||
+    revAdvanced
+  ) {
+    if (stageChanged) {
+      return {
+        tone: "stale",
+        label: "↻ 阶段已变 · 下轮同步",
+        modeSummary: "阶段已变 · 下轮同步",
+        title: "事项阶段已变化，下一轮发送时将自动注入阶段转移与新阶段行为指引",
+        stageChanged: true,
+      };
+    }
+    return {
+      tone: "stale",
+      label: currentRev > 0 ? `↻ 待下轮同步 v${currentRev}` : "↻ 待下轮同步",
+      modeSummary: currentRev > 0 ? `下轮同步 v${currentRev}` : "下轮同步",
+      title: "事项内容已更新，下一轮发送时将按增量注入最新变更",
+      stageChanged: false,
+    };
+  }
+
+  return {
+    tone: "synced",
+    label:
+      meta.injectedRevision > 0
+        ? `✦ 上下文 v${meta.injectedRevision}`
+        : "✦ 上下文已注入",
+    modeSummary:
+      meta.injectedRevision > 0
+        ? `已同步 v${meta.injectedRevision}`
+        : "已同步",
+    title: "已通过执行上下文同步当前事项状态，无变更轮次零重复开销",
+    stageChanged: false,
+  };
+}
+
+export interface WorkContextCapsuleProps {
+  readonly work: WorkRecordDto;
+  readonly workContextMeta?: HostSessionWorkContextMeta | null;
+  readonly isDraftSession?: boolean;
+  readonly contextRoleId?: string | null;
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
+  readonly onFetchContextPreview?: () => Promise<WorkContextPreviewDto | null>;
+}
+
+export function WorkContextCapsule({
+  work,
+  workContextMeta,
+  isDraftSession = false,
+  contextRoleId = null,
+  rolesCatalog,
+  onFetchContextPreview,
+}: WorkContextCapsuleProps) {
+  const [open, setOpen] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  const [loadingRaw, setLoadingRaw] = useState(false);
+  const [rawError, setRawError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [previewData, setPreviewData] = useState<WorkContextPreviewDto | null>(
+    null,
+  );
+  const previewCacheRef = useRef<Map<string, WorkContextPreviewDto>>(new Map());
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useRegisterOverlay(open);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const cacheKey = `${work.id}@${work.revision}:${contextRoleId ?? ""}`;
+
+  useEffect(() => {
+    setShowRaw(false);
+    setRawError(null);
+    setPreviewData(previewCacheRef.current.get(cacheKey) ?? null);
+  }, [cacheKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (wrapRef.current && target && !wrapRef.current.contains(target)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  const pres = useMemo(
+    () =>
+      resolveWorkContextCapsulePresentation(
+        workContextMeta,
+        work,
+        isDraftSession,
+      ),
+    [isDraftSession, work, workContextMeta],
+  );
+
+  const handleToggleRaw = async () => {
+    if (showRaw) {
+      setShowRaw(false);
+      return;
+    }
+    setShowRaw(true);
+    const cached = previewCacheRef.current.get(cacheKey);
+    if (cached) {
+      setPreviewData(cached);
+      setRawError(null);
+      return;
+    }
+    if (!onFetchContextPreview) return;
+    setLoadingRaw(true);
+    setRawError(null);
+    try {
+      const fetched = await onFetchContextPreview();
+      if (!mountedRef.current) return;
+      if (fetched && typeof fetched.text === "string") {
+        previewCacheRef.current.set(cacheKey, fetched);
+        setPreviewData(fetched);
+      } else {
+        setRawError("当前主机暂未提供原文预览，已展示结构化注入元数据");
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setRawError(
+        err instanceof Error ? err.message : "拉取注入原文失败，请稍后重试",
+      );
+    } finally {
+      if (mountedRef.current) setLoadingRaw(false);
+    }
+  };
+
+  const handleCopyRaw = async () => {
+    const text = previewData?.text;
+    if (!text || typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => {
+        if (mountedRef.current) setCopied(false);
+      }, 1500);
+    } catch {
+      /* ignore clipboard denial */
+    }
+  };
+
+  const sections =
+    previewData?.sections && previewData.sections.length > 0
+      ? previewData.sections
+      : workContextMeta?.sections && workContextMeta.sections.length > 0
+        ? workContextMeta.sections
+        : [
+            "WORK_HEADER",
+            "LIVING_SPEC",
+            "ACCEPTANCE_AND_OUTPUTS",
+            "ARTIFACTS_L1",
+            "STAGE_DIRECTIVE",
+          ];
+  const byteLength = previewData?.byteLength ?? workContextMeta?.byteLength ?? 0;
+  const maxBytes = previewData?.maxBytes ?? 3600;
+  const artifactCount =
+    previewData?.artifactCount ?? workContextMeta?.artifactCount ?? 0;
+  const blockerCount =
+    previewData?.blockerCount ?? workContextMeta?.blockerCount ?? 0;
+  const stageLabel = isMainlineStage(work.status)
+    ? WORK_STAGE_SHORT_LABEL[work.status]
+    : WORK_STATUS_LABEL[work.status];
+  const roleLabel = contextRoleId
+    ? formatWorkRoleLabel(contextRoleId, rolesCatalog)
+    : "";
+
+  const formatSectionChip = (sec: string): string => {
+    const base = CONTEXT_SECTION_LABELS[sec] ?? sec;
+    if (sec === "ARTIFACTS_L1" || sec === "ARTIFACTS") {
+      return `${base} (${artifactCount})`;
+    }
+    if (sec === "HANDOFF_AND_GRAPH" && blockerCount > 0) {
+      return `${base} (${blockerCount})`;
+    }
+    return base;
+  };
+
+  return (
+    <div className="wk-ctx-capsule-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`wk-ctx-capsule tone-${pres.tone}${open ? " is-open" : ""}`}
+        onClick={() => setOpen((v) => !v)}
+        title={pres.title}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        data-testid="work-context-capsule"
+        data-delivery-tone={pres.tone}
+      >
+        <span>{pres.label}</span>
+      </button>
+
+      {open && (
+        <div
+          className="wk-ctx-popover"
+          role="dialog"
+          aria-label="执行上下文注入详情"
+          data-testid="work-context-popover"
+        >
+          <div className="wk-ctx-pop-head">
+            <div className="wk-ctx-pop-title-row">
+              <Sparkles size={12} aria-hidden="true" />
+              <span className="wk-ctx-pop-title">
+                执行上下文注入（{"<METIS_EXECUTION_CONTEXT>"}）· {pres.modeSummary}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="work-icon-btn"
+              onClick={() => setOpen(false)}
+              aria-label="关闭执行上下文详情"
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          <div className="wk-ctx-pop-meta mono tnum">
+            <span>阶段：{stageLabel}</span>
+            {roleLabel && <span>角色：{roleLabel}</span>}
+            <span>
+              体积：{formatByteSizeKb(byteLength)} / {formatByteSizeKb(maxBytes)}
+            </span>
+          </div>
+
+          <div className="wk-ctx-pop-chips" aria-label="包含上下文段落">
+            {sections.map((sec) => (
+              <span key={sec} className="wk-ctx-pop-chip">
+                <Check size={10} aria-hidden="true" />
+                <span>{formatSectionChip(sec)}</span>
+              </span>
+            ))}
+          </div>
+
+          <div className="wk-ctx-pop-note">
+            经底层传输通道独立注入，与人类输入显式隔离，不占用静态系统提示词。
+          </div>
+
+          {onFetchContextPreview && (
+            <div className="wk-ctx-pop-raw-wrap">
+              <div className="wk-ctx-pop-raw-bar">
+                <button
+                  type="button"
+                  className="work-link-btn wk-ctx-raw-toggle"
+                  onClick={() => void handleToggleRaw()}
+                  aria-expanded={showRaw}
+                  data-testid="work-context-preview-toggle"
+                >
+                  {showRaw ? "收起注入原文" : "查看实际注入原文"}
+                </button>
+                {showRaw && previewData?.text && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-ghost"
+                    onClick={() => void handleCopyRaw()}
+                    data-testid="work-context-preview-copy"
+                  >
+                    <Copy size={11} aria-hidden="true" />
+                    <span>{copied ? "已复制" : "复制原文"}</span>
+                  </button>
+                )}
+              </div>
+
+              {showRaw && (
+                <div className="wk-ctx-pop-raw-box">
+                  {loadingRaw ? (
+                    <div className="work-muted-hint">正在生成注入原文预览…</div>
+                  ) : rawError ? (
+                    <div className="work-muted-hint">{rawError}</div>
+                  ) : previewData?.text ? (
+                    <pre
+                      className="wk-ctx-pop-raw-pre mono"
+                      data-testid="work-context-preview-raw"
+                    >
+                      {previewData.text}
+                    </pre>
+                  ) : (
+                    <div className="work-muted-hint">暂无可预览原文</div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // SHARED COMPONENT 1: WorkStageBar (Calm 5-step progress + signal chip + actions)
 // ---------------------------------------------------------------------------
 
@@ -343,12 +1219,25 @@ export interface WorkStageBarProps {
   readonly artifactCount?: number;
   readonly runsCount?: number;
   readonly busy?: boolean;
+  readonly isDraftSession?: boolean;
+  readonly workContextMeta?: HostSessionWorkContextMeta | null;
+  readonly contextNodeId?: string | null;
+  readonly contextRoleId?: string | null;
+  readonly onFetchContextPreview?: () => Promise<WorkContextPreviewDto | null>;
+  readonly boundTopLevelSessions?: readonly SessionItem[];
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
+  readonly supportsIsolatedCheckout?: boolean;
+  readonly hasConcurrentInPlaceWritePeer?: boolean;
   readonly workDockOpen?: boolean;
   readonly onOpenWorkDock?: () => void;
   readonly onApprove?: () => void;
   readonly onOpenSendBack?: (mode: "active" | "shaping") => void;
   readonly onTransition?: (nextStatus: WorkStatus) => void;
   readonly onDispatch?: () => void;
+  readonly onHandoffDispatch?: (
+    opts?: WorkHandoffDispatchOptions,
+  ) => void | Promise<void>;
+  readonly onEnterSession?: (sessionId: string) => void;
   readonly onOverrideBlock?: () => void;
   readonly onReopen?: () => void;
 }
@@ -361,28 +1250,69 @@ export function WorkStageBar({
   artifactCount = 0,
   runsCount = 0,
   busy = false,
+  isDraftSession = false,
+  workContextMeta = null,
+  contextRoleId = null,
+  onFetchContextPreview,
+  boundTopLevelSessions = [],
+  rolesCatalog,
+  supportsIsolatedCheckout = false,
+  hasConcurrentInPlaceWritePeer = false,
   workDockOpen = false,
   onOpenWorkDock,
   onApprove,
   onOpenSendBack,
   onTransition,
   onDispatch,
+  onHandoffDispatch,
+  onEnterSession,
   onOverrideBlock,
   onReopen,
 }: WorkStageBarProps) {
   const [sendBackMenuOpen, setSendBackMenuOpen] = useState(false);
+  const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
+  const [auditingMenuOpen, setAuditingMenuOpen] = useState(false);
+  const [isolateChecked, setIsolateChecked] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const handoffMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const auditingMenuWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSendBackMenuOpen(false);
+    setHandoffMenuOpen(false);
+    setAuditingMenuOpen(false);
+    setIsolateChecked(false);
   }, [work.id, work.status]);
 
+  const anyMenuOpen = sendBackMenuOpen || handoffMenuOpen || auditingMenuOpen;
+
   useEffect(() => {
-    if (!sendBackMenuOpen) return;
+    if (!anyMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
-      if (menuWrapRef.current && target && !menuWrapRef.current.contains(target)) {
+      if (
+        sendBackMenuOpen &&
+        menuWrapRef.current &&
+        target &&
+        !menuWrapRef.current.contains(target)
+      ) {
         setSendBackMenuOpen(false);
+      }
+      if (
+        handoffMenuOpen &&
+        handoffMenuWrapRef.current &&
+        target &&
+        !handoffMenuWrapRef.current.contains(target)
+      ) {
+        setHandoffMenuOpen(false);
+      }
+      if (
+        auditingMenuOpen &&
+        auditingMenuWrapRef.current &&
+        target &&
+        !auditingMenuWrapRef.current.contains(target)
+      ) {
+        setAuditingMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -391,6 +1321,8 @@ export function WorkStageBar({
       e.preventDefault();
       e.stopPropagation();
       setSendBackMenuOpen(false);
+      setHandoffMenuOpen(false);
+      setAuditingMenuOpen(false);
     };
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown, true);
@@ -398,7 +1330,7 @@ export function WorkStageBar({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [sendBackMenuOpen]);
+  }, [anyMenuOpen, auditingMenuOpen, handoffMenuOpen, sendBackMenuOpen]);
 
   const effectiveStage = resolveEffectiveMainlineStage(work, runsCount);
   const currentIdx = resolveMainlineStageIndex(effectiveStage);
@@ -406,9 +1338,59 @@ export function WorkStageBar({
     () => normalizeAcceptanceChecks(work, acceptanceChecks),
     [acceptanceChecks, work],
   );
+  const stageReadyHint = useMemo(() => readWorkStageReadyHint(work), [work]);
+  const reworkProgress = useMemo(() => readWorkAutoReworkProgress(work), [work]);
+  const autoPassed = useMemo(() => isWorkAutoPassed(work), [work]);
+
+  const resolvedAction = useMemo(
+    () =>
+      resolveWorkStagePrimaryAction({
+        work,
+        boundTopLevelSessions,
+        rolesCatalog,
+        supportsIsolatedCheckout,
+        hasConcurrentInPlaceWritePeer,
+        surface: "bar",
+      }),
+    [
+      boundTopLevelSessions,
+      hasConcurrentInPlaceWritePeer,
+      rolesCatalog,
+      supportsIsolatedCheckout,
+      work,
+    ],
+  );
+
+  const triggerHandoff = (
+    roleId: "orchestrator" | "planner" | "explorer" = "orchestrator",
+  ) => {
+    const useIsolated = supportsIsolatedCheckout && isolateChecked && roleId === "orchestrator";
+    const opts: WorkHandoffDispatchOptions = {
+      roleId,
+      isolation: useIsolated ? "isolated" : "in_place",
+      createWorktree: useIsolated,
+      ...(stageReadyHint?.sessionId
+        ? { handoffFromSessionId: stageReadyHint.sessionId }
+        : {}),
+      ...(stageReadyHint?.summary
+        ? { handoffSummary: stageReadyHint.summary }
+        : {}),
+      openSessionAfterDispatch: true,
+    };
+    if (onHandoffDispatch) {
+      void onHandoffDispatch(opts);
+    } else if (onDispatch) {
+      onDispatch();
+    } else if (onTransition && roleId === "orchestrator") {
+      onTransition("active");
+    }
+  };
 
   const signalSummary = useMemo(() => {
     if (work.status === "review") {
+      if (work.liveExecution?.state === "auditing") {
+        return "独立审查验收中…";
+      }
       if (normalizedChecks.length > 0) {
         const verified = normalizedChecks.filter((c) => c.verdict === "verified").length;
         const attn = normalizedChecks.filter((c) => c.verdict === "attention").length;
@@ -422,6 +1404,9 @@ export function WorkStageBar({
       return "前置依赖受阻";
     }
     if (work.status === "active") {
+      if (reworkProgress) {
+        return `自动返工 (${reworkProgress.count}/${reworkProgress.max})`;
+      }
       if (childrenWorks.length > 0) {
         const doneSub = childrenWorks.filter((c) => c.status === "done").length;
         return `子事项 ${doneSub}/${childrenWorks.length} · 推进中`;
@@ -429,30 +1414,42 @@ export function WorkStageBar({
       return work.liveExecution?.state === "running" ? "执行推进中" : "执行中";
     }
     if (work.status === "ready") {
-      return "已就绪 · 待开始";
+      return "已就绪 · 待移交执行";
     }
     if (work.status === "shaping") {
+      if (stageReadyHint) {
+        return "方案已就绪 · 可移交执行";
+      }
       return work.liveExecution?.state === "discussing"
-        ? "讨论方案中 · 自动派发暂停"
+        ? "立项规划中"
         : "立项中 · 待定稿方案";
     }
     if (work.status === "done") {
+      if (autoPassed) {
+        return artifactCount > 0
+          ? `独立审查已自动通过 · ${artifactCount} 份留痕`
+          : "独立审查已自动通过";
+      }
       return artifactCount > 0 ? `已归档 · ${artifactCount} 份留痕` : "已完成归档";
     }
     return WORK_STATUS_LABEL[work.status];
   }, [
     artifactCount,
+    autoPassed,
     childrenWorks,
     normalizedChecks,
+    reworkProgress,
+    stageReadyHint,
     work.liveExecution?.state,
     work.status,
   ]);
 
-  const showActions = variant === "thread" || variant === "page";
+  const showActions = !isDraftSession && (variant === "thread" || variant === "page");
+  const canHandoff = Boolean(onHandoffDispatch || onDispatch || onTransition);
 
   return (
     <div
-      className={`wk-stage-bar variant-${variant}`}
+      className={`wk-stage-bar variant-${variant}${isDraftSession ? " is-draft" : ""}`}
       data-testid={`work-stage-bar-${variant}`}
       data-work-status={work.status}
     >
@@ -502,6 +1499,17 @@ export function WorkStageBar({
           );
         })}
 
+        {variant === "thread" && (
+          <WorkContextCapsule
+            work={work}
+            workContextMeta={workContextMeta}
+            isDraftSession={isDraftSession}
+            contextRoleId={contextRoleId}
+            rolesCatalog={rolesCatalog}
+            onFetchContextPreview={onFetchContextPreview}
+          />
+        )}
+
         {variant === "thread" && onOpenWorkDock && (
           <button
             type="button"
@@ -517,117 +1525,391 @@ export function WorkStageBar({
 
       {showActions && (
         <div className="wk-stage-actions">
-          {work.status === "review" && (
-            <>
-              {onApprove && (
-                <button
-                  type="button"
-                  className="work-btn work-btn-xs work-btn-primary"
-                  disabled={busy}
-                  onClick={onApprove}
-                  data-testid={`work-stage-bar-approve-${variant}`}
+          {resolvedAction.statusBadge && work.status !== "review" && (
+            <span
+              className={`wk-tag tone-${resolvedAction.statusBadge.tone}`}
+              data-testid={`work-stage-bar-badge-${variant}`}
+            >
+              {resolvedAction.statusBadge.label}
+            </span>
+          )}
+
+          {work.status === "review" &&
+            (work.liveExecution?.state === "auditing" ? (
+              <>
+                <span
+                  className="wk-tag tone-accent wk-auditing-badge"
+                  data-testid={`work-stage-bar-auditing-${variant}`}
                 >
-                  <Check size={11} aria-hidden="true" />
-                  <span>确认通过</span>
-                </button>
-              )}
-              {onOpenSendBack && (
-                <div className="wk-split-menu-wrap" ref={menuWrapRef}>
+                  独立审查验收中…
+                </span>
+                {(onApprove || onOpenSendBack) && (
+                  <div className="wk-split-menu-wrap" ref={auditingMenuWrapRef}>
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-secondary"
+                      disabled={busy}
+                      aria-expanded={auditingMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setAuditingMenuOpen((v) => !v)}
+                      data-testid={`work-stage-bar-auditing-override-${variant}`}
+                    >
+                      <span>人工提前拍板</span>
+                      <ChevronDown size={11} aria-hidden="true" />
+                    </button>
+                    {auditingMenuOpen && (
+                      <div
+                        className="wk-split-menu-pop work-split-menu-pop"
+                        role="menu"
+                      >
+                        {onApprove && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="wk-split-menu-item"
+                            onClick={() => {
+                              setAuditingMenuOpen(false);
+                              onApprove();
+                            }}
+                            data-testid={`work-stage-bar-approve-${variant}`}
+                          >
+                            <strong>
+                              <span className="wk-st-dot st-done" aria-hidden="true" />
+                              <span>直接确认通过</span>
+                            </strong>
+                            <span>跳过等待自动审查，直接验收归档</span>
+                          </button>
+                        )}
+                        {onOpenSendBack && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="wk-split-menu-item"
+                              onClick={() => {
+                                setAuditingMenuOpen(false);
+                                onOpenSendBack("active");
+                              }}
+                            >
+                              <strong>
+                                <span className="wk-st-dot st-active" aria-hidden="true" />
+                                <span>退回修改 → 执行</span>
+                              </strong>
+                              <span>立即退回任务编排继续修改</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="wk-split-menu-item"
+                              onClick={() => {
+                                setAuditingMenuOpen(false);
+                                onOpenSendBack("shaping");
+                              }}
+                            >
+                              <strong>
+                                <span className="wk-st-dot st-shaping" aria-hidden="true" />
+                                <span>重议方案 → 立项</span>
+                              </strong>
+                              <span>回到立项重新调整方案设计</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                {onApprove && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-primary"
+                    disabled={busy}
+                    onClick={onApprove}
+                    data-testid={`work-stage-bar-approve-${variant}`}
+                  >
+                    <Check size={11} aria-hidden="true" />
+                    <span>确认通过</span>
+                  </button>
+                )}
+                {onOpenSendBack && (
+                  <div className="wk-split-menu-wrap" ref={menuWrapRef}>
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-secondary"
+                      disabled={busy}
+                      aria-expanded={sendBackMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setSendBackMenuOpen((v) => !v)}
+                      data-testid={`work-stage-bar-sendback-trigger-${variant}`}
+                    >
+                      <span>退回</span>
+                      <ChevronDown size={11} aria-hidden="true" />
+                    </button>
+                    {sendBackMenuOpen && (
+                      <div
+                        className="wk-split-menu-pop work-split-menu-pop"
+                        role="menu"
+                        data-testid={`work-stage-bar-sendback-menu-${variant}`}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="wk-split-menu-item"
+                          onClick={() => {
+                            setSendBackMenuOpen(false);
+                            onOpenSendBack("active");
+                          }}
+                          data-testid="work-sendback-opt-active"
+                        >
+                          <strong>
+                            <span className="wk-st-dot st-active" aria-hidden="true" />
+                            <span>退回修改 → 执行</span>
+                          </strong>
+                          <span>方案无误，带反馈交回主对话继续调整实现</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="wk-split-menu-item"
+                          onClick={() => {
+                            setSendBackMenuOpen(false);
+                            onOpenSendBack("shaping");
+                          }}
+                          data-testid="work-sendback-opt-shaping"
+                        >
+                          <strong>
+                            <span className="wk-st-dot st-shaping" aria-hidden="true" />
+                            <span>重议方案 → 立项</span>
+                          </strong>
+                          <span>设计本身有问题，暂停派发并在主对话重议</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ))}
+
+          {work.status === "shaping" && canHandoff && (
+            <>
+              {resolvedAction.kind === "start_planning" &&
+              (onHandoffDispatch || onDispatch) ? (
+                <>
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-primary"
+                    disabled={busy}
+                    onClick={() => triggerHandoff("planner")}
+                    data-testid={`work-stage-bar-plan-${variant}`}
+                  >
+                    <span>开始立项规划</span>
+                  </button>
                   <button
                     type="button"
                     className="work-btn work-btn-xs work-btn-secondary"
                     disabled={busy}
-                    aria-expanded={sendBackMenuOpen}
-                    aria-haspopup="menu"
-                    onClick={() => setSendBackMenuOpen((v) => !v)}
-                    data-testid={`work-stage-bar-sendback-trigger-${variant}`}
+                    onClick={() => triggerHandoff("orchestrator")}
+                    data-testid={`work-stage-bar-advance-${variant}`}
                   >
-                    <span>退回</span>
-                    <ChevronDown size={11} aria-hidden="true" />
+                    <span>直接移交执行</span>
                   </button>
-                  {sendBackMenuOpen && (
-                    <div
-                      className="wk-split-menu-pop work-split-menu-pop"
-                      role="menu"
-                      data-testid={`work-stage-bar-sendback-menu-${variant}`}
-                    >
+                </>
+              ) : (
+                <div className="wk-split-btn-group" ref={handoffMenuWrapRef}>
+                  <button
+                    type="button"
+                    className={`work-btn work-btn-xs work-btn-primary wk-split-main${
+                      resolvedAction.highlight ? " is-highlighted" : ""
+                    }`}
+                    disabled={busy}
+                    onClick={() => triggerHandoff("orchestrator")}
+                    data-testid={`work-stage-bar-advance-${variant}`}
+                  >
+                    <span>{resolvedAction.label}</span>
+                  </button>
+                  {(onTransition || supportsIsolatedCheckout) && (
+                    <>
                       <button
                         type="button"
-                        role="menuitem"
-                        className="wk-split-menu-item"
-                        onClick={() => {
-                          setSendBackMenuOpen(false);
-                          onOpenSendBack("active");
-                        }}
-                        data-testid="work-sendback-opt-active"
+                        className="work-btn work-btn-xs work-btn-primary wk-split-caret"
+                        disabled={busy}
+                        aria-label="更多交接选项"
+                        aria-expanded={handoffMenuOpen}
+                        aria-haspopup="menu"
+                        onClick={() => setHandoffMenuOpen((v) => !v)}
+                        data-testid={`work-stage-bar-handoff-caret-${variant}`}
                       >
-                        <strong>
-                          <span className="wk-st-dot st-active" aria-hidden="true" />
-                          <span>退回修改 → 执行</span>
-                        </strong>
-                        <span>方案无误，带反馈交回主对话继续调整实现</span>
+                        <ChevronDown size={11} aria-hidden="true" />
                       </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="wk-split-menu-item"
-                        onClick={() => {
-                          setSendBackMenuOpen(false);
-                          onOpenSendBack("shaping");
-                        }}
-                        data-testid="work-sendback-opt-shaping"
-                      >
-                        <strong>
-                          <span className="wk-st-dot st-shaping" aria-hidden="true" />
-                          <span>重议方案 → 立项</span>
-                        </strong>
-                        <span>设计本身有问题，暂停派发并在主对话重议</span>
-                      </button>
-                    </div>
+                      {handoffMenuOpen && (
+                        <div
+                          className="wk-split-menu-pop work-split-menu-pop"
+                          role="menu"
+                          data-testid={`work-stage-bar-handoff-menu-${variant}`}
+                        >
+                          {supportsIsolatedCheckout && (
+                            <label
+                              className="wk-handoff-iso-row"
+                              data-testid={`work-stage-bar-isolation-toggle-${variant}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isolateChecked}
+                                onChange={(e) => setIsolateChecked(e.target.checked)}
+                              />
+                              <span className="wk-handoff-iso-copy">
+                                <strong>
+                                  <GitBranch size={11} aria-hidden="true" />
+                                  <span>隔离分支</span>
+                                </strong>
+                                <span>
+                                  {hasConcurrentInPlaceWritePeer
+                                    ? "同仓有运行中写任务，建议在独立 Worktree 执行"
+                                    : "新建独立 Git Worktree 隔离改动（默认原地目录）"}
+                                </span>
+                              </span>
+                            </label>
+                          )}
+                          {onTransition && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="wk-split-menu-item"
+                              onClick={() => {
+                                setHandoffMenuOpen(false);
+                                onTransition("ready");
+                              }}
+                              data-testid={`work-stage-bar-mark-ready-${variant}`}
+                            >
+                              <strong>
+                                <span className="wk-st-dot st-ready" aria-hidden="true" />
+                                <span>仅标记就绪（稍后执行）</span>
+                              </strong>
+                              <span>先流转至「就绪」，不立即启动任务编排</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}
             </>
           )}
 
-          {work.status === "shaping" && onTransition && (
-            <button
-              type="button"
-              className="work-btn work-btn-xs work-btn-primary"
-              disabled={busy}
-              onClick={() => onTransition("active")}
-              data-testid={`work-stage-bar-advance-${variant}`}
-            >
-              <span>方案已定 · 执行</span>
-            </button>
+          {work.status === "ready" && canHandoff && (
+            <>
+              {resolvedAction.kind === "handoff_execute" &&
+                supportsIsolatedCheckout && (
+                  <label
+                    className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                      hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                    }`}
+                    title={
+                      hasConcurrentInPlaceWritePeer
+                        ? "同仓已有运行中的写任务，建议开启隔离分支"
+                        : "在独立 Git Worktree 中执行，不干扰当前工作树"
+                    }
+                    data-testid={`work-stage-bar-isolation-toggle-${variant}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isolateChecked}
+                      onChange={(e) => setIsolateChecked(e.target.checked)}
+                    />
+                    <GitBranch size={10} aria-hidden="true" />
+                    <span>隔离分支</span>
+                  </label>
+                )}
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-primary"
+                disabled={busy}
+                onClick={() => {
+                  if (resolvedAction.kind === "transition_active") {
+                    onTransition?.("active");
+                  } else {
+                    triggerHandoff("orchestrator");
+                  }
+                }}
+                data-testid={`work-stage-bar-dispatch-${variant}`}
+              >
+                <Play size={11} aria-hidden="true" />
+                <span>{resolvedAction.label}</span>
+              </button>
+            </>
           )}
 
-          {work.status === "ready" && (onDispatch || onTransition) && (
-            <button
-              type="button"
-              className="work-btn work-btn-xs work-btn-primary"
-              disabled={busy}
-              onClick={() => {
-                if (onDispatch) onDispatch();
-                else onTransition?.("active");
-              }}
-              data-testid={`work-stage-bar-dispatch-${variant}`}
-            >
-              <Play size={11} aria-hidden="true" />
-              <span>{onDispatch ? "派发执行" : "开始执行"}</span>
-            </button>
-          )}
-
-          {work.status === "active" && onTransition && (
-            <button
-              type="button"
-              className="work-btn work-btn-xs work-btn-secondary"
-              disabled={busy}
-              onClick={() => onTransition("review")}
-              data-testid={`work-stage-bar-submit-review-${variant}`}
-            >
-              <span>提交验收</span>
-            </button>
+          {work.status === "active" && (
+            <>
+              {(resolvedAction.kind === "handoff_execute" ||
+                resolvedAction.kind === "retry_execute") &&
+                (onHandoffDispatch || onDispatch) && (
+                  <>
+                    {resolvedAction.supportsIsolationToggle && (
+                      <label
+                        className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                          hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                        }`}
+                        title={
+                          hasConcurrentInPlaceWritePeer
+                            ? "同仓已有运行中的写任务，建议开启隔离分支"
+                            : "在独立 Git Worktree 中执行"
+                        }
+                        data-testid={`work-stage-bar-isolation-toggle-${variant}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isolateChecked}
+                          onChange={(e) => setIsolateChecked(e.target.checked)}
+                        />
+                        <GitBranch size={10} aria-hidden="true" />
+                        <span>隔离分支</span>
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-primary"
+                      disabled={busy}
+                      onClick={() =>
+                        triggerHandoff(resolvedAction.targetRoleId ?? "orchestrator")
+                      }
+                      data-testid={`work-stage-bar-dispatch-${variant}`}
+                    >
+                      {resolvedAction.kind === "retry_execute" ? (
+                        <RefreshCw size={11} aria-hidden="true" />
+                      ) : (
+                        <Play size={11} aria-hidden="true" />
+                      )}
+                      <span>{resolvedAction.label}</span>
+                    </button>
+                  </>
+                )}
+              {onTransition && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  disabled={busy}
+                  onClick={() => onTransition("review")}
+                  data-testid={`work-stage-bar-submit-review-${variant}`}
+                >
+                  <span>提交验收</span>
+                </button>
+              )}
+              {resolvedAction.secondaryKind === "enter_session" &&
+                resolvedAction.secondarySessionId &&
+                onEnterSession && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-ghost"
+                    onClick={() => onEnterSession(resolvedAction.secondarySessionId!)}
+                  >
+                    <span>{resolvedAction.secondaryLabel}</span>
+                  </button>
+                )}
+            </>
           )}
 
           {work.status === "blocked" && onOverrideBlock && (
@@ -657,7 +1939,7 @@ export function WorkStageBar({
                 data-testid={`work-stage-bar-reopen-${variant}`}
               >
                 <RotateCcw size={11} aria-hidden="true" />
-                <span>重新打开</span>
+                <span>{resolvedAction.label}</span>
               </button>
             )}
         </div>
@@ -923,6 +2205,10 @@ export interface WorkInlineDecisionStripProps {
   readonly worksById?: ReadonlyMap<WorkId, WorkRecordDto>;
   readonly replacementWorkId?: WorkId | null;
   readonly sessionPendingItems?: readonly BridgePendingInteractionDto[];
+  readonly boundTopLevelSessions?: readonly SessionItem[];
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
+  readonly supportsIsolatedCheckout?: boolean;
+  readonly hasConcurrentInPlaceWritePeer?: boolean;
   readonly showActions?: boolean;
   readonly busy?: boolean;
   readonly fsrsMeta?: string;
@@ -930,6 +2216,9 @@ export interface WorkInlineDecisionStripProps {
   readonly onApprove?: () => void;
   readonly onOpenSendBack?: (mode: "active" | "shaping") => void;
   readonly onTransition?: (nextStatus: WorkStatus) => void;
+  readonly onHandoffDispatch?: (
+    opts?: WorkHandoffDispatchOptions,
+  ) => void | Promise<void>;
   readonly onOverrideBlock?: (blockerWorkId?: WorkId) => void;
   readonly onSelectWork?: (workId: WorkId) => void;
   readonly onSelectSession?: (sessionId: string) => void;
@@ -946,6 +2235,10 @@ export function WorkInlineDecisionStrip({
   worksById,
   replacementWorkId = null,
   sessionPendingItems = [],
+  boundTopLevelSessions = [],
+  rolesCatalog,
+  supportsIsolatedCheckout = false,
+  hasConcurrentInPlaceWritePeer = false,
   showActions = true,
   busy = false,
   fsrsMeta = "",
@@ -953,6 +2246,7 @@ export function WorkInlineDecisionStrip({
   onApprove,
   onOpenSendBack,
   onTransition,
+  onHandoffDispatch,
   onOverrideBlock,
   onSelectWork,
   onSelectSession,
@@ -961,10 +2255,12 @@ export function WorkInlineDecisionStrip({
   onResolveConflict,
 }: WorkInlineDecisionStripProps) {
   const [sendBackMenuOpen, setSendBackMenuOpen] = useState(false);
+  const [isolateChecked, setIsolateChecked] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSendBackMenuOpen(false);
+    setIsolateChecked(false);
   }, [work.id, work.status]);
 
   useEffect(() => {
@@ -1096,94 +2392,140 @@ export function WorkInlineDecisionStrip({
       </div>,
     );
   } else if (work.status === "review") {
-    const subText =
-      checks.length > 0
-        ? attentionCount > 0
-          ? `${verifiedCount}/${checks.length} 项已自动核验，仅 ${attentionCount} 项需你确认`
-          : `${verifiedCount}/${checks.length} 项已自动核验，请完成最终确认`
-        : card?.l1.deltaLine || "请复核下方验收标准与当前阶段产物";
-    strips.push(
-      <div
-        key="review"
-        className="wk-inline-decision-strip st-review"
-        data-testid="work-inline-decision-review"
-      >
-        <div className="wk-inline-decision-text">
-          <span className="wk-inline-decision-title">等待你最终确认</span>
-          <span className="wk-inline-decision-sub">{subText}</span>
-        </div>
-        {showActions && (onApprove || onOpenSendBack) && (
-          <div className="wk-inline-decision-btns">
-            {onApprove && (
-              <button
-                type="button"
-                className="work-btn work-btn-xs work-btn-primary"
-                disabled={busy}
-                onClick={onApprove}
-                data-testid="work-decision-approve"
-              >
-                <Check size={11} aria-hidden="true" />
-                <span>确认通过</span>
-              </button>
-            )}
-            {onOpenSendBack && (
-              <div className="wk-split-menu-wrap" ref={menuWrapRef}>
+    const isAuditing = work.liveExecution?.state === "auditing";
+    if (isAuditing) {
+      strips.push(
+        <div
+          key="review-auditing"
+          className="wk-inline-decision-strip st-review"
+          data-testid="work-inline-decision-auditing"
+        >
+          <div className="wk-inline-decision-text">
+            <span className="wk-inline-decision-title">独立审查验收中…</span>
+            <span className="wk-inline-decision-sub">
+              {work.liveExecution?.summary ||
+                "程序已自动拉起独立对抗审查顾问核查验收标准与变更证据，达标后将自动通过"}
+            </span>
+          </div>
+          {showActions && (onApprove || onOpenSendBack) && (
+            <div className="wk-inline-decision-btns">
+              {onApprove && (
                 <button
                   type="button"
                   className="work-btn work-btn-xs work-btn-secondary"
                   disabled={busy}
-                  aria-expanded={sendBackMenuOpen}
-                  aria-haspopup="menu"
-                  onClick={() => setSendBackMenuOpen((v) => !v)}
+                  onClick={onApprove}
+                  data-testid="work-decision-approve"
+                >
+                  <Check size={11} aria-hidden="true" />
+                  <span>人工提前通过</span>
+                </button>
+              )}
+              {onOpenSendBack && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-ghost"
+                  disabled={busy}
+                  onClick={() => onOpenSendBack("active")}
                   data-testid="work-decision-sendback-trigger"
                 >
-                  <span>退回</span>
-                  <ChevronDown size={11} aria-hidden="true" />
+                  <span>退回修改</span>
                 </button>
-                {sendBackMenuOpen && (
-                  <div
-                    className="wk-split-menu-pop work-split-menu-pop"
-                    role="menu"
-                    data-testid="work-decision-sendback-menu"
-                  >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="wk-split-menu-item"
-                      onClick={() => {
-                        setSendBackMenuOpen(false);
-                        onOpenSendBack("active");
-                      }}
-                    >
-                      <strong>
-                        <span className="wk-st-dot st-active" aria-hidden="true" />
-                        <span>退回修改 → 执行</span>
-                      </strong>
-                      <span>方案无误，带反馈交回主对话继续修实现</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="wk-split-menu-item"
-                      onClick={() => {
-                        setSendBackMenuOpen(false);
-                        onOpenSendBack("shaping");
-                      }}
-                    >
-                      <strong>
-                        <span className="wk-st-dot st-shaping" aria-hidden="true" />
-                        <span>重议方案 → 立项</span>
-                      </strong>
-                      <span>设计本身有问题，暂停派发并在主对话重议</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+              )}
+            </div>
+          )}
+        </div>,
+      );
+    } else {
+      const subText =
+        checks.length > 0
+          ? attentionCount > 0
+            ? `${verifiedCount}/${checks.length} 项已自动核验，仅 ${attentionCount} 项需你确认`
+            : `${verifiedCount}/${checks.length} 项已自动核验，请完成最终确认`
+          : card?.l1.deltaLine || "请复核下方验收标准与当前阶段产物";
+      strips.push(
+        <div
+          key="review"
+          className="wk-inline-decision-strip st-review"
+          data-testid="work-inline-decision-review"
+        >
+          <div className="wk-inline-decision-text">
+            <span className="wk-inline-decision-title">等待你最终确认</span>
+            <span className="wk-inline-decision-sub">{subText}</span>
           </div>
-        )}
-      </div>,
-    );
+          {showActions && (onApprove || onOpenSendBack) && (
+            <div className="wk-inline-decision-btns">
+              {onApprove && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-primary"
+                  disabled={busy}
+                  onClick={onApprove}
+                  data-testid="work-decision-approve"
+                >
+                  <Check size={11} aria-hidden="true" />
+                  <span>确认通过</span>
+                </button>
+              )}
+              {onOpenSendBack && (
+                <div className="wk-split-menu-wrap" ref={menuWrapRef}>
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-secondary"
+                    disabled={busy}
+                    aria-expanded={sendBackMenuOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setSendBackMenuOpen((v) => !v)}
+                    data-testid="work-decision-sendback-trigger"
+                  >
+                    <span>退回</span>
+                    <ChevronDown size={11} aria-hidden="true" />
+                  </button>
+                  {sendBackMenuOpen && (
+                    <div
+                      className="wk-split-menu-pop work-split-menu-pop"
+                      role="menu"
+                      data-testid="work-decision-sendback-menu"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wk-split-menu-item"
+                        onClick={() => {
+                          setSendBackMenuOpen(false);
+                          onOpenSendBack("active");
+                        }}
+                      >
+                        <strong>
+                          <span className="wk-st-dot st-active" aria-hidden="true" />
+                          <span>退回修改 → 执行</span>
+                        </strong>
+                        <span>方案无误，带反馈交回主对话继续修实现</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wk-split-menu-item"
+                        onClick={() => {
+                          setSendBackMenuOpen(false);
+                          onOpenSendBack("shaping");
+                        }}
+                      >
+                        <strong>
+                          <span className="wk-st-dot st-shaping" aria-hidden="true" />
+                          <span>重议方案 → 立项</span>
+                        </strong>
+                        <span>设计本身有问题，暂停派发并在主对话重议</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>,
+      );
+    }
   } else if (work.status === "blocked") {
     strips.push(
       <div
@@ -1271,34 +2613,174 @@ export function WorkInlineDecisionStrip({
         )}
       </div>,
     );
-  } else if (work.status === "shaping") {
-    const isDiscussing = work.liveExecution?.state === "discussing";
+  } else if (work.status === "ready") {
+    const stageReadyHint = readWorkStageReadyHint(work);
+    const resolvedReady = resolveWorkStagePrimaryAction({
+      work,
+      boundTopLevelSessions,
+      rolesCatalog,
+      supportsIsolatedCheckout,
+      hasConcurrentInPlaceWritePeer,
+      surface: "bar",
+    });
+    const useIso = supportsIsolatedCheckout && isolateChecked;
     strips.push(
       <div
-        key="shaping"
-        className="wk-inline-decision-strip st-shaping"
-        data-testid="work-inline-decision-shaping"
+        key="ready"
+        className="wk-inline-decision-strip st-ready"
+        data-testid="work-inline-decision-ready"
       >
         <div className="wk-inline-decision-text">
           <span className="wk-inline-decision-title">
-            {isDiscussing ? "立项讨论中 · 自动派发已暂停" : "立项阶段 · 待定稿方案"}
+            {stageReadyHint ? "方案已就绪 · 待移交编排执行" : "已就绪 · 待移交编排执行"}
           </span>
           <span className="wk-inline-decision-sub">
-            {work.liveExecution?.summary ||
-              "请先确认下方「方案说明」，定稿后一键推进执行"}
+            {stageReadyHint?.summary ||
+              work.liveExecution?.summary ||
+              "方案与验收标准已准备就绪，可一键移交任务编排开始实施"}
           </span>
         </div>
-        {showActions && onTransition && (
+        {showActions && (onHandoffDispatch || onTransition) && (
           <div className="wk-inline-decision-btns">
+            {resolvedReady.kind === "handoff_execute" &&
+              supportsIsolatedCheckout && (
+                <label
+                  className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                    hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                  }`}
+                  title={
+                    hasConcurrentInPlaceWritePeer
+                      ? "同仓已有运行中的写任务，建议开启隔离分支"
+                      : "在独立 Git Worktree 中执行"
+                  }
+                  data-testid="work-decision-ready-isolation"
+                >
+                  <input
+                    type="checkbox"
+                    checked={isolateChecked}
+                    onChange={(e) => setIsolateChecked(e.target.checked)}
+                  />
+                  <GitBranch size={10} aria-hidden="true" />
+                  <span>隔离分支</span>
+                </label>
+              )}
             <button
               type="button"
               className="work-btn work-btn-xs work-btn-primary"
               disabled={busy}
-              onClick={() => onTransition(isDiscussing ? "active" : "ready")}
+              onClick={() => {
+                if (resolvedReady.kind === "transition_active") {
+                  onTransition?.("active");
+                } else if (onHandoffDispatch) {
+                  void onHandoffDispatch({
+                    roleId: "orchestrator",
+                    isolation: useIso ? "isolated" : "in_place",
+                    createWorktree: useIso,
+                    ...(stageReadyHint?.sessionId
+                      ? { handoffFromSessionId: stageReadyHint.sessionId }
+                      : {}),
+                    ...(stageReadyHint?.summary
+                      ? { handoffSummary: stageReadyHint.summary }
+                      : {}),
+                    openSessionAfterDispatch: true,
+                  });
+                } else {
+                  onTransition?.("active");
+                }
+              }}
+              data-testid="work-decision-handoff-execute"
+            >
+              <Play size={11} aria-hidden="true" />
+              <span>{resolvedReady.label}</span>
+            </button>
+          </div>
+        )}
+      </div>,
+    );
+  } else if (work.status === "shaping") {
+    const isDiscussing = work.liveExecution?.state === "discussing";
+    const stageReadyHint = readWorkStageReadyHint(work);
+    const useIso = supportsIsolatedCheckout && isolateChecked;
+    strips.push(
+      <div
+        key="shaping"
+        className={`wk-inline-decision-strip st-shaping${stageReadyHint ? " is-stage-ready" : ""}`}
+        data-testid="work-inline-decision-shaping"
+      >
+        <div className="wk-inline-decision-text">
+          <span className="wk-inline-decision-title">
+            {stageReadyHint
+              ? "✦ 阶段成果已就绪 · 待移交编排执行"
+              : isDiscussing
+                ? "立项规划中 · 等待方案定稿"
+                : "立项阶段 · 待定稿方案"}
+          </span>
+          <span className="wk-inline-decision-sub">
+            {stageReadyHint?.summary ||
+              work.liveExecution?.summary ||
+              "请先确认下方「方案说明」，定稿后一键移交任务编排执行"}
+          </span>
+        </div>
+        {showActions && (onHandoffDispatch || onTransition) && (
+          <div className="wk-inline-decision-btns">
+            {supportsIsolatedCheckout && onHandoffDispatch && (
+              <label
+                className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                  hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                }`}
+                title={
+                  hasConcurrentInPlaceWritePeer
+                    ? "同仓已有运行中的写任务，建议开启隔离分支"
+                    : "在独立 Git Worktree 中执行"
+                }
+                data-testid="work-decision-shaping-isolation"
+              >
+                <input
+                  type="checkbox"
+                  checked={isolateChecked}
+                  onChange={(e) => setIsolateChecked(e.target.checked)}
+                />
+                <GitBranch size={10} aria-hidden="true" />
+                <span>隔离分支</span>
+              </label>
+            )}
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-primary"
+              disabled={busy}
+              onClick={() => {
+                if (onHandoffDispatch) {
+                  void onHandoffDispatch({
+                    roleId: "orchestrator",
+                    isolation: useIso ? "isolated" : "in_place",
+                    createWorktree: useIso,
+                    ...(stageReadyHint?.sessionId
+                      ? { handoffFromSessionId: stageReadyHint.sessionId }
+                      : {}),
+                    ...(stageReadyHint?.summary
+                      ? { handoffSummary: stageReadyHint.summary }
+                      : {}),
+                    openSessionAfterDispatch: true,
+                  });
+                } else {
+                  onTransition?.(isDiscussing || stageReadyHint ? "active" : "ready");
+                }
+              }}
               data-testid="work-stage-action-ready"
             >
-              {isDiscussing ? "方案已定 · 执行" : "方案已定 → 就绪"}
+              {stageReadyHint ? "定稿并移交执行 →" : "定稿并移交执行"}
             </button>
+            {onTransition && (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-secondary"
+                disabled={busy}
+                onClick={() => onTransition("ready")}
+                data-testid="work-stage-action-mark-ready"
+              >
+                仅标记就绪
+              </button>
+            )}
           </div>
         )}
       </div>,
@@ -1346,6 +2828,7 @@ export function WorkInlineDecisionStrip({
       </div>,
     );
   } else if (work.status === "done") {
+    const autoPassed = isWorkAutoPassed(work);
     strips.push(
       <div
         key="done"
@@ -1360,7 +2843,9 @@ export function WorkInlineDecisionStrip({
           <span className="wk-inline-decision-title">
             {work.cadence !== "once"
               ? "已完成本轮 · 到期自动回「就绪」"
-              : "已验收通过并归档完成"}
+              : autoPassed
+                ? "独立审查已自动通过并归档"
+                : "已验收通过并归档完成"}
           </span>
           <span className="wk-inline-decision-sub">
             {fsrsMeta || lifeMeta || "所有阶段产物与验证回执已留痕"}
@@ -1606,7 +3091,8 @@ export function WorkStageArtifactsSection({
   onOpenFile,
   resolveImageSrc,
 }: WorkStageArtifactsSectionProps) {
-  const { bridge } = useMetisBridge();
+  const { bridge, snapshot } = useMetisBridge();
+  const nodeRolesCatalog = snapshot?.rolesByNode?.[nodeId];
   const currentStage = resolveEffectiveMainlineStage(work, runsCount);
 
   const items = useMemo(
@@ -1929,7 +3415,7 @@ export function WorkStageArtifactsSection({
                                 className="wk-tag tone-muted"
                                 title={art.originRoleId}
                               >
-                                {formatWorkRoleLabel(art.originRoleId)}
+                                {formatWorkRoleLabel(art.originRoleId, nodeRolesCatalog)}
                               </span>
                             )}
                             {art.createdAt && (
@@ -1996,7 +3482,11 @@ export function WorkStageArtifactsSection({
                                 </span>
                                 {art.originRoleId && (
                                   <span>
-                                    · 来源：{formatWorkRoleLabel(art.originRoleId)}
+                                    · 来源：
+                                    {formatWorkRoleLabel(
+                                      art.originRoleId,
+                                      nodeRolesCatalog,
+                                    )}
                                   </span>
                                 )}
                               </div>

@@ -954,7 +954,8 @@
   .metis-orb-dot.tone-attention,
   .sidebar-metis-dot.tone-working,
   .work-dag-node-pulse,
-  .ledger-autopilot-pill.is-active .ledger-autopilot-dot {
+  .ledger-autopilot-pill.is-active .ledger-autopilot-dot,
+  .ledger-autopilot-pill.is-running .ledger-autopilot-dot {
     animation: none;
   }
   .metis-summon-orb,
@@ -996,13 +997,21 @@
   color: var(--metis-text-primary);
 }
 
-.ledger-autopilot-pill.is-active {
+.ledger-autopilot-pill.is-active,
+.ledger-autopilot-pill.is-running,
+.ledger-autopilot-pill.is-standby {
   border-color: color-mix(in oklch, var(--metis-status-online) 42%, var(--metis-border-hairline));
   color: var(--metis-text-primary);
 }
 
+.ledger-autopilot-pill.is-observe {
+  border-color: var(--metis-border-subtle);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+}
+
 .ledger-autopilot-pill.is-paused {
-  border-color: color-mix(in oklch, var(--metis-status-degraded) 42%, var(--metis-border-hairline));
+  border-color: color-mix(in oklch, var(--metis-status-offline) 42%, var(--metis-border-hairline));
   color: var(--metis-text-muted);
 }
 
@@ -1014,12 +1023,26 @@
   flex-shrink: 0;
 }
 
-.ledger-autopilot-pill.is-active .ledger-autopilot-dot {
+.ledger-autopilot-pill.is-active .ledger-autopilot-dot,
+.ledger-autopilot-pill.is-running .ledger-autopilot-dot {
   animation: metis-chief-pulse 2s ease-in-out infinite;
 }
 
+.ledger-autopilot-pill.is-standby .ledger-autopilot-dot {
+  background: var(--metis-status-online);
+  animation: none;
+}
+
+.ledger-autopilot-pill.is-observe .ledger-autopilot-dot {
+  background: transparent;
+  border: 1.5px solid var(--metis-text-muted);
+  box-sizing: border-box;
+  animation: none;
+}
+
 .ledger-autopilot-pill.is-paused .ledger-autopilot-dot {
-  background: var(--metis-status-degraded);
+  background: var(--metis-status-offline);
+  animation: none;
 }
 
 /* Workbench Body & Unified Facet Bar */
@@ -3408,4 +3431,432 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ============================================================================
+ * Work OS Flow Consolidation: Execution Context Capsule, Stage Handoff & Role Split
+ * ============================================================================ */
+
+/* Embedded Execution Context Capsule inside 35px WorkStageBar(variant="thread") */
+.wk-ctx-capsule-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+
+.wk-ctx-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+
+.wk-ctx-capsule:hover,
+.wk-ctx-capsule.is-open {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-strong);
+  color: var(--metis-text-primary);
+}
+
+.wk-ctx-capsule-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.wk-ctx-capsule.tone-pending {
+  border-color: color-mix(in oklch, var(--metis-work-ready) 38%, var(--metis-border-hairline));
+}
+.wk-ctx-capsule.tone-pending .wk-ctx-capsule-dot {
+  background: var(--metis-work-ready);
+}
+
+.wk-ctx-capsule.tone-synced {
+  border-color: color-mix(in oklch, var(--metis-accent) 34%, var(--metis-border-hairline));
+}
+.wk-ctx-capsule.tone-synced .wk-ctx-capsule-dot {
+  background: var(--metis-accent);
+}
+
+.wk-ctx-capsule.tone-stale {
+  border-color: color-mix(in oklch, var(--metis-work-active) 44%, var(--metis-border-hairline));
+  color: var(--metis-text-primary);
+}
+.wk-ctx-capsule.tone-stale .wk-ctx-capsule-dot {
+  background: var(--metis-work-active);
+}
+
+/* Anchored 360px WorkContextPopover */
+.wk-ctx-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 70;
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-elevated);
+  color: var(--metis-text-primary);
+  box-shadow: var(--metis-shadow-md, 0 8px 24px color-mix(in oklch, black 18%, transparent));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wk-ctx-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wk-ctx-pop-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.wk-ctx-pop-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wk-ctx-pop-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+}
+
+.wk-ctx-pop-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.wk-ctx-pop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  font-size: 10.5px;
+}
+
+.wk-ctx-pop-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--metis-text-muted);
+}
+
+.wk-ctx-pop-raw-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--metis-border-hairline);
+}
+
+.wk-ctx-pop-raw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wk-ctx-pop-raw-box {
+  max-height: 210px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-code);
+}
+
+.wk-ctx-pop-raw-pre {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--metis-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Stage Handoff Split Button, Inline Isolation Chip & Unmounted Workspace Picker */
+.wk-split-btn-group {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.wk-split-btn-group .wk-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.wk-split-btn-group .wk-split-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid color-mix(in oklch, var(--metis-accent-fg) 22%, transparent);
+  padding-inline: 5px;
+}
+
+.wk-inline-iso-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.wk-inline-iso-chip input[type="checkbox"] {
+  margin: 0;
+  width: 11px;
+  height: 11px;
+  accent-color: var(--metis-accent);
+  cursor: pointer;
+}
+
+.wk-inline-iso-chip:hover {
+  border-color: var(--metis-border-strong);
+  color: var(--metis-text-primary);
+}
+
+.wk-inline-iso-chip.is-checked {
+  border-color: color-mix(in oklch, var(--metis-accent) 48%, var(--metis-border-hairline));
+  background: var(--metis-accent-subtle);
+  color: var(--metis-text-primary);
+}
+
+.wk-inline-iso-chip.is-recommended:not(.is-checked) {
+  border-color: color-mix(in oklch, var(--metis-work-active) 50%, var(--metis-border-hairline));
+}
+
+.wk-handoff-iso-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  cursor: pointer;
+  user-select: none;
+}
+
+.wk-handoff-iso-row:hover {
+  background: var(--metis-bg-hover);
+}
+
+.wk-handoff-iso-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--metis-accent);
+  cursor: pointer;
+}
+
+.wk-handoff-iso-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wk-handoff-iso-copy strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+}
+
+.wk-handoff-iso-copy > span {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  line-height: 1.35;
+}
+
+.wk-handoff-cwd-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  background: color-mix(in oklch, var(--metis-work-ready) 8%, var(--metis-bg-surface));
+  font-size: 12px;
+  color: var(--metis-text-primary);
+}
+
+.wk-handoff-cwd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wk-handoff-cwd-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wk-auditing-badge {
+  font-weight: 500;
+}
+
+/* Inline Ready & Stage-Ready Strip variants */
+.wk-inline-decision-strip.st-ready,
+.wk-inline-decision-strip.is-stage-ready {
+  border-color: color-mix(in oklch, var(--metis-work-ready) 40%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-work-ready) 8%, var(--metis-bg-surface));
+}
+
+/* In-Thread Flat Single-Row stage_ready Handoff Banner (above FloatingComposer) */
+.thread-stage-ready-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  margin: 0 auto 6px;
+  width: min(760px, calc(100% - 24px));
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid color-mix(in oklch, var(--metis-work-ready) 42%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-work-ready) 9%, var(--metis-bg-surface));
+  color: var(--metis-text-primary);
+  font-size: 12px;
+}
+
+.thread-stage-ready-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 240px;
+  color: var(--metis-text-primary);
+}
+
+.thread-stage-ready-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--metis-text-secondary);
+}
+
+.thread-stage-ready-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Role Micro-Badges & + 新建对话 · <角色> ▾ Split Role Menu */
+.wk-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  white-space: nowrap;
+}
+
+.wk-role-badge.is-readonly {
+  border-color: color-mix(in oklch, var(--metis-work-ready) 36%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-work-ready) 9%, transparent);
+  color: var(--metis-text-primary);
+}
+
+.wk-role-badge.is-write {
+  border-color: color-mix(in oklch, var(--metis-work-active) 36%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-work-active) 9%, transparent);
+  color: var(--metis-text-primary);
+}
+
+.wk-role-picker-pop {
+  min-width: 248px;
+  max-width: 310px;
+  max-height: 290px;
+  overflow-y: auto;
+  right: auto;
+  left: 0;
+}
+
+.wk-role-picker-head {
+  padding: 5px 9px;
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  border-bottom: 1px solid var(--metis-border-hairline);
+}
+
+.wk-role-picker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wk-role-picker-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.wk-role-picker-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wk-role-picker-desc {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  line-height: 1.35;
+  text-align: left;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wk-ctx-capsule {
+    transition: none;
+  }
 }

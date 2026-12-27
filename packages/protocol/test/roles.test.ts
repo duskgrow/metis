@@ -4,6 +4,7 @@ import {
   DEFAULT_METIS_ROLE_ID,
   LEGACY_METIS_ROLE_ID_ALIASES,
   METIS_BUILTIN_CAPABILITIES,
+  METIS_BUILTIN_ROLE_LABELS,
   METIS_DELEGATION_INTERACTIONS,
   METIS_ON_ASK_POLICIES,
   METIS_PERMISSION_EFFECTS,
@@ -12,6 +13,7 @@ import {
   METIS_SANDBOX_LEVELS,
   deriveCompatPermissionModeFromRole,
   diffRoleAgainstBuiltin,
+  formatMetisRoleLabel,
   isLegacyRoleIdAlias,
   isValidMetisCapabilityId,
   isValidRoleId,
@@ -764,5 +766,43 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
         }),
       /Invalid delegation\.crossWorkspace/,
     )
+  })
+
+  it('resolves role display labels via live catalog preference and canonical built-in Chinese fallback', () => {
+    assert.deepEqual(METIS_BUILTIN_ROLE_LABELS, {
+      orchestrator: '任务编排',
+      planner: '架构规划',
+      worker: '执行子代理',
+      explorer: '探索调研员',
+      reviewer: '对抗审查顾问',
+    })
+
+    // Built-in fallbacks (including legacy 'default' -> 'orchestrator')
+    assert.equal(formatMetisRoleLabel('orchestrator'), '任务编排')
+    assert.equal(formatMetisRoleLabel('default'), '任务编排')
+    assert.equal(formatMetisRoleLabel('planner'), '架构规划')
+    assert.equal(formatMetisRoleLabel('worker'), '执行子代理')
+    assert.equal(formatMetisRoleLabel('explorer'), '探索调研员')
+    assert.equal(formatMetisRoleLabel('reviewer'), '对抗审查顾问')
+
+    // Unknown custom role falls back to raw roleId when no catalog is supplied
+    assert.equal(formatMetisRoleLabel('security-auditor'), 'security-auditor')
+    assert.equal(formatMetisRoleLabel(undefined), '')
+
+    // Live role name or live catalog ALWAYS takes precedence over built-in fallbacks and handles custom roles
+    assert.equal(formatMetisRoleLabel('orchestrator', '我的自定义主控'), '我的自定义主控')
+    const catalog = [
+      { id: 'orchestrator', name: '高级任务编排' },
+      { id: 'security-auditor', name: '安全审计官' },
+    ]
+    assert.equal(formatMetisRoleLabel('orchestrator', catalog), '高级任务编排')
+    assert.equal(formatMetisRoleLabel('default', catalog), '高级任务编排')
+    assert.equal(formatMetisRoleLabel('security-auditor', catalog), '安全审计官')
+    assert.equal(formatMetisRoleLabel('planner', catalog), '架构规划')
+
+    // Map and Record catalog forms
+    const mapCatalog = new Map([['release-mgr', { id: 'release-mgr', name: '发布经理' }]])
+    assert.equal(formatMetisRoleLabel('release-mgr', mapCatalog), '发布经理')
+    assert.equal(formatMetisRoleLabel('doc-bot', { 'doc-bot': '文档助手' }), '文档助手')
   })
 })

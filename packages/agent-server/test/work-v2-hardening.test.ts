@@ -154,11 +154,10 @@ function createSteppableClock(initialIso = '2026-12-27T00:00:00.000Z'): {
 
 describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
   it('P0-1 & P2: enforces role eligibility, cross-Work denial, maxNonBlockingSpawnsPerRun=3, and ignoredBlockers on work_signal', async () => {
-    // Hard invariant: exact MCP byte sizes preserved
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
+    // Hard invariant: unified zero-drift MCP byte sizes within 2,560 B budget
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'orchestrator'), getWorkMcpToolsByteSize('orchestrator'))
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'explorer'), getWorkMcpToolsByteSize('explorer'))
+    assert.ok(getWorkMcpToolsByteSize('orchestrator') <= 2_560)
 
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-hardening-p0-1-'))
     const metisHome = join(tempDir, 'metis-home')
@@ -249,6 +248,7 @@ describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
         const nb = await service.callTool({ sessionId: workerSid }, 'work_signal', {
           op: 'report_blocker',
           workId: workA.id,
+          summary: `Non-blocking discovery ${i}`,
           payload: { title: `Non-blocking discovery ${i}`, nonBlocking: true },
         })
         assert.equal(nb.isError, false, `non-blocking spawn #${i} should succeed`)
@@ -256,6 +256,7 @@ describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
       const fourthNb = await service.callTool({ sessionId: workerSid }, 'work_signal', {
         op: 'report_blocker',
         workId: workA.id,
+        summary: 'Non-blocking spam #4',
         payload: { title: 'Non-blocking spam #4', nonBlocking: true },
       })
       assert.equal(fourthNb.isError, true)
@@ -375,7 +376,13 @@ describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
         originRoleId: 'worker',
       })
 
-      // Transition to review via session idle -> MUST STILL launch independent reviewer AND MUST NOT fast-track!
+      // Transition to review via explicit stage_ready + session idle -> MUST STILL launch independent reviewer AND MUST NOT fast-track!
+      await service.callTool({ sessionId: dispatched.sessionId }, 'work_signal', {
+        op: 'stage_ready',
+        workId: work.id,
+        targetStage: 'review',
+        summary: 'Ready for review',
+      })
       const mainSess = fakeHost.sessions.get(dispatched.sessionId)!
       mainSess.events = [{ kind: 'assistant_message', text: 'Finished work.' }]
       mainSess.state = 'idle'
@@ -650,9 +657,15 @@ describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
       await service.getReactor().processSessionChange(dTurn.sessionId)
       assert.equal(service.getItem(wTurn.id).work.liveExecution?.stopReason, 'needs_input')
 
-      // Turn 2 resumes the SAME run and appends a normal completion event while Turn 1 events remain in history!
+      // Turn 2 resumes the SAME run, emits stage_ready(review), and completes cleanly while Turn 1 events remain in history!
       turnRec.state = 'running'
       await service.getReactor().processSessionChange(dTurn.sessionId)
+      await service.callTool({ sessionId: dTurn.sessionId }, 'work_signal', {
+        op: 'stage_ready',
+        workId: wTurn.id,
+        targetStage: 'review',
+        summary: 'Implemented option A cleanly.',
+      })
       turnRec.events.push({ seq: 2, kind: 'assistant_message', text: 'Implemented option A cleanly.' })
       turnRec.state = 'idle'
       await service.getReactor().processSessionChange(dTurn.sessionId)
@@ -678,7 +691,10 @@ describe('Work OS v2 Hardening Regressions (agent-server P0/P1/P2)', () => {
         roleId: 'orchestrator',
       })
       const rwExecSess = fakeHost.sessions.get(dRework.sessionId)!
-      rwExecSess.events = [{ kind: 'assistant_message', text: 'Initial implementation.' }]
+      rwExecSess.events = [
+        { kind: 'tool_call', toolName: 'edit_file', path: 'src/rework.ts' },
+        { kind: 'assistant_message', text: 'Initial implementation.' },
+      ]
       rwExecSess.state = 'idle'
       await service.getReactor().processSessionChange(dRework.sessionId)
 

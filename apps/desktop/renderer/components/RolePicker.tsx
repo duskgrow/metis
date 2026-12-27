@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown, Lock, Settings2, Shield } from "lucide-react";
+import { METIS_BUILTIN_ROLE_LABELS, formatMetisRoleLabel } from "@metis/protocol/roles";
 import type { MetisRoleSpec, MetisSandboxLevel } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 import { formatSandboxLabel } from "./role-display-utils";
@@ -7,7 +8,7 @@ import { formatSandboxLabel } from "./role-display-utils";
 export const FALLBACK_DEFAULT_ROLE: MetisRoleSpec = {
   schemaVersion: 1,
   id: "orchestrator",
-  name: "任务编排",
+  name: METIS_BUILTIN_ROLE_LABELS.orchestrator!,
   description: "默认任务主控与工程编排角色，支持读写工作区与按需审批",
   source: "builtin",
   isDefault: true,
@@ -161,11 +162,14 @@ export function RolePicker({
     }
   };
 
+  const effectiveDisplayName =
+    displayName?.trim() || formatMetisRoleLabel(activeRoleId, roles);
+
   const triggerTitle = isLocked
-    ? `角色：${displayName}（${sandboxLabel} · 会话创建后已锁定，点击查看详情）`
+    ? `角色：${effectiveDisplayName}（${sandboxLabel} · 会话创建后已锁定，点击查看详情）`
     : roles.length > 1
-      ? `角色：${displayName}（${sandboxLabel} · ⇧Tab 切换）`
-      : `角色：${displayName}（${sandboxLabel}）`;
+      ? `角色：${effectiveDisplayName}（${sandboxLabel} · ⇧Tab 切换）`
+      : `角色：${effectiveDisplayName}（${sandboxLabel}）`;
 
   const hasSemanticDot =
     activeSandbox === "read-only" || activeSandbox === "unrestricted";
@@ -193,7 +197,7 @@ export function RolePicker({
         ) : (
           <Shield size={12} className="role-chip-icon" aria-hidden="true" />
         )}
-        <span className="role-chip-label">{displayName}</span>
+        <span className="role-chip-label">{effectiveDisplayName}</span>
         {isLocked ? (
           <Lock size={11} className="role-chip-lock" aria-hidden="true" />
         ) : (
@@ -234,7 +238,9 @@ export function RolePicker({
                 >
                   <span className="role-option-main">
                     <span className="role-option-head">
-                      <span className="role-option-label">{role.name}</span>
+                      <span className="role-option-label">
+                        {formatMetisRoleLabel(role.id, role.name)}
+                      </span>
                       <span
                         className={`role-sandbox-badge sandbox-${role.permissions.sandbox}`}
                       >
@@ -288,7 +294,7 @@ export function RolePicker({
           data-testid="role-picker-popover"
         >
           <div className="session-options-head">
-            <span className="session-options-title">{displayName}</span>
+            <span className="session-options-title">{effectiveDisplayName}</span>
             <span className={`role-sandbox-badge sandbox-${activeSandbox}`}>
               {sandboxLabel}
             </span>

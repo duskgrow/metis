@@ -7337,8 +7337,28 @@ function extractWorkEventSummary(ev: BuiltinMcpRec): string | undefined {
   );
 }
 
-function resolveWorkOpVerb(toolName: string, op: string | undefined): string {
+const WORK_VERDICT_LABEL: Readonly<Record<string, string>> = {
+  approved: "通过",
+  changes_requested: "需修改",
+  ambiguous: "待人工裁决",
+};
+
+const WORK_TARGET_STAGE_LABEL: Readonly<Record<string, string>> = {
+  shaping: "立项",
+  ready: "就绪",
+  active: "执行",
+  review: "验收",
+  done: "完成",
+  blocked: "受阻",
+};
+
+export function resolveWorkOpVerb(
+  toolName: string,
+  op: string | undefined,
+  args?: BuiltinMcpRec | null,
+): string {
   const normOp = op?.trim().toLowerCase();
+  const payloadRec = asRec(args?.payload);
   if (toolName === "work_query") {
     switch (normOp) {
       case "show":
@@ -7352,7 +7372,7 @@ function resolveWorkOpVerb(toolName: string, op: string | undefined): string {
       case "digest":
         return "获取事项摘要";
       case "graph":
-        return "查询事项图谱";
+        return "查询依赖图谱";
       case "status":
       case "counts":
         return "统计事项状态";
@@ -7410,6 +7430,32 @@ function resolveWorkOpVerb(toolName: string, op: string | undefined): string {
   }
   if (toolName === "work_signal") {
     switch (normOp) {
+      // V2 flat ops
+      case "stage_ready":
+        return "宣告阶段就绪";
+      case "needs_input":
+        return "请求人工拍板";
+      case "propose_split":
+        return "提交拆解提案";
+      case "report_blocker": {
+        const isNonBlocking =
+          asBool(args?.nonBlocking) === true ||
+          asBool(payloadRec?.nonBlocking) === true;
+        return isNonBlocking ? "登记跟进发现" : "上报外部阻塞";
+      }
+      case "report_artifact": {
+        const artifactKind = (
+          asStr(args?.artifactKind) ??
+          asStr(payloadRec?.artifactKind) ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        return artifactKind === "review" ? "提交审查结论" : "登记阶段产物";
+      }
+      case "update_spec":
+        return "更新立项方案";
+      // V1 history fallback
       case "human_action":
         return "请求人工处理";
       case "friction":
@@ -7427,6 +7473,84 @@ function resolveWorkOpVerb(toolName: string, op: string | undefined): string {
   return "事项操作";
 }
 
+export function extractWorkCardHeaderSubject(opts: {
+  readonly args?: BuiltinMcpRec;
+  readonly resultObj?: BuiltinMcpRec;
+  readonly singleWork?: BuiltinMcpRec;
+  readonly eventRecSummary?: string;
+  readonly nonRedundantBrief?: string;
+}): string | undefined {
+  const { args, resultObj, singleWork, eventRecSummary, nonRedundantBrief } =
+    opts;
+  const argsDataRec = asRec(args?.data);
+  const argsPayloadRec = asRec(args?.payload);
+
+  const queryText =
+    asStr(resultObj?.query) ?? asStr(args?.query) ?? asStr(args?.q);
+  if (queryText) return `“${queryText}”`;
+
+  const rawVerdict = (
+    asStr(args?.verdict) ??
+    asStr(argsPayloadRec?.verdict) ??
+    asStr(resultObj?.verdict) ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const verdictLabel = rawVerdict
+    ? WORK_VERDICT_LABEL[rawVerdict] ?? rawVerdict
+    : undefined;
+
+  const rawTargetStage = (
+    asStr(args?.targetStage) ??
+    asStr(argsPayloadRec?.targetStage) ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const targetStageLabel = rawTargetStage
+    ? WORK_TARGET_STAGE_LABEL[rawTargetStage] ?? rawTargetStage
+    : undefined;
+
+  const flatTitle =
+    asStr(args?.title) ??
+    asStr(argsDataRec?.title) ??
+    asStr(argsPayloadRec?.title) ??
+    (singleWork ? asStr(singleWork.title) : undefined);
+  const flatPath = asStr(args?.path) ?? asStr(argsPayloadRec?.path);
+  const flatSummary =
+    asStr(args?.summary) ??
+    asStr(argsPayloadRec?.summary) ??
+    eventRecSummary;
+  const flatTargetId =
+    asStr(args?.targetId) ??
+    asStr(args?.artifactId) ??
+    asStr(argsPayloadRec?.targetId);
+  const argWorkId =
+    asStr(args?.workId) ??
+    asStr(args?.work_id) ??
+    asStr(args?.id);
+
+  if (verdictLabel) {
+    return flatSummary ? `${verdictLabel} · ${flatSummary}` : verdictLabel;
+  }
+  if (targetStageLabel) {
+    return flatSummary
+      ? `→ ${targetStageLabel} · ${flatSummary}`
+      : `→ ${targetStageLabel}`;
+  }
+  if (flatTitle && flatPath && flatTitle !== flatPath) {
+    return `${flatTitle} (${flatPath})`;
+  }
+  if (flatTitle) return flatTitle;
+  if (flatPath) return flatPath;
+  if (flatSummary) return flatSummary;
+  if (flatTargetId) return shortOpaqueId(flatTargetId, 16);
+  if (nonRedundantBrief) return nonRedundantBrief;
+  if (argWorkId) return shortOpaqueId(argWorkId, 16);
+  return undefined;
+}
+
 export function MetisWorkCard({
   tool,
   isExpanded,
@@ -7437,7 +7561,7 @@ export function MetisWorkCard({
   const { toolName, args, resultObj, resultText, errorMessage, truncated, nonRedundantBrief } = data;
 
   const op = asStr(args?.op);
-  const actionVerb = resolveWorkOpVerb(toolName, op);
+  const actionVerb = resolveWorkOpVerb(toolName, op, args);
 
   const workList = useMemo(() => {
     const rawArr = Array.isArray(resultObj?.works)
@@ -7524,23 +7648,13 @@ export function MetisWorkCard({
         .filter((e): e is BuiltinMcpRec => Boolean(e))
     : undefined;
 
-  const argsDataRec = asRec(args?.data);
-  const queryText =
-    asStr(resultObj?.query) ?? asStr(args?.q) ?? asStr(args?.query);
-  const argWorkId =
-    asStr(args?.work_id) ?? asStr(args?.workId) ?? asStr(args?.id);
-
-  const headerSubject = (() => {
-    if (queryText) return `“${queryText}”`;
-    if (singleWork && asStr(singleWork.title)) return asStr(singleWork.title);
-    if (eventRecSummary) return eventRecSummary;
-    if (asStr(args?.summary)) return asStr(args?.summary);
-    if (asStr(argsDataRec?.title)) return asStr(argsDataRec?.title);
-    if (asStr(args?.title)) return asStr(args?.title);
-    if (nonRedundantBrief) return nonRedundantBrief;
-    if (argWorkId) return shortOpaqueId(argWorkId, 16);
-    return undefined;
-  })();
+  const headerSubject = extractWorkCardHeaderSubject({
+    args,
+    resultObj,
+    singleWork,
+    eventRecSummary,
+    nonRedundantBrief,
+  });
 
   const headerMetric = (() => {
     if (errorMessage) return null;

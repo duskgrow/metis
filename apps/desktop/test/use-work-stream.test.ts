@@ -1161,9 +1161,23 @@ test("mock-work v2 supports autopilot, VCS-agnostic dispatch lease preserving wo
   });
   assert.equal(disp.ok, true);
   assert.equal(disp.data?.work.workspaceMountId, beforeMountId);
-  assert.equal(disp.data?.lease?.isolationKind, "git_worktree");
+  // Read-only planner NEVER spawns redundant isolated git worktrees
+  assert.equal(disp.data?.lease?.isolationKind, "none");
   assert.equal(disp.data?.lease?.access, "read_only");
   assert.equal(disp.data?.work.status, "shaping");
+
+  // Explicit orchestrator handoff with isolation='isolated' creates git_worktree lease without overwriting workspaceMountId
+  const dispHandoff = await mockWork.dispatchWork!("local", {
+    workId: "wrk_review_ipc",
+    title: detail.detail!.work.title,
+    roleId: "orchestrator",
+    isolation: "isolated",
+  });
+  assert.equal(dispHandoff.ok, true);
+  assert.equal(dispHandoff.data?.work.workspaceMountId, beforeMountId);
+  assert.equal(dispHandoff.data?.lease?.isolationKind, "git_worktree");
+  assert.equal(dispHandoff.data?.lease?.access, "read_write");
+  assert.equal(dispHandoff.data?.work.status, "active");
 
   // 4. reawaken (done -> ready)
   const reawaken = await mockWork.performWorkAction!("local", {

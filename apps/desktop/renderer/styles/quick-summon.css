@@ -1145,10 +1145,57 @@
   }
 }
 
+/* 2-Mode QuickSummonBar Start-Mode Radiogroup (先出方案 / 只读调研) */
+[data-testid="quick-summon-start-mode"],
+.qs-start-mode-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  height: 26px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+}
+
+[data-testid="quick-summon-start-mode"] [role="radio"],
+.qs-start-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: calc(var(--metis-radius-sm) - 2px);
+  background: transparent;
+  color: var(--metis-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+[data-testid="quick-summon-start-mode"] [role="radio"]:hover,
+.qs-start-mode-btn:hover {
+  color: var(--metis-text-primary);
+  background: var(--metis-bg-hover);
+}
+
+[data-testid="quick-summon-start-mode"] [role="radio"][aria-checked="true"],
+.qs-start-mode-btn.is-active {
+  background: var(--metis-accent-subtle);
+  color: var(--metis-text-primary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .qs-mode-tab,
   .qs-submit-btn,
   .qs-pill,
+  .qs-start-mode-btn,
+  [data-testid="quick-summon-start-mode"] [role="radio"],
   .bottom-dock-tab,
   .sidecar-resize-handle {
     transition: none;

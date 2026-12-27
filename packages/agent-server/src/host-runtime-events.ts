@@ -20,6 +20,7 @@ import {
   isValidMetisCapabilityId,
   mapDshPermissionPreset,
   normalizeSubagentMode,
+  parseExecutionContextEnvelope,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
@@ -40,7 +41,9 @@ import {
   sanitizeExternalElicitationUrl,
   stripMcpSyntheticInputKeys,
   stripToolNamespace,
+  unwrapMetisUserMessageEnvelope,
   type ClassifyMetisToolKindInput,
+  type ParsedExecutionContextEnvelope,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
   type HostPermissionMode,
@@ -93,6 +96,91 @@ export interface AcpEventEnvelope {
 export interface NormalizeDshEventsOptions {
   readonly fallbackNowMs?: () => number
   readonly knownMcpServers?: readonly string[]
+}
+
+const EXECUTION_CONTEXT_STAGE_LABELS: Readonly<Record<string, string>> = {
+  shaping: '立项',
+  ready: '就绪',
+  active: '执行',
+  review: '验收',
+  blocked: '受阻',
+  done: '完成',
+  superseded: '已替代',
+  composted: '已归档',
+}
+
+function formatExecutionContextStageLabel(stage: string | undefined): string {
+  if (!stage) return ''
+  const key = stage.trim().toLowerCase()
+  return EXECUTION_CONTEXT_STAGE_LABELS[key] ?? stage.trim()
+}
+
+function extractExecutionContextBodyLine(body: string, prefix: string): string | undefined {
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.startsWith(prefix)) {
+      const value = line.slice(prefix.length).trim()
+      if (value.length > 0) return value
+    }
+  }
+  return undefined
+}
+
+function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelope): {
+  readonly label: string
+  readonly detail: string
+} {
+  const stageLabel = formatExecutionContextStageLabel(parsed.to ?? parsed.stage)
+  const fromLabel = formatExecutionContextStageLabel(parsed.from)
+  switch (parsed.kind) {
+    case 'work_transition': {
+      const arrow = fromLabel && stageLabel ? `${fromLabel} → ${stageLabel}` : stageLabel || '阶段已更新'
+      const handoff = extractExecutionContextBodyLine(parsed.body, 'handoff:')
+      const detail = handoff ? `${arrow} · ${handoff.slice(0, 140)}` : arrow
+      return { label: '阶段转移', detail }
+    }
+    case 'review_feedback': {
+      const roundText = parsed.round ? ` (${parsed.round})` : ''
+      const fbLine = extractExecutionContextBodyLine(parsed.body, 'reviewFeedback')
+      const colonIdx = fbLine ? fbLine.indexOf(':') : -1
+      const fbSummary = colonIdx >= 0 && fbLine ? fbLine.slice(colonIdx + 1).trim() : undefined
+      const detail = fbSummary
+        ? `自动返工${roundText} · ${fbSummary.slice(0, 160)}`
+        : `自动返工${roundText} · 请根据独立审查意见修复并重新验证`
+      return { label: '审查返工', detail }
+    }
+    case 'missing_outputs_nudge': {
+      const missing = extractExecutionContextBodyLine(parsed.body, 'missingOutputs:')
+      const detail = missing
+        ? `请补齐预期产出：${missing.slice(0, 160)}`
+        : '请补齐预期产出后再次提交验收'
+      return { label: '产出补齐', detail }
+    }
+    case 'work_delta':
+    case 'work_snapshot': {
+      const parts = [
+        parsed.workId,
+        stageLabel || undefined,
+        parsed.revision !== undefined ? `v${parsed.revision}` : undefined,
+      ].filter((p): p is string => Boolean(p))
+      return {
+        label: '事项上下文',
+        detail: parts.length > 0 ? parts.join(' · ') : '已同步事项执行上下文',
+      }
+    }
+  }
+}
+
+function extractAllSystemReminderBlocks(text: string): string[] {
+  const blocks: string[] = []
+  SYSTEM_REMINDER_RE.lastIndex = 0
+  let match: RegExpExecArray | null = SYSTEM_REMINDER_RE.exec(text)
+  while (match !== null) {
+    const inner = (match[1] ?? '').trim()
+    if (inner.length > 0) blocks.push(inner)
+    match = SYSTEM_REMINDER_RE.exec(text)
+  }
+  return blocks
 }
 
 const MAX_PREVIEW_CHARS = 500
@@ -4601,11 +4689,39 @@ function extractAttachmentsFromDshContent(content: unknown): MetisMessageAttachm
   return attachments.length > 0 ? attachments : undefined
 }
 
+interface DshUserContentExtractOptions {
+  readonly stripSystemReminders?: boolean
+  readonly unwrapFirstUserMessageEnvelope?: boolean
+}
+
+function cleanDshUserTextBlock(
+  raw: string,
+  opts: DshUserContentExtractOptions | undefined,
+  state: { unwrappedFirstText: boolean },
+): string {
+  const stripReminders = opts?.stripSystemReminders !== false
+  let cleaned =
+    stripReminders && SYSTEM_REMINDER_OPEN_RE.test(raw)
+      ? raw.replace(SYSTEM_REMINDER_RE, '').trim()
+      : raw
+  if (
+    opts?.unwrapFirstUserMessageEnvelope === true &&
+    !state.unwrappedFirstText &&
+    cleaned.trim().length > 0
+  ) {
+    state.unwrappedFirstText = true
+    cleaned = unwrapMetisUserMessageEnvelope(cleaned)
+  }
+  return cleaned
+}
+
 function extractContentPartsFromDshContent(
   content: unknown,
+  opts?: DshUserContentExtractOptions,
 ): MetisPromptContentPart[] | undefined {
   if (!Array.isArray(content)) return undefined
   const parts: MetisPromptContentPart[] = []
+  const textState = { unwrappedFirstText: false }
   const toNonNegInt = (v: unknown): number | undefined => {
     const n = finiteNumber(v)
     return n !== undefined && n >= 0 ? Math.floor(n) : undefined
@@ -4616,17 +4732,13 @@ function extractContentPartsFromDshContent(
   }
   for (const block of content) {
     if (typeof block === 'string') {
-      const cleaned = SYSTEM_REMINDER_OPEN_RE.test(block)
-        ? block.replace(SYSTEM_REMINDER_RE, '').trim()
-        : block
+      const cleaned = cleanDshUserTextBlock(block, opts, textState)
       if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
       continue
     }
     if (!isRecord(block)) continue
     if (block.type === 'text' && typeof block.text === 'string') {
-      const cleaned = SYSTEM_REMINDER_OPEN_RE.test(block.text)
-        ? block.text.replace(SYSTEM_REMINDER_RE, '').trim()
-        : block.text
+      const cleaned = cleanDshUserTextBlock(block.text, opts, textState)
       if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
     } else if (block.type === 'image') {
       const att = isRecord(block.attachment) ? block.attachment : undefined
@@ -4701,18 +4813,49 @@ function extractContentPartsFromDshContent(
   return parts
 }
 
-function extractTextFromDshContent(content: unknown): string {
-  if (typeof content === 'string') return content
+function extractTextFromDshContent(
+  content: unknown,
+  opts?: DshUserContentExtractOptions,
+): string {
+  const stripReminders = opts?.stripSystemReminders === true
+  const unwrapFirst = opts?.unwrapFirstUserMessageEnvelope === true
+  const textState = { unwrappedFirstText: false }
+  if (typeof content === 'string') {
+    if (!stripReminders && !unwrapFirst) return content
+    return cleanDshUserTextBlock(content, { stripSystemReminders: stripReminders, unwrapFirstUserMessageEnvelope: unwrapFirst }, textState)
+  }
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
   for (const block of content) {
     if (typeof block === 'string') {
-      parts.push(block)
+      const text =
+        stripReminders || unwrapFirst
+          ? cleanDshUserTextBlock(
+              block,
+              {
+                stripSystemReminders: stripReminders,
+                unwrapFirstUserMessageEnvelope: unwrapFirst,
+              },
+              textState,
+            )
+          : block
+      if (!stripReminders || text.length > 0) parts.push(text)
       continue
     }
     if (!isRecord(block)) continue
     if (block.type === 'text' && typeof block.text === 'string') {
-      parts.push(block.text)
+      const text =
+        stripReminders || unwrapFirst
+          ? cleanDshUserTextBlock(
+              block.text,
+              {
+                stripSystemReminders: stripReminders,
+                unwrapFirstUserMessageEnvelope: unwrapFirst,
+              },
+              textState,
+            )
+          : block.text
+      if (!stripReminders || text.length > 0) parts.push(text)
     } else if (block.type === 'image') {
       const name = isRecord(block.attachment) ? optStr(block.attachment.name) : undefined
       parts.push(name ? `[image: ${name}]` : '[image]')
@@ -4882,23 +5025,56 @@ export function normalizeDshEventsToMetis(
         const rawText = extractTextFromDshContent(msg.content ?? data.text)
         const trimmed = rawText.trim()
 
-        // System reminder wrapped in <system-reminder> tags -> system_notice
+        // System reminder wrapped in <system-reminder> tags -> execution context / system_notice
         let userText = rawText
+        let sawExecutionContext = false
         if (SYSTEM_REMINDER_OPEN_RE.test(trimmed)) {
           const stripped = trimmed.replace(SYSTEM_REMINDER_RE, '').trim()
-          const reminderDetail = extractSystemReminderText(trimmed) ?? trimmed
-          const isChildNotification =
-            METIS_CHILD_NOTIFICATION_STRICT_ENVELOPE_RE.test(reminderDetail)
-          if (!stripped) {
-            if (isChildNotification) {
+          const reminderBlocks = extractAllSystemReminderBlocks(trimmed)
+          for (const blockInner of reminderBlocks) {
+            const parsedExec = parseExecutionContextEnvelope(blockInner)
+            if (parsedExec) {
+              sawExecutionContext = true
+              const shouldEmitNotice =
+                !stripped ||
+                parsedExec.kind === 'work_transition' ||
+                parsedExec.kind === 'review_feedback' ||
+                parsedExec.kind === 'missing_outputs_nudge'
+              if (shouldEmitNotice) {
+                const notice = formatExecutionContextSystemNotice(parsedExec)
+                out.push({
+                  ...base,
+                  kind: 'system_notice',
+                  label: notice.label,
+                  detail: notice.detail,
+                  form: 'notice',
+                })
+              }
+              continue
+            }
+            if (METIS_CHILD_NOTIFICATION_STRICT_ENVELOPE_RE.test(blockInner)) {
               out.push({
                 ...base,
                 kind: 'system_notice',
                 label: 'system',
-                detail: formatMetisChildNotificationDetail(reminderDetail),
+                detail: formatMetisChildNotificationDetail(blockInner),
                 subagentRole: 'system',
               })
-            } else {
+              continue
+            }
+            if (!stripped) {
+              out.push({
+                ...base,
+                kind: 'system_notice',
+                label: sourceKind ?? 'system-reminder',
+                detail: blockInner,
+                form: sourceForm ?? 'notice',
+              })
+            }
+          }
+          if (!stripped) {
+            if (reminderBlocks.length === 0) {
+              const reminderDetail = extractSystemReminderText(trimmed) ?? trimmed
               out.push({
                 ...base,
                 kind: 'system_notice',
@@ -4909,16 +5085,14 @@ export function normalizeDshEventsToMetis(
             }
             break
           }
-          if (isChildNotification) {
-            out.push({
-              ...base,
-              kind: 'system_notice',
-              label: 'system',
-              detail: formatMetisChildNotificationDetail(reminderDetail),
-              subagentRole: 'system',
-            })
-          }
-          userText = stripped
+          userText = Array.isArray(msg.content)
+            ? extractTextFromDshContent(msg.content, {
+                stripSystemReminders: true,
+                unwrapFirstUserMessageEnvelope: sawExecutionContext,
+              }).trim()
+            : sawExecutionContext
+              ? unwrapMetisUserMessageEnvelope(stripped)
+              : stripped
         }
 
         // Non-human injected contexts (notice/snapshot/instructions/catalog/relay/recall)
@@ -4948,7 +5122,10 @@ export function normalizeDshEventsToMetis(
         const id = optStr(msg.id)
         const mode = parseHostPromptDeliveryMode(data.mode ?? source?.delivery)
         const attachments = extractAttachmentsFromDshContent(msg.content)
-        const contentParts = extractContentPartsFromDshContent(msg.content)
+        const contentParts = extractContentPartsFromDshContent(msg.content, {
+          stripSystemReminders: true,
+          unwrapFirstUserMessageEnvelope: sawExecutionContext,
+        })
         out.push({
           ...base,
           kind: 'user_message',

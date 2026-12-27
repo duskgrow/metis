@@ -989,9 +989,9 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
         '/permission default',
       )
 
-      // 3. DSH forkSession copies parent's roleId, onAsk, cwd, and workContext onto forked session
+      // 3. DSH forkSession copies parent's roleId, onAsk, cwd, and workId onto forked session
       sessionPolicyRegistry.bindSessionRole(explorerCreated.sessionId, {
-        workContext: 'Inherited work context',
+        workId: 'wrk_fork_123',
       })
       const forked = await hostRuntime.forkSession({ sessionId: explorerCreated.sessionId })
       assert.equal(forked.ok, true)
@@ -1000,7 +1000,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       assert.equal(forkedBinding?.roleId, 'explorer')
       assert.equal(forkedBinding?.onAsk, 'deny')
       assert.equal(forkedBinding?.cwd, workspaceDir)
-      assert.equal(forkedBinding?.workContext, 'Inherited work context')
+      assert.equal(forkedBinding?.workId, 'wrk_fork_123')
       assert.equal(forked.session?.roleId, 'explorer')
       assert.ok((restrictedBySession.get(forked.sessionId!) ?? []).includes('bash'))
 

@@ -613,6 +613,16 @@ export interface WorkAutopilotStatusDto {
   readonly lastSchedulerTickAt?: string | null
 }
 
+export interface WorkStageReadyHintDto {
+  readonly fromStage?: WorkStatus | null
+  readonly targetStage?: WorkStatus | null
+  readonly summary: string
+  readonly originRoleId?: string | null
+  readonly sessionId?: string | null
+  readonly artifactIds?: readonly WorkArtifactId[]
+  readonly emittedAt: string
+}
+
 export interface WorkRecordDto {
   readonly id: WorkId
   readonly title: string
@@ -631,6 +641,7 @@ export interface WorkRecordDto {
   readonly expectedOutputs?: readonly WorkExpectedOutputDto[]
   readonly sizingTier?: WorkSizingTier | null
   readonly liveExecution?: WorkLiveExecutionDto | null
+  readonly stageReady?: WorkStageReadyHintDto | null
   readonly activeLeases?: readonly WorkExecutionLeaseDto[]
   readonly priorityScore: number
   readonly ttlAt: string | null
@@ -1083,6 +1094,23 @@ export interface WorkCreateResponse {
 export interface WorkItemQuery {
   readonly id?: WorkId
   readonly workId?: WorkId
+  readonly includeContextPreview?: boolean
+  readonly previewRoleId?: string
+}
+
+export interface WorkContextPreviewDto {
+  readonly workId: WorkId
+  readonly revision: number
+  readonly stage: WorkStatus
+  readonly roleId?: string
+  readonly text: string
+  readonly byteLength: number
+  readonly maxBytes: number
+  readonly hash: string
+  readonly sections: readonly string[]
+  readonly artifactCount: number
+  readonly blockerCount: number
+  readonly truncated?: boolean
 }
 
 export interface WorkDetailResponse {
@@ -1102,6 +1130,7 @@ export interface WorkDetailResponse {
   readonly leases?: readonly WorkExecutionLeaseDto[]
   readonly workspaceCapabilities?: WorkWorkspaceCapabilitiesDto | null
   readonly acceptanceChecks?: readonly WorkAcceptanceCheckDto[]
+  readonly contextPreview?: WorkContextPreviewDto
 }
 
 // 5. POST /api/metis/work/item/update
@@ -1968,13 +1997,16 @@ export interface WorkDispatchRequest {
   readonly livingSpec?: string
   readonly workId?: WorkId
   readonly projectKey?: string | null
-  readonly cwd: string
+  /** Optional when dispatching/handing off an existing mounted `workId`. */
+  readonly cwd?: string
   readonly roleId?: WorkDispatchRoleId
   readonly isolation?: WorkDispatchIsolationMode
   readonly planFirst?: boolean
   readonly createWorktree?: boolean
   readonly worktreeBranch?: string
   readonly baseBranch?: string
+  readonly handoffFromSessionId?: string
+  readonly handoffSummary?: string
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: string

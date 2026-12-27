@@ -602,6 +602,7 @@ export interface SessionCreateRequest extends NodeScopedRequest {
   readonly cwd?: string;
   readonly workspaceId?: string;
   readonly sessionId?: string;
+  readonly workId?: string;
   readonly provider?: string;
   readonly engineId?: string;
   readonly model?: string;

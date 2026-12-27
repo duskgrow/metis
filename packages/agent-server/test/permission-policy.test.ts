@@ -900,21 +900,19 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
     )
   }
 
-  // Planner allows ['explorer', 'reviewer'] only
-  for (const allowedByPlanner of ['explorer', 'reviewer'] as const) {
-    assert.equal(
-      evaluateAcpRolePermission({
-        role: plannerRole,
-        req: {
-          toolName: 'metis-agents/agent_spawn',
-          raw: { toolCall: { rawInput: { role: allowedByPlanner, prompt: 'Inspect or review' } } },
-        },
-        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
-      }).result.effectiveDecision,
-      'ask',
-    )
-  }
-  for (const deniedByPlanner of ['default', 'worker', 'router', 'image-gen'] as const) {
+  // Planner allows ['explorer'] only (D2: reviewer is reserved for independent program review)
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: plannerRole,
+      req: {
+        toolName: 'metis-agents/agent_spawn',
+        raw: { toolCall: { rawInput: { role: 'explorer', prompt: 'Inspect codebase' } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).result.effectiveDecision,
+    'ask',
+  )
+  for (const deniedByPlanner of ['default', 'worker', 'reviewer', 'router', 'image-gen'] as const) {
     assert.equal(
       evaluateAcpRolePermission({
         role: plannerRole,

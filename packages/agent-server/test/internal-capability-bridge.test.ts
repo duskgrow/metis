@@ -1405,27 +1405,23 @@ test('Phase 2C: schema byte budgets for all 4 capability MCP servers and real st
 })
 
 test('Phase 1 P1-C: 3-scope metis-work bridge enforcement (work.read/work.signal/work.mutate), extraEnv, and exact shim byte budgets', async (t) => {
-  // 1. Exact shim byte budgets vs @metis/work-core (exact 10 B delta for `{"tools":}`)
-  assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
-  assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
-  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
-  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
-  assert.equal(
-    getWorkMcpToolsByteSize('execute') - getCapabilityMcpToolsByteSize('metis-work', 'execute'),
-    10,
-  )
-  assert.equal(
-    getWorkMcpToolsByteSize('ask') - getCapabilityMcpToolsByteSize('metis-work', 'ask'),
-    10,
-  )
-  assert.deepStrictEqual(
-    getCapabilityMcpTools('metis-work', 'execute'),
-    getWorkMcpToolDefinitions('execute'),
-  )
-  assert.deepStrictEqual(
-    getCapabilityMcpTools('metis-work', 'ask'),
-    getWorkMcpToolDefinitions('ask'),
-  )
+  // 1. Unified byte budgets vs @metis/work-core (zero +10 B drift, strict 5-role monotonic ceiling)
+  for (const role of ['explorer', 'reviewer', 'worker', 'planner', 'orchestrator', 'execute', 'ask'] as const) {
+    assert.equal(
+      getCapabilityMcpToolsByteSize('metis-work', role),
+      getWorkMcpToolsByteSize(role),
+      `metis-work shim byte size must match @metis/work-core for role=${role}`,
+    )
+    assert.deepStrictEqual(
+      getCapabilityMcpTools('metis-work', role),
+      getWorkMcpToolDefinitions(role),
+    )
+  }
+  assert.ok(getWorkMcpToolsByteSize('explorer') < getWorkMcpToolsByteSize('reviewer'))
+  assert.ok(getWorkMcpToolsByteSize('reviewer') < getWorkMcpToolsByteSize('worker'))
+  assert.ok(getWorkMcpToolsByteSize('worker') < getWorkMcpToolsByteSize('planner'))
+  assert.ok(getWorkMcpToolsByteSize('planner') <= 1_850)
+  assert.ok(getWorkMcpToolsByteSize('orchestrator') <= 2_560)
 
   // 2. extraEnv attaches METIS_WORK_MCP_ROLE without leaking token in args
   const cfg = buildCapabilityMcpServerConfig({

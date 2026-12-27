@@ -69,7 +69,7 @@ test('user-locked livingSpec rejects non-human and MCP overwrites with ERR_CONFL
   )
 
   // MCP work_mutate(update) attempting to overwrite livingSpec -> ERR_CONFLICT
-  const mcp = createWorkMcpServer(kernel, { role: 'worker', boundWorkId: workId })
+  const mcp = createWorkMcpServer(kernel, { role: 'orchestrator', boundWorkId: workId })
   await assert.rejects(
     () =>
       mcp.callTool('work_mutate', {
@@ -180,8 +180,8 @@ test('P1-1 & P2-4: MCP work_mutate(inherit) cannot overwrite human-locked empty 
   assert.equal(lockedEmpty.livingSpec, '')
   assert.equal(lockedEmpty.traits.specLockedByUser, true)
 
-  // MCP worker calls work_mutate(inherit) -> heritage artifact inherits, but locked empty livingSpec stays ''!
-  const mcp = createWorkMcpServer(kernel, { role: 'worker', boundWorkId: source.id })
+  // MCP orchestrator calls work_mutate(inherit) -> heritage artifact inherits, but locked empty livingSpec stays ''!
+  const mcp = createWorkMcpServer(kernel, { role: 'orchestrator', boundWorkId: source.id })
   const inheritRes = (await mcp.callTool('work_mutate', {
     op: 'inherit',
     id: source.id,

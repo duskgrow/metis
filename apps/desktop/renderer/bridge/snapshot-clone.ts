@@ -362,6 +362,14 @@ function cloneSessionItem(session: SessionItem): SessionItem {
     ...(session.sessionGrants
       ? { sessionGrants: session.sessionGrants.map((g) => ({ ...g })) }
       : {}),
+    ...(session.workContextMeta
+      ? {
+          workContextMeta: {
+            ...session.workContextMeta,
+            sections: [...session.workContextMeta.sections],
+          },
+        }
+      : {}),
   };
 }
 

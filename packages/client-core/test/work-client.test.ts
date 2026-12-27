@@ -1134,4 +1134,54 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     assert.equal('criterion' in sent2, false)
     assert.equal(sent2.dispatchFollowup, false)
   })
+
+  it('supports includeContextPreview/previewRoleId on getItem and optional cwd + handoff metadata on existing-work dispatch', async () => {
+    assert.equal(
+      buildWorkItemPath({
+        id: 'wrk_preview_1',
+        includeContextPreview: true,
+        previewRoleId: 'planner',
+      }),
+      '/api/metis/work/item?id=wrk_preview_1&includeContextPreview=1&previewRoleId=planner',
+    )
+
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path.startsWith(METIS_WORK_ROUTES.dispatch)) {
+        return {
+          ok: true,
+          work: { id: 'wrk_handoff_1', title: 'Handoff', status: 'active' },
+          run: { id: 'run_1', workId: 'wrk_handoff_1', kind: 'execute', status: 'running' },
+          sessionId: 'sess_orch_2',
+          cwd: '/repo/metis',
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    const client = createMetisWorkClient(transport)
+
+    // Existing mounted workId handoff can omit cwd and forward handoffFromSessionId / handoffSummary
+    const res = await client.dispatch({
+      workId: 'wrk_handoff_1',
+      title: 'Handoff to execution',
+      roleId: 'orchestrator',
+      handoffFromSessionId: 'sess_planner_1',
+      handoffSummary: 'Plan finalized with 2 acceptance checks',
+    })
+    assert.equal(res.sessionId, 'sess_orch_2')
+    const sent = JSON.parse(String(calls[0]?.init?.body ?? '{}')) as Record<string, unknown>
+    assert.equal(sent.workId, 'wrk_handoff_1')
+    assert.equal('cwd' in sent, false)
+    assert.equal(sent.handoffFromSessionId, 'sess_planner_1')
+    assert.equal(sent.handoffSummary, 'Plan finalized with 2 acceptance checks')
+
+    // New work dispatch without workId still requires non-empty cwd
+    await assert.rejects(
+      () =>
+        client.dispatch({
+          title: 'New work missing cwd',
+          roleId: 'planner',
+        }),
+      /requires a non-empty cwd/,
+    )
+  })
 })

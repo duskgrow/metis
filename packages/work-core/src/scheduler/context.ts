@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   type AttentionPolicy,
   DEFAULT_ATTENTION_POLICY,
@@ -25,8 +26,9 @@ import {
   type Work,
   type WorkId,
   WorkKernelError,
+  type WorkStatus,
 } from '../types.ts'
-import { getReadyFrontier } from './frontier.ts'
+import { computeParentProgress, getReadyFrontier } from './frontier.ts'
 
 export type BootContextRole = RunKind | ExecutorRole
 
@@ -591,7 +593,7 @@ function compileExecuteContext(
     },
     {
       heading: 'RULES',
-      body: `rotate@${policy.rotateAtWatermark}; out-of-scope -> work_mutate(op=handback); fetch bodies via work_recall`,
+      body: `rotate@${policy.rotateAtWatermark}; signal stage transitions via work_signal; fetch bodies via work_recall`,
       maxBytes: 180,
       essential: true,
     },
@@ -689,7 +691,7 @@ function compileAskContext(
     latestExecuteRun
       ? `execRun=${latestExecuteRun.id} (${latestExecuteRun.status}, wm=${latestExecuteRun.contextWatermark.toFixed(2)}) -> use work_recall(op=events,id=${latestExecuteRun.id})`
       : 'execRun=none',
-    'Out-of-scope mutation? Call work_signal(op=andon) or request handback; NEVER mutate.',
+    'Out-of-scope mutation? Call work_signal(op=needs_input) to escalate; NEVER mutate.',
   ]
   if (req.question && req.question.trim().length > 0) {
     recallBodyLines.unshift(`question: ${truncateUtf8(collapseWhitespace(req.question), 180)}`)
@@ -1179,4 +1181,618 @@ export function rotateRunIfNeeded(
       pendingUnreadInputs: carriedPendingInputs,
     }
   })
+}
+
+// ============================================================================
+// Unified Session Execution Context Compiler & Wire Envelope Helpers
+// ============================================================================
+
+export const DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES = 3_600
+export const DEFAULT_SESSION_WORK_DELTA_MAX_BYTES = 1_600
+
+export const WORK_EXECUTION_CONTEXT_KINDS = [
+  'work_snapshot',
+  'work_transition',
+  'work_delta',
+  'review_feedback',
+  'missing_outputs_nudge',
+] as const
+
+export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
+
+export interface SessionWorkReviewFeedbackInput {
+  readonly round: number
+  readonly maxRounds: number
+  readonly reviewArtifactId?: ArtifactId | string | null
+  readonly verdict?: string | null
+  readonly summary?: string | null
+  readonly findings?: readonly string[]
+}
+
+export interface CompileSessionWorkContextOptions {
+  readonly roleId?: string | null
+  readonly workRole?: string | null
+  readonly kind?: WorkExecutionContextKind
+  readonly fromStage?: WorkStatus | string | null
+  readonly transitionReason?: string | null
+  readonly handoffSummary?: string | null
+  readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+  readonly missingOutputs?: readonly string[]
+  readonly maxBytes?: number
+  readonly workspacePathOverride?: string | null
+}
+
+export interface CompiledSessionWorkContext {
+  readonly workId: WorkId
+  readonly revision: number
+  readonly stage: WorkStatus
+  readonly roleId: string | null
+  readonly kind: WorkExecutionContextKind
+  readonly text: string
+  readonly byteLength: number
+  readonly maxBytes: number
+  readonly hash: string
+  readonly sections: readonly string[]
+  readonly artifactCount: number
+  readonly blockerCount: number
+  readonly truncated: boolean
+}
+
+function buildStageDirective(
+  work: Work,
+  kind: WorkExecutionContextKind,
+  roleId: string | null,
+  workRole: string | null,
+  opts: CompileSessionWorkContextOptions,
+): string {
+  const normRole = roleId?.trim().toLowerCase() ?? ''
+  const normWorkRole = workRole?.trim().toLowerCase() ?? ''
+  const isPlanner = normRole === 'planner' || normWorkRole === 'plan' || normWorkRole === 'planner'
+  const isExplorer = normRole === 'explorer' || normWorkRole === 'ask' || normWorkRole === 'explorer'
+  const isReviewer =
+    normRole === 'reviewer' || normWorkRole === 'audit' || normWorkRole === 'auditor'
+
+  if (kind === 'review_feedback') {
+    const fb = opts.reviewFeedback
+    const roundLabel = fb ? `${fb.round}/${fb.maxRounds}` : '1/3'
+    const artRef = fb?.reviewArtifactId ? ` (review ${fb.reviewArtifactId})` : ''
+    return `Auto-rework round ${roundLabel}${artRef}: fix the blocking defects in the review report, re-run verification, then call work_signal(op="stage_ready", targetStage="review").`
+  }
+
+  if (kind === 'missing_outputs_nudge') {
+    return 'Required expectedOutputs are still missing. Produce and verify all missing deliverables, then call work_signal(op="stage_ready", targetStage="review").'
+  }
+
+  let baseDirective: string
+  switch (work.status) {
+    case 'shaping':
+      baseDirective = isPlanner
+        ? 'Clarify requirements and design, persist spec via work_signal(op="update_spec") and report_artifact(artifactKind="spec", path=...), then call work_signal(op="stage_ready", targetStage="ready").'
+        : 'Work is in shaping: clarify scope, acceptance criteria, and deliverables before implementation.'
+      break
+    case 'ready':
+      baseDirective =
+        'Work is ready for execution handoff; inspect the living spec and L1 artifacts before modifying files.'
+      break
+    case 'active':
+      if (isExplorer) {
+        baseDirective =
+          'Complete read-only research, save the report via work_signal(op="report_artifact", artifactKind="digest", ...), then call work_signal(op="stage_ready", targetStage="review").'
+      } else {
+        baseDirective =
+          'Implement against the living spec and acceptance criteria, run real build/typecheck/tests, and call work_signal(op="stage_ready", targetStage="review") when self-checks pass.'
+      }
+      break
+    case 'review':
+      baseDirective = isReviewer
+        ? 'Perform independent read-only verification against acceptance criteria, attributed diff, and test proofs, then call work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...).'
+        : 'Work is currently under review; inspect review artifacts or await verdict.'
+      break
+    case 'blocked':
+      baseDirective =
+        'Work is blocked; inspect upstream blockers or request human input via work_signal(op="needs_input").'
+      break
+    default:
+      baseDirective = `Work is terminal (${work.status}); treat as read-only reference unless reopened.`
+      break
+  }
+
+  if (kind === 'work_transition' && opts.fromStage && opts.fromStage !== work.status) {
+    const reasonSuffix = opts.transitionReason ? ` (reason: ${collapseWhitespace(opts.transitionReason)})` : ''
+    return `Stage transitioned: ${opts.fromStage} -> ${work.status}${reasonSuffix}. ${baseDirective}`
+  }
+
+  return baseDirective
+}
+
+function formatAcceptanceLines(work: Work): string[] {
+  const checkMap = new Map<string, string>()
+  const rawChecks = work.traits.acceptanceChecks
+  if (Array.isArray(rawChecks)) {
+    for (const entry of rawChecks) {
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>
+        if (typeof rec.text === 'string' && typeof rec.verdict === 'string') {
+          checkMap.set(rec.text.trim(), rec.verdict)
+        }
+      }
+    }
+  }
+  return work.acceptance.map((criterion) => {
+    const verdict = checkMap.get(criterion.trim()) ?? 'pending'
+    return `- [${verdict}] ${truncateUtf8(collapseWhitespace(criterion), 120)}`
+  })
+}
+
+/**
+ * Compile the canonical 6-section dynamic Work execution context for any bound
+ * session (DSH or ACP). Strictly bounded in UTF-8 bytes and deterministic so
+ * identical ledger state yields an identical SHA-256 `hash` (0-byte no-op on
+ * unchanged turns).
+ */
+export function compileSessionWorkContext(
+  repo: WorkRepo,
+  workId: WorkId,
+  opts: CompileSessionWorkContextOptions = {},
+): CompiledSessionWorkContext {
+  const work = repo.requireWork(workId)
+  const kind: WorkExecutionContextKind = opts.kind ?? 'work_snapshot'
+  const roleId =
+    typeof opts.roleId === 'string' && opts.roleId.trim().length > 0 ? opts.roleId.trim() : null
+  const workRole =
+    typeof opts.workRole === 'string' && opts.workRole.trim().length > 0
+      ? opts.workRole.trim()
+      : null
+  const defaultCap =
+    kind === 'work_delta'
+      ? DEFAULT_SESSION_WORK_DELTA_MAX_BYTES
+      : DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES
+  const maxBytes =
+    opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.max(256, Math.trunc(opts.maxBytes))
+      : defaultCap
+
+  const mount = work.workspaceMountId ? repo.getMount(work.workspaceMountId) : null
+  const activeLeases = repo.listLeases({ workId: work.id, status: 'active', limit: 4 })
+  const activeWriteLease = activeLeases.find((l) => l.access === 'read_write') ?? activeLeases[0] ?? null
+  const workspaceLabel = opts.workspacePathOverride ?? mount?.rootPath ?? null
+  const isolationLabel =
+    activeWriteLease?.isolationKind === 'git_worktree'
+      ? `git_worktree:${activeWriteLease.refName ?? 'detached'}`
+      : 'in_place'
+
+  const headerLines = [
+    `work_id=${work.id} status=${work.status} rev=${work.revision} isolation=${isolationLabel}`,
+    `title: ${truncateUtf8(collapseWhitespace(work.title), 120)}`,
+    ...(workspaceLabel ? [`workspace: ${truncateUtf8(workspaceLabel, 120)}`] : []),
+  ]
+
+  // 2. LIVING_SPEC
+  const rawSpec = work.livingSpec.trim().length > 0 ? work.livingSpec.trim() : work.summary.trim()
+  const specBudget = kind === 'work_delta' ? 420 : 1_350
+  const specExceeded = Buffer.byteLength(rawSpec, 'utf8') > specBudget - 40
+  const specBody =
+    rawSpec.length > 0
+      ? specExceeded
+        ? `${truncateUtf8(rawSpec, Math.max(64, specBudget - 96))}\n(truncated; use work_query(op="show") or work_recall for full details)`
+        : rawSpec
+      : ''
+
+  // 3. ACCEPTANCE_AND_OUTPUTS
+  const acceptanceLines = formatAcceptanceLines(work)
+  if (work.expectedOutputs.length > 0) {
+    acceptanceLines.push(
+      `expectedOutputs: ${work.expectedOutputs
+        .slice(0, 6)
+        .map((o) => (o.path ? `${o.title} (${o.path})` : o.title))
+        .join(' ; ')}`,
+    )
+  }
+  if (typeof work.traits.redirectNote === 'string' && work.traits.redirectNote.trim().length > 0) {
+    acceptanceLines.push(
+      `redirectNote: ${truncateUtf8(collapseWhitespace(work.traits.redirectNote), 200)}`,
+    )
+  }
+
+  // Dedicated high-priority sections for missingOutputs / reviewFeedback so long acceptance lists never truncate them.
+  const missingOutputLines: string[] = []
+  if (opts.missingOutputs && opts.missingOutputs.length > 0) {
+    missingOutputLines.push(
+      `missingOutputs: ${opts.missingOutputs.map((m) => truncateUtf8(collapseWhitespace(m), 80)).join(' ; ')}`,
+    )
+  }
+  const reviewFeedbackLines: string[] = []
+  if (opts.reviewFeedback) {
+    const fb = opts.reviewFeedback
+    const fbHead = `reviewFeedback(round ${fb.round}/${fb.maxRounds}${fb.reviewArtifactId ? `, ${fb.reviewArtifactId}` : ''}${fb.verdict ? `, ${fb.verdict}` : ''}): ${truncateUtf8(collapseWhitespace(fb.summary ?? 'Changes requested'), 180)}`
+    reviewFeedbackLines.push(fbHead)
+    if (fb.findings && fb.findings.length > 0) {
+      for (const finding of fb.findings.slice(0, 5)) {
+        reviewFeedbackLines.push(`* ${truncateUtf8(collapseWhitespace(finding), 120)}`)
+      }
+    }
+  }
+
+  // 4. ARTIFACTS_L1
+  const freshArtifacts = repo.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 8 })
+  const artifactLines = freshArtifacts.map(
+    (a) =>
+      `${a.id}|${a.kind}|${truncateUtf8(collapseWhitespace(a.title), 48)}|${truncateUtf8(collapseWhitespace(a.l1Summary || a.title), 72)}`,
+  )
+  if (artifactLines.length > 0) {
+    artifactLines.push('Recall body: work_recall(op="artifact", targetId="<art_id>", layer="l3")')
+  }
+
+  // 5. HANDOFF_AND_GRAPH
+  const handoffLines: string[] = []
+  if (opts.handoffSummary && opts.handoffSummary.trim().length > 0) {
+    handoffLines.push(`handoff: ${truncateUtf8(collapseWhitespace(opts.handoffSummary), 180)}`)
+  } else if (work.traits.lastStageReady && typeof work.traits.lastStageReady === 'object') {
+    const lsr = work.traits.lastStageReady as Record<string, unknown>
+    if (typeof lsr.summary === 'string' && lsr.summary.trim().length > 0) {
+      const target = typeof lsr.targetStage === 'string' ? ` -> ${lsr.targetStage}` : ''
+      handoffLines.push(
+        `lastStageReady${target}: ${truncateUtf8(collapseWhitespace(lsr.summary), 160)}`,
+      )
+    }
+  }
+
+  const inBlockers = repo
+    .listEdges(work.id, { direction: 'in', kind: 'blocks' })
+    .map((e) => repo.getWork(e.fromId))
+    .filter(
+      (w): w is Work =>
+        w !== null && w.status !== 'done' && w.status !== 'superseded' && w.status !== 'composted',
+    )
+  for (const blocker of inBlockers.slice(0, 4)) {
+    handoffLines.push(
+      `blocker ${blocker.id} [${blocker.status}] ${truncateUtf8(collapseWhitespace(blocker.title), 56)}`,
+    )
+  }
+
+  const progress = computeParentProgress(repo, work.id)
+  if (progress.total > 0) {
+    handoffLines.push(
+      `children: ${progress.done}/${progress.total} done (active=${progress.active}, blocked=${progress.blocked}, review=${progress.review})`,
+    )
+  }
+
+  const failedAttempts = extractFailedAttempts(repo, work.id, 3)
+  for (const failed of failedAttempts) {
+    handoffLines.push(`DO NOT REPEAT: ${truncateUtf8(failed, 110)}`)
+  }
+
+  // 6. STAGE_DIRECTIVE
+  const directiveBody = buildStageDirective(work, kind, roleId, workRole, opts)
+
+  const sections: ContextSection[] = [
+    {
+      heading: 'WORK_HEADER',
+      body: headerLines.join('\n'),
+      maxBytes: 280,
+      essential: true,
+    },
+    ...(reviewFeedbackLines.length > 0
+      ? [
+          {
+            heading: 'REVIEW_FEEDBACK',
+            body: reviewFeedbackLines.join('\n'),
+            maxBytes: 680,
+            essential: true,
+          },
+        ]
+      : []),
+    ...(missingOutputLines.length > 0
+      ? [
+          {
+            heading: 'MISSING_OUTPUTS',
+            body: missingOutputLines.join('\n'),
+            maxBytes: 360,
+            essential: true,
+          },
+        ]
+      : []),
+    {
+      heading: 'LIVING_SPEC',
+      body: specBody,
+      maxBytes: specBudget,
+    },
+    {
+      heading: 'ACCEPTANCE_AND_OUTPUTS',
+      body: acceptanceLines.join('\n'),
+      maxBytes: kind === 'work_delta' ? 360 : 650,
+    },
+    {
+      heading: 'ARTIFACTS_L1',
+      body: artifactLines.join('\n'),
+      maxBytes: kind === 'work_delta' ? 280 : 540,
+    },
+    {
+      heading: 'HANDOFF_AND_GRAPH',
+      body: kind === 'work_delta' ? handoffLines.slice(0, 3).join('\n') : handoffLines.join('\n'),
+      maxBytes: kind === 'work_delta' ? 240 : 480,
+    },
+    {
+      heading: 'STAGE_DIRECTIVE',
+      body: directiveBody,
+      maxBytes: 300,
+      essential: true,
+    },
+  ]
+
+  // Reserve exact byte budgets for subsequent essential sections so optional
+  // sections (e.g. long specs or delta diffs) can NEVER starve STAGE_DIRECTIVE,
+  // REVIEW_FEEDBACK, or MISSING_OUTPUTS.
+  const nonEmptySections = sections.filter((s) => s.body.trim().length > 0)
+  const essentialEstimate = (section: ContextSection): number => {
+    const header = `[${section.heading}]\n`
+    const fullBytes = Buffer.byteLength(`${header}${section.body.trim()}`, 'utf8')
+    return Math.min(section.maxBytes, fullBytes) + 1 // +1 for newline separator
+  }
+  const trailingEssentialReserve: number[] = new Array<number>(nonEmptySections.length).fill(0)
+  let runningReserve = 0
+  for (let idx = nonEmptySections.length - 1; idx >= 0; idx -= 1) {
+    trailingEssentialReserve[idx] = runningReserve
+    const sec = nonEmptySections[idx]!
+    if (sec.essential) {
+      runningReserve += essentialEstimate(sec)
+    }
+  }
+
+  // Pack sections while tracking exact included section headings and truncation
+  const includedSections: string[] = []
+  const parts: string[] = []
+  let usedBytes = 0
+  let truncated = specExceeded
+
+  for (let idx = 0; idx < nonEmptySections.length; idx += 1) {
+    const section = nonEmptySections[idx]!
+    const body = section.body.trim()
+    const separator = parts.length > 0 ? '\n' : ''
+    const sepBytes = Buffer.byteLength(separator, 'utf8')
+    const rawRemaining = maxBytes - usedBytes - sepBytes
+    const reserve = trailingEssentialReserve[idx] ?? 0
+    const remaining = section.essential
+      ? Math.max(0, rawRemaining - Math.min(reserve, Math.max(0, rawRemaining - 48)))
+      : rawRemaining - reserve
+    if (remaining <= 0) {
+      truncated = true
+      continue
+    }
+
+    const header = `[${section.heading}]\n`
+    const headerBytes = Buffer.byteLength(header, 'utf8')
+    if (remaining <= headerBytes + 4) {
+      if (!section.essential) {
+        truncated = true
+        continue
+      }
+      const fitted = truncateUtf8(`${header}${body}`, Math.max(0, rawRemaining))
+      if (fitted.length > 0) {
+        parts.push(fitted)
+        includedSections.push(section.heading)
+        usedBytes += sepBytes + Buffer.byteLength(fitted, 'utf8')
+      }
+      truncated = true
+      continue
+    }
+
+    const sectionBudget = Math.min(section.maxBytes, remaining)
+    const bodyBudget = sectionBudget - headerBytes
+    if (bodyBudget <= 0) {
+      truncated = true
+      continue
+    }
+
+    if (Buffer.byteLength(body, 'utf8') > bodyBudget) {
+      truncated = true
+    }
+    const fittedBody = truncateUtf8(body, bodyBudget)
+    const block = `${header}${fittedBody}`
+    const blockBytes = Buffer.byteLength(block, 'utf8')
+    if (usedBytes + sepBytes + blockBytes > maxBytes) {
+      const hardFit = truncateUtf8(block, rawRemaining)
+      if (hardFit.length > 0) {
+        parts.push(hardFit)
+        includedSections.push(section.heading)
+        usedBytes += sepBytes + Buffer.byteLength(hardFit, 'utf8')
+      }
+      truncated = true
+      continue
+    }
+
+    parts.push(block)
+    includedSections.push(section.heading)
+    usedBytes += sepBytes + blockBytes
+  }
+
+  const text = truncateUtf8(parts.join('\n'), maxBytes)
+  const byteLength = Buffer.byteLength(text, 'utf8')
+  const hash = createHash('sha256').update(text, 'utf8').digest('hex')
+
+  return {
+    workId: work.id,
+    revision: work.revision,
+    stage: work.status,
+    roleId,
+    kind,
+    text,
+    byteLength,
+    maxBytes,
+    hash,
+    sections: includedSections,
+    artifactCount: freshArtifacts.length,
+    blockerCount: inBlockers.length,
+    truncated,
+  }
+}
+
+export interface ExecutionContextEnvelopeInput {
+  readonly kind: WorkExecutionContextKind
+  readonly workId: string
+  readonly stage?: string
+  readonly revision?: number
+  readonly role?: string
+  readonly from?: string
+  readonly to?: string
+  readonly round?: string
+  readonly reviewArtifactId?: string
+  readonly body: string
+}
+
+export interface ParsedExecutionContextEnvelope {
+  readonly kind: WorkExecutionContextKind
+  readonly workId?: string
+  readonly stage?: string
+  readonly revision?: number
+  readonly role?: string
+  readonly from?: string
+  readonly to?: string
+  readonly round?: string
+  readonly reviewArtifactId?: string
+  readonly attrs: Readonly<Record<string, string>>
+  readonly body: string
+  readonly raw: string
+}
+
+const ESCAPABLE_EXEC_CTX_CLOSE_TAG_RE =
+  /<(\\*)\/(\s*)(METIS_EXECUTION_CONTEXT|USER_MESSAGE|system-reminder)(\s*)>/gi
+const ESCAPABLE_EXEC_CTX_OPEN_TAG_RE =
+  /<(\\*)(METIS_EXECUTION_CONTEXT|USER_MESSAGE|system-reminder)(?=[\s/>])/gi
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;')
+}
+
+function unescapeXmlAttr(value: string): string {
+  return value
+    .replace(/&#10;/g, '\n')
+    .replace(/&#13;/g, '\r')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+}
+
+export function sanitizeExecutionContextBody(text: string): string {
+  return text
+    .replace(ESCAPABLE_EXEC_CTX_CLOSE_TAG_RE, '<$1\\/$2$3$4>')
+    .replace(ESCAPABLE_EXEC_CTX_OPEN_TAG_RE, '<$1\\$2')
+}
+
+export function formatExecutionContextEnvelope(input: ExecutionContextEnvelopeInput): string {
+  const entries: ReadonlyArray<readonly [string, string | undefined]> = [
+    ['kind', input.kind],
+    ['work_id', input.workId],
+    ['stage', input.stage],
+    [
+      'revision',
+      input.revision !== undefined && Number.isFinite(input.revision)
+        ? String(Math.trunc(input.revision))
+        : undefined,
+    ],
+    ['role', input.role],
+    ['from', input.from],
+    ['to', input.to],
+    ['round', input.round],
+    ['review_artifact_id', input.reviewArtifactId],
+  ]
+  const attrParts: string[] = []
+  for (const [k, v] of entries) {
+    if (v !== undefined && v.length > 0) {
+      attrParts.push(`${k}="${escapeXmlAttr(v)}"`)
+    }
+  }
+  const attrs = attrParts.length > 0 ? ` ${attrParts.join(' ')}` : ''
+  const sanitizedBody = sanitizeExecutionContextBody(input.body.trim())
+  const headerComment = '<!-- System-injected Metis execution context; not a human message -->'
+  const inner = sanitizedBody.length > 0 ? `${headerComment}\n${sanitizedBody}` : headerComment
+  return `<METIS_EXECUTION_CONTEXT${attrs}>\n${inner}\n</METIS_EXECUTION_CONTEXT>`
+}
+
+export function wrapMetisUserMessageEnvelope(userText: string): string {
+  return `<USER_MESSAGE>\n${userText}\n</USER_MESSAGE>`
+}
+
+const EXEC_CTX_ENVELOPE_RE =
+  /^<METIS_EXECUTION_CONTEXT\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/METIS_EXECUTION_CONTEXT>$/
+const EXEC_CTX_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"/g
+const EXEC_CTX_KIND_SET: ReadonlySet<string> = new Set<string>(WORK_EXECUTION_CONTEXT_KINDS)
+
+export function parseExecutionContextEnvelope(
+  raw: string,
+): ParsedExecutionContextEnvelope | undefined {
+  const trimmed = raw.trim()
+  const match = EXEC_CTX_ENVELOPE_RE.exec(trimmed)
+  if (!match) return undefined
+
+  const attrStr = match[1] ?? ''
+  const rawBody = match[2] ?? ''
+  const attrs: Record<string, string> = {}
+  EXEC_CTX_ATTR_RE.lastIndex = 0
+  let attrMatch: RegExpExecArray | null = EXEC_CTX_ATTR_RE.exec(attrStr)
+  while (attrMatch !== null) {
+    const key = attrMatch[1]
+    const val = attrMatch[2]
+    if (key && val !== undefined) {
+      attrs[key] = unescapeXmlAttr(val)
+    }
+    attrMatch = EXEC_CTX_ATTR_RE.exec(attrStr)
+  }
+
+  const rawKind = attrs.kind?.trim().toLowerCase()
+  if (!rawKind || !EXEC_CTX_KIND_SET.has(rawKind)) return undefined
+  const kind = rawKind as WorkExecutionContextKind
+
+  const revNum = attrs.revision !== undefined ? Number(attrs.revision) : undefined
+  const revision =
+    revNum !== undefined && Number.isFinite(revNum) && Number.isInteger(revNum)
+      ? revNum
+      : undefined
+
+  return {
+    kind,
+    ...(attrs.work_id ? { workId: attrs.work_id } : {}),
+    ...(attrs.stage ? { stage: attrs.stage } : {}),
+    ...(revision !== undefined ? { revision } : {}),
+    ...(attrs.role ? { role: attrs.role } : {}),
+    ...(attrs.from ? { from: attrs.from } : {}),
+    ...(attrs.to ? { to: attrs.to } : {}),
+    ...(attrs.round ? { round: attrs.round } : {}),
+    ...(attrs.review_artifact_id ? { reviewArtifactId: attrs.review_artifact_id } : {}),
+    attrs,
+    body: rawBody,
+    raw: trimmed,
+  }
+}
+
+const USER_MESSAGE_OPEN_TAG = '<USER_MESSAGE>'
+const USER_MESSAGE_CLOSE_TAG = '</USER_MESSAGE>'
+
+export function unwrapMetisUserMessageEnvelope(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith(USER_MESSAGE_OPEN_TAG) || !trimmed.endsWith(USER_MESSAGE_CLOSE_TAG)) {
+    return text
+  }
+  let inner = trimmed.slice(
+    USER_MESSAGE_OPEN_TAG.length,
+    trimmed.length - USER_MESSAGE_CLOSE_TAG.length,
+  )
+  if (inner.startsWith('\r\n')) {
+    inner = inner.slice(2)
+  } else if (inner.startsWith('\n')) {
+    inner = inner.slice(1)
+  }
+  if (inner.endsWith('\r\n')) {
+    inner = inner.slice(0, -2)
+  } else if (inner.endsWith('\n')) {
+    inner = inner.slice(0, -1)
+  }
+  return inner
 }

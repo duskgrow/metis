@@ -343,7 +343,6 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       : `Work ${req.bootContext.runKind} (${req.runId})`
 
     const resolvedRoleId = this.resolveRoleId?.(req.bootContext.runKind, req.role)?.trim()
-    const systemBrief = req.bootContext.systemBrief.trim()
 
     // Background Work runs receive `metis-work` exclusively via host-side
     // in-process DSH tools (`agent-base`) or ACP `InternalCapabilityBridge` shim
@@ -354,7 +353,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       title,
       permissionMode,
       ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
-      ...(systemBrief.length > 0 ? { workContext: systemBrief } : {}),
+      ...(req.workId ? { workId: req.workId } : {}),
       ...(target.model ? { model: target.model } : {}),
       ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
     })

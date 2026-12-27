@@ -79,7 +79,10 @@ import { WorkGraphView } from "./WorkGraphView";
 import type { WorkDagViewport } from "./WorkInteractiveDag";
 import { WorkItemHomeView } from "./WorkItemHomeView";
 import { WorkLensPanel } from "./WorkLensPanel";
-import { requiresApproveFriction } from "./WorkSharedSections";
+import {
+  requiresApproveFriction,
+  type WorkHandoffDispatchOptions,
+} from "./WorkSharedSections";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
   DEFAULT_CAPABILITY_PACKS,
@@ -96,11 +99,81 @@ import {
   WORK_MAINLINE_STAGES,
   WORK_STATUS_LABEL,
   formatRelativeIso,
+  formatWorkRoleLabel,
   isWorkTerminal,
   resolveMainlineStageIndex,
+  type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
 export type LedgerTab = WorkbenchLedgerTab;
+
+export interface AutopilotPillPresentation {
+  readonly tone: "paused" | "running" | "standby" | "observe";
+  readonly label: string;
+  readonly title: string;
+  readonly autoEnabledCount: number;
+  readonly readyAutoCount: number;
+}
+
+/**
+ * Honest 4-state Autopilot header pill resolver (§4.4.2):
+ * - `paused` -> grey dot `自动调度已暂停`
+ * - `activeAutoRuns > 0` -> pulsing green dot `自动推进中 (N)`
+ * - `!paused && autoEnabledCount > 0` -> static green dot `自动调度待命 (M 待发 / K 项开启)`
+ * - `!paused && autoEnabledCount === 0` -> neutral hollow dot `默认人工把关` (NEVER green!)
+ */
+export function resolveAutopilotPillState(
+  autopilot: WorkAutopilotStatusDto,
+  works: readonly Pick<WorkRecordDto, "status" | "autonomy">[],
+): AutopilotPillPresentation {
+  let autoEnabledCount = 0;
+  let readyAutoCount = 0;
+  for (const w of works) {
+    if (isWorkTerminal(w.status)) continue;
+    if (w.autonomy === "auto") {
+      autoEnabledCount += 1;
+      if (w.status === "ready") {
+        readyAutoCount += 1;
+      }
+    }
+  }
+
+  if (autopilot.paused) {
+    return {
+      tone: "paused",
+      label: "自动调度已暂停",
+      title: "点击恢复自动调度（开启「自动推进」的事项将在就绪时自动派发）",
+      autoEnabledCount,
+      readyAutoCount,
+    };
+  }
+  if (autopilot.activeAutoRuns > 0) {
+    return {
+      tone: "running",
+      label: `自动推进中 (${autopilot.activeAutoRuns})`,
+      title: "后台正在自动推进事项 · 点击暂停新派发（不影响当前运行任务）",
+      autoEnabledCount,
+      readyAutoCount,
+    };
+  }
+  if (autoEnabledCount > 0) {
+    return {
+      tone: "standby",
+      label: `自动调度待命 (${readyAutoCount} 待发 / ${autoEnabledCount} 项开启)`,
+      title: "已开启自动调度，等待就绪事项进入前沿 · 点击暂停自动调度",
+      autoEnabledCount,
+      readyAutoCount,
+    };
+  }
+  return {
+    tone: "observe",
+    label: "默认人工把关",
+    title:
+      "当前事项默认为人工把关（可在单项 ··· 菜单中按需开启「自动推进」）；点击可暂停全局自动调度",
+    autoEnabledCount: 0,
+    readyAutoCount: 0,
+  };
+}
 
 export interface WorkLedgerAskRequest {
   readonly work?: WorkRecordDto;
@@ -137,8 +210,15 @@ export interface WorkLedgerViewProps {
   readonly onCreateWorkSession?: (
     work: WorkRecordDto,
     cwd?: string | null,
-    hostId?: string,
+    hostIdOverride?: string,
+    explicitRoleId?: string | null,
   ) => Promise<void> | void;
+  readonly onDispatchWork?: (
+    work: WorkRecordDto,
+    cwd?: string,
+    opts?: WorkHandoffDispatchOptions,
+  ) => Promise<void>;
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
   readonly onOpenSubagent?: (subagentId: string, hostId?: string) => void;
   readonly onOpenWorkInspector?: (target: WorkInspectorTarget) => void;
   readonly onOpenPacks?: (hostId?: string) => void;
@@ -326,6 +406,8 @@ export function WorkLedgerView({
   onFocusProjectInGraph,
   onSelectSession,
   onCreateWorkSession,
+  onDispatchWork,
+  rolesCatalog,
   onOpenSubagent,
   onOpenWorkInspector,
   onOpenPacks,
@@ -1867,50 +1949,88 @@ export function WorkLedgerView({
   );
 
   const handleDispatchFromWork = useCallback(
-    async (work: WorkRecordDto, cwdHint?: string) => {
+    async (
+      work: WorkRecordDto,
+      cwdHint?: string,
+      opts?: WorkHandoffDispatchOptions,
+    ) => {
+      if (onDispatchWork) {
+        await onDispatchWork(work, cwdHint, opts);
+        return;
+      }
       const hostId = effectiveHostIdRef.current;
       if (!hostId || !bridge.dispatchWork) {
         setBanner({ tone: "warn", text: "当前节点暂不支持后台派发执行" });
         return;
       }
-      const targetCwd = cwdHint?.trim() || resolveWorkCwd(work);
+      const targetCwd =
+        opts?.cwd?.trim() || cwdHint?.trim() || resolveWorkCwd(work);
       if (!targetCwd) {
         setBanner({
           tone: "warn",
-          text: `请先为「${work.title}」挂载或绑定工作区目录后再派发执行`,
+          text: `请先为「${work.title}」挂载或绑定工作区目录后再移交执行`,
         });
         return;
       }
+      const targetRoleId = opts?.roleId ?? "orchestrator";
+      const useIsolated =
+        opts?.isolation === "isolated" || opts?.createWorktree === true;
       setBusyWorkId(work.id);
       setBanner(null);
       try {
         const res = await bridge.dispatchWork(hostId, {
           workId: work.id,
           title: work.title,
-          prompt: work.livingSpec?.trim() || work.summary?.trim() || work.title,
           projectKey: work.projectKey,
           cwd: targetCwd,
+          roleId: targetRoleId,
+          isolation: useIsolated ? "isolated" : "in_place",
+          createWorktree: useIsolated,
+          planFirst: targetRoleId === "planner",
+          ...(opts?.handoffFromSessionId
+            ? { handoffFromSessionId: opts.handoffFromSessionId }
+            : {}),
+          ...(opts?.handoffSummary
+            ? { handoffSummary: opts.handoffSummary }
+            : {}),
         });
         if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
         if (!res.ok) {
-          setBanner({ tone: "error", text: res.error ?? "派发执行失败" });
+          setBanner({ tone: "error", text: res.error ?? "移交执行失败" });
           return;
         }
+        const hostRoles = rolesCatalog ?? snapshot.rolesByNode?.[hostId];
+        const roleLabel = formatWorkRoleLabel(targetRoleId, hostRoles);
         setBanner({
           tone: "info",
-          text: `已派发「${work.title}」到后台执行`,
+          text: `已将「${work.title}」移交「${roleLabel}」处理`,
         });
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);
         setDrawerRefreshSeq((n) => n + 1);
         setHomeRefreshSeq((n) => n + 1);
+        if (
+          res.data?.sessionId &&
+          opts?.openSessionAfterDispatch !== false
+        ) {
+          onSelectSession(res.data.sessionId, hostId);
+        }
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setBusyWorkId(null);
         }
       }
     },
-    [bridge, loadGraph, loadHostWorkData, resolveWorkCwd],
+    [
+      bridge,
+      loadGraph,
+      loadHostWorkData,
+      onDispatchWork,
+      onSelectSession,
+      resolveWorkCwd,
+      rolesCatalog,
+      snapshot.rolesByNode,
+    ],
   );
 
   const handleTriageWork = useCallback(
@@ -2593,31 +2713,24 @@ export function WorkLedgerView({
           !isHydrating &&
           !isError &&
           autopilotSupported &&
-          autopilot && (
-            <button
-              type="button"
-              className={`ledger-autopilot-pill${
-                autopilot.paused ? " is-paused" : " is-active"
-              }`}
-              disabled={autopilotBusy}
-              onClick={() => void handleToggleAutopilot()}
-              title={
-                autopilot.paused
-                  ? "点击恢复自动调度就绪队列"
-                  : "点击暂停自动调度（不影响当前已运行任务）"
-              }
-              data-testid="ledger-autopilot-toggle"
-            >
-              <span className="ledger-autopilot-dot" aria-hidden="true" />
-              <span>
-                {autopilot.paused
-                  ? "自动推进已暂停"
-                  : autopilot.activeAutoRuns > 0
-                    ? `自动推进中 (${autopilot.activeAutoRuns})`
-                    : "自动推进中"}
-              </span>
-            </button>
-          )}
+          autopilot &&
+          (() => {
+            const pill = resolveAutopilotPillState(autopilot, allKnownWorks);
+            return (
+              <button
+                type="button"
+                className={`ledger-autopilot-pill is-${pill.tone}`}
+                disabled={autopilotBusy}
+                onClick={() => void handleToggleAutopilot()}
+                title={pill.title}
+                data-autopilot-state={pill.tone}
+                data-testid="ledger-autopilot-toggle"
+              >
+                <span className="ledger-autopilot-dot" aria-hidden="true" />
+                <span>{pill.label}</span>
+              </button>
+            );
+          })()}
 
         {!isOffline && !isUnsupported && !isHydrating && !isError && (
           <div className="segmented-mini" role="tablist" aria-label="全局总览视图">
@@ -3575,8 +3688,38 @@ export function WorkLedgerView({
     </div>
   );
 
+  const hasConcurrentInPlacePeerFor = (
+    targetWork: WorkRecordDto | null | undefined,
+    worksList: readonly WorkRecordDto[],
+  ): boolean => {
+    if (!targetWork) return false;
+    const mountId = targetWork.workspaceMountId;
+    const projKey = targetWork.projectKey?.toLowerCase() ?? null;
+    if (!mountId && !projKey) return false;
+    return worksList.some((peer) => {
+      if (peer.id === targetWork.id || isWorkTerminal(peer.status)) return false;
+      const sameWorkspace =
+        (mountId && peer.workspaceMountId === mountId) ||
+        (projKey && peer.projectKey?.toLowerCase() === projKey);
+      if (!sameWorkspace) return false;
+      const hasInPlaceWriteLease = (peer.activeLeases ?? []).some(
+        (l) =>
+          l.status === "active" &&
+          l.isolationKind === "none" &&
+          l.access === "read_write",
+      );
+      const isRunningWrite =
+        peer.status === "active" &&
+        peer.traits?.researchOnly !== true &&
+        peer.liveExecution?.state === "running";
+      return hasInPlaceWriteLease || isRunningWrite;
+    });
+  };
+
   const renderUnifiedStageDrawer = () => {
     if (!inspectedWork || !inspectedCard) return null;
+    const inspectedRolesCatalog =
+      rolesCatalog ?? snapshot.rolesByNode?.[effectiveHostId];
     return (
       <div
         className={`ledger-micro-drawer-slot${
@@ -3595,6 +3738,11 @@ export function WorkLedgerView({
           activeSession={inspectedActiveSession}
           boundSessions={inspectedBoundSessions}
           allSessions={hostSessions}
+          rolesCatalog={inspectedRolesCatalog}
+          hasConcurrentInPlaceWritePeer={hasConcurrentInPlacePeerFor(
+            inspectedWork,
+            allKnownWorks,
+          )}
           effectiveCwd={inspectedWorkCwd}
           codeWorkspaceEnabled={codeWorkspaceEnabled}
           busy={busyWorkId === inspectedWork.id}
@@ -3610,7 +3758,11 @@ export function WorkLedgerView({
           }
           onOpenWorkInspector={onOpenWorkInspector}
           onQuickAction={handleQuickWorkAction}
-          onDispatchWork={bridge.dispatchWork ? handleDispatchFromWork : undefined}
+          onDispatchWork={
+            onDispatchWork || bridge.dispatchWork
+              ? handleDispatchFromWork
+              : undefined
+          }
           onTriageWork={bridge.triageWork ? handleTriageWork : undefined}
           onUpdateWork={handleUpdateWork}
           onLifeCheckIn={handleLifeCheckIn}
@@ -3658,6 +3810,11 @@ export function WorkLedgerView({
           sessions={snapshot.sessions}
           hostWorkspaces={workItemHost?.workspaceEntries ?? []}
           installedPacks={workItemInstalledPacks}
+          rolesCatalog={rolesCatalog ?? snapshot.rolesByNode?.[workItemHostId]}
+          hasConcurrentInPlaceWritePeer={hasConcurrentInPlacePeerFor(
+            workItemAllKnownWorks.find((w) => w.id === selectedWorkId),
+            workItemAllKnownWorks,
+          )}
           onBack={onBackFromWork ?? (() => onSelectWorkId(null))}
           onFocusProjectInGraph={
             onFocusProjectInGraph ??
@@ -3676,7 +3833,13 @@ export function WorkLedgerView({
           onOpenSubagent={onOpenSubagent ?? onSelectSession}
           onCreateWorkSession={
             onCreateWorkSession
-              ? (work, cwd) => onCreateWorkSession(work, cwd, workItemHostId)
+              ? (work, cwd, hostIdOverride, explicitRoleId) =>
+                  onCreateWorkSession(
+                    work,
+                    cwd,
+                    hostIdOverride ?? workItemHostId,
+                    explicitRoleId,
+                  )
               : undefined
           }
           onOpenWorkInspector={onOpenWorkInspector}

@@ -79,6 +79,7 @@ import type {
   PermissionMode,
   RendererBridge,
   SessionItem,
+  WorkId,
 } from "./types";
 
 function sessionMatchesTargetWorkspace(
@@ -487,6 +488,19 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         state.draftSession.provider = rolePreset.provider;
         state.draftSession.model = rolePreset.model;
         state.draftSession.effort = rolePreset.effort;
+      }
+      emit();
+    },
+    setDraftPendingWorkId(sessionId, workId) {
+      if (!state.draftSession || state.draftSession.id !== sessionId) return;
+      if (workId && workId.trim()) {
+        state.draftSession = {
+          ...state.draftSession,
+          pendingWorkId: workId.trim() as WorkId,
+        };
+      } else {
+        const { pendingWorkId: _drop, ...rest } = state.draftSession;
+        state.draftSession = rest;
       }
       emit();
     },
@@ -1323,6 +1337,46 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
                   : {}),
               }),
           id: realId,
+          ...(draftPendingWorkId
+            ? (() => {
+                const linkedWork = state.workByNode?.[draft.hostId]?.works?.find(
+                  (w) => w.id === draftPendingWorkId,
+                );
+                return {
+                  workId: draftPendingWorkId,
+                  workContextMeta: {
+                    workId: draftPendingWorkId,
+                    injected: true,
+                    deliveryMode: "injected_execution_context" as const,
+                    injectedRevision: linkedWork?.revision ?? 1,
+                    currentWorkRevision: linkedWork?.revision ?? 1,
+                    ...(linkedWork?.status
+                      ? {
+                          currentStage: linkedWork.status,
+                          deliveredStage: linkedWork.status,
+                        }
+                      : {}),
+                    lastDeliveryKind: "work_snapshot" as const,
+                    stale: false,
+                    byteLength: 512,
+                    sections: [
+                      "WORK_HEADER",
+                      ...(linkedWork?.livingSpec?.trim() ? ["LIVING_SPEC"] : []),
+                      ...(linkedWork && linkedWork.acceptance.length > 0
+                        ? ["ACCEPTANCE_AND_OUTPUTS"]
+                        : []),
+                      "STAGE_DIRECTIVE",
+                    ],
+                    artifactCount:
+                      state.workByNode?.[draft.hostId]?.cardsByWorkId?.[
+                        draftPendingWorkId
+                      ]?.l3.artifactRefs.length ?? 0,
+                    blockerCount: 0,
+                    updatedAtMs: Date.now(),
+                  },
+                };
+              })()
+            : {}),
           title: trimmed ? trimmed.slice(0, 36) : `${mainProjectName} 新会话`,
           updatedLabel: "刚刚",
         };

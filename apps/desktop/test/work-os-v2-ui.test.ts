@@ -1319,7 +1319,7 @@ test("M4-UI WorkLedgerView: List fold-running + keyboard triage (j/k/x) + bulk a
       await Promise.resolve();
     });
     assert.equal(autopilotState.paused, true);
-    assert.ok(autopilotBtn.textContent.includes("自动推进已暂停"));
+    assert.ok(autopilotBtn.textContent.includes("自动调度已暂停"));
 
     // Fold running group to 1-line summary
     const foldToggle = container.querySelector(
@@ -2234,8 +2234,9 @@ test("P0-3: Unmounted Works NEVER fall back to unrelated wsEntries[0] / hostWork
     });
     assert.equal(dispatches.length, 0, "WorkItemHomeView must not fall back to unrelated hostWorkspaces[0]");
     assert.ok(
-      container.querySelector('[data-testid="work-home-mount-picker"]'),
-      "WorkItemHomeView should open mount picker when dispatching an unmounted work",
+      container.querySelector('[data-testid="work-home-handoff-cwd-picker"]') ??
+        container.querySelector('[data-testid="work-home-mount-picker"]'),
+      "WorkItemHomeView should open inline directory picker when dispatching an unmounted work",
     );
   } finally {
     await act(async () => {
@@ -2419,8 +2420,8 @@ test("P1-4, P1-7, P2-10, P2-11: Truncated/unsupported media never dumps base64, 
       cwd: "/home/dev/plain-docs",
     });
 
-    // Role label localized to Chinese ("方案规划" instead of raw "planner")
-    assert.ok(container.textContent.includes("方案规划"));
+    // Role label localized to canonical Chinese ("架构规划" instead of raw "planner")
+    assert.ok(container.textContent.includes("架构规划"));
 
     // Click truncated media artifact -> requests binary maxBytes budget, renders fallback notice, ZERO raw base64 dump & ZERO broken <img>
     await act(async () => {

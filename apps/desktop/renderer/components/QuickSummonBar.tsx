@@ -12,22 +12,17 @@ import {
 import {
   AlertTriangle,
   BookmarkPlus,
+  Compass,
   Eye,
   EyeOff,
   Folder,
-  GitBranch,
   MessageSquare,
   Send,
   Server,
   Sparkles,
-  UserCog,
   X,
   Zap,
 } from 'lucide-react'
-import {
-  WORK_DISPATCH_ROLE_IDS,
-  type WorkDispatchRoleId,
-} from '@metis/protocol/work'
 import type { MetisPromptImageAttachment } from '@metis/protocol/runtime'
 import {
   createQuickSummonModeCommands,
@@ -106,11 +101,32 @@ const MODE_META: Readonly<
   },
 }
 
-const DISPATCH_ROLE_LABELS: Readonly<Record<WorkDispatchRoleId, string>> = {
-  orchestrator: '编排主管',
-  planner: '方案规划',
-  explorer: '只读探索',
-}
+type QuickSummonStartMode = 'plan' | 'research'
+
+const QUICK_SUMMON_START_MODES: readonly {
+  readonly id: QuickSummonStartMode
+  readonly label: string
+  readonly roleId: 'planner' | 'explorer'
+  readonly planFirst: boolean
+  readonly title: string
+}[] = [
+  {
+    id: 'plan',
+    label: '先出方案',
+    roleId: 'planner',
+    planFirst: true,
+    title: '架构规划 · 先只读调研并输出可执行方案，定稿后再移交执行',
+  },
+  {
+    id: 'research',
+    label: '只读调研',
+    roleId: 'explorer',
+    planFirst: false,
+    title: '探索调研员 · 只读排查代码与资料并产出调研报告，不修改文件',
+  },
+] as const
+
+const QUICK_SUMMON_DISPATCH_ROLES = ['planner', 'explorer'] as const
 
 interface WorkspaceOption {
   readonly key: string
@@ -375,10 +391,7 @@ export function QuickSummonBar({
   const [selectedCwd, setSelectedCwd] = useState<string>(
     activeWorkspace?.worktreePath || activeWorkspace?.cwd || '',
   )
-  const [selectedRoleId, setSelectedRoleId] =
-    useState<WorkDispatchRoleId>('orchestrator')
-  const [createWorktree, setCreateWorktree] = useState<boolean>(false)
-  const [planFirst, setPlanFirst] = useState<boolean>(false)
+  const [startMode, setStartMode] = useState<QuickSummonStartMode>('plan')
   const [internalIncludeViewport, setInternalIncludeViewport] =
     useState<boolean>(true)
   const [slotSuggestion, setSlotSuggestion] =
@@ -594,13 +607,6 @@ export function QuickSummonBar({
     }
   }, [workspaceOptions, selectedCwd])
 
-  // Reset isolated checkout toggle when switching to a workspace without isolation capability.
-  useEffect(() => {
-    if (createWorktree && !effectiveWorkspace?.supportsIsolatedCheckout) {
-      setCreateWorktree(false)
-    }
-  }, [createWorktree, effectiveWorkspace?.supportsIsolatedCheckout])
-
   // Optional non-blocking debounced slot suggestion (never overrides user-selected mode).
   useEffect(() => {
     if (!open || !fastDecisionEnabled || !bridge.suggestFastSlots) {
@@ -631,7 +637,7 @@ export function QuickSummonBar({
           currentProjectKey: selectedProjectKey,
           currentCwd: effectiveCwd || null,
           workspaces: candidates,
-          availableRoles: WORK_DISPATCH_ROLE_IDS,
+          availableRoles: QUICK_SUMMON_DISPATCH_ROLES,
         })
         .then((res) => {
           if (suggestSeqRef.current !== requestSeq) return
@@ -881,22 +887,20 @@ export function QuickSummonBar({
         try {
           const clientRequestId = nextRequestId()
           const promptAttachments = toPromptAttachments()
-          const useIsolated = Boolean(
-            createWorktree && effectiveWorkspace?.supportsIsolatedCheckout,
-          )
+          const startSpec =
+            startMode === 'research'
+              ? QUICK_SUMMON_START_MODES[1]!
+              : QUICK_SUMMON_START_MODES[0]!
           const res = await bridge.dispatchWork(effectiveNodeId, {
             title: trimmed.length > 72 ? trimmed.slice(0, 72) : trimmed,
             prompt: trimmed,
             projectKey: effectiveWorkspace?.project ?? selectedProjectKey ?? null,
             cwd: effectiveCwd,
-            roleId: selectedRoleId,
-            isolation: useIsolated ? 'isolated' : 'in_place',
-            ...(planFirst ? { planFirst: true } : {}),
+            roleId: startSpec.roleId,
+            planFirst: startSpec.planFirst,
+            isolation: 'in_place',
             ...(promptAttachments.length > 0
               ? { attachments: promptAttachments }
-              : {}),
-            ...(useIsolated && effectiveWorkspace?.isGitRepo
-              ? { createWorktree: true }
               : {}),
             clientRequestId,
           })
@@ -979,11 +983,7 @@ export function QuickSummonBar({
       isSelectedNodeOffline,
       effectiveCwd,
       effectiveWorkspace?.project,
-      effectiveWorkspace?.isGitRepo,
-      effectiveWorkspace?.supportsIsolatedCheckout,
-      selectedRoleId,
-      createWorktree,
-      planFirst,
+      startMode,
       onDispatched,
       includeViewport,
       viewportHint,
@@ -1222,6 +1222,7 @@ export function QuickSummonBar({
     dispatchBlocked ||
     (mode === 'dispatch' && !effectiveCwd)
 
+  const modeSwitchShortcutLabel = resolvedIsMac ? '⌘1/2/3' : 'Ctrl+1/2/3'
   const dispatchShortcutLabel = formatBinding('mod+enter', resolvedIsMac)
   const askShortcutLabel = formatBinding('alt+enter', resolvedIsMac)
   const viewportShortcutLabel = formatBinding('mod+shift+c', resolvedIsMac)
@@ -1444,58 +1445,44 @@ export function QuickSummonBar({
               </select>
             </label>
 
-            <label
-              className="qs-pill qs-select-pill"
-              data-testid="quick-summon-role-pill"
+            <div
+              className="qs-start-mode-group"
+              role="radiogroup"
+              aria-label="后台任务起点模式"
+              data-testid="quick-summon-start-mode"
             >
-              <UserCog size={12} aria-hidden="true" />
-              <span className="qs-pill-prefix">角色</span>
-              <select
-                className="qs-select"
-                aria-label="选择执行角色"
-                data-testid="quick-summon-role-select"
-                value={selectedRoleId}
-                onChange={(e) =>
-                  setSelectedRoleId(e.target.value as WorkDispatchRoleId)
-                }
-              >
-                {WORK_DISPATCH_ROLE_IDS.map((roleId) => (
-                  <option key={roleId} value={roleId}>
-                    {DISPATCH_ROLE_LABELS[roleId]}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {effectiveWorkspace?.supportsIsolatedCheckout && (
-              <button
-                type="button"
-                className={`qs-pill qs-toggle-pill${
-                  createWorktree ? ' is-active' : ''
-                }`}
-                data-testid="quick-summon-worktree-toggle"
-                aria-pressed={createWorktree}
-                onClick={() => setCreateWorktree((v) => !v)}
-              >
-                <GitBranch size={11} aria-hidden="true" />
-                <span>
-                  {effectiveWorkspace.isGitRepo ? '新建隔离分支' : '隔离执行副本'}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className={`qs-pill qs-toggle-pill${
-                planFirst ? ' is-active' : ''
-              }`}
-              data-testid="quick-summon-plan-first-toggle"
-              aria-pressed={planFirst}
-              onClick={() => setPlanFirst((v) => !v)}
-            >
-              <Sparkles size={11} aria-hidden="true" />
-              <span>先立项出方案</span>
-            </button>
+              {QUICK_SUMMON_START_MODES.map((opt) => {
+                const selected = startMode === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    className={`qs-pill qs-toggle-pill qs-start-mode-option${
+                      selected ? ' is-active' : ''
+                    }`}
+                    data-testid={`quick-summon-start-mode-${opt.id}`}
+                    title={opt.title}
+                    onClick={() => setStartMode(opt.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                        e.preventDefault()
+                        setStartMode(opt.id === 'plan' ? 'research' : 'plan')
+                      }
+                    }}
+                  >
+                    {opt.id === 'plan' ? (
+                      <Sparkles size={11} aria-hidden="true" />
+                    ) : (
+                      <Compass size={11} aria-hidden="true" />
+                    )}
+                    <span>{opt.label}</span>
+                  </button>
+                )
+              })}
+            </div>
 
             {suggestedWorkspaceMatch && (
               <button
@@ -1616,11 +1603,11 @@ export function QuickSummonBar({
         <span className="qs-footer-hint">
           <kbd className="qs-kbd mono">Enter</kbd> 提交
           <span className="qs-footer-sep">·</span>
+          <kbd className="qs-kbd mono">{modeSwitchShortcutLabel}</kbd> 切模式
+          <span className="qs-footer-sep">·</span>
           <kbd className="qs-kbd mono">{dispatchShortcutLabel}</kbd> 派后台
           <span className="qs-footer-sep">·</span>
           <kbd className="qs-kbd mono">{askShortcutLabel}</kbd> 随便问
-          <span className="qs-footer-sep">·</span>
-          <kbd className="qs-kbd mono">Tab</kbd> 切换槽位
           <span className="qs-footer-sep">·</span>
           <kbd className="qs-kbd mono">Esc</kbd> 收起
         </span>

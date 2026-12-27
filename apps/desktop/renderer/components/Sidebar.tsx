@@ -92,6 +92,8 @@ import { WorkStatusMark } from "./WorkStatusMark";
 import {
   WORK_STATUS_LABEL,
   formatWorkAccessibleLabel,
+  formatWorkRoleLabel,
+  resolveRecommendedRoleIdForWork,
 } from "./work-view-utils";
 import {
   SessionContextMenu,
@@ -174,8 +176,9 @@ export interface SidebarProps {
   onCreateWorkSession?: (
     work: WorkRecordDto,
     cwd?: string | null,
-    hostId?: string,
-  ) => void;
+    hostIdOverride?: string,
+    explicitRoleId?: string | null,
+  ) => void | Promise<void>;
   onOpenPacks?: () => void;
   installedPacksCount?: number;
   onOpenArchiveView?: () => void;
@@ -5302,22 +5305,35 @@ export function Sidebar({
               </span>
             </span>
           )}
-          {onCreateWorkSession && (
-            <button
-              type="button"
-              className="icon-btn sidebar-work-add-btn"
-              disabled={hostOffline}
-              onClick={(e) => {
-                e.stopPropagation();
-                onCreateWorkSession(work, mountCwd ?? wsCwd ?? null, hostId);
-              }}
-              aria-label={`在「${work.title}」下新建对话`}
-              title={hostOffline ? "节点离线" : "在此事项下新建对话"}
-              data-testid={`sidebar-work-add-session-${work.id}`}
-            >
-              <Plus size={11} />
-            </button>
-          )}
+          {onCreateWorkSession &&
+            (() => {
+              const hostRoles = snapshot.rolesByNode?.[hostId];
+              const recommendedRoleId = resolveRecommendedRoleIdForWork(
+                work,
+                hostRoles,
+              );
+              const recommendedRoleLabel = formatWorkRoleLabel(
+                recommendedRoleId,
+                hostRoles,
+              );
+              const createSessionLabel = `在此事项下新建对话（默认：${recommendedRoleLabel}，发送前可在输入栏切换）`;
+              return (
+                <button
+                  type="button"
+                  className="icon-btn sidebar-work-add-btn"
+                  disabled={hostOffline}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCreateWorkSession(work, mountCwd ?? wsCwd ?? null, hostId);
+                  }}
+                  aria-label={createSessionLabel}
+                  title={hostOffline ? "节点离线" : createSessionLabel}
+                  data-testid={`sidebar-work-add-session-${work.id}`}
+                >
+                  <Plus size={11} />
+                </button>
+              );
+            })()}
         </div>
         {hasBoundSessions && isSessionsExpanded && (
           <div

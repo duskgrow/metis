@@ -4,8 +4,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   WORK_MCP_ROLES,
   getWorkMcpToolDefinitions,
+  measureWorkMcpToolsBytes,
   type WorkMcpRole,
+  type WorkToolPolicyInput,
+  type WorkToolPolicySpec,
 } from '@metis/work-core'
+import { parseWorkToolPolicyEnv } from './work-tool-policy.ts'
 
 export type CapabilityMcpServerKind =
   | 'metis-terminal'
@@ -56,6 +60,7 @@ export interface CapabilityMcpShimDispatcherOptions {
   readonly baseUrl: string
   readonly token: string
   readonly workRole?: WorkMcpRole
+  readonly workPolicy?: WorkToolPolicySpec
   readonly maxOutputBytes?: number
   readonly fetchImpl?: typeof fetch
 }
@@ -302,14 +307,14 @@ export function parseWorkMcpRoleEnv(raw: string | undefined): WorkMcpRole {
   if (trimmed && VALID_WORK_MCP_ROLE_SET.has(trimmed)) {
     return trimmed as WorkMcpRole
   }
-  // Fail closed to read-only `'ask'` when missing or unrecognized.
-  return 'ask'
+  // Fail closed to read-only `'explorer'` when missing or unrecognized.
+  return 'explorer'
 }
 
 /** Return the compact MCP tool definitions for a built-in capability MCP server. */
 export function getCapabilityMcpTools(
   server: CapabilityMcpServerKind,
-  workRole: WorkMcpRole = 'execute',
+  workRoleOrPolicy: WorkToolPolicyInput = 'orchestrator',
 ): readonly CapabilityMcpToolDefinition[] {
   switch (server) {
     case 'metis-terminal':
@@ -321,16 +326,21 @@ export function getCapabilityMcpTools(
     case 'metis-config':
       return CONFIG_MCP_TOOLS
     case 'metis-work':
-      return getWorkMcpToolDefinitions(workRole) as unknown as readonly CapabilityMcpToolDefinition[]
+      return getWorkMcpToolDefinitions(
+        workRoleOrPolicy,
+      ) as unknown as readonly CapabilityMcpToolDefinition[]
   }
 }
 
-/** Measure exact UTF-8 JSON byte length of the exported tool schema array. */
+/** Measure exact UTF-8 JSON byte length of the exported tool schema. */
 export function getCapabilityMcpToolsByteSize(
   server: CapabilityMcpServerKind,
-  workRole: WorkMcpRole = 'execute',
+  workRoleOrPolicy: WorkToolPolicyInput = 'orchestrator',
 ): number {
-  return Buffer.byteLength(JSON.stringify(getCapabilityMcpTools(server, workRole)), 'utf8')
+  if (server === 'metis-work') {
+    return measureWorkMcpToolsBytes(workRoleOrPolicy, { format: 'mcp_envelope' })
+  }
+  return Buffer.byteLength(JSON.stringify(getCapabilityMcpTools(server)), 'utf8')
 }
 
 function truncateUtf8Safe(text: string, maxBytes: number): string {
@@ -472,7 +482,8 @@ export function createCapabilityMcpShimDispatcher(
   options: CapabilityMcpShimDispatcherOptions,
 ): CapabilityMcpShimDispatcher {
   const server = options.server
-  const workRole: WorkMcpRole = options.workRole ?? 'ask'
+  const workRoleOrPolicy: WorkToolPolicyInput =
+    options.workPolicy ?? options.workRole ?? 'explorer'
   const normalizedBaseUrl = options.baseUrl.replace(/\/+$/, '')
   const endpoint = `${normalizedBaseUrl}/${endpointSubpathForServer(server)}/call`
   const token = options.token
@@ -666,7 +677,7 @@ export function createCapabilityMcpShimDispatcher(
 
       case 'tools/list':
         return resultResponse(id, {
-          tools: getCapabilityMcpTools(server, workRole),
+          tools: getCapabilityMcpTools(server, workRoleOrPolicy),
         })
 
       case 'tools/call':
@@ -940,11 +951,14 @@ export async function runCapabilityMcpShimCli(
 
   try {
     const workRole = parseWorkMcpRoleEnv(env.METIS_WORK_MCP_ROLE)
+    const workPolicy = parseWorkToolPolicyEnv(env.METIS_WORK_TOOL_POLICY)
     const dispatcher = createCapabilityMcpShimDispatcher({
       server: parsedArgs.server,
       baseUrl,
       token,
-      ...(parsedArgs.server === 'metis-work' ? { workRole } : {}),
+      ...(parsedArgs.server === 'metis-work'
+        ? { workRole, ...(workPolicy ? { workPolicy } : {}) }
+        : {}),
       fetchImpl: deps.fetchImpl,
     })
     await serveCapabilityMcpStdio({

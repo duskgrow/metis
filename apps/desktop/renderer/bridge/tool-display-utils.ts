@@ -305,3 +305,260 @@ export function isRedundantToolDisplaySubtitle(
   }
   return false;
 }
+
+export interface NormalizedWorkToolDisplayArgs {
+  readonly op?: string;
+  readonly workId?: string;
+  readonly title?: string;
+  readonly path?: string;
+  readonly targetStage?: string;
+  readonly verdict?: string;
+  readonly query?: string;
+  readonly targetId?: string;
+  readonly summary?: string;
+  readonly artifactKind?: string;
+  readonly status?: string;
+  readonly nonBlocking?: boolean;
+}
+
+function asNonEmptyStr(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asRecObj(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Extract canonical display fields from Work tool arguments, supporting both
+ * flat V2 top-level arguments (`title`, `path`, `targetStage`, `verdict`,
+ * `query`, `targetId`, `summary`, `workId`, `artifactKind`, `status`) and
+ * legacy nested `data.*` / `payload.*` envelopes.
+ */
+export function extractWorkToolDisplayArgs(
+  args: Readonly<Record<string, unknown>> | undefined,
+): NormalizedWorkToolDisplayArgs {
+  if (!args) return {};
+  const data = asRecObj(args.data);
+  const payload = asRecObj(args.payload);
+
+  const pickStr = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const top = asNonEmptyStr(args[k]);
+      if (top) return top;
+    }
+    for (const k of keys) {
+      const fromData = data ? asNonEmptyStr(data[k]) : undefined;
+      if (fromData) return fromData;
+    }
+    for (const k of keys) {
+      const fromPayload = payload ? asNonEmptyStr(payload[k]) : undefined;
+      if (fromPayload) return fromPayload;
+    }
+    return undefined;
+  };
+
+  const rawNonBlocking =
+    typeof args.nonBlocking === "boolean"
+      ? args.nonBlocking
+      : typeof payload?.nonBlocking === "boolean"
+        ? payload.nonBlocking
+        : typeof data?.nonBlocking === "boolean"
+          ? data.nonBlocking
+          : undefined;
+
+  const op = pickStr("op");
+  const workId = pickStr("workId", "id");
+  const title = pickStr("title");
+  const path = pickStr("path");
+  const targetStage = pickStr("targetStage", "toStatus");
+  const verdict = pickStr("verdict");
+  const query = pickStr("query", "q");
+  const targetId = pickStr("targetId", "artifactId", "runId");
+  const summary = pickStr("summary", "reason");
+  const artifactKind = pickStr("artifactKind", "kind");
+  const status = pickStr("status");
+
+  return {
+    ...(op ? { op } : {}),
+    ...(workId ? { workId } : {}),
+    ...(title ? { title } : {}),
+    ...(path ? { path } : {}),
+    ...(targetStage ? { targetStage } : {}),
+    ...(verdict ? { verdict } : {}),
+    ...(query ? { query } : {}),
+    ...(targetId ? { targetId } : {}),
+    ...(summary ? { summary } : {}),
+    ...(artifactKind ? { artifactKind } : {}),
+    ...(status ? { status } : {}),
+    ...(rawNonBlocking !== undefined ? { nonBlocking: rawNonBlocking } : {}),
+  };
+}
+
+/**
+ * Resolve a concise Chinese action verb for built-in Work tools (`work_query`,
+ * `work_recall`, `work_mutate`, `work_signal`) across both V2 flat args and V1 legacy args.
+ */
+export function resolveWorkToolActionVerb(
+  toolName: string,
+  args?: Readonly<Record<string, unknown>>,
+): string {
+  const canonicalTool = stripToolNamespace(toolName).trim().toLowerCase();
+  const parsed = extractWorkToolDisplayArgs(args);
+  const normOp = parsed.op?.toLowerCase();
+
+  if (canonicalTool === "work_query") {
+    switch (normOp) {
+      case "show":
+      case "get":
+        return "查看事项详情";
+      case "list":
+        return "查询事项列表";
+      case "ready":
+      case "frontier":
+        return "查询待推进事项";
+      case "digest":
+        return "获取事项摘要";
+      case "graph":
+        return "查询事项图谱";
+      case "status":
+      case "counts":
+        return "统计事项状态";
+      case "subs":
+      case "subscriptions":
+        return "查看事项订阅";
+      default:
+        return "查询事项";
+    }
+  }
+
+  if (canonicalTool === "work_recall") {
+    switch (normOp) {
+      case "artifact":
+      case "read_artifact":
+        return "读取事项产物";
+      case "events":
+      case "timeline":
+        return "查看事项事件";
+      case "run":
+      case "run_log":
+        return "查看运行记录";
+      default:
+        return "检索工作记忆";
+    }
+  }
+
+  if (canonicalTool === "work_mutate") {
+    switch (normOp) {
+      case "create":
+        return "创建事项";
+      case "update":
+        return "更新事项";
+      case "transition":
+        return "切换事项状态";
+      case "edge":
+      case "link":
+        return "更新事项关联";
+      case "unlink":
+        return "解除事项关联";
+      case "supersede":
+        return "替换事项";
+      case "compost":
+        return "归档放弃事项";
+      case "inherit":
+        return "继承事项上下文";
+      case "artifact":
+      case "record_artifact":
+        return "记录事项产物";
+      case "mount":
+        return "挂载工作区";
+      default:
+        return "更新事项";
+    }
+  }
+
+  if (canonicalTool === "work_signal") {
+    switch (normOp) {
+      case "stage_ready":
+        return "宣告阶段就绪";
+      case "needs_input":
+        return "请求人工拍板";
+      case "propose_split":
+        return "提交拆解提案";
+      case "report_blocker":
+        return parsed.nonBlocking ? "登记跟进发现" : "上报外部阻塞";
+      case "report_artifact":
+        return parsed.artifactKind?.toLowerCase() === "review"
+          ? "提交审查结论"
+          : "登记阶段产物";
+      case "update_spec":
+        return "更新立项方案";
+      case "human_action":
+        return "请求人工处理";
+      case "friction":
+        return "上报推进阻碍";
+      case "andon":
+        return "拉响异常警报";
+      case "review_rating":
+        return "提交复盘评分";
+      case "ack_read":
+        return "确认已读信号";
+      default:
+        return "发送事项信号";
+    }
+  }
+
+  return "事项操作";
+}
+
+/**
+ * Extract the best short human-facing subtitle from flat or legacy Work tool args.
+ */
+export function resolveWorkToolDisplaySubtitle(
+  toolName: string,
+  args?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const canonicalTool = stripToolNamespace(toolName).trim().toLowerCase();
+  const parsed = extractWorkToolDisplayArgs(args);
+
+  if (canonicalTool === "work_recall") {
+    return parsed.query ?? parsed.targetId ?? parsed.workId;
+  }
+  if (canonicalTool === "work_signal") {
+    if (parsed.op?.toLowerCase() === "report_artifact") {
+      return (
+        parsed.title ??
+        parsed.path ??
+        parsed.verdict ??
+        parsed.summary ??
+        parsed.workId
+      );
+    }
+    if (parsed.op?.toLowerCase() === "stage_ready") {
+      return parsed.summary ?? parsed.targetStage ?? parsed.workId;
+    }
+    return (
+      parsed.summary ??
+      parsed.title ??
+      parsed.path ??
+      parsed.targetStage ??
+      parsed.verdict ??
+      parsed.workId
+    );
+  }
+  return (
+    parsed.title ??
+    parsed.path ??
+    parsed.targetStage ??
+    parsed.status ??
+    parsed.verdict ??
+    parsed.query ??
+    parsed.targetId ??
+    parsed.summary ??
+    parsed.workId
+  );
+}

@@ -1256,11 +1256,11 @@ describe('Work OS v2 M3: Autonomous Dependency Engine & Smart Shaping', () => {
   })
 
   it('7. supports dispatchWork({ planFirst: true }) launching read-only planner in shaping status and preserves exact MCP byte sizes', async () => {
-    // Hard invariant: exact MCP schema byte sizes unchanged
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1726)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1292)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1716)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1282)
+    // Hard invariant: unified zero-drift MCP schema byte sizes within 2,560 B budget
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'orchestrator'), getWorkMcpToolsByteSize('orchestrator'))
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'planner'), getWorkMcpToolsByteSize('planner'))
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'explorer'), getWorkMcpToolsByteSize('explorer'))
+    assert.ok(getWorkMcpToolsByteSize('orchestrator') <= 2_560)
 
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-m3-planfirst-'))
     const metisHome = join(tempDir, 'metis-home')

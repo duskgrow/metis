@@ -311,11 +311,20 @@ export function createElectronWorkActions(
       };
     },
 
-    async getWorkDetail(nodeId, workId) {
+    async getWorkDetail(nodeId, workId, opts) {
       if (!api.work?.get) {
         return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持 Work 详情" };
       }
-      const res = await safeInvoke(() => api.work!.get({ nodeId, workId }));
+      const res = await safeInvoke(() =>
+        api.work!.get({
+          nodeId,
+          workId,
+          ...(opts?.includeContextPreview !== undefined
+            ? { includeContextPreview: opts.includeContextPreview }
+            : {}),
+          ...(opts?.previewRoleId ? { previewRoleId: opts.previewRoleId } : {}),
+        }),
+      );
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "加载 Work 详情失败") };
       }

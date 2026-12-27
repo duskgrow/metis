@@ -149,6 +149,102 @@ export function resolveCanonicalRoleId(id: string): string {
     : trimmed
 }
 
+/**
+ * Canonical Chinese fallback display labels for built-in Metis role IDs.
+ * Live role catalog `name` values ALWAYS take precedence (for both built-in
+ * overrides and any future custom roles); this table is strictly a fallback.
+ */
+export const METIS_BUILTIN_ROLE_LABELS: Readonly<Record<string, string>> = {
+  orchestrator: '任务编排',
+  planner: '架构规划',
+  worker: '执行子代理',
+  explorer: '探索调研员',
+  reviewer: '对抗审查顾问',
+}
+
+export interface MetisRoleLabelEntry {
+  readonly id: string
+  readonly name?: string | null
+}
+
+export type MetisRoleLabelCatalog =
+  | string
+  | readonly MetisRoleLabelEntry[]
+  | ReadonlyMap<string, MetisRoleLabelEntry | string>
+  | Readonly<Record<string, string | MetisRoleLabelEntry | undefined>>
+
+function extractCatalogRoleName(entry: string | MetisRoleLabelEntry | undefined): string | undefined {
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (entry && typeof entry === 'object' && typeof entry.name === 'string') {
+    const trimmed = entry.name.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  return undefined
+}
+
+/**
+ * Resolve the human-facing display label for any Metis role (built-in or custom).
+ * Always prefers a live role name or role catalog entry over static built-in
+ * fallbacks so future built-in or user-defined roles never require hardcoded unions.
+ */
+export function formatMetisRoleLabel(
+  roleId: string | null | undefined,
+  catalogOrRoleName?: MetisRoleLabelCatalog | null,
+): string {
+  const trimmedId = typeof roleId === 'string' ? roleId.trim() : ''
+  const canonicalId = trimmedId.length > 0 ? resolveCanonicalRoleId(trimmedId) : ''
+
+  if (typeof catalogOrRoleName === 'string') {
+    const trimmedName = catalogOrRoleName.trim()
+    if (trimmedName.length > 0) return trimmedName
+  } else if (catalogOrRoleName !== null && catalogOrRoleName !== undefined && trimmedId.length > 0) {
+    if (Array.isArray(catalogOrRoleName)) {
+      let fallbackMatch: string | undefined
+      for (const item of catalogOrRoleName) {
+        if (!item || typeof item !== 'object') continue
+        const entryId = typeof item.id === 'string' ? item.id.trim() : ''
+        if (!entryId) continue
+        if (entryId === trimmedId) {
+          const name = extractCatalogRoleName(item)
+          if (name) return name
+        } else if (fallbackMatch === undefined && resolveCanonicalRoleId(entryId) === canonicalId) {
+          fallbackMatch = extractCatalogRoleName(item)
+        }
+      }
+      if (fallbackMatch) return fallbackMatch
+    } else if (catalogOrRoleName instanceof Map) {
+      const direct = extractCatalogRoleName(catalogOrRoleName.get(trimmedId))
+      if (direct) return direct
+      if (canonicalId !== trimmedId) {
+        const canonical = extractCatalogRoleName(catalogOrRoleName.get(canonicalId))
+        if (canonical) return canonical
+      }
+    } else if (typeof catalogOrRoleName === 'object') {
+      const record = catalogOrRoleName as Readonly<Record<string, string | MetisRoleLabelEntry | undefined>>
+      if (Object.prototype.hasOwnProperty.call(record, trimmedId)) {
+        const direct = extractCatalogRoleName(record[trimmedId])
+        if (direct) return direct
+      }
+      if (canonicalId !== trimmedId && Object.prototype.hasOwnProperty.call(record, canonicalId)) {
+        const canonical = extractCatalogRoleName(record[canonicalId])
+        if (canonical) return canonical
+      }
+    }
+  }
+
+  if (trimmedId.length === 0) return ''
+  if (Object.prototype.hasOwnProperty.call(METIS_BUILTIN_ROLE_LABELS, trimmedId)) {
+    return METIS_BUILTIN_ROLE_LABELS[trimmedId]!
+  }
+  if (Object.prototype.hasOwnProperty.call(METIS_BUILTIN_ROLE_LABELS, canonicalId)) {
+    return METIS_BUILTIN_ROLE_LABELS[canonicalId]!
+  }
+  return trimmedId
+}
+
 /** Canonical dispatch categories used by the dynamic delegation roster compiler. */
 export const METIS_ROLE_DISPATCH_CATEGORIES = [
   'coordinator',

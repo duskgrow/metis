@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { WorkDispatchIsolationMode } from '@metis/protocol'
 import {
@@ -79,11 +80,101 @@ export interface AcquireWorkLeaseInput {
   readonly actor?: string
 }
 
+export interface InPlaceGitBaselineSnapshot {
+  readonly capturedAtMs: number
+  readonly headSha: string | null
+  /** workspace-relative POSIX path -> `${porcelainXY}:${sha256_or_stat}` */
+  readonly dirtyFingerprints: Readonly<Record<string, string>>
+}
+
+const MAX_BASELINE_HASH_FILE_BYTES = 2 * 1024 * 1024
+
+function execGitTextForBaseline(cwd: string, args: readonly string[]): Promise<string | null> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      'git',
+      [...args],
+      {
+        cwd,
+        timeout: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolvePromise(null)
+          return
+        }
+        resolvePromise(stdout)
+      },
+    )
+  })
+}
+
+/**
+ * Capture a lightweight Git working-tree baseline snapshot at the start of an
+ * `in_place` write run so pre-existing dirty files (e.g. from concurrent Work
+ * items) are 100% excluded from attributed Diff artifacts.
+ */
+export async function captureInPlaceGitBaseline(
+  checkoutPath: string,
+): Promise<InPlaceGitBaselineSnapshot | null> {
+  if (!checkoutPath || !existsSync(checkoutPath) || !existsSync(join(checkoutPath, '.git'))) {
+    return null
+  }
+  const [headRaw, porcelainRaw] = await Promise.all([
+    execGitTextForBaseline(checkoutPath, ['rev-parse', 'HEAD']),
+    execGitTextForBaseline(checkoutPath, ['status', '--porcelain=v1', '-uall', '-z']),
+  ])
+  if (porcelainRaw === null) return null
+
+  const headSha = headRaw && headRaw.trim().length > 0 ? headRaw.trim() : null
+  const dirtyFingerprints: Record<string, string> = {}
+  const tokens = porcelainRaw.split('\0')
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]
+    if (!entry || entry.length < 4) continue
+    const xy = entry.slice(0, 2)
+    const rawRel = entry.slice(3).replace(/\\/g, '/')
+    // For renames/copies (`R`/`C`), porcelain -z emits an extra NUL-terminated source path next.
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      i += 1
+    }
+    if (!rawRel) continue
+    const fullPath = join(checkoutPath, rawRel)
+    try {
+      const st = lstatSync(fullPath)
+      if (st.isFile()) {
+        if (st.size <= MAX_BASELINE_HASH_FILE_BYTES) {
+          const digest = createHash('sha256').update(readFileSync(fullPath)).digest('hex')
+          dirtyFingerprints[rawRel] = `${xy}:${digest}`
+        } else {
+          dirtyFingerprints[rawRel] = `${xy}:${st.size}:${Math.trunc(st.mtimeMs)}`
+        }
+      } else if (st.isSymbolicLink()) {
+        dirtyFingerprints[rawRel] = `${xy}:symlink`
+      } else {
+        dirtyFingerprints[rawRel] = `${xy}:nonfile`
+      }
+    } catch {
+      dirtyFingerprints[rawRel] = `${xy}:missing`
+    }
+  }
+
+  return {
+    capturedAtMs: Date.now(),
+    headSha,
+    dirtyFingerprints,
+  }
+}
+
 export interface AcquireWorkLeaseResult {
   readonly lease: ExecutionLease
   readonly reused: boolean
   readonly worktreeCreated: boolean
   readonly repoRoot?: string
+  readonly baselineSnapshot?: InPlaceGitBaselineSnapshot | null
 }
 
 export interface ReleaseWorkLeasesOptions {
@@ -336,6 +427,10 @@ export class WorkLeaseCoordinator {
         input.isolation === 'isolated' || input.createWorktree === true
       const existingIsIsolated = existingWrite.isolationKind !== 'none'
       if (!wantsIsolated || existingIsIsolated) {
+        const baselineSnapshot =
+          !existingIsIsolated && mount.driver === 'git'
+            ? await captureInPlaceGitBaseline(existingWrite.checkoutPath).catch(() => null)
+            : null
         return {
           lease: existingWrite,
           reused: true,
@@ -344,6 +439,7 @@ export class WorkLeaseCoordinator {
             typeof existingWrite.metadata.repoRoot === 'string'
               ? existingWrite.metadata.repoRoot
               : mount.rootPath,
+          ...(baselineSnapshot ? { baselineSnapshot } : {}),
         }
       }
     }
@@ -432,6 +528,10 @@ export class WorkLeaseCoordinator {
       }
     }
 
+    const baselineSnapshot =
+      mount.driver === 'git'
+        ? await captureInPlaceGitBaseline(mount.rootPath).catch(() => null)
+        : null
     const lease = kernel.store.transaction(() => {
       if (existingWrite) {
         kernel.releaseLease(existingWrite.id, {
@@ -451,6 +551,7 @@ export class WorkLeaseCoordinator {
         metadata: {
           mode: 'in_place',
           isolationRequested: effectiveIsolation,
+          ...(baselineSnapshot ? { baselineSnapshot } : {}),
         },
         actor,
       })
@@ -460,6 +561,7 @@ export class WorkLeaseCoordinator {
       reused: false,
       worktreeCreated: false,
       repoRoot: mount.rootPath,
+      ...(baselineSnapshot ? { baselineSnapshot } : {}),
     }
   }
 

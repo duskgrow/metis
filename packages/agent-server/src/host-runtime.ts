@@ -32,6 +32,7 @@ import {
   parseSlashCommandLine,
   resolveCanonicalRoleId,
   sanitizeExternalElicitationUrl,
+  wrapMetisUserMessageEnvelope,
   type FastModelConfigResponse,
   type FastModelConfigUpdateRequest,
   type FastSlotsRequest,
@@ -103,6 +104,7 @@ import {
   type HostSessionSubagentMode,
   type HostSessionSubagentSource,
   type HostSessionSummary,
+  type HostSessionWorkContextMeta,
   type HostSessionTelemetrySummary,
   type HostSessionUsageSummary,
   type HostSessionsListResponse,
@@ -137,7 +139,9 @@ import {
   type SlashCommandListResponse,
   type SlashCommandSource,
   type SlashCommandStatePatch,
+  type WorkExecutionContextKind,
 } from '@metis/protocol'
+import type { SessionWorkReviewFeedbackInput } from '@metis/work-core'
 import type { EnvSettingsStore } from './env-settings.ts'
 import { FastDecisionError, type FastDecisionPort } from './fast-decision-service.ts'
 import type { FastModelStore } from './fast-model-store.ts'
@@ -156,6 +160,7 @@ import type {
   AddSessionGrantInput,
   MetisSessionPolicyRegistry,
   SessionPolicyBinding,
+  SessionWorkDeliveryCursor,
 } from './session-policy-registry.ts'
 import {
   resolveHostConfigOptionId,
@@ -209,6 +214,9 @@ export type HostRuntimeErrorCode =
   | 'AUTH_TERMINAL_NOT_FOUND'
   | 'AUTH_TERMINAL_NOT_RUNNING'
   | 'AUTH_TERMINAL_LIMIT'
+  | 'WORK_NOT_FOUND'
+  | 'INVALID_WORK_ID'
+  | 'EXECUTION_CONTEXT_UNAVAILABLE'
   | 'INTERNAL_ERROR'
 
 export class HostRuntimeError extends Error {
@@ -259,12 +267,83 @@ export interface HostSlashCommandExecuteResult extends SlashCommandExecuteResult
   readonly compactedSummary?: string
 }
 
+export interface HostExecutionContextNotice {
+  readonly label: string
+  readonly detail: string
+  readonly kind: WorkExecutionContextKind
+}
+
 export interface HostPromptInternalOptions {
-  readonly promptOrigin?: 'user' | 'delegation_wakeup'
+  readonly promptOrigin?: 'user' | 'delegation_wakeup' | 'system_execution'
   readonly wakeupDisplayText?: string
   readonly wakeupSenderSessionId?: string
   readonly wirePrefixText?: string
+  readonly executionContextWireText?: string
+  readonly wrapUserMessageEnvelope?: boolean
+  readonly executionContextNotice?: HostExecutionContextNotice
   readonly onAsyncFailure?: () => void
+}
+
+export interface PreparedTurnExecutionContext {
+  readonly workId: string
+  readonly kind: WorkExecutionContextKind
+  readonly revision: number
+  readonly stage: string
+  /** Canonical snapshot SHA-256 hash of the synced ledger state (used for 0-byte unchanged detection). */
+  readonly stateHash: string
+  readonly byteLength: number
+  readonly sections: readonly string[]
+  readonly artifactCount: number
+  readonly blockerCount: number
+  readonly wireText: string
+  readonly notice?: HostExecutionContextNotice
+}
+
+export interface HostSystemExecutionTurnInput {
+  readonly kind: WorkExecutionContextKind
+  readonly workId?: string
+  readonly fromStage?: string
+  readonly transitionReason?: string
+  readonly handoffSummary?: string
+  readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+  readonly missingOutputs?: readonly string[]
+  readonly noticeLabel?: string
+  readonly noticeDetail?: string
+  readonly wireText?: string
+  readonly onAsyncFailure?: () => void
+}
+
+export interface WorkSessionExecutionBridge {
+  validateWorkForSessionBind(input: {
+    readonly workId: string
+    readonly roleId?: string
+  }):
+    | { readonly ok: true; readonly workId: string }
+    | { readonly ok: false; readonly status: number; readonly code: string; readonly error: string }
+  commitSessionWorkBinding(input: {
+    readonly sessionId: string
+    readonly workId: string
+    readonly roleId?: string
+  }): void
+  unbindSessionWorkBinding?(sessionId: string): void
+  resolveSessionWorkContextMeta(input: {
+    readonly sessionId: string
+    readonly workId?: string
+    readonly roleId?: string
+    readonly cursor?: SessionWorkDeliveryCursor
+  }): HostSessionWorkContextMeta | undefined
+  prepareTurnExecutionContext(input: {
+    readonly sessionId: string
+    readonly workId?: string
+    readonly roleId?: string
+    readonly cursor?: SessionWorkDeliveryCursor
+    readonly forceKind?: WorkExecutionContextKind
+    readonly fromStage?: string
+    readonly transitionReason?: string
+    readonly handoffSummary?: string
+    readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+    readonly missingOutputs?: readonly string[]
+  }): PreparedTurnExecutionContext | null
 }
 
 /**
@@ -1067,7 +1146,7 @@ export interface AcpEngineServiceLike {
     readonly parentRoleName?: string
     readonly isDelegatedTurn?: boolean
     readonly systemPromptAppend?: string
-    readonly workContext?: string
+    readonly workId?: string
     readonly isWorktree?: boolean
     readonly mainRepoRoot?: string
     readonly branch?: string
@@ -3577,10 +3656,10 @@ export function createDshEngineRuntime(
       const reqSubagentLabel = optStr(req.subagentLabel)
       const reqSubagentName = optStr(req.subagentName)
       const reqSystemPromptAppend = optStr(req.systemPromptAppend)
-      const reqWorkContext = optStr(req.workContext)
       const isSidecar =
         req.origin === 'sidecar' ||
         Boolean(rawCwd && isMetisWorkSidecarPath(rawCwd, effectiveMetisHome))
+      const reqWorkId = isSidecar ? undefined : optStr(req.workId)
       if (isSidecar && reqParentSessionId !== undefined) {
         throw new HostRuntimeError(400, 'BAD_REQUEST', 'sidecar 会话不能指定 parentSessionId')
       }
@@ -3694,7 +3773,7 @@ export function createDshEngineRuntime(
           isDelegatedChild ||
           isSidecar ||
           reqSystemPromptAppend ||
-          reqWorkContext) &&
+          reqWorkId) &&
         options.sessionPolicyRegistry
       ) {
         options.sessionPolicyRegistry.bindSessionRole(sessionId, {
@@ -3725,7 +3804,7 @@ export function createDshEngineRuntime(
             : {}),
           ...(requestedRoleId && isDelegatedChild ? { delegatedRoleId: requestedRoleId } : {}),
           ...(reqSystemPromptAppend ? { systemPromptAppend: reqSystemPromptAppend } : {}),
-          ...(reqWorkContext ? { workContext: reqWorkContext } : {}),
+          ...(reqWorkId ? { workId: reqWorkId } : {}),
         })
         if (liveAgent) {
           reconcileLiveDshAgentDeniedTools(liveAgent, sessionId, options.sessionPolicyRegistry)
@@ -3954,16 +4033,45 @@ export function createDshEngineRuntime(
       const delivery: 'queue' | 'steer' = req.mode === 'steer' ? 'steer' : 'queue'
       const requestId = optStr(req.requestId) ?? nextId()
       const baseContent = buildDshPromptContent(req.text, req.attachments, req.contentParts)
+      const executionContextWireText = internalOpts?.executionContextWireText?.trim()
       const wirePrefixText = internalOpts?.wirePrefixText?.trim()
-      const content: DshPromptContentPartLike[] = wirePrefixText
-        ? [
-            {
-              type: 'text',
-              text: `<system-reminder>\n${sanitizeDshSystemReminderBody(wirePrefixText)}\n</system-reminder>`,
-            },
-            ...baseContent,
-          ]
-        : baseContent
+      let content: DshPromptContentPartLike[]
+      if (internalOpts?.promptOrigin === 'system_execution') {
+        const execBody = executionContextWireText || req.text.trim()
+        content = [
+          {
+            type: 'text',
+            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(execBody)}\n</system-reminder>`,
+          },
+        ]
+      } else {
+        const prefixParts: DshPromptContentPartLike[] = []
+        if (executionContextWireText) {
+          prefixParts.push({
+            type: 'text',
+            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(executionContextWireText)}\n</system-reminder>`,
+          })
+        }
+        if (wirePrefixText) {
+          prefixParts.push({
+            type: 'text',
+            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(wirePrefixText)}\n</system-reminder>`,
+          })
+        }
+        const shouldWrapUserEnvelope =
+          internalOpts?.wrapUserMessageEnvelope === true && Boolean(executionContextWireText)
+        let wrappedFirstText = false
+        const preparedBase: DshPromptContentPartLike[] = shouldWrapUserEnvelope
+          ? baseContent.map((part) => {
+              if (!wrappedFirstText && part.type === 'text' && part.text.trim().length > 0) {
+                wrappedFirstText = true
+                return { type: 'text', text: wrapMetisUserMessageEnvelope(part.text) }
+              }
+              return part
+            })
+          : baseContent
+        content = prefixParts.length > 0 ? [...prefixParts, ...preparedBase] : preparedBase
+      }
 
       const policyBinding = options.sessionPolicyRegistry?.getSessionBinding(req.sessionId)
       const allowInitialOneShotPrompt =
@@ -4456,9 +4564,7 @@ export function createDshEngineRuntime(
           ...(parentBinding.roleId ? { roleId: parentBinding.roleId } : {}),
           ...(parentBinding.onAsk ? { onAsk: parentBinding.onAsk } : {}),
           ...(effectiveForkCwd ? { cwd: effectiveForkCwd } : {}),
-          ...(parentBinding.workContext !== undefined
-            ? { workContext: parentBinding.workContext }
-            : {}),
+          ...(parentBinding.workId ? { workId: parentBinding.workId } : {}),
           ...(parentBinding.dshWorkPolicy
             ? { dshWorkPolicy: parentBinding.dshWorkPolicy }
             : {}),
@@ -6000,7 +6106,7 @@ export function createAcpEngineRuntime(
       const subagentLabel = optStr(req.subagentLabel)
       const subagentName = optStr(req.subagentName)
       const systemPromptAppend = optStr(req.systemPromptAppend)
-      const workContext = optStr(req.workContext)
+      const boundWorkId = req.origin === 'sidecar' ? undefined : optStr(req.workId)
       const acpSubagentMode: 'one-shot' | 'continuable' | 'unknown' | undefined =
         req.subagentMode === 'one-shot' ||
         req.subagentMode === 'continuable' ||
@@ -6048,6 +6154,7 @@ export function createAcpEngineRuntime(
               req.delegationDepth >= 0
                 ? { delegationDepth: req.delegationDepth }
                 : {}),
+              ...(boundWorkId ? { workId: boundWorkId } : {}),
             })
           : undefined
 
@@ -6086,7 +6193,7 @@ export function createAcpEngineRuntime(
           : {}),
         ...(req.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
-        ...(workContext ? { workContext } : {}),
+        ...(boundWorkId ? { workId: boundWorkId } : {}),
         ...(typeof req.isWorktree === 'boolean' ? { isWorktree: req.isWorktree } : {}),
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         ...(branch ? { branch } : {}),
@@ -7154,6 +7261,8 @@ export interface MetisHostRuntimeOptions {
   readonly fastModelStore?: FastModelStore
   /** Optional Phase 3 Fast Decision service (L1-Decision & L1-Ask). */
   readonly fastDecisionService?: FastDecisionPort
+  /** Optional Work OS session execution context & atomic bind bridge. */
+  readonly workSessionBridge?: WorkSessionExecutionBridge
   /** Optional lazy lister of host credential store reference identifiers (keys only, never values). */
   readonly listAvailableCredentialRefs?: () =>
     | Promise<readonly string[] | undefined>
@@ -7221,11 +7330,19 @@ function collectDshToolNames(items: readonly unknown[]): Set<string> {
   return names
 }
 
+const METIS_AGENT_BASE_POLICY_MANAGED_SYMBOL = Symbol.for('metis.agentBase.policyManaged')
+
 function reconcileLiveDshAgentDeniedTools(
   agent: DshAgentLike,
   sessionId: string,
   sessionPolicyRegistry: MetisSessionPolicyRegistry,
 ): void {
+  // When `@metis/agent-base` is active on this agent, its `onPolicyChanged` hook
+  // already disposes and re-registers `restrict`, native Work/delegation/config
+  // tools, and scoped prompt sections synchronously inside `bindSessionRole`.
+  if (Reflect.get(agent, METIS_AGENT_BASE_POLICY_MANAGED_SYMBOL) === true) {
+    return
+  }
   const provider = sessionPolicyRegistry.asAgentBaseProvider()
   const isSidecar = provider.getSessionOrigin?.(sessionId) === 'sidecar'
   const deniedRaw = provider.getDeniedToolNames(sessionId)
@@ -7433,6 +7550,7 @@ function overlaySessionPolicySummary(
   roleRegistry?: MetisRoleRegistry,
   extraArtifacts?: readonly MetisSessionArtifact[],
   sidecarIsolationOpts?: SidecarIsolationOverlayOptions,
+  workSessionBridge?: WorkSessionExecutionBridge,
 ): HostSessionSummary {
   const binding = sessionPolicyRegistry?.getSessionBinding(summary.sessionId)
   const grants = sessionPolicyRegistry?.listGrants(summary.sessionId) ?? []
@@ -7481,6 +7599,18 @@ function overlaySessionPolicySummary(
       : summary.artifacts
   const artifactCount =
     mergedArtifacts !== undefined ? mergedArtifacts.length : summary.artifactCount
+  const resolvedWorkId = isSidecar ? undefined : (summary.workId ?? binding?.workId)
+  const deliveryCursor = sessionPolicyRegistry?.getWorkDeliveryCursor(summary.sessionId)
+  const workContextMeta =
+    !isSidecar && workSessionBridge
+      ? workSessionBridge.resolveSessionWorkContextMeta({
+          sessionId: summary.sessionId,
+          ...(resolvedWorkId ? { workId: resolvedWorkId } : {}),
+          ...(roleId ? { roleId } : {}),
+          ...(deliveryCursor ? { cursor: deliveryCursor } : {}),
+        })
+      : summary.workContextMeta
+  const workId = resolvedWorkId ?? workContextMeta?.workId
 
   if (
     roleId === summary.roleId &&
@@ -7496,7 +7626,9 @@ function overlaySessionPolicySummary(
     delegationDepth === summary.delegationDepth &&
     subagentChildren === summary.subagentChildren &&
     mergedArtifacts === summary.artifacts &&
-    artifactCount === summary.artifactCount
+    artifactCount === summary.artifactCount &&
+    workId === summary.workId &&
+    workContextMeta === summary.workContextMeta
   ) {
     return summary
   }
@@ -7516,6 +7648,8 @@ function overlaySessionPolicySummary(
     ...(subagentChildren && subagentChildren.length > 0 ? { subagentChildren } : {}),
     ...(artifactCount !== undefined ? { artifactCount } : {}),
     ...(mergedArtifacts !== undefined ? { artifacts: mergedArtifacts } : {}),
+    ...(workId ? { workId } : {}),
+    ...(workContextMeta ? { workContextMeta } : {}),
   }
 }
 
@@ -7538,6 +7672,7 @@ export class MetisHostRuntime {
   private readonly metisHome?: string
   private delegationService?: HostDelegationServiceLike
   private fastDecisionService?: FastDecisionPort
+  private workSessionBridge?: WorkSessionExecutionBridge
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -7563,6 +7698,12 @@ export class MetisHostRuntime {
     this.metisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
     this.delegationService = options.delegationService
     this.fastDecisionService = options.fastDecisionService
+    this.workSessionBridge = options.workSessionBridge
+  }
+
+  /** Late-bind the Work OS session execution context bridge after WorkService construction. */
+  setWorkSessionBridge(bridge?: WorkSessionExecutionBridge): void {
+    this.workSessionBridge = bridge
   }
 
   private getSidecarIsolationOverlayOptions(): SidecarIsolationOverlayOptions {
@@ -8169,6 +8310,7 @@ export class MetisHostRuntime {
           this.roleRegistry,
           extraArtifacts,
           sidecarOverlayOpts,
+          this.workSessionBridge,
         )
       }),
     )
@@ -8199,6 +8341,7 @@ export class MetisHostRuntime {
       this.roleRegistry,
       extraArtifacts,
       this.getSidecarIsolationOverlayOptions(),
+      this.workSessionBridge,
     )
   }
 
@@ -8352,6 +8495,29 @@ export class MetisHostRuntime {
         'sidecar session cannot have a parentSessionId',
       )
     }
+    const requestedWorkId = optStr(effectiveReq.workId)
+    if (isSidecar && requestedWorkId !== undefined) {
+      throw new HostRuntimeError(
+        400,
+        'BAD_REQUEST',
+        'Sidecar sessions cannot be bound to a Work item',
+      )
+    }
+    if (requestedWorkId !== undefined && this.workSessionBridge) {
+      const validation = this.workSessionBridge.validateWorkForSessionBind({
+        workId: requestedWorkId,
+        ...(roleId ? { roleId } : {}),
+      })
+      if (!validation.ok) {
+        const code: HostRuntimeErrorCode =
+          validation.code === 'WORK_NOT_FOUND' || validation.code === 'INVALID_WORK_ID'
+            ? validation.code
+            : validation.status === 404
+              ? 'WORK_NOT_FOUND'
+              : 'BAD_REQUEST'
+        throw new HostRuntimeError(validation.status, code, validation.error)
+      }
+    }
     const runtime = this.resolveRuntimeForProvider(effectiveReq.provider)
     const created = await runtime.createSession(effectiveReq)
     const effectiveCwd = optStr(created.session?.cwd) ?? optStr(effectiveReq.cwd)
@@ -8360,84 +8526,114 @@ export class MetisHostRuntime {
       optStr(created.session?.provider) ??
       optStr(effectiveReq.provider)
     const systemPromptAppend = optStr(effectiveReq.systemPromptAppend)
-    const workContext = optStr(effectiveReq.workContext)
 
-    if (this.sessionPolicyRegistry) {
-      if (isDelegatedChild) {
-        const parentBinding = parentSessionId
-          ? this.sessionPolicyRegistry.getSessionBinding(parentSessionId)
-          : undefined
-        this.sessionPolicyRegistry.recordDelegatedChildMeta({
-          sessionId: created.sessionId,
-          roleId: roleId ?? created.session?.roleId ?? DEFAULT_METIS_ROLE_ID,
-          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-          ...(effectiveEngine ? { engine: effectiveEngine } : {}),
-          origin: 'subagent',
-          ...(parentSessionId ? { parentSessionId } : {}),
-          ...(effectiveReq.subagentMode ? { subagentMode: effectiveReq.subagentMode } : {}),
-          ...(optStr(effectiveReq.subagentLabel)
-            ? { subagentLabel: optStr(effectiveReq.subagentLabel) }
-            : {}),
-          ...(optStr(effectiveReq.subagentName)
-            ? { subagentName: optStr(effectiveReq.subagentName) }
-            : {}),
-          ...(typeof effectiveReq.delegationDepth === 'number' &&
-          Number.isInteger(effectiveReq.delegationDepth) &&
-          effectiveReq.delegationDepth >= 0
-            ? { delegationDepth: effectiveReq.delegationDepth }
-            : {}),
-          ...(parentBinding?.engine ? { delegatedFromEngine: parentBinding.engine } : {}),
-        })
-        if (effectiveReq.onAsk || systemPromptAppend || workContext) {
-          this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
-            ...(effectiveReq.onAsk ? { onAsk: effectiveReq.onAsk } : {}),
-            ...(systemPromptAppend ? { systemPromptAppend } : {}),
-            ...(workContext ? { workContext } : {}),
-          })
-        }
-        if (parentSessionId) {
-          this.getEventBus()?.notify(parentSessionId)
-        }
-      } else if (roleId || isSidecar) {
-        const existingBinding = this.sessionPolicyRegistry.getSessionBinding(created.sessionId)
-        if (!existingBinding) {
-          this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
-            ...(roleId ? { roleId } : {}),
+    try {
+      if (this.sessionPolicyRegistry) {
+        if (isDelegatedChild) {
+          const parentBinding = parentSessionId
+            ? this.sessionPolicyRegistry.getSessionBinding(parentSessionId)
+            : undefined
+          this.sessionPolicyRegistry.recordDelegatedChildMeta({
+            sessionId: created.sessionId,
+            roleId: roleId ?? created.session?.roleId ?? DEFAULT_METIS_ROLE_ID,
             ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
             ...(effectiveEngine ? { engine: effectiveEngine } : {}),
-            ...(isSidecar
-              ? {
-                  onAsk: 'deny' as const,
-                  origin: 'sidecar' as const,
-                  dshWorkPolicy: {
-                    allowedMcpVerbs: [],
-                    allowWorkspaceWrite: false,
-                  },
-                }
-              : effectiveReq.onAsk
-                ? { onAsk: effectiveReq.onAsk }
-                : {}),
-            ...(systemPromptAppend ? { systemPromptAppend } : {}),
-            ...(workContext ? { workContext } : {}),
+            origin: 'subagent',
+            ...(parentSessionId ? { parentSessionId } : {}),
+            ...(effectiveReq.subagentMode ? { subagentMode: effectiveReq.subagentMode } : {}),
+            ...(optStr(effectiveReq.subagentLabel)
+              ? { subagentLabel: optStr(effectiveReq.subagentLabel) }
+              : {}),
+            ...(optStr(effectiveReq.subagentName)
+              ? { subagentName: optStr(effectiveReq.subagentName) }
+              : {}),
+            ...(typeof effectiveReq.delegationDepth === 'number' &&
+            Number.isInteger(effectiveReq.delegationDepth) &&
+            effectiveReq.delegationDepth >= 0
+              ? { delegationDepth: effectiveReq.delegationDepth }
+              : {}),
+            ...(parentBinding?.engine ? { delegatedFromEngine: parentBinding.engine } : {}),
+            ...(requestedWorkId ? { workId: requestedWorkId } : {}),
           })
-        } else if (
-          (effectiveCwd && !existingBinding.cwd) ||
-          (effectiveEngine && !existingBinding.engine) ||
-          (isSidecar && existingBinding.origin !== 'sidecar') ||
-          systemPromptAppend ||
-          workContext
-        ) {
-          this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
-            ...(effectiveCwd && !existingBinding.cwd ? { cwd: effectiveCwd } : {}),
-            ...(effectiveEngine && !existingBinding.engine ? { engine: effectiveEngine } : {}),
-            ...(isSidecar ? { origin: 'sidecar' as const, onAsk: 'deny' as const } : {}),
-            ...(systemPromptAppend ? { systemPromptAppend } : {}),
-            ...(workContext ? { workContext } : {}),
-          })
+          if (effectiveReq.onAsk || systemPromptAppend || requestedWorkId) {
+            this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
+              ...(effectiveReq.onAsk ? { onAsk: effectiveReq.onAsk } : {}),
+              ...(systemPromptAppend ? { systemPromptAppend } : {}),
+              ...(requestedWorkId ? { workId: requestedWorkId } : {}),
+            })
+          }
+          if (parentSessionId) {
+            this.getEventBus()?.notify(parentSessionId)
+          }
+        } else if (roleId || isSidecar || requestedWorkId) {
+          const existingBinding = this.sessionPolicyRegistry.getSessionBinding(created.sessionId)
+          if (!existingBinding) {
+            this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
+              ...(roleId ? { roleId } : {}),
+              ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+              ...(effectiveEngine ? { engine: effectiveEngine } : {}),
+              ...(isSidecar
+                ? {
+                    onAsk: 'deny' as const,
+                    origin: 'sidecar' as const,
+                    dshWorkPolicy: {
+                      allowedMcpVerbs: [],
+                      allowWorkspaceWrite: false,
+                    },
+                  }
+                : effectiveReq.onAsk
+                  ? { onAsk: effectiveReq.onAsk }
+                  : {}),
+              ...(systemPromptAppend ? { systemPromptAppend } : {}),
+              ...(requestedWorkId ? { workId: requestedWorkId } : {}),
+            })
+          } else if (
+            (effectiveCwd && !existingBinding.cwd) ||
+            (effectiveEngine && !existingBinding.engine) ||
+            (isSidecar && existingBinding.origin !== 'sidecar') ||
+            systemPromptAppend ||
+            (requestedWorkId && existingBinding.workId !== requestedWorkId)
+          ) {
+            this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
+              ...(effectiveCwd && !existingBinding.cwd ? { cwd: effectiveCwd } : {}),
+              ...(effectiveEngine && !existingBinding.engine ? { engine: effectiveEngine } : {}),
+              ...(isSidecar ? { origin: 'sidecar' as const, onAsk: 'deny' as const } : {}),
+              ...(systemPromptAppend ? { systemPromptAppend } : {}),
+              ...(requestedWorkId ? { workId: requestedWorkId } : {}),
+            })
+          }
         }
       }
+
+      if (requestedWorkId && !isDelegatedChild && this.workSessionBridge) {
+        this.workSessionBridge.commitSessionWorkBinding({
+          sessionId: created.sessionId,
+          workId: requestedWorkId,
+          ...(roleId ? { roleId } : {}),
+        })
+      }
+    } catch (bindErr) {
+      // Atomic rollback: never leave an orphan session if Work pre-binding fails.
+      try {
+        this.sessionPolicyRegistry?.unbindSession(created.sessionId)
+      } catch {
+        // Best-effort policy cleanup.
+      }
+      if (typeof runtime.deleteSession === 'function') {
+        await runtime.deleteSession({ sessionId: created.sessionId, force: true }).catch(async () => {
+          await runtime
+            .archiveSession({ sessionId: created.sessionId, stopActivity: true })
+            .catch(() => {})
+        })
+      } else {
+        await runtime
+          .archiveSession({ sessionId: created.sessionId, stopActivity: true })
+          .catch(() => {})
+      }
+      throw bindErr
     }
-    if (created.session && this.sessionPolicyRegistry) {
+
+    if (created.session && (this.sessionPolicyRegistry || this.workSessionBridge)) {
       return {
         ...created,
         session: overlaySessionPolicySummary(
@@ -8446,10 +8642,37 @@ export class MetisHostRuntime {
           this.roleRegistry,
           undefined,
           this.getSidecarIsolationOverlayOptions(),
+          this.workSessionBridge,
         ),
       }
     }
     return created
+  }
+
+  private commitDeliveredWorkCursor(
+    sessionId: string,
+    prepared: PreparedTurnExecutionContext,
+  ): () => void {
+    const prevCursor = this.sessionPolicyRegistry?.getWorkDeliveryCursor(sessionId) ?? null
+    const nextCursor: SessionWorkDeliveryCursor = {
+      lastDeliveredWorkRevision: prepared.revision,
+      lastDeliveredWorkHash: prepared.stateHash,
+      lastDeliveredWorkStage: prepared.stage,
+      lastDeliveryKind: prepared.kind,
+      lastDeliveryByteLength: prepared.byteLength,
+      lastDeliveryUpdatedAtMs: Date.now(),
+    }
+    this.sessionPolicyRegistry?.updateWorkDeliveryCursor(sessionId, nextCursor, prepared.workId)
+    let rolledBack = false
+    return () => {
+      if (rolledBack) return
+      rolledBack = true
+      try {
+        this.sessionPolicyRegistry?.updateWorkDeliveryCursor(sessionId, prevCursor, prepared.workId)
+      } catch {
+        // Best-effort cursor rollback.
+      }
+    }
   }
 
   async sendPrompt(
@@ -8462,12 +8685,44 @@ export class MetisHostRuntime {
     if (
       !req.isSubagent &&
       extraInternalOpts?.promptOrigin !== 'delegation_wakeup' &&
+      extraInternalOpts?.promptOrigin !== 'system_execution' &&
       typeof this.delegationService?.drainPendingUpdatesForHumanTurn === 'function'
     ) {
       piggyback = await this.delegationService
         .drainPendingUpdatesForHumanTurn(req.sessionId)
         .catch(() => null)
     }
+
+    let preparedWorkCtx: PreparedTurnExecutionContext | null = null
+    if (
+      extraInternalOpts?.promptOrigin !== 'delegation_wakeup' &&
+      extraInternalOpts?.promptOrigin !== 'system_execution' &&
+      !extraInternalOpts?.executionContextWireText &&
+      this.workSessionBridge
+    ) {
+      const binding = this.sessionPolicyRegistry?.getSessionBinding(req.sessionId)
+      if (!this.sessionPolicyRegistry?.isSidecarBinding(binding)) {
+        const prevCursor = this.sessionPolicyRegistry?.getWorkDeliveryCursor(req.sessionId)
+        preparedWorkCtx = this.workSessionBridge.prepareTurnExecutionContext({
+          sessionId: req.sessionId,
+          ...(binding?.workId ? { workId: binding.workId } : {}),
+          ...(binding?.roleId ? { roleId: binding.roleId } : {}),
+          ...(prevCursor ? { cursor: prevCursor } : {}),
+        })
+      }
+    }
+
+    const rollbackWorkCursor = preparedWorkCtx
+      ? this.commitDeliveredWorkCursor(req.sessionId, preparedWorkCtx)
+      : undefined
+
+    const executionContextWireText =
+      extraInternalOpts?.executionContextWireText?.trim() || preparedWorkCtx?.wireText
+    const wrapUserMessageEnvelope =
+      extraInternalOpts?.wrapUserMessageEnvelope ?? Boolean(preparedWorkCtx)
+    const executionContextNotice =
+      extraInternalOpts?.executionContextNotice ?? preparedWorkCtx?.notice
+
     const mergedWirePrefix = [
       piggyback?.wirePrefixText?.trim(),
       extraInternalOpts?.wirePrefixText?.trim(),
@@ -8477,12 +8732,16 @@ export class MetisHostRuntime {
     const hasInternalOpts = Boolean(
       piggyback ||
         extraInternalOpts ||
-        mergedWirePrefix.length > 0,
+        mergedWirePrefix.length > 0 ||
+        executionContextWireText,
     )
     const internalOpts: HostPromptInternalOptions | undefined = hasInternalOpts
       ? {
           promptOrigin: extraInternalOpts?.promptOrigin ?? 'user',
           ...(mergedWirePrefix.length > 0 ? { wirePrefixText: mergedWirePrefix } : {}),
+          ...(executionContextWireText ? { executionContextWireText } : {}),
+          ...(wrapUserMessageEnvelope ? { wrapUserMessageEnvelope: true } : {}),
+          ...(executionContextNotice ? { executionContextNotice } : {}),
           ...(extraInternalOpts?.wakeupDisplayText ?? piggyback?.displayText
             ? { wakeupDisplayText: extraInternalOpts?.wakeupDisplayText ?? piggyback?.displayText }
             : {}),
@@ -8492,10 +8751,11 @@ export class MetisHostRuntime {
                   extraInternalOpts?.wakeupSenderSessionId ?? piggyback?.senderSessionId,
               }
             : {}),
-          ...(piggyback?.rollback || extraInternalOpts?.onAsyncFailure
+          ...(piggyback?.rollback || rollbackWorkCursor || extraInternalOpts?.onAsyncFailure
             ? {
                 onAsyncFailure: () => {
                   piggyback?.rollback?.()
+                  rollbackWorkCursor?.()
                   extraInternalOpts?.onAsyncFailure?.()
                 },
               }
@@ -8506,6 +8766,7 @@ export class MetisHostRuntime {
       return await runtime.sendPrompt(req, signal, internalOpts)
     } catch (err) {
       piggyback?.rollback?.()
+      rollbackWorkCursor?.()
       throw err
     }
   }
@@ -8513,13 +8774,116 @@ export class MetisHostRuntime {
   /**
    * Internal delegation prompt delivery (used by `MetisDelegationService` to prompt
    * child sessions without triggering human-turn piggyback draining or wakeup resets).
+   * Still injects `<METIS_EXECUTION_CONTEXT>` when the child session is bound to a Work item.
    */
   async sendDelegatedPrompt(
     sessionId: string,
     text: string,
   ): Promise<HostSessionPromptResponse> {
     const runtime = this.resolveRuntimeForSession(sessionId)
-    return runtime.sendPrompt({ sessionId, text })
+    let preparedWorkCtx: PreparedTurnExecutionContext | null = null
+    if (this.workSessionBridge) {
+      const binding = this.sessionPolicyRegistry?.getSessionBinding(sessionId)
+      if (!this.sessionPolicyRegistry?.isSidecarBinding(binding)) {
+        const prevCursor = this.sessionPolicyRegistry?.getWorkDeliveryCursor(sessionId)
+        preparedWorkCtx = this.workSessionBridge.prepareTurnExecutionContext({
+          sessionId,
+          ...(binding?.workId ? { workId: binding.workId } : {}),
+          ...(binding?.roleId ? { roleId: binding.roleId } : {}),
+          ...(prevCursor ? { cursor: prevCursor } : {}),
+        })
+      }
+    }
+    const rollbackWorkCursor = preparedWorkCtx
+      ? this.commitDeliveredWorkCursor(sessionId, preparedWorkCtx)
+      : undefined
+    const internalOpts: HostPromptInternalOptions | undefined = preparedWorkCtx
+      ? {
+          promptOrigin: 'user',
+          executionContextWireText: preparedWorkCtx.wireText,
+          wrapUserMessageEnvelope: true,
+          ...(preparedWorkCtx.notice ? { executionContextNotice: preparedWorkCtx.notice } : {}),
+          ...(rollbackWorkCursor ? { onAsyncFailure: rollbackWorkCursor } : {}),
+        }
+      : undefined
+    try {
+      return await runtime.sendPrompt({ sessionId, text }, undefined, internalOpts)
+    } catch (err) {
+      rollbackWorkCursor?.()
+      throw err
+    }
+  }
+
+  /**
+   * Program-driven execution turn (`review_feedback`, `missing_outputs_nudge`,
+   * `work_transition` handoff, or independent `reviewer` audit).
+   *
+   * Wire payload contains ONLY `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>`
+   * with ZERO `<USER_MESSAGE>` wrapper and ZERO forged human chat bubbles.
+   */
+  async sendSystemExecutionTurn(
+    sessionId: string,
+    input: HostSystemExecutionTurnInput,
+  ): Promise<HostSessionPromptResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    const binding = this.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    const prevCursor = this.sessionPolicyRegistry?.getWorkDeliveryCursor(sessionId)
+
+    let preparedWorkCtx: PreparedTurnExecutionContext | null = null
+    if (!input.wireText && this.workSessionBridge) {
+      preparedWorkCtx = this.workSessionBridge.prepareTurnExecutionContext({
+        sessionId,
+        ...(input.workId ?? binding?.workId ? { workId: input.workId ?? binding?.workId } : {}),
+        ...(binding?.roleId ? { roleId: binding.roleId } : {}),
+        ...(prevCursor ? { cursor: prevCursor } : {}),
+        forceKind: input.kind,
+        ...(input.fromStage ? { fromStage: input.fromStage } : {}),
+        ...(input.transitionReason ? { transitionReason: input.transitionReason } : {}),
+        ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
+        ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
+        ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
+      })
+    }
+
+    const wireText = input.wireText?.trim() || preparedWorkCtx?.wireText
+    if (!wireText) {
+      throw new HostRuntimeError(
+        400,
+        'EXECUTION_CONTEXT_UNAVAILABLE',
+        `Unable to compile execution context (${input.kind}) for session ${sessionId}`,
+      )
+    }
+
+    const notice: HostExecutionContextNotice | undefined =
+      input.noticeLabel && input.noticeDetail
+        ? { label: input.noticeLabel, detail: input.noticeDetail, kind: input.kind }
+        : preparedWorkCtx?.notice
+
+    const rollbackWorkCursor = preparedWorkCtx
+      ? this.commitDeliveredWorkCursor(sessionId, preparedWorkCtx)
+      : undefined
+
+    const internalOpts: HostPromptInternalOptions = {
+      promptOrigin: 'system_execution',
+      executionContextWireText: wireText,
+      wrapUserMessageEnvelope: false,
+      ...(notice ? { executionContextNotice: notice } : {}),
+      ...(rollbackWorkCursor || input.onAsyncFailure
+        ? {
+            onAsyncFailure: () => {
+              rollbackWorkCursor?.()
+              input.onAsyncFailure?.()
+            },
+          }
+        : {}),
+    }
+
+    try {
+      return await runtime.sendPrompt({ sessionId, text: wireText, mode: 'send' }, undefined, internalOpts)
+    } catch (err) {
+      rollbackWorkCursor?.()
+      throw err
+    }
   }
 
   /**
@@ -8750,6 +9114,7 @@ export class MetisHostRuntime {
             this.roleRegistry,
             extraArtifacts,
             this.getSidecarIsolationOverlayOptions(),
+            this.workSessionBridge,
           )
         : undefined
       const overlaid =
@@ -10202,6 +10567,7 @@ export function createHostRuntimeFetchHandler(
         const isWorktree = typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined
         const mainRepoRoot = optStr(body.mainRepoRoot)
         const branch = optStr(body.branch)
+        const workId = optStr(body.workId)
         let origin: 'sidecar' | undefined
         if (body.origin !== undefined) {
           if (body.origin !== 'sidecar') {
@@ -10216,12 +10582,12 @@ export function createHostRuntimeFetchHandler(
           }
           origin = 'sidecar'
         }
-        if (origin === 'sidecar' && (body.cwd !== undefined || body.workspaceId !== undefined)) {
+        if (origin === 'sidecar' && (body.cwd !== undefined || body.workspaceId !== undefined || workId !== undefined)) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Sidecar sessions operate in an isolated root and do not accept cwd or workspaceId',
+              error: 'Sidecar sessions operate in an isolated root and do not accept cwd, workspaceId, or workId',
             },
             400,
           )
@@ -10248,6 +10614,7 @@ export function createHostRuntimeFetchHandler(
           ...(isWorktree !== undefined ? { isWorktree } : {}),
           ...(mainRepoRoot ? { mainRepoRoot } : {}),
           ...(branch ? { branch } : {}),
+          ...(workId ? { workId } : {}),
         })
         return jsonResponse(result)
       }

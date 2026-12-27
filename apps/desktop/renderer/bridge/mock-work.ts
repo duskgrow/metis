@@ -27,6 +27,7 @@ import type {
   WorkBridgeSessionSummaryDto,
   WorkBridgeSubagentSummaryDto,
   WorkCompiledBootContextDto,
+  WorkContextPreviewDto,
   WorkCoordinatorQuery,
   WorkCoordinatorRequest,
   WorkCoordinatorResponse,
@@ -75,6 +76,7 @@ import type {
   WorkRunId,
   WorkSessionBindRequest,
   WorkSessionBindResponse,
+  WorkStageReadyHintDto,
   WorkStatus,
   WorkStreamEventDto,
   WorkStreamEventKind,
@@ -268,6 +270,152 @@ function deriveMockLiveExecution(
   };
 }
 
+function projectMockStageReady(
+  work: WorkRecordDto,
+): WorkStageReadyHintDto | null {
+  if (
+    work.status === "review" ||
+    work.status === "done" ||
+    work.status === "superseded" ||
+    work.status === "composted"
+  ) {
+    return null;
+  }
+  const validate = (
+    hint: WorkStageReadyHintDto | null,
+  ): WorkStageReadyHintDto | null => {
+    if (!hint) return null;
+    const isShapingReadyCarryover =
+      work.status === "ready" &&
+      (hint.fromStage == null || hint.fromStage === "shaping");
+    if (
+      hint.fromStage &&
+      hint.fromStage !== work.status &&
+      !isShapingReadyCarryover
+    ) {
+      return null;
+    }
+    if (
+      hint.targetStage &&
+      hint.targetStage === work.status &&
+      !isShapingReadyCarryover
+    ) {
+      return null;
+    }
+    return hint;
+  };
+  if (work.stageReady !== undefined) {
+    return validate(work.stageReady ?? null);
+  }
+  const raw = work.traits?.lastStageReady;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const summary =
+    typeof rec.summary === "string" && rec.summary.trim()
+      ? rec.summary.trim()
+      : "";
+  const emittedAt =
+    typeof rec.emittedAt === "string" && rec.emittedAt.trim()
+      ? rec.emittedAt.trim()
+      : "";
+  if (!summary || !emittedAt) return null;
+  return validate({
+    summary,
+    emittedAt,
+    ...(typeof rec.fromStage === "string"
+      ? { fromStage: rec.fromStage as WorkStatus }
+      : {}),
+    ...(typeof rec.targetStage === "string"
+      ? { targetStage: rec.targetStage as WorkStatus }
+      : {}),
+    ...(typeof rec.originRoleId === "string"
+      ? { originRoleId: rec.originRoleId }
+      : {}),
+    ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : {}),
+    ...(Array.isArray(rec.artifactIds)
+      ? {
+          artifactIds: rec.artifactIds.filter(
+            (id): id is WorkArtifactId => typeof id === "string",
+          ),
+        }
+      : {}),
+  });
+}
+
+function buildMockContextPreview(
+  work: WorkRecordDto,
+  artifacts: readonly WorkArtifactDto[],
+  edges: readonly WorkEdgeDto[],
+  mount: WorkMountDto | null,
+  previewRoleId?: string,
+): WorkContextPreviewDto {
+  const sections: string[] = ["WORK_HEADER"];
+  const lines: string[] = [
+    `[WORK_HEADER]`,
+    `work_id=${work.id} status=${work.status} revision=${work.revision} title=${work.title}`,
+    ...(mount ? [`workspace=${mount.rootPath}`] : []),
+  ];
+  if (work.livingSpec.trim()) {
+    sections.push("LIVING_SPEC");
+    lines.push("", "[LIVING_SPEC]", work.livingSpec.trim());
+  }
+  if (work.acceptance.length > 0) {
+    sections.push("ACCEPTANCE_AND_OUTPUTS");
+    lines.push(
+      "",
+      "[ACCEPTANCE_AND_OUTPUTS]",
+      ...work.acceptance.map((c) => `- [pending] ${c}`),
+    );
+  }
+  const freshArtifacts = artifacts.filter((a) => a.freshness === "fresh").slice(0, 8);
+  if (freshArtifacts.length > 0) {
+    sections.push("ARTIFACTS_L1");
+    lines.push(
+      "",
+      "[ARTIFACTS_L1]",
+      ...freshArtifacts.map((a) => `- ${a.id} (${a.kind}): ${a.title} — ${a.l1Summary}`),
+    );
+  }
+  const blockers = edges.filter(
+    (e) => e.kind === "blocks" && e.toId === work.id,
+  );
+  if (blockers.length > 0 || work.stageReady) {
+    sections.push("HANDOFF_AND_GRAPH");
+    lines.push("", "[HANDOFF_AND_GRAPH]");
+    if (work.stageReady) {
+      lines.push(`last_stage_ready: ${work.stageReady.summary}`);
+    }
+    if (blockers.length > 0) {
+      lines.push(`blockers: ${blockers.map((b) => b.fromId).join(", ")}`);
+    }
+  }
+  sections.push("STAGE_DIRECTIVE");
+  const effectiveRole = previewRoleId?.trim() || "orchestrator";
+  lines.push(
+    "",
+    "[STAGE_DIRECTIVE]",
+    `stage=${work.status} role=${effectiveRole}: follow living spec and emit work_signal(stage_ready) when deliverables are verified.`,
+  );
+  const text = lines.join("\n");
+  const byteLength = new TextEncoder().encode(text).byteLength;
+  return {
+    workId: work.id,
+    revision: work.revision,
+    stage: work.status,
+    ...(previewRoleId?.trim() ? { roleId: previewRoleId.trim() } : {}),
+    text,
+    byteLength,
+    maxBytes: 3600,
+    hash: `mock_${work.id}_v${work.revision}_${effectiveRole}`,
+    sections,
+    artifactCount: freshArtifacts.length,
+    blockerCount: blockers.length,
+    truncated: byteLength > 3600,
+  };
+}
+
 function enrichWorkRecord(
   work: WorkRecordDto,
   dataset: MockWorkDataset,
@@ -275,10 +423,12 @@ function enrichWorkRecord(
   const activeLeases = dataset.leases.filter(
     (l) => l.workId === work.id && l.status === "active",
   );
+  const stageReady = projectMockStageReady(work);
   return {
     ...work,
     liveExecution: deriveMockLiveExecution(work, dataset),
     activeLeases,
+    stageReady,
   };
 }
 
@@ -3228,12 +3378,13 @@ export function createMockWorkActions(
       };
     },
 
-    async getWorkDetail(nodeId, workId) {
+    async getWorkDetail(nodeId, workId, opts) {
       const ds = ensureDataset(nodeId);
       if (!ds) return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点暂不支持 Metis Work OS" };
       const work = ds.works.find((w) => w.id === workId);
       if (!work) return { ok: false, code: "ERR_NOT_FOUND", error: `Work not found: ${workId}` };
-      const card = buildCardForWork(work, ds);
+      const enrichedWork = enrichWorkRecord(work, ds);
+      const card = buildCardForWork(enrichedWork, ds);
       const edges = ds.edges.filter((e) => e.fromId === workId || e.toId === workId);
       const children = edges
         .filter((e) => e.kind === "parent_of" && e.fromId === workId)
@@ -3270,9 +3421,18 @@ export function createMockWorkActions(
             content: ds.artifactContents[a.id] ?? null,
           })),
       };
+      const contextPreview = opts?.includeContextPreview
+        ? buildMockContextPreview(
+            enrichedWork,
+            artifacts,
+            edges,
+            mount,
+            opts.previewRoleId,
+          )
+        : undefined;
       const detail: WorkDetailResponse = {
         ok: true,
-        work: enrichWorkRecord(work, ds),
+        work: enrichedWork,
         card,
         children: children.map((c) => enrichWorkRecord(c, ds)),
         parents: parents.map((p) => enrichWorkRecord(p, ds)),
@@ -3305,6 +3465,7 @@ export function createMockWorkActions(
         leases,
         workspaceCapabilities,
         acceptanceChecks: buildMockAcceptanceChecks(work, artifacts),
+        ...(contextPreview ? { contextPreview } : {}),
       };
       return { ok: true, detail };
     },
@@ -4688,6 +4849,21 @@ export function createMockWorkActions(
           error: "当前节点暂不支持派发后台任务",
         };
       }
+      if (req.planFirst === true && req.roleId === "explorer") {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error: "planFirst 与 explorer 语义冲突，只读调研请直接派发 explorer",
+        };
+      }
+      const effectiveRoleId: "orchestrator" | "planner" | "explorer" =
+        req.planFirst === true &&
+        (req.roleId === undefined ||
+          req.roleId === "planner" ||
+          req.roleId === "orchestrator")
+          ? "planner"
+          : (req.roleId ?? "planner");
+
       const nowIso = new Date().toISOString();
       const existingIdx = req.workId
         ? ds.works.findIndex((w) => w.id === req.workId)
@@ -4714,26 +4890,54 @@ export function createMockWorkActions(
         return created;
       };
 
-      const mount: WorkMountDto =
+      const existingMount =
         existingWork?.workspaceMountId && ds.mounts[existingWork.workspaceMountId]
           ? ds.mounts[existingWork.workspaceMountId]!
-          : findOrCreateMount(req.cwd);
+          : null;
+      const resolvedRawCwd = req.cwd?.trim() || existingMount?.rootPath || "";
+      if (!resolvedRawCwd) {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error: "缺少目标工作区目录 (cwd)",
+        };
+      }
+      const mount: WorkMountDto = existingMount ?? findOrCreateMount(resolvedRawCwd);
 
       const workId = existingWork
         ? existingWork.id
         : (`wrk_dispatch_${ds.nextId++}` as WorkId);
       const runId = `run_dispatch_${ds.nextId++}` as WorkRunId;
       const sessionId = `ses-dispatch-${ds.nextId++}`;
-      const nextStatus: WorkStatus =
-        req.planFirst === true || req.roleId === "planner"
+      const nextStatus: WorkStatus = existingWork
+        ? effectiveRoleId === "explorer"
+          ? existingWork.status
+          : effectiveRoleId === "planner"
+            ? existingWork.status === "shaping" || req.planFirst === true
+              ? "shaping"
+              : existingWork.status
+            : "active"
+        : effectiveRoleId === "planner"
           ? "shaping"
           : "active";
+
+      const nextTraits: Record<string, unknown> = existingWork
+        ? { ...existingWork.traits }
+        : effectiveRoleId === "explorer"
+          ? { researchOnly: true }
+          : {};
+      if (existingWork && effectiveRoleId === "orchestrator") {
+        nextTraits.discussing = false;
+        nextTraits.lastStageReady = null;
+      }
 
       const work: WorkRecordDto = existingWork
         ? {
             ...existingWork,
             status: nextStatus,
             workspaceMountId: existingWork.workspaceMountId ?? mount.id,
+            traits: nextTraits,
+            ...(effectiveRoleId === "orchestrator" ? { stageReady: null } : {}),
             revision: existingWork.revision + 1,
             updatedAt: nowIso,
           }
@@ -4751,7 +4955,7 @@ export function createMockWorkActions(
             projectKey: req.projectKey ?? null,
             acceptance: req.acceptance ? [...req.acceptance] : [],
             anchors: [],
-            traits: {},
+            traits: nextTraits,
             sizingTier: "atomic",
             priorityScore: 50,
             ttlAt: null,
@@ -4760,15 +4964,19 @@ export function createMockWorkActions(
             updatedAt: nowIso,
           };
 
-      const isolationMode =
-        req.isolation ??
-        (req.createWorktree === true
-          ? "isolated"
-          : req.createWorktree === false
-            ? "in_place"
-            : "auto");
+      const isReadOnlyRole =
+        effectiveRoleId === "explorer" || effectiveRoleId === "planner";
+      const isolationMode = isReadOnlyRole
+        ? "in_place"
+        : (req.isolation ??
+          (req.createWorktree === true
+            ? "isolated"
+            : req.createWorktree === false
+              ? "in_place"
+              : "auto"));
       const caps = buildWorkspaceCapabilities(mount);
       const wantsIsolated =
+        !isReadOnlyRole &&
         caps.supportsIsolatedCheckout &&
         (isolationMode === "isolated" || isolationMode === "auto");
       const isolationKind: WorkIsolationKind = wantsIsolated
@@ -4790,17 +4998,19 @@ export function createMockWorkActions(
         runId,
         checkoutPath,
         isolationKind,
-        access:
-          req.roleId === "explorer" || req.planFirst === true
-            ? "read_only"
-            : "read_write",
+        access: isReadOnlyRole ? "read_only" : "read_write",
         status: "active",
         baseRef,
         refName,
         metadata: {
           driver: mount.driver,
+          roleId: effectiveRoleId,
           isolationRequested: isolationMode,
           ...(req.planFirst === true ? { planFirst: true } : {}),
+          ...(req.handoffFromSessionId
+            ? { handoffFromSessionId: req.handoffFromSessionId }
+            : {}),
+          ...(req.handoffSummary ? { handoffSummary: req.handoffSummary } : {}),
         },
         createdAt: nowIso,
         releasedAt: null,
@@ -4809,19 +5019,14 @@ export function createMockWorkActions(
       const run: WorkRunDto = {
         id: runId,
         workId,
-        kind:
-          req.roleId === "explorer"
-            ? "ask"
-            : req.roleId === "planner" || req.planFirst === true
-              ? "router"
-              : "execute",
+        kind: effectiveRoleId === "explorer" ? "ask" : "execute",
         executorId: sessionId,
         status: "running",
         inputsDelivered: 1,
         inputsRead: 0,
         spawnsUsed: 0,
         contextWatermark: 0,
-        summary: req.title.trim(),
+        summary: req.handoffSummary?.trim() || req.title.trim(),
         leaseId: lease.id,
         stopReason: null,
         stage: work.status,

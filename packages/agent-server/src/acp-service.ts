@@ -42,6 +42,7 @@ import {
   resolveCanonicalRoleId,
   sanitizeExternalElicitationUrl,
   stripMcpSyntheticInputKeys,
+  wrapMetisUserMessageEnvelope,
   type HostAuthTerminalResponse,
   type HostEngineAuthAccount,
   type HostEngineAuthMethod,
@@ -63,6 +64,7 @@ import {
   type HostSessionRewindResponse,
   type HostSessionState,
   type MetisCapabilityId,
+  type WorkExecutionContextKind,
   type MetisElicitationAction,
   type MetisNoticeSeverity,
   type MetisOnAskPolicy,
@@ -135,6 +137,11 @@ import {
   parseHostPermissionMode,
   type HostPermissionMode,
 } from './permission-policy.ts'
+import {
+  resolveWorkMcpRoleProfile,
+  resolveWorkToolPolicyForMetisRole,
+} from './work-tool-policy.ts'
+import type { WorkToolPolicyInput } from '@metis/work-core'
 import {
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
@@ -841,6 +848,24 @@ interface TrackedTerminalOutputSnapshot {
   readonly exitStatus?: AcpTerminalExitStatus
 }
 
+export interface AcpPromptExecutionContextNotice {
+  readonly label: string
+  readonly detail: string
+  readonly kind: WorkExecutionContextKind
+}
+
+export interface AcpPromptInternalOptions {
+  readonly initialDelegatedPromptAuthorized?: boolean
+  readonly promptOrigin?: 'user' | 'delegation_wakeup' | 'system_execution'
+  readonly wakeupDisplayText?: string
+  readonly wakeupSenderSessionId?: string
+  readonly wirePrefixText?: string
+  readonly executionContextWireText?: string
+  readonly wrapUserMessageEnvelope?: boolean
+  readonly executionContextNotice?: AcpPromptExecutionContextNotice
+  readonly onAsyncFailure?: () => void
+}
+
 interface QueuedAcpPromptEntry {
   readonly id: string
   readonly createdAtMs: number
@@ -852,13 +877,7 @@ interface QueuedAcpPromptEntry {
     readonly contentParts?: readonly MetisPromptContentPart[]
     readonly idempotencyKey?: string
   }
-  readonly internalOpts?: {
-    readonly promptOrigin?: 'user' | 'delegation_wakeup'
-    readonly wakeupDisplayText?: string
-    readonly wakeupSenderSessionId?: string
-    readonly wirePrefixText?: string
-    readonly onAsyncFailure?: () => void
-  }
+  readonly internalOpts?: AcpPromptInternalOptions
 }
 
 interface TrackedSession {
@@ -884,8 +903,8 @@ interface TrackedSession {
   delegatedInitialPromptConsumed?: boolean
   /** In-memory only: optional handoff context appended via `_meta.antigravity.systemPrompt.append`. */
   systemPromptAppend?: string
-  /** In-memory only: optional Work OS context injected into Prompt Stack Layer 3. */
-  workContext?: string
+  /** Optional bound Work OS item ID (compact; never stores raw context body). */
+  workId?: string
   /** In-memory only: delegation depth metadata for Prompt Stack & MCP gating. */
   delegationDepth?: number
   effectiveMaxDepth?: number
@@ -1832,23 +1851,7 @@ export function resolveWorkMcpRoleForSession(
   role: MetisRoleSpec | undefined,
   origin?: HostSessionOrigin,
 ): WorkMcpRole {
-  if (origin === 'sidecar' || !role) {
-    return 'ask'
-  }
-  const hasMutate =
-    role.capabilities.includes('work.mutate') &&
-    role.permissions.defaults?.['work.mutate'] !== 'deny'
-  if (!hasMutate) {
-    // Fail closed to read-only `'ask'` whenever the role does not permit `work.mutate`.
-    return 'ask'
-  }
-  const workRole = role.runtime?.workRole?.trim().toLowerCase()
-  if (workRole === 'execute') return 'execute'
-  if (workRole === 'worker') return 'worker'
-  if (workRole === 'router' || workRole === 'coordinator' || workRole === 'classifier') {
-    return 'router'
-  }
-  return 'execute'
+  return resolveWorkMcpRoleProfile(role, origin)
 }
 
 function computeProjectEnvDelta(
@@ -3543,7 +3546,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly effectiveMaxDepth?: number
     readonly parentRoleId?: string
     readonly parentRoleName?: string
+    readonly workId?: string
   }): MetisPromptDelegationContext {
+    const workId = optStr(params.workId)
     const base: MetisPromptDelegationContext = this.sessionPolicyRegistry
       ? this.sessionPolicyRegistry.computeDelegationContext({
           role: params.role,
@@ -3553,6 +3558,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(params.delegationDepth !== undefined
             ? { delegationDepth: params.delegationDepth }
             : {}),
+          ...(workId ? { workId } : {}),
         })
       : {
           ...(params.origin === 'subagent' || params.parentSessionId ? { isSubagent: true } : {}),
@@ -3567,6 +3573,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           effectiveMaxDepth:
             params.role.delegation?.maxDepth ??
             (params.role.capabilities.includes('agents.delegate') ? 2 : 0),
+          ...(workId ? { workBound: true } : {}),
         }
 
     const parentRoleId = optStr(params.parentRoleId) ?? base.parentRoleId
@@ -3589,6 +3596,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(base.subagentMode ? { subagentMode: base.subagentMode } : {}),
       ...(currentDepth !== undefined ? { currentDepth } : {}),
       ...(effectiveMaxDepth !== undefined ? { effectiveMaxDepth } : {}),
+      ...(base.workBound || workId ? { workBound: true } : {}),
     }
   }
 
@@ -3750,7 +3758,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const appendServer = (
           server: InternalCapabilityServerName,
           extraEnv?: Readonly<Record<string, string>>,
-          workRole?: WorkMcpRole,
+          workPolicyOrRole?: WorkToolPolicyInput,
         ): void => {
           const cfg = buildCapabilityMcpServerConfig({
             server,
@@ -3766,7 +3774,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             env: Object.entries(cfg.env).map(([name, value]) => ({ name, value })),
             estimatedSchemaBytes:
               server === 'metis-work'
-                ? getCapabilityMcpToolsByteSize('metis-work', workRole ?? 'ask')
+                ? getCapabilityMcpToolsByteSize('metis-work', workPolicyOrRole ?? 'explorer')
                 : getCapabilityMcpToolsByteSize(server),
           })
           attachedBuiltinSet.add(server)
@@ -3777,7 +3785,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (attachConfig) appendServer('metis-config')
         if (attachWork) {
           const workMcpRole = resolveWorkMcpRoleForSession(effectiveRole, params.origin)
-          appendServer('metis-work', { METIS_WORK_MCP_ROLE: workMcpRole }, workMcpRole)
+          const workPolicy = resolveWorkToolPolicyForMetisRole(effectiveRole, {
+            ...(params.origin ? { origin: params.origin } : {}),
+          })
+          appendServer(
+            'metis-work',
+            {
+              METIS_WORK_MCP_ROLE: workMcpRole,
+              METIS_WORK_TOOL_POLICY: JSON.stringify(workPolicy),
+            },
+            workPolicy,
+          )
         }
 
         const builtinNames = new Set(capabilitySpecs.map((s) => s.name))
@@ -5574,7 +5592,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly parentRoleName?: string
     readonly isDelegatedTurn?: boolean
     readonly systemPromptAppend?: string
-    readonly workContext?: string
+    readonly workId?: string
     readonly isWorktree?: boolean
     readonly mainRepoRoot?: string
     readonly branch?: string
@@ -5617,6 +5635,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
     const effectiveOnAsk = isSidecar ? 'deny' : params.onAsk
+    const boundWorkId = isSidecar ? undefined : optStr(params.workId)
     const delegationContext = resolvedRole
       ? this.resolveDelegationContextForSession({
           role: resolvedRole,
@@ -5635,6 +5654,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(optStr(params.parentRoleName)
             ? { parentRoleName: optStr(params.parentRoleName) }
             : {}),
+          ...(boundWorkId ? { workId: boundWorkId } : {}),
         })
       : undefined
     const remainingDelegationDepth =
@@ -5732,7 +5752,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     let pendingInitialRolePrompt: string | undefined
     const attachedMcpNames = launchMcpSpecs?.map((s) => s.name)
     const systemPromptAppend = optStr(params.systemPromptAppend)
-    const workContext = optStr(params.workContext)
     const compileModelId =
       optStr(params.model) ?? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
     const availableRoles = this.roleRegistry?.listRoles()
@@ -5743,7 +5762,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(availableRoles ? { availableRoles } : {}),
         ...(delegationContext ? { delegationContext } : {}),
         ...(compileModelId ? { modelId: compileModelId } : {}),
-        ...(workContext ? { workContext } : {}),
         ...(attachedMcpNames && attachedMcpNames.length > 0
           ? { attachedMcpServers: attachedMcpNames }
           : {}),
@@ -5769,7 +5787,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(availableRoles ? { availableRoles } : {}),
         ...(delegationContext ? { delegationContext } : {}),
         ...(compileModelId ? { modelId: compileModelId } : {}),
-        ...(workContext ? { workContext } : {}),
         includeIdentity: true,
       })
       const preambleParts = [fallbackStack.combinedText]
@@ -5847,7 +5864,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(params.origin === 'subagent' ? { subagentCanCancel: true } : {}),
         ...(params.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
-        ...(workContext ? { workContext } : {}),
+        ...(boundWorkId ? { workId: boundWorkId } : {}),
         ...(delegationContext?.currentDepth !== undefined
           ? { delegationDepth: delegationContext.currentDepth }
           : {}),
@@ -5908,7 +5925,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       this.trackedSessions.set(sessionKey, tracked)
       this.touchHotSessionLru(sessionKey)
-      if ((canonicalRoleId || params.origin === 'sidecar') && this.sessionPolicyRegistry) {
+      if ((canonicalRoleId || params.origin === 'sidecar' || boundWorkId) && this.sessionPolicyRegistry) {
         this.sessionPolicyRegistry.bindSessionRole(sessionKey, {
           ...(canonicalRoleId ? { roleId: canonicalRoleId } : {}),
           cwd: resolvedCwd,
@@ -5924,7 +5941,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(delegationContext?.currentDepth !== undefined
             ? { delegationDepth: delegationContext.currentDepth }
             : {}),
-          ...(workContext ? { workContext } : {}),
+          ...(boundWorkId ? { workId: boundWorkId } : {}),
         })
       }
       await this.ensureEnginePermissionBaseline(tracked)
@@ -6436,15 +6453,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       readonly contentParts?: readonly MetisPromptContentPart[]
       readonly idempotencyKey?: string
     },
-    internalOpts:
-      | {
-          readonly promptOrigin?: 'user' | 'delegation_wakeup'
-          readonly wakeupDisplayText?: string
-          readonly wakeupSenderSessionId?: string
-          readonly wirePrefixText?: string
-          readonly onAsyncFailure?: () => void
-        }
-      | undefined,
+    internalOpts: AcpPromptInternalOptions | undefined,
     allowInitialDelegatedPrompt: boolean,
   ): void {
     if (allowInitialDelegatedPrompt) {
@@ -6529,13 +6538,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       readonly mode?: HostPromptDeliveryMode
       readonly idempotencyKey?: string
     },
-    internalOpts?: {
-      readonly promptOrigin?: 'user' | 'delegation_wakeup'
-      readonly wakeupDisplayText?: string
-      readonly wakeupSenderSessionId?: string
-      readonly wirePrefixText?: string
-      readonly onAsyncFailure?: () => void
-    },
+    internalOpts?: AcpPromptInternalOptions,
   ): { readonly accepted: true; readonly queued?: boolean; readonly queueItemId?: string } {
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
@@ -6714,14 +6717,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       readonly idempotencyKey?: string
       readonly signal?: AbortSignal
     },
-    internalOpts?: {
-      readonly initialDelegatedPromptAuthorized?: boolean
-      readonly promptOrigin?: 'user' | 'delegation_wakeup'
-      readonly wakeupDisplayText?: string
-      readonly wakeupSenderSessionId?: string
-      readonly wirePrefixText?: string
-      readonly onAsyncFailure?: () => void
-    },
+    internalOpts?: AcpPromptInternalOptions,
   ): Promise<{
     readonly turnId: string
     readonly stopReason?: string
@@ -6833,7 +6829,37 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           },
           turnStartTs,
         )
+      } else if (internalOpts?.promptOrigin === 'system_execution') {
+        const notice = internalOpts.executionContextNotice
+        const noticeText = notice
+          ? `${notice.label} · ${notice.detail}`
+          : '事项执行上下文已注入'
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'session_message',
+            sessionId: tracked.sessionId,
+            role: 'system',
+            messageId: params.idempotencyKey ?? `sysexec-${randomUUID()}`,
+            text: noticeText,
+          },
+          turnStartTs,
+        )
       } else {
+        if (internalOpts?.executionContextNotice) {
+          const notice = internalOpts.executionContextNotice
+          this.appendTrackedEvent(
+            tracked,
+            {
+              kind: 'session_message',
+              sessionId: tracked.sessionId,
+              role: 'system',
+              messageId: `execctx-${randomUUID()}`,
+              text: `${notice.label} · ${notice.detail}`,
+            },
+            turnStartTs,
+          )
+        }
         if (internalOpts?.wirePrefixText?.trim()) {
           this.appendTrackedEvent(
             tracked,
@@ -6892,21 +6918,51 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       params.signal?.addEventListener('abort', onAbort, { once: true })
       try {
         const initialRolePreamble = tracked.pendingInitialRolePrompt
-        const wirePrefixParts: string[] = []
-        if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
+        const executionContextWireText = internalOpts?.executionContextWireText?.trim()
         const wirePrefixText = internalOpts?.wirePrefixText?.trim()
-        if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
         let wireBlocks: readonly AcpPromptBlock[] = blocks
-        if (wirePrefixParts.length > 0) {
-          const combinedPrefix = wirePrefixParts.join('\n\n')
-          const firstBlock = blocks[0]
-          if (firstBlock && firstBlock.type === 'text') {
-            wireBlocks = [
-              { type: 'text', text: `${combinedPrefix}\n\n${firstBlock.text}` },
-              ...blocks.slice(1),
-            ]
+
+        if (internalOpts?.promptOrigin === 'system_execution') {
+          const sysParts: string[] = []
+          if (initialRolePreamble) sysParts.push(initialRolePreamble)
+          if (executionContextWireText) {
+            sysParts.push(executionContextWireText)
+          } else if (userText.trim()) {
+            sysParts.push(userText.trim())
+          }
+          wireBlocks = [{ type: 'text', text: sysParts.join('\n\n') }]
+        } else {
+          const wirePrefixParts: string[] = []
+          if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
+          if (executionContextWireText) wirePrefixParts.push(executionContextWireText)
+          if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
+
+          const shouldWrapUserEnvelope =
+            internalOpts?.wrapUserMessageEnvelope === true && Boolean(executionContextWireText)
+          let wrappedFirstText = false
+          const preparedBlocks: readonly AcpPromptBlock[] = shouldWrapUserEnvelope
+            ? blocks.map((blk) => {
+                if (!wrappedFirstText && blk.type === 'text' && blk.text.trim().length > 0) {
+                  wrappedFirstText = true
+                  return { type: 'text', text: wrapMetisUserMessageEnvelope(blk.text) }
+                }
+                return blk
+              })
+            : blocks
+
+          if (wirePrefixParts.length > 0) {
+            const combinedPrefix = wirePrefixParts.join('\n\n')
+            const firstBlock = preparedBlocks[0]
+            if (firstBlock && firstBlock.type === 'text') {
+              wireBlocks = [
+                { type: 'text', text: `${combinedPrefix}\n\n${firstBlock.text}` },
+                ...preparedBlocks.slice(1),
+              ]
+            } else {
+              wireBlocks = [{ type: 'text', text: combinedPrefix }, ...preparedBlocks]
+            }
           } else {
-            wireBlocks = [{ type: 'text', text: combinedPrefix }, ...blocks]
+            wireBlocks = preparedBlocks
           }
         }
         const res = await this.supervisor.sendPrompt(
@@ -7756,6 +7812,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ? resolveCanonicalRoleId(rawEffectiveRoleId)
       : undefined
     const resolvedRole = effectiveRoleId ? this.roleRegistry?.getRole(effectiveRoleId) : undefined
+    const forkWorkId =
+      tracked.workId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.workId
     const forkDelegationContext = resolvedRole
       ? this.resolveDelegationContextForSession({
           role: resolvedRole,
@@ -7770,6 +7828,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             : {}),
           ...(tracked.parentRoleId ? { parentRoleId: tracked.parentRoleId } : {}),
           ...(tracked.parentRoleName ? { parentRoleName: tracked.parentRoleName } : {}),
+          ...(forkWorkId ? { workId: forkWorkId } : {}),
         })
       : undefined
     const forkRemainingDepth =
@@ -7779,8 +7838,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             forkDelegationContext.effectiveMaxDepth - (forkDelegationContext.currentDepth ?? 0),
           )
         : undefined
-    const forkWorkContext =
-      tracked.workContext ?? this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.workContext
     const forkCompileModelId =
       optStr(tracked.model) ?? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
     const runtimeEnv = await this.getRuntimeEnv()
@@ -7830,7 +7887,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(availableRoles ? { availableRoles } : {}),
         ...(forkDelegationContext ? { delegationContext: forkDelegationContext } : {}),
         ...(forkCompileModelId ? { modelId: forkCompileModelId } : {}),
-        ...(forkWorkContext ? { workContext: forkWorkContext } : {}),
         ...(launchForkMcpServers && launchForkMcpServers.length > 0
           ? { attachedMcpServers: launchForkMcpServers.map((s) => s.name) }
           : {}),
@@ -7963,7 +8019,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
       ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
       ...(tracked.systemPromptAppend ? { systemPromptAppend: tracked.systemPromptAppend } : {}),
-      ...(forkWorkContext ? { workContext: forkWorkContext } : {}),
+      ...(forkWorkId ? { workId: forkWorkId } : {}),
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(resolvedMode ? { mode: resolvedMode } : {}),
       ...(resolvedThoughtLevel ? { thoughtLevel: resolvedThoughtLevel } : {}),
@@ -8319,6 +8375,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const resolvedRole = effectiveRoleId
         ? this.roleRegistry?.getRole(effectiveRoleId)
         : undefined
+      const resumeWorkId =
+        tracked.workId ??
+        this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.workId
       const resumeDelegationContext = resolvedRole
         ? this.resolveDelegationContextForSession({
             role: resolvedRole,
@@ -8333,6 +8392,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               : {}),
             ...(tracked.parentRoleId ? { parentRoleId: tracked.parentRoleId } : {}),
             ...(tracked.parentRoleName ? { parentRoleName: tracked.parentRoleName } : {}),
+            ...(resumeWorkId ? { workId: resumeWorkId } : {}),
           })
         : undefined
       const resumeRemainingDepth =
@@ -8343,9 +8403,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
                 (resumeDelegationContext.currentDepth ?? 0),
             )
           : undefined
-      const resumeWorkContext =
-        tracked.workContext ??
-        this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.workContext
       const resumeCompileModelId =
         optStr(tracked.model) ?? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
       const preparedResumeMcp = await this.prepareLaunchMcpSpecs({
@@ -8392,7 +8449,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(availableRoles ? { availableRoles } : {}),
           ...(resumeDelegationContext ? { delegationContext: resumeDelegationContext } : {}),
           ...(resumeCompileModelId ? { modelId: resumeCompileModelId } : {}),
-          ...(resumeWorkContext ? { workContext: resumeWorkContext } : {}),
           ...(launchResumeMcpSpecs && launchResumeMcpSpecs.length > 0
             ? { attachedMcpServers: launchResumeMcpSpecs.map((s) => s.name) }
             : {}),

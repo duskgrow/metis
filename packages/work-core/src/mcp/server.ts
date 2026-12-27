@@ -1,13 +1,16 @@
+import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { assertPathWithinRoot, canonicalizePathWithAncestors } from '../drivers/workspace.ts'
 import { isHumanActor } from '../guards/fork-bomb.ts'
 import type { WorkKernel } from '../kernel.ts'
-import { ALL_MCP_VERBS, type McpVerb, READ_ONLY_MCP_VERBS } from '../ports/index.ts'
+import type { McpVerb } from '../ports/index.ts'
+import { truncateUtf8 } from '../scheduler/context.ts'
 import type { WorkDispatcher } from '../scheduler/dispatcher.ts'
 import type { DecayingReviewRating } from '../scheduler/frontier.ts'
 import {
   ARTIFACT_ENCODINGS,
   ARTIFACT_KINDS,
+  type Artifact,
   type ArtifactEncoding,
   type ArtifactId,
   type ArtifactKind,
@@ -23,168 +26,43 @@ import {
   WORK_STATUSES,
   type WorkCadence,
   type WorkEdgeSource,
+  type WorkExpectedOutput,
   type WorkId,
   WorkKernelError,
   WORKSPACE_DRIVER_KINDS,
   type WorkspaceDriverKind,
   type WorkStatus,
 } from '../types.ts'
+import {
+  assertValidWorkMcpRole,
+  getAllowedVerbsForPolicy,
+  getWorkMcpToolDefinitions,
+  type McpToolDefinition,
+  resolveWorkToolPolicy,
+  WORK_REVIEW_VERDICTS,
+  WORK_SIGNAL_TARGET_STAGES,
+  WORK_SIGNAL_V2_OPS,
+  type WorkMcpRole,
+  type WorkReviewVerdict,
+  type WorkSignalTargetStage,
+  type WorkSignalV2Op,
+  type WorkToolPolicySpec,
+  type WorkToolRoleDescriptor,
+} from './tools.ts'
 
-export type WorkMcpRole =
-  | 'router'
-  | 'execute'
-  | 'worker'
-  | 'ask'
-  | 'qa'
-  | 'audit'
-  | 'auditor'
-  | 'hygiene'
+export * from './tools.ts'
 
-export const WORK_MCP_ROLES: readonly WorkMcpRole[] = [
-  'router',
-  'execute',
-  'worker',
-  'ask',
-  'qa',
-  'audit',
-  'auditor',
-  'hygiene',
-]
-
-export const MAX_MCP_TOOLS_LIST_BYTES = 2560
 export const DEFAULT_MAX_MCP_MESSAGE_BYTES = 1024 * 1024 // 1 MiB
+const MAX_SHOW_RESPONSE_BYTES = 4096
+const MAX_INLINE_ARTIFACT_CONTENT_BYTES = 128 * 1024
+const MAX_FILE_ARTIFACT_CONTENT_BYTES = 512 * 1024
+const MAX_RECALL_ARTIFACT_BYTES = 65_536
+const WORK_SIGNAL_V2_OP_SET: ReadonlySet<string> = new Set<string>(WORK_SIGNAL_V2_OPS)
 
-export interface McpToolDefinition {
-  readonly name: McpVerb
-  readonly description: string
-  readonly inputSchema: Readonly<Record<string, unknown>>
-}
-
-// Compact 4-verb tool catalog (serialized `{"tools":[...]}` is ~1.5 KiB, well under 2.5 KiB!)
-export const WORK_MCP_TOOLS: readonly McpToolDefinition[] = [
-  {
-    name: 'work_query',
-    description: 'Read work, list, ready frontier, graph, digest, status, or subs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: {
-          type: 'string',
-          enum: ['show', 'list', 'ready', 'frontier', 'digest', 'graph', 'status', 'subs'],
-        },
-        id: { type: 'string' },
-        status: { type: 'array', items: { type: 'string' } },
-        project: { type: 'string' },
-        limit: { type: 'integer' },
-      },
-      required: ['op'],
-    },
-  },
-  {
-    name: 'work_mutate',
-    description:
-      'Create/update/transition work, edge, supersede, compost, inherit, artifact, mount, or handback.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: {
-          type: 'string',
-          enum: [
-            'create',
-            'update',
-            'transition',
-            'edge',
-            'supersede',
-            'compost',
-            'inherit',
-            'artifact',
-            'mount',
-            'handback',
-          ],
-        },
-        id: { type: 'string' },
-        rev: { type: 'integer' },
-        data: { type: 'object' },
-        override: { type: 'object' },
-      },
-      required: ['op'],
-    },
-  },
-  {
-    name: 'work_recall',
-    description: 'Chain-of-recall: search memory, fetch artifact L1/L2/L3, run, or events.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: { type: 'string', enum: ['search', 'artifact', 'events', 'run'] },
-        id: { type: 'string' },
-        q: { type: 'string' },
-        layer: { type: 'string', enum: ['l1', 'l2', 'l3'] },
-        afterSeq: { type: 'integer' },
-        maxBytes: { type: 'integer' },
-        limit: { type: 'integer' },
-      },
-      required: ['op'],
-    },
-  },
-  {
-    name: 'work_signal',
-    description: 'Emit structured work signal, blocker, split proposal, or artifact report.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: {
-          type: 'string',
-          enum: [
-            'human_action',
-            'friction',
-            'andon',
-            'review_rating',
-            'ack_read',
-            'stage_ready',
-            'needs_input',
-            'propose_split',
-            'report_blocker',
-            'report_artifact',
-          ],
-        },
-        workId: { type: 'string' },
-        runId: { type: 'string' },
-        summary: { type: 'string' },
-        payload: { type: 'object' },
-      },
-      required: ['op'],
-    },
-  },
-]
-
-export const WORK_MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = WORK_MCP_TOOLS
-
-const WORK_MCP_ROLE_SET: ReadonlySet<string> = new Set<string>(WORK_MCP_ROLES)
-
-export const WRITE_ENABLED_MCP_ROLES: ReadonlySet<WorkMcpRole> = new Set<WorkMcpRole>([
-  'router',
-  'execute',
-  'worker',
-])
-
-export function assertValidWorkMcpRole(role: unknown): WorkMcpRole {
-  if (typeof role === 'string' && WORK_MCP_ROLE_SET.has(role)) {
-    return role as WorkMcpRole
-  }
-  throw new WorkKernelError(
-    'ERR_INVALID_INPUT',
-    `Invalid MCP role '${String(role)}'. Allowed: ${WORK_MCP_ROLES.join(', ')}`,
-    { role },
-  )
-}
-
-export function isReadOnlyMcpRole(role: WorkMcpRole): boolean {
-  // Explicit write-allowlist: fails CLOSED to read-only for anything outside WRITE_ENABLED_MCP_ROLES!
-  return !WRITE_ENABLED_MCP_ROLES.has(role)
-}
-
-export function normalizeMcpActor(rawActor: string | undefined, role: WorkMcpRole): string {
+export function normalizeMcpActor(
+  rawActor: string | undefined,
+  role: WorkMcpRole | string,
+): string {
   if (rawActor === undefined) {
     return `mcp:${role}`
   }
@@ -226,27 +104,6 @@ export function normalizeMcpActor(rawActor: string | undefined, role: WorkMcpRol
   return `mcp:${trimmed}`
 }
 
-export function getWorkMcpToolDefinitions(
-  role: WorkMcpRole = 'execute',
-  allowedVerbs?: readonly McpVerb[],
-): readonly McpToolDefinition[] {
-  const validatedRole = assertValidWorkMcpRole(role)
-  const baseVerbs = isReadOnlyMcpRole(validatedRole) ? READ_ONLY_MCP_VERBS : ALL_MCP_VERBS
-  const effectiveVerbs = allowedVerbs
-    ? baseVerbs.filter((verb) => allowedVerbs.includes(verb))
-    : baseVerbs
-  const verbSet = new Set<McpVerb>(effectiveVerbs)
-  return WORK_MCP_TOOLS.filter((tool) => verbSet.has(tool.name))
-}
-
-export function getWorkMcpToolsByteSize(
-  role: WorkMcpRole = 'execute',
-  allowedVerbs?: readonly McpVerb[],
-): number {
-  const tools = getWorkMcpToolDefinitions(role, allowedVerbs)
-  return Buffer.byteLength(JSON.stringify({ tools }), 'utf8')
-}
-
 export interface JsonRpcRequest {
   readonly jsonrpc: '2.0'
   readonly id?: string | number | null
@@ -267,8 +124,17 @@ export interface JsonRpcResponse {
   readonly error?: JsonRpcErrorObject
 }
 
+export interface ResolvedArtifactFilePayload {
+  readonly content: string
+  readonly sourceRef?: string
+  readonly mimeType?: string
+}
+
 export interface WorkMcpServerOptions {
-  readonly role?: WorkMcpRole
+  readonly role?: WorkMcpRole | string
+  readonly policy?: WorkToolPolicySpec | WorkToolRoleDescriptor
+  readonly roleId?: string
+  readonly sessionId?: string
   readonly allowedVerbs?: readonly McpVerb[]
   readonly boundWorkId?: WorkId
   readonly boundRunId?: RunId | string
@@ -277,10 +143,14 @@ export interface WorkMcpServerOptions {
   readonly dispatcher?: WorkDispatcher
   readonly actor?: string
   readonly cwd?: string
+  readonly resolveArtifactFile?: (
+    relPath: string,
+  ) => Promise<ResolvedArtifactFilePayload> | ResolvedArtifactFilePayload
 }
 
 export interface WorkMcpServer {
-  readonly role: WorkMcpRole
+  readonly role: WorkMcpRole | string
+  readonly policy: WorkToolPolicySpec
   readonly isReadOnlyRole: boolean
   readonly allowedVerbs: readonly McpVerb[]
   readonly boundWorkId: WorkId | null
@@ -363,19 +233,74 @@ const DECAYING_RATINGS: readonly DecayingReviewRating[] = ['again', 'hard', 'goo
 const INHERIT_EDGES = ['discovered_from', 'supersedes'] as const
 const ARTIFACT_RECALL_LAYERS = ['l1', 'l2', 'l3'] as const
 
+function assertNonTerminalStatusForAgent(status: WorkStatus | undefined, op: string): void {
+  if (status === 'done' || status === 'composted' || status === 'superseded') {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `Non-human MCP actor cannot set work status to '${status}' in work_mutate(${op}). Transition to 'review' or emit work_signal(op='stage_ready', targetStage='review') so independent review can verify completion.`,
+      {
+        op,
+        status,
+        hint: "Use status='review' or call work_signal(op='stage_ready', targetStage='review').",
+      },
+    )
+  }
+}
+
+function parseExpectedOutputsInput(raw: unknown): readonly WorkExpectedOutput[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      'expectedOutputs must be an array of { title, kind?, path?, verification? } objects',
+      { op: 'update_spec', hint: 'Pass expectedOutputs as an array of objects with non-empty title.' },
+    )
+  }
+  const out: WorkExpectedOutput[] = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = asRecord(raw[i])
+    const title = asOptionalString(item.title)
+    if (!title) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `expectedOutputs[${i}] requires a non-empty string "title"`,
+        { op: 'update_spec', hint: 'Each expectedOutput entry requires a non-empty title.' },
+      )
+    }
+    const kind = asOptionalString(item.kind)
+    const path = asOptionalString(item.path)
+    const verification = asOptionalString(item.verification)
+    out.push({
+      title,
+      ...(kind ? { kind } : {}),
+      ...(path ? { path } : {}),
+      ...(verification ? { verification } : {}),
+    })
+  }
+  return out
+}
+
 export function createWorkMcpServer(
   kernel: WorkKernel,
   opts: WorkMcpServerOptions = {},
 ): WorkMcpServer {
-  const role: WorkMcpRole =
-    opts.role === undefined ? 'execute' : assertValidWorkMcpRole(opts.role)
-  const readOnly = isReadOnlyMcpRole(role)
-  const baseVerbs = readOnly ? READ_ONLY_MCP_VERBS : ALL_MCP_VERBS
+  let policy: WorkToolPolicySpec
+  let role: WorkMcpRole | string
+  if (opts.policy !== undefined) {
+    policy = resolveWorkToolPolicy(opts.policy)
+    role = opts.role ?? opts.roleId ?? policy.profileId ?? (policy.canMutate ? 'orchestrator' : 'explorer')
+  } else {
+    const validatedRole: WorkMcpRole =
+      opts.role === undefined ? 'execute' : assertValidWorkMcpRole(opts.role)
+    role = validatedRole
+    policy = resolveWorkToolPolicy(validatedRole)
+  }
 
-  // Intersect explicit allowedVerbs with role ceiling so `ask`/read-only can NEVER be escalated
-  const allowedVerbList: readonly McpVerb[] = opts.allowedVerbs
-    ? baseVerbs.filter((v) => opts.allowedVerbs!.includes(v))
-    : [...baseVerbs]
+  const effectiveRoleId = opts.roleId ?? policy.profileId ?? String(role)
+  const readOnly = !policy.canMutate
+
+  // Intersect explicit allowedVerbs with policy ceiling so read-only can NEVER be escalated
+  const allowedVerbList: readonly McpVerb[] = getAllowedVerbsForPolicy(policy, opts.allowedVerbs)
   const allowedVerbSet = new Set<McpVerb>(allowedVerbList)
   const boundWorkId: WorkId | null = opts.boundWorkId ?? null
   let boundRunId: RunId | null = null
@@ -387,16 +312,19 @@ export function createWorkMcpServer(
   }
   const actor = normalizeMcpActor(opts.actor, role)
 
-  const visibleTools = getWorkMcpToolDefinitions(role, allowedVerbList)
+  const visibleTools = getWorkMcpToolDefinitions(policy, allowedVerbList)
 
   const listTools = (): { readonly tools: readonly McpToolDefinition[] } => ({
     tools: visibleTools,
   })
 
-  const resolveWorkId = (rawId: unknown): WorkId => {
+  const resolveWorkId = (rawId: unknown, op?: string): WorkId => {
     const candidate = asOptionalString(rawId) ?? boundWorkId ?? undefined
     if (!candidate) {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required work id')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required workId', {
+        ...(op ? { op } : {}),
+        hint: 'Pass workId (e.g. "wrk_...") or bind this session to a Work item.',
+      })
     }
     return candidate as WorkId
   }
@@ -404,21 +332,129 @@ export function createWorkMcpServer(
   const handleQuery = async (args: Record<string, unknown>): Promise<unknown> => {
     const op = asOptionalString(args.op)
     if (!op) {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_query requires string field "op"')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_query requires string field "op"', {
+        hint: 'Pass op: "show" | "list" | "frontier" | "graph".',
+      })
     }
     const limit = asPositiveInt(args.limit, 'limit', 500)
 
     switch (op) {
       case 'show':
       case 'get': {
-        const id = resolveWorkId(args.id)
+        const id = resolveWorkId(args.workId ?? args.id, 'show')
         const work = kernel.requireWork(id)
-        const edges = kernel.listEdges(id)
+        const allEdges = kernel.listEdges(id)
+        const edges = allEdges.slice(0, 12).map((e) => ({
+          fromId: e.fromId,
+          toId: e.toId,
+          kind: e.kind,
+          reason: truncateUtf8(e.reason, 80),
+        }))
         const progress = kernel.getParentProgress(id)
-        const artifacts = kernel.listArtifacts({ workId: id, limit: limit ?? 20 })
-        const runs = kernel.listRuns({ workId: id, limit: 10 })
+        const rawArtifacts = kernel.listArtifacts({ workId: id, freshness: 'fresh', limit: 8 })
+        const artifacts = rawArtifacts.map((a) => ({
+          id: a.id,
+          kind: a.kind,
+          title: truncateUtf8(a.title, 80),
+          freshness: a.freshness,
+          stage: a.stage,
+          originRoleId: a.originRoleId,
+          sourceRef: a.sourceRef,
+          l1Summary: truncateUtf8(a.l1Summary, 140),
+          createdAt: a.createdAt,
+        }))
+        const rawRuns = kernel.listRuns({ workId: id, limit: 3 })
+        const runs = rawRuns.map((r) => ({
+          id: r.id,
+          kind: r.kind,
+          status: r.status,
+          stage: r.stage,
+          stopReason: r.stopReason,
+          summary: truncateUtf8(r.summary, 120),
+          startedAt: r.startedAt,
+          endedAt: r.endedAt,
+        }))
         const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
-        return { work, mount, progress, edges, artifacts, runs }
+        const compactMount = mount
+          ? { id: mount.id, driver: mount.driver, rootPath: mount.rootPath }
+          : null
+
+        const basePayload = {
+          work: {
+            id: work.id,
+            title: truncateUtf8(work.title, 160),
+            summary: truncateUtf8(work.summary, 320),
+            livingSpec: truncateUtf8(work.livingSpec, 1_400),
+            status: work.status,
+            cadence: work.cadence,
+            autonomy: work.autonomy,
+            projectKey: work.projectKey,
+            workspaceMountId: work.workspaceMountId,
+            acceptance: work.acceptance.slice(0, 12).map((a) => truncateUtf8(a, 120)),
+            expectedOutputs: work.expectedOutputs.slice(0, 8),
+            sizingTier: work.sizingTier,
+            revision: work.revision,
+            updatedAt: work.updatedAt,
+          },
+          mount: compactMount,
+          progress,
+          edges,
+          artifacts,
+          runs,
+          ...(allEdges.length > 12 ? { edgesTotal: allEdges.length } : {}),
+        }
+
+        const serialized = JSON.stringify(basePayload)
+        if (Buffer.byteLength(serialized, 'utf8') < MAX_SHOW_RESPONSE_BYTES) {
+          return basePayload
+        }
+
+        // Progressively tighten livingSpec & lists so `work_query(show)` stays strictly < 4 KiB
+        const recallHint = 'Use work_recall(op="artifact"|"events"|"run") for full bodies.'
+        const tight = {
+          ...basePayload,
+          work: {
+            ...basePayload.work,
+            summary: truncateUtf8(work.summary, 180),
+            livingSpec: truncateUtf8(work.livingSpec, 600),
+            acceptance: work.acceptance.slice(0, 6).map((a) => truncateUtf8(a, 80)),
+            expectedOutputs: work.expectedOutputs.slice(0, 4),
+          },
+          edges: edges.slice(0, 6),
+          artifacts: artifacts.slice(0, 5).map((a) => ({
+            ...a,
+            l1Summary: truncateUtf8(a.l1Summary, 80),
+          })),
+          runs: runs.slice(0, 2),
+          truncated: true,
+          recallHint,
+        }
+        if (Buffer.byteLength(JSON.stringify(tight), 'utf8') < MAX_SHOW_RESPONSE_BYTES) {
+          return tight
+        }
+        return {
+          work: {
+            id: work.id,
+            title: truncateUtf8(work.title, 120),
+            summary: truncateUtf8(work.summary, 120),
+            livingSpec: truncateUtf8(work.livingSpec, 240),
+            status: work.status,
+            revision: work.revision,
+          },
+          mount: compactMount,
+          progress,
+          edges: edges.slice(0, 4),
+          artifacts: artifacts.slice(0, 3).map((a) => ({
+            id: a.id,
+            kind: a.kind,
+            title: truncateUtf8(a.title, 60),
+            freshness: a.freshness,
+            l1Summary: truncateUtf8(a.l1Summary, 60),
+          })),
+          runs: runs.slice(0, 1),
+          truncated: true,
+          recallHint,
+        }
       }
       case 'list': {
         const rawStatuses = Array.isArray(args.status) ? args.status : undefined
@@ -447,7 +483,7 @@ export function createWorkMcpServer(
         })
       }
       case 'graph': {
-        const id = resolveWorkId(args.id)
+        const id = resolveWorkId(args.workId ?? args.id, 'graph')
         const work = kernel.requireWork(id)
         const edges = kernel.listEdges(id)
         const progress = kernel.getParentProgress(id)
@@ -466,12 +502,15 @@ export function createWorkMcpServer(
         }
       }
       case 'subs': {
-        const workId = asOptionalString(args.id) as WorkId | undefined
+        const workId = asOptionalString(args.workId ?? args.id) as WorkId | undefined
         const subscriptions = kernel.listSubscriptions({ workId, activeOnly: true })
         return { subscriptions }
       }
       default:
-        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_query op '${op}'`)
+        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_query op '${op}'`, {
+          op,
+          hint: 'Use op: "show" | "list" | "frontier" | "graph".',
+        })
     }
   }
 
@@ -487,72 +526,115 @@ export function createWorkMcpServer(
 
     const op = asOptionalString(args.op)
     if (!op) {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate requires string field "op"')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate requires string field "op"', {
+        hint: 'Use op: "create" | "update" | "transition" | "edge".',
+      })
     }
     const data = asRecord(args.data)
     const override = parseOverride(args.override)
-    const expectedRevision = asPositiveInt(args.rev, 'rev')
+    const expectedRevision = asPositiveInt(args.rev ?? data.rev, 'rev')
 
     switch (op) {
       case 'create': {
-        const title = asOptionalString(data.title)
+        const title = asOptionalString(args.title ?? data.title)
         if (!title) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(create) requires data.title')
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(create) requires title', {
+            op: 'create',
+            hint: 'Pass top-level string field "title".',
+          })
         }
-        const status = asEnum<WorkStatus>(data.status, WORK_STATUSES, 'status')
-        const cadence = asEnum<WorkCadence>(data.cadence, WORK_CADENCES, 'cadence')
-        const autonomy = asEnum<AutonomyLevel>(data.autonomy, AUTONOMY_LEVELS, 'autonomy')
-        const acceptance = Array.isArray(data.acceptance)
-          ? data.acceptance.filter((a): a is string => typeof a === 'string')
+        const status = asEnum<WorkStatus>(args.status ?? data.status, WORK_STATUSES, 'status')
+        assertNonTerminalStatusForAgent(status, 'create')
+        const cadence = asEnum<WorkCadence>(args.cadence ?? data.cadence, WORK_CADENCES, 'cadence')
+        const autonomy = asEnum<AutonomyLevel>(
+          args.autonomy ?? data.autonomy,
+          AUTONOMY_LEVELS,
+          'autonomy',
+        )
+        const rawAcceptance = args.acceptance ?? data.acceptance
+        const acceptance = Array.isArray(rawAcceptance)
+          ? rawAcceptance.filter((a): a is string => typeof a === 'string')
           : undefined
+        const rawProjectKey =
+          args.projectKey !== undefined
+            ? args.projectKey
+            : args.project !== undefined
+              ? args.project
+              : data.projectKey !== undefined
+                ? data.projectKey
+                : data.project
+        const rawTtlAt = args.ttlAt !== undefined ? args.ttlAt : data.ttlAt
         return kernel.createWork({
           title,
-          summary: asOptionalString(data.summary),
-          livingSpec: asOptionalString(data.livingSpec ?? data.spec),
+          summary: asOptionalString(args.summary ?? data.summary),
+          livingSpec: asOptionalString(args.livingSpec ?? args.spec ?? data.livingSpec ?? data.spec),
           status,
           cadence,
           autonomy,
-          projectKey:
-            data.projectKey === null
-              ? null
-              : asOptionalString(data.projectKey ?? data.project),
-          parentId: asOptionalString(data.parentId) as WorkId | undefined,
-          runId: asOptionalString(data.runId) as RunId | undefined,
+          projectKey: rawProjectKey === null ? null : asOptionalString(rawProjectKey),
+          parentId: asOptionalString(args.parentId ?? data.parentId) as WorkId | undefined,
+          runId: asOptionalString(args.runId ?? data.runId) as RunId | undefined,
           acceptance,
-          priorityScore: asFiniteNumber(data.priorityScore, 'data.priorityScore'),
-          ttlAt: data.ttlAt === null ? null : asOptionalString(data.ttlAt),
-          skipDedup: data.skipDedup === true,
+          priorityScore: asFiniteNumber(
+            args.priorityScore ?? data.priorityScore,
+            'priorityScore',
+          ),
+          ttlAt: rawTtlAt === null ? null : asOptionalString(rawTtlAt),
+          skipDedup: args.skipDedup === true || data.skipDedup === true,
           actor,
           override,
         })
       }
       case 'update': {
-        const id = resolveWorkId(args.id ?? data.id)
-        const status = asEnum<WorkStatus>(data.status, WORK_STATUSES, 'status')
-        const cadence = asEnum<WorkCadence>(data.cadence, WORK_CADENCES, 'cadence')
-        const autonomy = asEnum<AutonomyLevel>(data.autonomy, AUTONOMY_LEVELS, 'autonomy')
-        const acceptance = Array.isArray(data.acceptance)
-          ? data.acceptance.filter((a): a is string => typeof a === 'string')
+        const id = resolveWorkId(args.workId ?? args.id ?? data.workId ?? data.id, 'update')
+        const status = asEnum<WorkStatus>(args.status ?? data.status, WORK_STATUSES, 'status')
+        assertNonTerminalStatusForAgent(status, 'update')
+        const cadence = asEnum<WorkCadence>(args.cadence ?? data.cadence, WORK_CADENCES, 'cadence')
+        const autonomy = asEnum<AutonomyLevel>(
+          args.autonomy ?? data.autonomy,
+          AUTONOMY_LEVELS,
+          'autonomy',
+        )
+        const rawAcceptance = args.acceptance ?? data.acceptance
+        const acceptance = Array.isArray(rawAcceptance)
+          ? rawAcceptance.filter((a): a is string => typeof a === 'string')
           : undefined
+        const expectedOutputs = parseExpectedOutputsInput(
+          args.expectedOutputs ?? data.expectedOutputs,
+        )
+        const rawSummary = args.summary !== undefined ? args.summary : data.summary
+        const rawLivingSpec =
+          args.livingSpec !== undefined
+            ? args.livingSpec
+            : args.spec !== undefined
+              ? args.spec
+              : data.livingSpec !== undefined
+                ? data.livingSpec
+                : data.spec
+        const rawProjectKey =
+          args.projectKey !== undefined
+            ? args.projectKey
+            : args.project !== undefined
+              ? args.project
+              : data.projectKey !== undefined
+                ? data.projectKey
+                : data.project
+        const rawTtlAt = args.ttlAt !== undefined ? args.ttlAt : data.ttlAt
         const work = kernel.updateWork(id, {
-          title: asOptionalString(data.title),
-          summary: typeof data.summary === 'string' ? data.summary : undefined,
-          livingSpec:
-            typeof data.livingSpec === 'string'
-              ? data.livingSpec
-              : typeof data.spec === 'string'
-                ? data.spec
-                : undefined,
+          title: asOptionalString(args.title ?? data.title),
+          summary: typeof rawSummary === 'string' ? rawSummary : undefined,
+          livingSpec: typeof rawLivingSpec === 'string' ? rawLivingSpec : undefined,
           status,
           cadence,
           autonomy,
-          projectKey:
-            data.projectKey === null
-              ? null
-              : asOptionalString(data.projectKey ?? data.project),
+          projectKey: rawProjectKey === null ? null : asOptionalString(rawProjectKey),
           acceptance,
-          priorityScore: asFiniteNumber(data.priorityScore, 'data.priorityScore'),
-          ttlAt: data.ttlAt === null ? null : asOptionalString(data.ttlAt),
+          expectedOutputs,
+          priorityScore: asFiniteNumber(
+            args.priorityScore ?? data.priorityScore,
+            'priorityScore',
+          ),
+          ttlAt: rawTtlAt === null ? null : asOptionalString(rawTtlAt),
           expectedRevision,
           actor,
           override,
@@ -560,16 +642,17 @@ export function createWorkMcpServer(
         return { work }
       }
       case 'transition': {
-        const id = resolveWorkId(args.id ?? data.id)
-        const nextStatus = asEnum<WorkStatus>(data.status, WORK_STATUSES, 'status')
+        const id = resolveWorkId(args.workId ?? args.id ?? data.workId ?? data.id, 'transition')
+        const nextStatus = asEnum<WorkStatus>(args.status ?? data.status, WORK_STATUSES, 'status')
         if (!nextStatus) {
-          throw new WorkKernelError(
-            'ERR_INVALID_INPUT',
-            'work_mutate(transition) requires data.status',
-          )
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(transition) requires status', {
+            op: 'transition',
+            hint: 'Pass status: "shaping" | "ready" | "active" | "blocked" | "review".',
+          })
         }
+        assertNonTerminalStatusForAgent(nextStatus, 'transition')
         return kernel.transitionWork(id, nextStatus, {
-          reason: asOptionalString(data.reason),
+          reason: asOptionalString(args.reason ?? data.reason),
           expectedRevision,
           actor,
           override,
@@ -578,84 +661,129 @@ export function createWorkMcpServer(
       case 'edge':
       case 'link':
       case 'unlink': {
-        const fromId = resolveWorkId(args.id ?? data.fromId)
-        const toId = asOptionalString(data.toId) as WorkId | undefined
-        const kind = asEnum<EdgeKind>(data.kind, EDGE_KINDS, 'edge kind')
+        const fromId = resolveWorkId(
+          args.workId ?? args.id ?? data.fromId ?? data.workId,
+          'edge',
+        )
+        const toId = asOptionalString(args.toWorkId ?? args.toId ?? data.toWorkId ?? data.toId) as
+          | WorkId
+          | undefined
+        const kind = asEnum<EdgeKind>(
+          args.edgeKind ?? args.kind ?? data.edgeKind ?? data.kind,
+          EDGE_KINDS,
+          'edgeKind',
+        )
         if (!toId || !kind) {
           throw new WorkKernelError(
             'ERR_INVALID_INPUT',
-            'work_mutate(edge) requires data.toId and data.kind',
+            'work_mutate(edge) requires toWorkId and edgeKind',
+            {
+              op: 'edge',
+              hint: `Pass toWorkId ("wrk_...") and edgeKind (${EDGE_KINDS.join(' | ')}).`,
+            },
           )
         }
-        if (op === 'unlink' || data.remove === true) {
+        if (op === 'unlink' || args.remove === true || data.remove === true) {
           const removed = kernel.removeEdge(fromId, toId, kind, actor)
           return { removed, fromId, kind, toId }
         }
-        const source = asEnum<WorkEdgeSource>(data.source, WORK_EDGE_SOURCES, 'edge source')
+        const source = asEnum<WorkEdgeSource>(
+          args.source ?? data.source,
+          WORK_EDGE_SOURCES,
+          'edge source',
+        )
         const edge = kernel.addEdge({
           fromId,
           toId,
           kind,
-          reason: asOptionalString(data.reason),
+          reason: asOptionalString(args.reason ?? data.reason),
           source,
-          runId: asOptionalString(data.runId) as RunId | undefined,
+          runId: asOptionalString(args.runId ?? data.runId) as RunId | undefined,
           actor,
           override,
         })
         return { edge }
       }
       case 'supersede': {
-        const oldId = resolveWorkId(args.id ?? data.oldWorkId)
-        const newId = asOptionalString(data.newWorkId ?? data.toId) as WorkId | undefined
+        assertNonTerminalStatusForAgent('superseded', 'supersede')
+        const oldId = resolveWorkId(args.workId ?? args.id ?? data.oldWorkId, 'supersede')
+        const newId = asOptionalString(
+          args.toWorkId ?? data.newWorkId ?? data.toId,
+        ) as WorkId | undefined
         if (!newId) {
           throw new WorkKernelError(
             'ERR_INVALID_INPUT',
-            'work_mutate(supersede) requires data.newWorkId',
+            'work_mutate(supersede) requires newWorkId',
           )
         }
         return kernel.supersedeWork(oldId, newId, {
-          reason: asOptionalString(data.reason),
+          reason: asOptionalString(args.reason ?? data.reason),
           actor,
         })
       }
       case 'compost': {
-        const id = resolveWorkId(args.id ?? data.workId)
+        assertNonTerminalStatusForAgent('composted', 'compost')
+        const id = resolveWorkId(args.workId ?? args.id ?? data.workId, 'compost')
         return kernel.compostWork(id, {
-          reason: asOptionalString(data.reason),
-          cascade: data.cascade === true,
+          reason: asOptionalString(args.reason ?? data.reason),
+          cascade: args.cascade === true || data.cascade === true,
           actor,
         })
       }
       case 'inherit': {
-        const fromId = resolveWorkId(args.id ?? data.fromWorkId)
-        const toId = asOptionalString(data.toWorkId ?? data.toId) as WorkId | undefined
+        const fromId = resolveWorkId(args.workId ?? args.id ?? data.fromWorkId, 'inherit')
+        const toId = asOptionalString(
+          args.toWorkId ?? data.toWorkId ?? data.toId,
+        ) as WorkId | undefined
         if (!toId) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(inherit) requires data.toWorkId')
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(inherit) requires toWorkId')
         }
         const edgeKind = asEnum<'discovered_from' | 'supersedes'>(
-          data.edgeKind,
+          args.edgeKind ?? data.edgeKind,
           INHERIT_EDGES,
           'edgeKind',
         )
         return kernel.inheritHeritage(fromId, toId, {
           edgeKind,
-          includeDescendants: data.includeDescendants === true,
+          includeDescendants: args.includeDescendants === true || data.includeDescendants === true,
           actor,
         })
       }
       case 'artifact': {
-        const workId = resolveWorkId(args.id ?? data.workId)
-        const kind = asEnum<ArtifactKind>(data.kind, ARTIFACT_KINDS, 'artifact kind')
-        const title = asOptionalString(data.title)
+        const workId = resolveWorkId(args.workId ?? args.id ?? data.workId, 'artifact')
+        const kind = asEnum<ArtifactKind>(
+          args.artifactKind ?? data.kind,
+          ARTIFACT_KINDS,
+          'artifact kind',
+        )
+        const title = asOptionalString(args.title ?? data.title)
         if (!kind || !title) {
           throw new WorkKernelError(
             'ERR_INVALID_INPUT',
-            'work_mutate(artifact) requires data.kind and data.title',
+            'work_mutate(artifact) requires kind and title',
           )
         }
-        const content = typeof data.content === 'string' ? data.content : undefined
+        if (kind === 'review' && !policy.canWriteReviewArtifact) {
+          throw new WorkKernelError(
+            'ERR_FORBIDDEN_IN_ASK_MODE',
+            `ERR_FORBIDDEN_IN_ASK_MODE: artifact kind='review' is restricted to independent reviewer/audit roles (denied for '${effectiveRoleId}')`,
+            {
+              role: effectiveRoleId,
+              tool: 'work_mutate',
+              op: 'artifact',
+              artifactKind: 'review',
+              hint: "Only independent reviewer/audit roles may record kind='review' artifacts.",
+            },
+          )
+        }
+        const content =
+          typeof args.content === 'string'
+            ? args.content
+            : typeof data.content === 'string'
+              ? data.content
+              : undefined
         const l1Summary =
-          asOptionalString(data.l1Summary ?? data.l1) ??
+          asOptionalString(args.summary ?? data.l1Summary ?? data.l1) ??
           (content ? content.slice(0, 160) : title)
         const l2Detail = asRecord(data.l2Detail ?? data.l2)
         const stage = asEnum<WorkStatus>(data.stage, WORK_STATUSES, 'artifact stage')
@@ -666,14 +794,14 @@ export function createWorkMcpServer(
         )
         const artifact = kernel.recordArtifact({
           workId,
-          runId: asOptionalString(data.runId) as RunId | undefined,
+          runId: asOptionalString(args.runId ?? data.runId) as RunId | undefined,
           kind,
           title,
           content,
           l1Summary,
           l2Detail,
           stage,
-          originRoleId: asOptionalString(data.originRoleId),
+          originRoleId: effectiveRoleId,
           mimeType: asOptionalString(data.mimeType),
           encoding,
           sourceRef: asOptionalString(data.sourceRef),
@@ -846,34 +974,51 @@ export function createWorkMcpServer(
   const handleRecall = async (args: Record<string, unknown>): Promise<unknown> => {
     const op = asOptionalString(args.op ?? args.kind)
     if (!op) {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall requires string field "op"')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall requires string field "op"', {
+        hint: 'Pass op: "search" | "artifact" | "events" | "run".',
+      })
     }
     const limit = asPositiveInt(args.limit, 'limit', 500)
-    const maxBytes = asPositiveInt(args.maxBytes, 'maxBytes', 1_048_576)
+    const maxBytes = asPositiveInt(args.maxBytes, 'maxBytes', MAX_RECALL_ARTIFACT_BYTES)
 
     switch (op) {
       case 'search':
       case 'memory': {
-        const q = asOptionalString(args.q)
-        if (!q) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall(search) requires "q"')
+        const query = asOptionalString(args.query ?? args.q)
+        if (!query) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall(search) requires "query"', {
+            op: 'search',
+            hint: 'Pass non-empty string field "query".',
+          })
         }
-        const workId = (asOptionalString(args.id) as WorkId | undefined) ?? boundWorkId ?? undefined
-        const hits = await kernel.recall(q, {
+        const workId =
+          (asOptionalString(args.workId ?? args.id) as WorkId | undefined) ??
+          boundWorkId ??
+          undefined
+        const hits = await kernel.recall(query, {
           workId,
           limit: limit ?? 10,
         })
-        return { query: q, hits }
+        return { query, hits }
       }
       case 'artifact': {
-        const id = asOptionalString(args.id) as ArtifactId | undefined
+        const id = asOptionalString(args.targetId ?? args.id) as ArtifactId | undefined
         if (!id) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall(artifact) requires "id"')
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_recall(artifact) requires "targetId"',
+            {
+              op: 'artifact',
+              hint: 'Pass artifact ID in "targetId" (e.g. "art_...").',
+            },
+          )
         }
         const layer = asEnum(args.layer, ARTIFACT_RECALL_LAYERS, 'layer') ?? 'l2'
         const artifact = kernel.getArtifact(id)
         if (!artifact) {
-          throw new WorkKernelError('ERR_NOT_FOUND', `Artifact not found: ${id}`, { artifactId: id })
+          throw new WorkKernelError('ERR_NOT_FOUND', `Artifact not found: ${id}`, {
+            artifactId: id,
+          })
         }
         if (layer === 'l1') {
           return {
@@ -892,19 +1037,24 @@ export function createWorkMcpServer(
         return { artifact }
       }
       case 'events': {
-        if (args.id !== undefined) {
+        const rawTarget = args.targetId ?? args.workId ?? args.id
+        if (rawTarget !== undefined) {
           if (
-            typeof args.id !== 'string' ||
-            (!args.id.startsWith('wrk_') && !args.id.startsWith('run_')) ||
-            args.id.length <= 4
+            typeof rawTarget !== 'string' ||
+            (!rawTarget.startsWith('wrk_') && !rawTarget.startsWith('run_')) ||
+            rawTarget.length <= 4
           ) {
             throw new WorkKernelError(
               'ERR_INVALID_INPUT',
-              `work_recall(events) "id" must start with 'wrk_' or 'run_' (got '${String(args.id)}')`,
+              `work_recall(events) targetId/workId must start with 'wrk_' or 'run_' (got '${String(rawTarget)}')`,
+              {
+                op: 'events',
+                hint: 'Pass a workId ("wrk_...") or runId ("run_...") in targetId/workId.',
+              },
             )
           }
         }
-        const rawId = typeof args.id === 'string' ? args.id : undefined
+        const rawId = typeof rawTarget === 'string' ? rawTarget : undefined
         const workId =
           rawId && rawId.startsWith('wrk_')
             ? (rawId as WorkId)
@@ -921,26 +1071,37 @@ export function createWorkMcpServer(
         return { events }
       }
       case 'run': {
-        const id = asOptionalString(args.id) as RunId | undefined
+        const id = asOptionalString(args.targetId ?? args.id) as RunId | undefined
         if (!id) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall(run) requires "id"')
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'work_recall(run) requires "targetId"', {
+            op: 'run',
+            hint: 'Pass run ID in "targetId" (e.g. "run_...").',
+          })
         }
         const run = kernel.repo.requireRun(id)
         const events = kernel.repo.listEvents({ runId: id, limit: limit ?? 30 })
         return { run, events }
       }
       default:
-        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_recall op '${op}'`)
+        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_recall op '${op}'`, {
+          op,
+          hint: 'Use op: "search" | "artifact" | "events" | "run".',
+        })
     }
   }
 
   const handleSignal = async (args: Record<string, unknown>): Promise<unknown> => {
     const op = asOptionalString(args.op ?? args.kind)
     if (!op) {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal requires string field "op"')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal requires string field "op"', {
+        hint: `Allowed signal ops: ${policy.signalOps.join(', ')}.`,
+      })
     }
     if (args.workId !== undefined && typeof args.workId !== 'string') {
-      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal "workId" must be a string')
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal "workId" must be a string', {
+        op,
+        hint: 'Pass workId as a string (or omit to default to the bound Work item).',
+      })
     }
     const requestedWorkId = asOptionalString(args.workId) as WorkId | undefined
     if (boundWorkId && requestedWorkId && requestedWorkId !== boundWorkId) {
@@ -955,8 +1116,25 @@ export function createWorkMcpServer(
       throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal "runId" must be a string')
     }
     const runId = (asOptionalString(args.runId) as RunId | undefined) ?? null
-    const summary = asOptionalString(args.summary) ?? ''
     const payload = asRecord(args.payload)
+    const summary = asOptionalString(args.summary) ?? asOptionalString(payload.summary) ?? ''
+
+    // Strict "visible === authorized" gate for all V2 signal ops BEFORE writing any event
+    if (WORK_SIGNAL_V2_OP_SET.has(op)) {
+      if (!policy.canSignal || !policy.signalOps.includes(op as WorkSignalV2Op)) {
+        throw new WorkKernelError(
+          'ERR_FORBIDDEN_IN_ASK_MODE',
+          `ERR_FORBIDDEN_IN_ASK_MODE: work_signal(${op}) is not permitted for role '${effectiveRoleId}'`,
+          {
+            role: effectiveRoleId,
+            tool: 'work_signal',
+            op,
+            allowedOps: policy.signalOps,
+            hint: `Permitted work_signal ops for this role: ${policy.signalOps.join(', ') || '(none)'}.`,
+          },
+        )
+      }
+    }
 
     switch (op) {
       case 'human_action': {
@@ -1082,98 +1260,471 @@ export function createWorkMcpServer(
         const run = kernel.repo.ackRunInputsRead(targetRunId, count)
         return { run }
       }
-      // Structured Work OS v2 readOnly-safe signal ops (allowed for planner/worker/explorer/reviewer without work_mutate!)
+      // Structured Work OS v2 flat signal ops (role-policy gated, pre-validated before write)
       case 'stage_ready': {
-        const targetStage = asOptionalString(payload.targetStage ?? payload.stage) ?? null
-        const event = kernel.repo.appendEvent({
-          workId,
-          runId: runId ?? boundRunId,
-          actor,
-          type: 'signal.stage_ready',
-          payload: {
-            summary: summary || 'Stage ready signal emitted',
-            targetStage,
-            ...payload,
-          },
+        const rawTargetStage = args.targetStage ?? payload.targetStage ?? payload.stage
+        const targetStage =
+          rawTargetStage !== undefined
+            ? asEnum<WorkSignalTargetStage>(
+                rawTargetStage,
+                WORK_SIGNAL_TARGET_STAGES,
+                'targetStage',
+              )
+            : null
+        const effectiveSummary = summary || 'Stage ready signal emitted'
+        const rawArtifactIds = args.artifactIds ?? payload.artifactIds
+        const artifactIds = Array.isArray(rawArtifactIds)
+          ? rawArtifactIds.filter((a): a is string => typeof a === 'string' && a.length > 0)
+          : []
+        return kernel.store.transaction(() => {
+          const work = workId ? kernel.getWork(workId) : null
+          const event = kernel.repo.appendEvent({
+            workId,
+            runId: runId ?? boundRunId,
+            actor,
+            type: 'signal.stage_ready',
+            payload: {
+              ...payload,
+              summary: effectiveSummary,
+              fromStage: work?.status ?? null,
+              targetStage,
+              originRoleId: effectiveRoleId,
+              ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+              ...(artifactIds.length > 0 ? { artifactIds } : {}),
+            },
+          })
+          if (work) {
+            kernel.repo.updateWork(work.id, {
+              traits: {
+                ...work.traits,
+                lastStageReady: {
+                  fromStage: work.status,
+                  targetStage,
+                  summary: effectiveSummary,
+                  originRoleId: effectiveRoleId,
+                  sessionId: opts.sessionId ?? null,
+                  artifactIds,
+                  emittedAt: event.ts,
+                },
+              },
+            })
+          }
+          return { event }
         })
-        return { event }
       }
       case 'needs_input': {
+        const effectiveSummary =
+          summary || asOptionalString(args.question ?? payload.question) || ''
+        if (!effectiveSummary) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(needs_input) requires a non-empty summary',
+            {
+              op: 'needs_input',
+              hint: 'Provide "summary" describing the question or decision required from the user.',
+            },
+          )
+        }
         const event = kernel.repo.appendEvent({
           workId,
           runId: runId ?? boundRunId,
           actor,
           type: 'signal.needs_input',
           payload: {
-            summary: summary || asOptionalString(payload.question) || 'Human input requested',
             ...payload,
+            summary: effectiveSummary,
           },
         })
         return { event }
       }
       case 'propose_split': {
-        const validation =
-          workId && kernel.getWork(workId) && Array.isArray(payload.children)
-            ? kernel.validateDecompositionProposal({
-                parentId: workId,
-                actor,
-                children: payload.children as readonly {
-                  readonly tempId?: string
-                  readonly title: string
-                }[],
-                parentMetrics:
-                  payload.parentMetrics && typeof payload.parentMetrics === 'object'
-                    ? (payload.parentMetrics as Record<string, unknown>)
-                    : undefined,
-              })
-            : undefined
+        const rawChildren = args.children ?? payload.children
+        if (!workId || !kernel.getWork(workId)) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(propose_split) requires a valid workId',
+            {
+              op: 'propose_split',
+              hint: 'Pass workId (or bind this session to an existing Work item) before proposing a split.',
+            },
+          )
+        }
+        if (!Array.isArray(rawChildren) || rawChildren.length === 0) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(propose_split) requires a non-empty "children" array',
+            {
+              op: 'propose_split',
+              hint: 'Pass children: [{ title, boundaryReason, expectedOutputs, dependsOn?, summary? }].',
+            },
+          )
+        }
+        const rawParentMetrics = args.parentMetrics ?? payload.parentMetrics
+        const validation = kernel.validateDecompositionProposal({
+          parentId: workId,
+          actor,
+          children: rawChildren as readonly {
+            readonly tempId?: string
+            readonly title: string
+          }[],
+          parentMetrics:
+            rawParentMetrics && typeof rawParentMetrics === 'object'
+              ? (rawParentMetrics as Record<string, unknown>)
+              : undefined,
+        })
+        if (!validation.valid) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `work_signal(propose_split) rejected: ${validation.errors.map((e) => e.message).join('; ')}`,
+            {
+              op: 'propose_split',
+              hint: 'Each child needs a concrete deliverable title, valid boundaryReason, expectedOutputs, and acyclic dependsOn.',
+              violations: validation.errors,
+            },
+          )
+        }
         const event = kernel.repo.appendEvent({
           workId,
           runId: runId ?? boundRunId,
           actor,
           type: 'signal.propose_split',
           payload: {
-            summary: summary || 'Split proposal submitted',
-            ...(validation ? { validationValid: validation.valid } : {}),
             ...payload,
+            summary: summary || 'Split proposal submitted',
+            children: rawChildren,
+            validationValid: validation.valid,
           },
         })
-        return validation ? { event, validation } : { event }
+        return { event, validation }
       }
       case 'report_blocker': {
+        const effectiveSummary =
+          summary || asOptionalString(args.reason ?? payload.reason) || ''
+        if (!effectiveSummary) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(report_blocker) requires a non-empty summary',
+            {
+              op: 'report_blocker',
+              hint: 'Pass "summary" describing the external blocker or non-blocking finding.',
+            },
+          )
+        }
+        const blockerWorkId =
+          asOptionalString(args.blockerWorkId ?? payload.blockerWorkId) ?? null
+        if (blockerWorkId && !kernel.getWork(blockerWorkId as WorkId)) {
+          throw new WorkKernelError(
+            'ERR_NOT_FOUND',
+            `work_signal(report_blocker) blockerWorkId not found: ${blockerWorkId}`,
+            {
+              op: 'report_blocker',
+              blockerWorkId,
+              hint: 'Verify blockerWorkId via work_query(op="list") or omit it for an external blocker.',
+            },
+          )
+        }
+        const nonBlocking = args.nonBlocking === true || payload.nonBlocking === true
         const event = kernel.repo.appendEvent({
           workId,
           runId: runId ?? boundRunId,
           actor,
           type: 'signal.report_blocker',
           payload: {
-            summary: summary || asOptionalString(payload.reason) || 'Blocker reported',
-            blockerWorkId: asOptionalString(payload.blockerWorkId) ?? null,
-            kind: asOptionalString(payload.kind) ?? 'external',
             ...payload,
+            summary: effectiveSummary,
+            blockerWorkId,
+            nonBlocking,
+            kind:
+              asOptionalString(args.kind ?? payload.kind) ??
+              (nonBlocking ? 'finding' : 'external'),
           },
         })
         return { event }
       }
       case 'report_artifact': {
-        const event = kernel.repo.appendEvent({
-          workId,
-          runId: runId ?? boundRunId,
-          actor,
-          type: 'signal.report_artifact',
-          payload: {
-            summary: summary || asOptionalString(payload.title) || 'Artifact reported',
-            kind: asOptionalString(payload.kind) ?? null,
-            title: asOptionalString(payload.title) ?? null,
-            path: asOptionalString(payload.path) ?? null,
-            verdict: asOptionalString(payload.verdict) ?? null,
-            ...payload,
-          },
+        const rawArtifactKind =
+          args.artifactKind ?? payload.artifactKind ?? args.kind ?? payload.kind
+        const artifactKind = asEnum<ArtifactKind>(
+          rawArtifactKind,
+          ARTIFACT_KINDS,
+          'artifactKind',
+        )
+        if (!artifactKind) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(report_artifact) requires "artifactKind"',
+            {
+              op: 'report_artifact',
+              hint: `Pass artifactKind (${policy.artifactKinds.join(' | ')}) and summary.`,
+            },
+          )
+        }
+        if (artifactKind === 'review' && !policy.canWriteReviewArtifact) {
+          throw new WorkKernelError(
+            'ERR_FORBIDDEN_IN_ASK_MODE',
+            `ERR_FORBIDDEN_IN_ASK_MODE: artifactKind='review' is restricted to independent reviewer/audit roles (denied for '${effectiveRoleId}')`,
+            {
+              role: effectiveRoleId,
+              op: 'report_artifact',
+              artifactKind: 'review',
+              hint: "Only independent reviewer/audit roles may submit artifactKind='review'.",
+            },
+          )
+        }
+        if (!policy.artifactKinds.includes(artifactKind)) {
+          throw new WorkKernelError(
+            'ERR_FORBIDDEN_IN_ASK_MODE',
+            `ERR_FORBIDDEN_IN_ASK_MODE: artifactKind='${artifactKind}' is not permitted for role '${effectiveRoleId}'`,
+            {
+              role: effectiveRoleId,
+              op: 'report_artifact',
+              artifactKind,
+              allowedArtifactKinds: policy.artifactKinds,
+              hint: `Permitted artifactKind values for this role: ${policy.artifactKinds.join(', ')}.`,
+            },
+          )
+        }
+
+        const rawVerdict = args.verdict ?? payload.verdict
+        const verdict =
+          rawVerdict !== undefined
+            ? asEnum<WorkReviewVerdict>(rawVerdict, WORK_REVIEW_VERDICTS, 'verdict')
+            : undefined
+        if (artifactKind === 'review' && !verdict) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(report_artifact) with artifactKind="review" requires "verdict"',
+            {
+              op: 'report_artifact',
+              hint: 'Pass verdict: "approved" | "changes_requested" | "ambiguous".',
+            },
+          )
+        }
+
+        const title = asOptionalString(args.title ?? payload.title)
+        const relPath = asOptionalString(args.path ?? payload.path)
+        let content =
+          typeof args.content === 'string'
+            ? args.content
+            : typeof payload.content === 'string'
+              ? payload.content
+              : undefined
+        let sourceRef = asOptionalString(args.sourceRef ?? payload.sourceRef)
+        let mimeType = asOptionalString(args.mimeType ?? payload.mimeType)
+        let resolvedFromFile = false
+
+        if (relPath && content === undefined && typeof opts.resolveArtifactFile === 'function') {
+          const filePayload = await opts.resolveArtifactFile(relPath)
+          content = filePayload.content
+          sourceRef = filePayload.sourceRef ?? sourceRef
+          mimeType = filePayload.mimeType ?? mimeType
+          resolvedFromFile = true
+        }
+
+        if (content !== undefined) {
+          const maxBytes = resolvedFromFile
+            ? MAX_FILE_ARTIFACT_CONTENT_BYTES
+            : MAX_INLINE_ARTIFACT_CONTENT_BYTES
+          const contentBytes = Buffer.byteLength(content, 'utf8')
+          if (contentBytes > maxBytes) {
+            throw new WorkKernelError(
+              'ERR_INVALID_INPUT',
+              `work_signal(report_artifact) content (${contentBytes} B) exceeds limit (${maxBytes} B)`,
+              {
+                op: 'report_artifact',
+                maxBytes,
+                hint: 'Keep inline content <= 128 KiB or reference a workspace file <= 512 KiB via "path".',
+              },
+            )
+          }
+        }
+
+        if (!summary && !title && !content && !relPath) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(report_artifact) requires summary, title, path, or content',
+            {
+              op: 'report_artifact',
+              hint: 'Provide at least "summary" (and optionally "title", "path", or "content").',
+            },
+          )
+        }
+
+        const effectiveTitle =
+          title ??
+          relPath ??
+          (summary ? truncateUtf8(summary, 80) : `${artifactKind} artifact`)
+        const effectiveSummary = summary || effectiveTitle
+        const effectiveSourceRef = sourceRef ?? (relPath ? `file:${relPath}` : undefined)
+        const casContent = content ?? effectiveSummary
+
+        return kernel.store.transaction(() => {
+          let artifact: Artifact | undefined
+          if (workId) {
+            kernel.requireWork(workId)
+            const contentHash = createHash('sha256').update(casContent, 'utf8').digest('hex')
+            const existing = effectiveSourceRef
+              ? kernel.findArtifactBySourceRefAndHash(workId, effectiveSourceRef, contentHash)
+              : null
+            if (existing) {
+              artifact = existing
+            } else {
+              artifact = kernel.recordArtifact({
+                workId,
+                runId: runId ?? boundRunId ?? undefined,
+                kind: artifactKind,
+                title: effectiveTitle,
+                content: casContent,
+                l1Summary: truncateUtf8(effectiveSummary, 240),
+                l2Detail: {
+                  ...(verdict ? { verdict } : {}),
+                  ...(relPath ? { path: relPath } : {}),
+                  summary: effectiveSummary,
+                },
+                originRoleId: effectiveRoleId,
+                mimeType: mimeType ?? 'text/markdown',
+                sourceRef: effectiveSourceRef,
+                actor,
+              })
+            }
+          }
+
+          const event = kernel.repo.appendEvent({
+            workId,
+            runId: runId ?? boundRunId,
+            actor,
+            type: 'signal.report_artifact',
+            payload: {
+              ...payload,
+              summary: effectiveSummary,
+              artifactKind,
+              kind: artifactKind,
+              artifactId: artifact?.id ?? null,
+              title: effectiveTitle,
+              path: relPath ?? null,
+              verdict: verdict ?? null,
+              sourceRef: effectiveSourceRef ?? null,
+            },
+          })
+
+          return artifact ? { event, artifact } : { event }
         })
-        return { event }
+      }
+      case 'update_spec': {
+        if (!workId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(update_spec) requires workId',
+            {
+              op: 'update_spec',
+              hint: 'Pass workId (or bind this session to a Work item) before calling update_spec.',
+            },
+          )
+        }
+        const currentWork = kernel.getWork(workId)
+        if (!currentWork) {
+          throw new WorkKernelError('ERR_NOT_FOUND', `Work not found: ${workId}`, {
+            op: 'update_spec',
+            workId,
+          })
+        }
+        if (!policy.canMutate && currentWork.status !== 'shaping') {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `work_signal(update_spec) for role '${effectiveRoleId}' is only permitted while work status is 'shaping' (current: '${currentWork.status}')`,
+            {
+              op: 'update_spec',
+              workId,
+              status: currentWork.status,
+              hint: "Use work_signal(op='report_artifact', artifactKind='spec', ...) to propose spec revisions after shaping.",
+            },
+          )
+        }
+        if (
+          currentWork.traits.specLocked === true ||
+          currentWork.traits.specLockedByUser === true
+        ) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            'Living spec is locked by human edits; cannot overwrite via update_spec',
+            {
+              op: 'update_spec',
+              workId,
+              specLocked: true,
+              hint: "Human locked this spec. Emit work_signal(op='report_artifact', artifactKind='spec', ...) with your proposed revision instead.",
+            },
+          )
+        }
+
+        const rawLivingSpec =
+          args.livingSpec !== undefined ? args.livingSpec : payload.livingSpec
+        const livingSpec = typeof rawLivingSpec === 'string' ? rawLivingSpec : undefined
+        const rawAcceptance =
+          args.acceptance !== undefined ? args.acceptance : payload.acceptance
+        let acceptance: string[] | undefined
+        if (rawAcceptance !== undefined) {
+          if (!Array.isArray(rawAcceptance)) {
+            throw new WorkKernelError(
+              'ERR_INVALID_INPUT',
+              'work_signal(update_spec) "acceptance" must be an array of non-empty strings',
+              { op: 'update_spec', hint: 'Pass acceptance as string[].' },
+            )
+          }
+          acceptance = rawAcceptance
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim())
+        }
+        const expectedOutputs = parseExpectedOutputsInput(
+          args.expectedOutputs !== undefined ? args.expectedOutputs : payload.expectedOutputs,
+        )
+
+        if (
+          livingSpec === undefined &&
+          acceptance === undefined &&
+          expectedOutputs === undefined
+        ) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'work_signal(update_spec) requires at least one of livingSpec, acceptance, or expectedOutputs',
+            {
+              op: 'update_spec',
+              hint: 'Pass livingSpec, acceptance, and/or expectedOutputs to update the shaping spec.',
+            },
+          )
+        }
+
+        const updatedFields: string[] = []
+        if (livingSpec !== undefined) updatedFields.push('livingSpec')
+        if (acceptance !== undefined) updatedFields.push('acceptance')
+        if (expectedOutputs !== undefined) updatedFields.push('expectedOutputs')
+
+        return kernel.store.transaction(() => {
+          const work = kernel.updateWork(workId, {
+            ...(livingSpec !== undefined ? { livingSpec } : {}),
+            ...(acceptance !== undefined ? { acceptance } : {}),
+            ...(expectedOutputs !== undefined ? { expectedOutputs } : {}),
+            actor,
+          })
+          const event = kernel.repo.appendEvent({
+            workId,
+            runId: runId ?? boundRunId,
+            actor,
+            type: 'signal.update_spec',
+            payload: {
+              summary: summary || `Updated ${updatedFields.join(', ')}`,
+              updatedFields,
+              revision: work.revision,
+              originRoleId: effectiveRoleId,
+            },
+          })
+          return { work, event }
+        })
       }
       default:
-        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_signal op '${op}'`)
+        throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_signal op '${op}'`, {
+          op,
+          hint: `Allowed signal ops: ${policy.signalOps.join(', ')}.`,
+        })
     }
   }
 
@@ -1422,6 +1973,7 @@ export function createWorkMcpServer(
 
   return {
     role,
+    policy,
     isReadOnlyRole: readOnly,
     allowedVerbs: allowedVerbList,
     boundWorkId,

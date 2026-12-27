@@ -28,6 +28,7 @@ import {
   type ValidatedWorkspaceOutputPath,
 } from './metis-file-artifact-store.ts'
 import { resolveCanonicalPath } from './permission-policy.ts'
+import { isAuditOrReviewerRole } from './prompt-stack.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 
@@ -3552,7 +3553,6 @@ export class MetisDelegationService {
         }
       }
 
-      let boundWorkContext: string | undefined
       if (this.workBinder) {
         const workPrep = this.workBinder.prepareSpawnBinding({
           callerSessionId: ctx.sessionId,
@@ -3568,13 +3568,29 @@ export class MetisDelegationService {
           }
         }
         boundWorkId = workPrep.workId
-        boundWorkContext = workPrep.workContext
       } else if (requestedWorkId !== undefined) {
         return {
           isError: true,
           result: {
             error: `Work OS binding service is unavailable; cannot bind work_id "${requestedWorkId}"`,
             code: 'WORK_NOT_FOUND',
+          },
+        }
+      }
+
+      // D2 structural guard: Work-bound sessions cannot self-delegate to independent
+      // review/audit roles (`reviewer` or `runtime.workRole === 'audit'`). Independent
+      // acceptance review is triggered by the Work OS reactor upon `stage_ready(review)`.
+      const effectiveWorkId =
+        boundWorkId ??
+        optTrimmedStr(callerMeta.workId) ??
+        this.workBinder?.getBoundWorkIdIfOpen?.(ctx.sessionId)
+      if (effectiveWorkId && isAuditOrReviewerRole(targetRole)) {
+        return {
+          isError: true,
+          result: {
+            error: `Role "${targetRole.id}" is reserved for independent program-driven acceptance review in Work-bound sessions and cannot be spawned via agent_spawn. Complete self-checks and emit work_signal(op="stage_ready", targetStage="review") instead.`,
+            code: 'WORK_BOUND_AUDIT_ROLE_FORBIDDEN',
           },
         }
       }
@@ -3631,7 +3647,7 @@ export class MetisDelegationService {
         delegationDepth: nextDepth,
         isDelegatedTurn: true,
         ...(mode === 'one_shot' ? { systemPromptAppend: ONE_SHOT_SYSTEM_PROMPT_APPEND } : {}),
-        ...(boundWorkContext !== undefined ? { workContext: boundWorkContext } : {}),
+        ...(boundWorkId ? { workId: boundWorkId } : {}),
       })
 
       childSessionId = optTrimmedStr(created.session?.sessionId ?? created.sessionId)

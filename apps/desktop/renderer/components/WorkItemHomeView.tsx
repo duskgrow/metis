@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Bot,
   CalendarCheck,
+  Check,
   ChevronDown,
   ChevronRight,
   FileDiff,
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import type { WorkRunKind } from "@metis/protocol/work";
 import { useMetisBridge } from "../bridge/context";
+import { useRegisterOverlay } from "../keyboard/context";
 import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
 import type {
   OpenFileReferenceOptions,
@@ -65,6 +67,8 @@ import {
   getStageSectionOrder,
   requiresApproveFriction,
   resolvePrimaryTopLevelSession,
+  resolveWorkStagePrimaryAction,
+  type WorkHandoffDispatchOptions,
   type WorkSendBackResult,
   type WorkSendBackSubmitPayload,
 } from "./WorkSharedSections";
@@ -83,7 +87,12 @@ import {
   formatWorkExecutorLabel,
   formatWorkRoleLabel,
   formatWorkRunStatusLabel,
+  isReadOnlyRoleSpec,
+  isReadOnlyWorkSession,
   isWorkTerminal,
+  listSelectableWorkRoles,
+  resolveRecommendedRoleIdForWork,
+  type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
 export interface WorkItemHomeViewProps {
@@ -95,6 +104,8 @@ export interface WorkItemHomeViewProps {
   readonly sessions: readonly SessionItem[];
   readonly hostWorkspaces: readonly WorkspaceEntry[];
   readonly installedPacks: readonly CapabilityPackDto[];
+  readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
+  readonly hasConcurrentInPlaceWritePeer?: boolean;
   readonly onBack: () => void;
   readonly onFocusProjectInGraph?: (projectKey: string) => void;
   readonly onSelectWork: (workId: WorkId) => void;
@@ -103,6 +114,8 @@ export interface WorkItemHomeViewProps {
   readonly onCreateWorkSession?: (
     work: WorkRecordDto,
     cwd?: string | null,
+    hostIdOverride?: string,
+    explicitRoleId?: string | null,
   ) => Promise<void> | void;
   readonly onOpenWorkInspector?: (ctx: {
     readonly hostId: string;
@@ -162,6 +175,8 @@ export function WorkItemHomeView({
   sessions,
   hostWorkspaces,
   installedPacks,
+  rolesCatalog,
+  hasConcurrentInPlaceWritePeer = false,
   onBack,
   onFocusProjectInGraph,
   onSelectWork,
@@ -175,7 +190,15 @@ export function WorkItemHomeView({
   onUpdated,
   refreshSeq = 0,
 }: WorkItemHomeViewProps) {
-  const { bridge } = useMetisBridge();
+  const { bridge, snapshot } = useMetisBridge();
+  const effectiveRolesCatalog = useMemo<readonly WorkRoleCatalogItem[]>(
+    () => rolesCatalog ?? snapshot?.rolesByNode?.[nodeId] ?? [],
+    [nodeId, rolesCatalog, snapshot?.rolesByNode],
+  );
+  const selectableRoles = useMemo(
+    () => listSelectableWorkRoles(effectiveRolesCatalog),
+    [effectiveRolesCatalog],
+  );
 
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -210,6 +233,41 @@ export function WorkItemHomeView({
   // Bind existing session picker & subagents accordion
   const [bindPickerOpen, setBindPickerOpen] = useState(false);
   const [subagentsExpanded, setSubagentsExpanded] = useState(true);
+  const [newSessionRoleMenuOpen, setNewSessionRoleMenuOpen] = useState(false);
+  const newSessionRoleMenuRef = useRef<HTMLDivElement | null>(null);
+  const [handoffCwdPicker, setHandoffCwdPicker] = useState<{
+    readonly open: boolean;
+    readonly pendingOpts?: WorkHandoffDispatchOptions;
+  }>({ open: false });
+
+  useRegisterOverlay(newSessionRoleMenuOpen);
+
+  useEffect(() => {
+    if (!newSessionRoleMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        newSessionRoleMenuRef.current &&
+        target &&
+        !newSessionRoleMenuRef.current.contains(target)
+      ) {
+        setNewSessionRoleMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setNewSessionRoleMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [newSessionRoleMenuOpen]);
 
   // Low-frequency edge editor
   const [edgeFormOpen, setEdgeFormOpen] = useState(false);
@@ -455,6 +513,13 @@ export function WorkItemHomeView({
     hostWorkspaces,
   ]);
 
+  const supportsIsolatedCheckout = useMemo(() => {
+    if (detail?.workspaceCapabilities?.supportsIsolatedCheckout !== undefined) {
+      return detail.workspaceCapabilities.supportsIsolatedCheckout;
+    }
+    return supportsDiff;
+  }, [detail?.workspaceCapabilities?.supportsIsolatedCheckout, supportsDiff]);
+
   const handleOpenWorkFile = useMemo(() => {
     if (!onOpenFile) return undefined;
     return (target: ParsedFileReference) => {
@@ -583,7 +648,9 @@ export function WorkItemHomeView({
       readonly sessionId: string;
       readonly title: string;
       readonly status: string;
+      readonly roleId?: string;
       readonly roleLabel: string;
+      readonly isReadOnly: boolean;
       readonly model?: string;
       readonly updatedLabel?: string;
       readonly session?: SessionItem;
@@ -612,10 +679,12 @@ export function WorkItemHomeView({
         sessionId: sid,
         title: live?.title ?? summary?.title ?? "主控对话",
         status: live?.status ?? summary?.state ?? "idle",
+        roleId: live?.roleId,
         roleLabel:
           live?.roleName?.trim() ||
-          formatWorkRoleLabel(live?.roleId) ||
+          formatWorkRoleLabel(live?.roleId, effectiveRolesCatalog) ||
           "顶层主会话",
+        isReadOnly: isReadOnlyWorkSession(live, effectiveRolesCatalog),
         model: live?.model ?? summary?.model,
         updatedLabel: live?.updatedLabel,
         session: live,
@@ -658,6 +727,7 @@ export function WorkItemHomeView({
   }, [
     bridgeData?.sessionBindings,
     bridgeNode,
+    effectiveRolesCatalog,
     nodeId,
     sessions,
     work?.liveExecution?.sessionId,
@@ -1136,33 +1206,59 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleDispatchWork = async () => {
+  const handleDispatchWork = async (opts?: WorkHandoffDispatchOptions) => {
     if (!work || !bridge.dispatchWork || busyAction) return;
     const targetNodeId = nodeIdRef.current;
-    const targetCwd = effectiveWorkCwd || "";
+    const targetCwd = (opts?.cwd?.trim() || effectiveWorkCwd || "").trim();
     if (!targetCwd) {
-      setError("请先关联一个工作目录后再派发后台执行");
-      setMountPickerOpen(true);
+      if (hostWorkspaces.length > 0) {
+        setHandoffCwdPicker({ open: true, pendingOpts: opts });
+        setError(null);
+      } else {
+        setError("请先关联一个工作目录后再移交执行");
+        setMountPickerOpen(true);
+      }
       return;
     }
+    setHandoffCwdPicker({ open: false });
+    const targetRoleId = opts?.roleId ?? "orchestrator";
+    const useIsolated =
+      opts?.isolation === "isolated" || opts?.createWorktree === true;
     setBusyAction("dispatch");
     setError(null);
     try {
       const res = await bridge.dispatchWork(targetNodeId, {
         workId: work.id,
         title: work.title,
-        prompt: work.livingSpec?.trim() || work.summary?.trim() || work.title,
         projectKey: work.projectKey,
         cwd: targetCwd,
+        roleId: targetRoleId,
+        isolation: useIsolated ? "isolated" : "in_place",
+        createWorktree: useIsolated,
+        planFirst: targetRoleId === "planner",
+        ...(opts?.handoffFromSessionId
+          ? { handoffFromSessionId: opts.handoffFromSessionId }
+          : {}),
+        ...(opts?.handoffSummary
+          ? { handoffSummary: opts.handoffSummary }
+          : {}),
       });
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!res.ok) {
-        setError(res.error ?? "派发执行失败");
+        setError(res.error ?? "移交执行失败");
         return;
       }
-      setNotice("已派发后台执行会话");
+      const roleLabel = formatWorkRoleLabel(targetRoleId, effectiveRolesCatalog);
+      setNotice(`已移交「${roleLabel}」会话处理`);
       await loadDetail({ silent: true });
       await onUpdated?.();
+      const createdSessionId = res.data?.sessionId;
+      if (
+        createdSessionId &&
+        opts?.openSessionAfterDispatch !== false
+      ) {
+        openSession(createdSessionId);
+      }
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
         setBusyAction(null);
@@ -1275,14 +1371,38 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleCreateBoundSession = async () => {
+  const recommendedRoleId = useMemo(
+    () => resolveRecommendedRoleIdForWork(work, effectiveRolesCatalog),
+    [effectiveRolesCatalog, work],
+  );
+  const recommendedRoleLabel = useMemo(
+    () => formatWorkRoleLabel(recommendedRoleId, effectiveRolesCatalog),
+    [effectiveRolesCatalog, recommendedRoleId],
+  );
+  const boundTopLevelSessionItems = useMemo(
+    () =>
+      topLevelBoundSessions
+        .map((row) => row.session)
+        .filter((s): s is SessionItem => Boolean(s)),
+    [topLevelBoundSessions],
+  );
+
+  const handleCreateBoundSession = async (explicitRoleId?: string | null) => {
     if (!work || busyAction) return;
     const targetNodeId = nodeIdRef.current;
+    const chosenRoleId =
+      explicitRoleId?.trim() || recommendedRoleId;
+    setNewSessionRoleMenuOpen(false);
     setBusyAction("create_session");
     setError(null);
     try {
       if (onCreateWorkSession) {
-        await onCreateWorkSession(work, detail?.linkedCwd ?? null);
+        await onCreateWorkSession(
+          work,
+          effectiveWorkCwd ?? detail?.linkedCwd ?? null,
+          targetNodeId,
+          chosenRoleId,
+        );
         return;
       }
       const matchedWs =
@@ -1296,21 +1416,13 @@ export function WorkItemHomeView({
         targetNodeId,
         matchedWs?.id,
         undefined,
-        { pendingWorkId: work.id, roleId: "orchestrator" },
+        { pendingWorkId: work.id, roleId: chosenRoleId },
       );
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!created) {
         setError("创建新对话失败，请稍后重试");
         return;
       }
-      if (bridge.bindSessionToWork) {
-        await bridge.bindSessionToWork(targetNodeId, {
-          action: "bind",
-          sessionId: created.id,
-          workId: work.id,
-        });
-      }
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       await onUpdated?.();
       if (onSelectSession) {
         onSelectSession(created.id, targetNodeId);
@@ -1610,32 +1722,124 @@ export function WorkItemHomeView({
         </nav>
 
         <div className="work-header-right">
-          {work && primaryTopLevelSession ? (
-            <button
-              type="button"
-              className="work-btn work-btn-sm work-btn-primary"
-              onClick={() => openSession(primaryTopLevelSession.id)}
-              title={`进入顶层主对话：${primaryTopLevelSession.title}`}
-              data-testid="work-home-enter-main-session"
-            >
-              <span>进入主对话 →</span>
-            </button>
-          ) : (
-            work &&
-            !isWorkTerminal(work.status) &&
-            bridge.dispatchWork && (
-              <button
-                type="button"
-                className="work-btn work-btn-sm work-btn-primary"
-                disabled={isBusy}
-                onClick={() => void handleDispatchWork()}
-                data-testid="work-home-dispatch-btn"
-              >
-                <Play size={11} aria-hidden="true" />
-                <span>{busyAction === "dispatch" ? "派发中…" : "派发执行"}</span>
-              </button>
-            )
-          )}
+          {work &&
+            (() => {
+              const headerAction = resolveWorkStagePrimaryAction({
+                work,
+                boundTopLevelSessions: boundTopLevelSessionItems,
+                rolesCatalog: effectiveRolesCatalog,
+                isConflict: card?.kind === "conflict",
+                supportsIsolatedCheckout,
+                hasConcurrentInPlaceWritePeer,
+                surface: "surface",
+              });
+
+              if (
+                (headerAction.kind === "handoff_execute" ||
+                  headerAction.kind === "retry_execute" ||
+                  headerAction.kind === "start_planning") &&
+                bridge.dispatchWork
+              ) {
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="work-btn work-btn-sm work-btn-primary"
+                      disabled={isBusy}
+                      onClick={() =>
+                        void handleDispatchWork({
+                          roleId: headerAction.targetRoleId ?? "orchestrator",
+                          openSessionAfterDispatch: true,
+                        })
+                      }
+                      data-testid="work-home-dispatch-btn"
+                    >
+                      <Play size={11} aria-hidden="true" />
+                      <span>
+                        {busyAction === "dispatch"
+                          ? "移交中…"
+                          : headerAction.label}
+                      </span>
+                    </button>
+                    {headerAction.secondaryKind === "enter_session" &&
+                      headerAction.secondarySessionId && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-sm work-btn-secondary"
+                          onClick={() =>
+                            openSession(headerAction.secondarySessionId!)
+                          }
+                          data-testid="work-home-enter-main-session"
+                        >
+                          <span>{headerAction.secondaryLabel}</span>
+                        </button>
+                      )}
+                  </>
+                );
+              }
+
+              if (
+                headerAction.kind === "enter_session" &&
+                headerAction.sessionId
+              ) {
+                return (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-sm work-btn-primary"
+                    onClick={() => openSession(headerAction.sessionId!)}
+                    title={`进入顶层主对话：${primaryTopLevelSession?.title ?? ""}`}
+                    data-testid="work-home-enter-main-session"
+                  >
+                    <span>{headerAction.label}</span>
+                  </button>
+                );
+              }
+
+              if (headerAction.kind === "approve") {
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="work-btn work-btn-sm work-btn-primary"
+                      disabled={isBusy}
+                      onClick={handleApproveWork}
+                      data-testid="work-home-approve-btn"
+                    >
+                      <Check size={12} aria-hidden="true" />
+                      <span>确认通过</span>
+                    </button>
+                    {headerAction.secondaryKind === "enter_session" &&
+                      headerAction.secondarySessionId && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-sm work-btn-secondary"
+                          onClick={() =>
+                            openSession(headerAction.secondarySessionId!)
+                          }
+                          data-testid="work-home-enter-main-session"
+                        >
+                          <span>{headerAction.secondaryLabel}</span>
+                        </button>
+                      )}
+                  </>
+                );
+              }
+
+              if (primaryTopLevelSession) {
+                return (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-sm work-btn-primary"
+                    onClick={() => openSession(primaryTopLevelSession.id)}
+                    title={`进入顶层主对话：${primaryTopLevelSession.title}`}
+                    data-testid="work-home-enter-main-session"
+                  >
+                    <span>进入主对话 →</span>
+                  </button>
+                );
+              }
+              return null;
+            })()}
 
           {openInspectorTarget && (
             <button
@@ -1791,6 +1995,10 @@ export function WorkItemHomeView({
           artifactCount={detail?.artifacts.length ?? 0}
           runsCount={runsCount}
           busy={isBusy}
+          boundTopLevelSessions={boundTopLevelSessionItems}
+          rolesCatalog={effectiveRolesCatalog}
+          supportsIsolatedCheckout={supportsIsolatedCheckout}
+          hasConcurrentInPlaceWritePeer={hasConcurrentInPlaceWritePeer}
           onApprove={handleApproveWork}
           onOpenSendBack={(mode) =>
             setSendBackModal({ open: true, mode, criterion: null })
@@ -1802,6 +2010,10 @@ export function WorkItemHomeView({
             )
           }
           onDispatch={bridge.dispatchWork ? () => void handleDispatchWork() : undefined}
+          onHandoffDispatch={
+            bridge.dispatchWork ? (opts) => handleDispatchWork(opts) : undefined
+          }
+          onEnterSession={openSession}
           onOverrideBlock={() =>
             void performHomeWorkAction(
               {
@@ -1821,6 +2033,47 @@ export function WorkItemHomeView({
             )
           }
         />
+      )}
+
+      {handoffCwdPicker.open && (
+        <div
+          className="wk-handoff-cwd-bar"
+          role="region"
+          aria-label="选择移交执行工作目录"
+          data-testid="work-home-handoff-cwd-picker"
+        >
+          <div className="wk-handoff-cwd-head">
+            <span>该事项尚未绑定目录，请选择要移交执行的工作区：</span>
+            <button
+              type="button"
+              className="work-icon-btn"
+              onClick={() => setHandoffCwdPicker({ open: false })}
+              aria-label="取消选择工作目录"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div className="wk-handoff-cwd-list">
+            {hostWorkspaces.map((ws) => (
+              <button
+                key={ws.id}
+                type="button"
+                className="work-btn work-btn-xs work-btn-secondary"
+                disabled={isBusy}
+                onClick={() =>
+                  void handleDispatchWork({
+                    ...handoffCwdPicker.pendingOpts,
+                    cwd: ws.cwd,
+                  })
+                }
+                data-testid={`work-home-handoff-ws-${ws.id}`}
+              >
+                <FolderGit2 size={11} aria-hidden="true" />
+                <span>{ws.project}</span>
+              </button>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* 3. Responsive 2-Column Scroll Surface */}
@@ -2069,7 +2322,14 @@ export function WorkItemHomeView({
                                 <span>{s.title}</span>
                               </strong>
                               <span className="wk-session-btn-meta">
-                                {s.roleLabel}
+                                <span
+                                  className={`wk-role-badge${
+                                    s.isReadOnly ? " is-readonly" : " is-write"
+                                  }`}
+                                  data-testid={`work-home-session-role-${s.sessionId}`}
+                                >
+                                  {s.roleLabel}
+                                </span>
                                 {s.model ? ` · ${s.model}` : ""}
                               </span>
                             </div>
@@ -2095,20 +2355,98 @@ export function WorkItemHomeView({
                   )}
 
                   <div className="wk-rail-actions-row">
-                    <button
-                      type="button"
-                      className="work-btn work-btn-xs work-btn-primary"
-                      disabled={isBusy}
-                      onClick={() => void handleCreateBoundSession()}
-                      data-testid="work-home-new-session"
+                    <div
+                      className="wk-split-btn-group wk-new-session-split"
+                      ref={newSessionRoleMenuRef}
                     >
-                      <MessageSquarePlus size={11} aria-hidden="true" />
-                      <span>
-                        {busyAction === "create_session"
-                          ? "创建中…"
-                          : "+ 新建主对话"}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        className="work-btn work-btn-xs work-btn-primary wk-split-main"
+                        disabled={isBusy}
+                        onClick={() => void handleCreateBoundSession(recommendedRoleId)}
+                        data-testid="work-home-new-session"
+                        title={`使用「${recommendedRoleLabel}」在此事项下新建对话（不改变事项阶段）`}
+                      >
+                        <MessageSquarePlus size={11} aria-hidden="true" />
+                        <span>
+                          {busyAction === "create_session"
+                            ? "创建中…"
+                            : `+ 新建对话 · ${recommendedRoleLabel}`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="work-btn work-btn-xs work-btn-primary wk-split-caret"
+                        disabled={isBusy}
+                        aria-label="选择新建对话角色"
+                        aria-expanded={newSessionRoleMenuOpen}
+                        aria-haspopup="menu"
+                        onClick={() => setNewSessionRoleMenuOpen((v) => !v)}
+                        data-testid="work-home-new-session-role-trigger"
+                      >
+                        <ChevronDown size={11} aria-hidden="true" />
+                      </button>
+                      {newSessionRoleMenuOpen && (
+                        <div
+                          className="wk-split-menu-pop wk-role-picker-pop"
+                          role="menu"
+                          aria-label="选择新建对话角色"
+                          data-testid="work-home-new-session-role-menu"
+                        >
+                          <div className="wk-role-picker-head">
+                            选择角色（不改变事项阶段）
+                          </div>
+                          {selectableRoles.map((role) => {
+                            const roleName = formatWorkRoleLabel(
+                              role.id,
+                              effectiveRolesCatalog,
+                            );
+                            const ro = isReadOnlyRoleSpec(
+                              role.id,
+                              effectiveRolesCatalog,
+                            );
+                            const isRec = role.id === recommendedRoleId;
+                            return (
+                              <button
+                                key={role.id}
+                                type="button"
+                                role="menuitem"
+                                className={`wk-split-menu-item wk-role-picker-item${
+                                  isRec ? " is-recommended" : ""
+                                }`}
+                                onClick={() =>
+                                  void handleCreateBoundSession(role.id)
+                                }
+                                data-testid={`work-home-new-session-role-${role.id}`}
+                              >
+                                <span className="wk-role-picker-item-top">
+                                  <strong>{roleName}</strong>
+                                  <span className="wk-role-picker-badges">
+                                    <span
+                                      className={`wk-role-badge${
+                                        ro ? " is-readonly" : " is-write"
+                                      }`}
+                                    >
+                                      {ro ? "只读" : "读写"}
+                                    </span>
+                                    {isRec && (
+                                      <span className="wk-tag tone-accent">
+                                        推荐
+                                      </span>
+                                    )}
+                                  </span>
+                                </span>
+                                {role.description && (
+                                  <span className="wk-role-picker-desc">
+                                    {role.description}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                     {unboundHostSessions.length > 0 && (
                       <button
                         type="button"
@@ -2615,7 +2953,11 @@ export function WorkItemHomeView({
                             </span>
                           </div>
                           <div className="wk-rail-run-summary">
-                            {run.summary || formatWorkExecutorLabel(run.executorId)}
+                            {run.summary ||
+                              formatWorkExecutorLabel(
+                                run.executorId,
+                                effectiveRolesCatalog,
+                              )}
                           </div>
                         </div>
                       ))}

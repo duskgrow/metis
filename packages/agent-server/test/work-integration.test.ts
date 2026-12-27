@@ -288,8 +288,8 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       const metisHome = join(tempDir, 'metis-home')
       const workBuiltin = buildWorkMcpCatalogSummary()
       assert.equal(workBuiltin.displayOnly, true)
-      assert.equal(workBuiltin.estimatedSchemaBytes, getWorkMcpToolsByteSize('execute'))
-      assert.equal(workBuiltin.estimatedSchemaBytes, 1726)
+      assert.equal(workBuiltin.estimatedSchemaBytes, getWorkMcpToolsByteSize('orchestrator'))
+      assert.ok(workBuiltin.estimatedSchemaBytes <= 2_560)
 
       // Simulate DSH mcpManager.list() view without config.servers entry
       const mockCtx: HostMcpContextLike = {
@@ -344,7 +344,7 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       assert.equal(workSummary.enabled, true)
       assert.equal(workSummary.status, 'connected')
       assert.equal(workSummary.toolsCount, 4)
-      assert.equal(workSummary.estimatedSchemaBytes, 1726)
+      assert.equal(workSummary.estimatedSchemaBytes, getWorkMcpToolsByteSize('orchestrator'))
       assert.ok(
         (workSummary.estimatedSchemaBytes ?? 0) > 0 &&
           (workSummary.estimatedSchemaBytes ?? 0) <= MAX_MCP_TOOLS_LIST_BYTES,
@@ -1183,7 +1183,7 @@ describe('Phase 2B: Metis Work MCP host catalog, 12 KiB budget & MetisHostExecut
       const summaries = await catalog.listSanitizedServers()
       const workSummary = summaries.find((s) => s.name === METIS_WORK_MCP_SERVER_NAME)
       assert.ok(workSummary)
-      assert.equal(workSummary.estimatedSchemaBytes, 1726)
+      assert.equal(workSummary.estimatedSchemaBytes, getWorkMcpToolsByteSize('orchestrator'))
       assert.equal(workSummary.toolsCount, 4)
 
       const resolved = await catalog.resolveServerSpecs([METIS_WORK_MCP_SERVER_NAME, 'bloated'])

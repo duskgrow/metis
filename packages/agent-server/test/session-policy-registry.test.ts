@@ -762,13 +762,38 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       assert.match(plannerBoundaries.content, /<DELEGATION_BUDGET_EXHAUSTED>/)
       assert.equal(plannerBoundaries.content.includes('<DELEGATION_ROSTER>'), false)
 
-      // Work context set -> Layer 3 appears; workContext: null -> Layer 3 cleared
-      registry.bindSessionRole('orch-root', { workContext: 'Bound Work Item: wrk_7 (active)' })
+      // Work-bound session: NEVER injects `# Work Context` into System Prompt,
+      // structurally omits `reviewer` from DELEGATION_ROSTER (D2), and persists compact delivery cursor!
+      registry.bindSessionRole('orch-root', { workId: 'wrk_7' })
       const withWork = provider.getPromptSections('orch-root') ?? []
-      assert.ok(withWork.some((s) => s.id === 'metis-work-context' && s.content.includes('wrk_7')))
-      registry.bindSessionRole('orch-root', { workContext: null })
+      assert.equal(withWork.some((s) => s.id === 'metis-work-context'), false)
+      const withWorkBoundaries = withWork.find((s) => s.id === 'metis-runtime-boundaries')!
+      assert.equal(withWorkBoundaries.content.includes('| `reviewer` |'), false)
+      assert.ok(withWorkBoundaries.content.includes('| `worker` |'))
+
+      registry.updateWorkDeliveryCursor('orch-root', {
+        lastDeliveredWorkRevision: 3,
+        lastDeliveredWorkHash: 'abc123',
+        lastDeliveredWorkStage: 'active',
+        lastDeliveryKind: 'work_snapshot',
+        lastDeliveryByteLength: 512,
+      })
+      const reloaded = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+      })
+      assert.equal(reloaded.getSessionBinding('orch-root')?.workId, 'wrk_7')
+      assert.equal(reloaded.getWorkDeliveryCursor('orch-root')?.lastDeliveredWorkRevision, 3)
+      assert.equal(reloaded.getWorkDeliveryCursor('orch-root')?.lastDeliveredWorkHash, 'abc123')
+      assert.equal(reloaded.getWorkDeliveryCursor('orch-root')?.lastDeliveredWorkStage, 'active')
+
+      // Unbinding workId resets cursor and restores standalone reviewer in DELEGATION_ROSTER
+      registry.bindSessionRole('orch-root', { workId: null })
+      assert.equal(registry.getWorkDeliveryCursor('orch-root'), undefined)
       const withoutWork = provider.getPromptSections('orch-root') ?? []
-      assert.equal(withoutWork.some((s) => s.id === 'metis-work-context'), false)
+      assert.ok(
+        withoutWork.find((s) => s.id === 'metis-runtime-boundaries')!.content.includes('| `reviewer` |'),
+      )
     } finally {
       safeRemoveTree(metisHome)
     }

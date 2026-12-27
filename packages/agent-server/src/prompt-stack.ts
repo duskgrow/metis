@@ -14,6 +14,8 @@ export interface MetisPromptDelegationContext {
   readonly subagentMode?: 'one_shot' | 'continuable'
   readonly currentDepth?: number
   readonly effectiveMaxDepth?: number
+  /** When true, session is bound to a Work OS item and audit/reviewer roles are excluded from delegation. */
+  readonly workBound?: boolean
 }
 
 export interface ComposeMetisPromptStackInput {
@@ -22,7 +24,6 @@ export interface ComposeMetisPromptStackInput {
   readonly delegationContext?: MetisPromptDelegationContext
   readonly modelId?: string
   readonly brandName?: string
-  readonly workContext?: string
   readonly includeIdentity?: boolean
 }
 
@@ -113,6 +114,17 @@ function roleCanStaticallyDelegate(role: MetisRoleSpec): boolean {
 }
 
 /**
+ * Return true when `role` is an independent review/audit role reserved for
+ * program-driven Work OS review rather than agent-initiated delegation inside
+ * Work-bound sessions.
+ */
+export function isAuditOrReviewerRole(role: MetisRoleSpec): boolean {
+  if (resolveCanonicalRoleId(role.id) === 'reviewer') return true
+  const workRole = role.runtime?.workRole?.trim().toLowerCase()
+  return workRole === 'audit' || workRole === 'auditor' || workRole === 'reviewer'
+}
+
+/**
  * Resolve the exact ordered list of roles that `callerRole` is allowed to
  * delegate to from `availableRoles`.
  *
@@ -120,10 +132,13 @@ function roleCanStaticallyDelegate(role: MetisRoleSpec): boolean {
  *   and legacy `allowedSubagents` intersection when present.
  * - Excludes roles marked `dispatch.delegatable === false` (e.g. top-level `chief`)
  *   and self-delegation unless explicitly named (non-wildcard) in `allow`.
+ * - When `options.workBound === true`, structurally excludes audit/reviewer roles
+ *   so Work execution sessions rely on independent program-driven review instead.
  */
 export function resolveDelegatableRoles(
   callerRole: MetisRoleSpec,
   availableRoles: readonly MetisRoleSpec[],
+  options?: { readonly workBound?: boolean },
 ): readonly MetisRoleSpec[] {
   if (!roleCanStaticallyDelegate(callerRole)) return []
 
@@ -141,9 +156,12 @@ export function resolveDelegatableRoles(
       : undefined
 
   const callerCanonical = resolveCanonicalRoleId(callerRole.id)
+  const excludeAuditRoles = options?.workBound === true
   const out: MetisRoleSpec[] = []
 
   for (const candidate of availableRoles) {
+    if (excludeAuditRoles && isAuditOrReviewerRole(candidate)) continue
+
     const candidateId = resolveCanonicalRoleId(candidate.id)
     const explicitlyNamed = explicitAllow.has(candidateId)
     const allowedByAllow = allowHasWildcard || explicitlyNamed
@@ -357,7 +375,9 @@ function buildLayer2BRuntimeBoundaries(
       ].join('\n'),
     )
   } else if (staticCanDelegate && remainingDepth > 0 && availableRoles && availableRoles.length > 0) {
-    const delegatable = resolveDelegatableRoles(role, availableRoles)
+    const delegatable = resolveDelegatableRoles(role, availableRoles, {
+      workBound: delegationContext?.workBound === true,
+    })
     if (delegatable.length > 0) {
       const visible = delegatable.slice(0, MAX_DELEGATION_ROSTER_ROLES)
       const rosterLines: string[] = [
@@ -381,7 +401,7 @@ function buildLayer2BRuntimeBoundaries(
         'Dispatch Rules:',
         '- `agent_spawn` / `agent_send` default to async (`notify_on_complete: true`, omit `wait_ms` by default) and `mode: "one_shot"` (pass `mode: "continuable"` for follow-up via `agent_send`; pass `output_path` to mirror child file artifacts). Always pass a concise 6-field brief: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context.',
         '- Optional in-turn join: only pass `wait_ms` (soft non-cancelling wait, up to 120000 ms) on `agent_spawn`/`agent_send`, or fan out in parallel then block on `agent_status({ wait_ms })` / `agent_status({ child_session_id, wait_ms, offset })` when you genuinely need the result in the same turn. Reserve `wait: true` + `timeout_ms` for hard-timeout cancellation. Never busy-poll in a loop with `wait_ms: 0`.',
-        '- Completion discipline: never claim completion or push/report done while a required child (`reviewer`, `worker`, `explorer`) is still `running`. For true long-running background tasks, tell the human it is running in the background and stop your turn — Metis Host will automatically wake you with a `<METIS_CHILD_NOTIFICATION>` when background children finish or need approval.',
+        '- Completion discipline: never claim completion or push/report done while any delegated child you spawned is still `running`. For true long-running background tasks, tell the human it is running in the background and stop your turn — Metis Host will automatically wake you with a `<METIS_CHILD_NOTIFICATION>` when background children finish or need approval.',
       )
       rosterLines.push('</DELEGATION_ROSTER>')
       blocks.push(rosterLines.join('\n'))
@@ -392,11 +412,14 @@ function buildLayer2BRuntimeBoundaries(
 }
 
 /**
- * Compose Metis' engine-neutral dynamic prompt stack:
+ * Compose Metis' static, engine-neutral System Prompt stack:
  * - Layer 1 (`metis-identity`): identity, METIS_HOME boundary, Glass Box, REFUSAL_IS_FINAL
  * - Layer 2A (`metis-role`): role spec prompt + promptAppend + model-family trait delta + promptOverlays
  * - Layer 2B (`metis-runtime-boundaries`): live `<ROLE_BOUNDARIES>`, `<DELEGATED_SUBAGENT>`, and `<DELEGATION_ROSTER>`
- * - Layer 3 (`metis-work-context`): optional Work OS / session task context
+ *
+ * Volatile Work OS context is NEVER placed in System Prompt; it is delivered
+ * dynamically via the `<METIS_EXECUTION_CONTEXT>` wire channel to preserve
+ * KV prefix caching and keep ACP/DSH behavior isomorphic.
  */
 export function composeMetisPromptStack(
   input: ComposeMetisPromptStackInput,
@@ -426,14 +449,6 @@ export function composeMetisPromptStack(
     sections.push({
       id: 'metis-runtime-boundaries',
       content: boundaries,
-    })
-  }
-
-  const workContext = input.workContext?.trim()
-  if (workContext && workContext.length > 0) {
-    sections.push({
-      id: 'metis-work-context',
-      content: `# Work Context\n\n${workContext}`,
     })
   }
 

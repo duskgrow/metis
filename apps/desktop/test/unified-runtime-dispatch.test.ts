@@ -2404,3 +2404,156 @@ test("runtime:sessionEvents legacy 404 fallback preserves M2/M3 plan, configOpti
     await adapter.dispose();
   }
 });
+
+test("Stream C: sessions:create forwards workId to /api/metis/sessions and falls back to /api/metis/work/bind on legacy 404 nodes", async () => {
+  const fetchCalls: Array<{
+    path: string;
+    method: string;
+    body?: Record<string, unknown>;
+  }> = [];
+  let legacy404 = false;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method) => {
+        if (service === "session" && method === "create") {
+          return { sessionId: "dsh-legacy-work-1" };
+        }
+        return {};
+      },
+      fetchJson: (path, init) => {
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        fetchCalls.push({ path, method, body });
+
+        if (path === "/api/metis/sessions" && method === "POST") {
+          if (legacy404) throw ROUTE_404_ERR(path);
+          return {
+            ok: true,
+            sessionId: "dsh-atomic-work-1",
+            session: {
+              sessionId: "dsh-atomic-work-1",
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              workId: body?.workId,
+              state: "idle",
+              archived: false,
+              capabilities: {
+                supportsQueue: true,
+                supportsSteer: true,
+                supportsFork: true,
+                supportsDelete: true,
+                supportsResume: true,
+                supportsQuestions: true,
+                supportsPermissionModes: true,
+                supportsTurnDiff: true,
+                supportsSubagentCancel: true,
+                supportsCompact: true,
+              },
+            },
+          };
+        }
+
+        if (path === "/api/metis/acp/sessions" && method === "POST") {
+          return {
+            ok: true,
+            sessionId: "acp-legacy-work-1",
+            session: {
+              sessionId: "acp-legacy-work-1",
+              driverId: "agy",
+              cwd: "/repo/metis",
+              state: "idle",
+            },
+          };
+        }
+
+        if (path === "/api/metis/work/bind" && method === "POST") {
+          return {
+            ok: true,
+            bound: true,
+            sessionId: body?.sessionId,
+            workId: body?.workId,
+          };
+        }
+
+        throw ROUTE_404_ERR(path);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    // 1. Unified node forwards workId directly to POST /api/metis/sessions
+    const unifiedRes = await adapter.call<{
+      sessionId: string;
+      session?: { workId?: string };
+    }>("local-private", "sessions:create", {
+      nodeId: "local-private",
+      cwd: "/repo/metis",
+      roleId: "planner",
+      workId: "wrk_atomic_42",
+    });
+    assert.equal(unifiedRes.ok, true);
+    if (unifiedRes.ok) {
+      assert.equal(unifiedRes.data.session?.workId, "wrk_atomic_42");
+    }
+    const unifiedPost = fetchCalls.find(
+      (c) => c.path === "/api/metis/sessions" && c.method === "POST",
+    );
+    assert.equal(unifiedPost?.body?.workId, "wrk_atomic_42");
+    assert.equal(
+      fetchCalls.some((c) => c.path === "/api/metis/work/bind"),
+      false,
+      "unified atomic bind must NOT make an extra /api/metis/work/bind call",
+    );
+
+    // 2. Legacy 404 node falls back to /api/metis/work/bind for both ACP and DSH
+    legacy404 = true;
+    const legacyAcp = await adapter.call<{
+      sessionId: string;
+      workId?: string;
+      session?: { workId?: string };
+    }>("local-private", "sessions:create", {
+      nodeId: "local-private",
+      provider: "acp:agy",
+      cwd: "/repo/metis",
+      workId: "wrk_legacy_acp",
+    });
+    assert.equal(legacyAcp.ok, true);
+    if (legacyAcp.ok) {
+      assert.equal(legacyAcp.data.sessionId, "acp-legacy-work-1");
+      assert.equal(legacyAcp.data.session?.workId, "wrk_legacy_acp");
+    }
+
+    const legacyDsh = await adapter.call<{
+      sessionId: string;
+      workId?: string;
+    }>("local-private", "sessions:create", {
+      nodeId: "local-private",
+      cwd: "/repo/metis",
+      workId: "wrk_legacy_dsh",
+    });
+    assert.equal(legacyDsh.ok, true);
+    if (legacyDsh.ok) {
+      assert.equal(legacyDsh.data.sessionId, "dsh-legacy-work-1");
+      assert.equal(legacyDsh.data.workId, "wrk_legacy_dsh");
+    }
+
+    const bindCalls = fetchCalls.filter((c) => c.path === "/api/metis/work/bind");
+    assert.equal(bindCalls.length, 2);
+    assert.equal(bindCalls[0]?.body?.workId, "wrk_legacy_acp");
+    assert.equal(bindCalls[1]?.body?.workId, "wrk_legacy_dsh");
+  } finally {
+    await adapter.dispose();
+  }
+});

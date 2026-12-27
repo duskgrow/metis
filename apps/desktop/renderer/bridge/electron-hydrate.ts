@@ -531,6 +531,14 @@ export function mergeNodeSessions(
     const nextRoleId = s.roleId ?? prev.roleId;
     const nextRoleName = s.roleName ?? prev.roleName;
     const nextOnAsk = s.onAsk ?? prev.onAsk;
+    const nextWorkId = s.workId ?? prev.workId;
+    const nextWorkContextMeta =
+      s.workContextMeta !== undefined
+        ? {
+            ...s.workContextMeta,
+            sections: [...s.workContextMeta.sections],
+          }
+        : prev.workContextMeta;
     const nextDelegationDepth = s.delegationDepth ?? prev.delegationDepth;
     const nextSessionGrants =
       s.sessionGrants !== undefined
@@ -689,6 +697,15 @@ export function mergeNodeSessions(
       ...(nextRoleId !== undefined ? { roleId: nextRoleId } : {}),
       ...(nextRoleName !== undefined ? { roleName: nextRoleName } : {}),
       ...(nextOnAsk !== undefined ? { onAsk: nextOnAsk } : {}),
+      ...(nextWorkId !== undefined ? { workId: nextWorkId } : {}),
+      ...(nextWorkContextMeta !== undefined
+        ? {
+            workContextMeta: {
+              ...nextWorkContextMeta,
+              sections: [...nextWorkContextMeta.sections],
+            },
+          }
+        : {}),
       ...(nextDelegationDepth !== undefined
         ? { delegationDepth: nextDelegationDepth }
         : {}),
@@ -1307,6 +1324,15 @@ export function normalizeHostSessionSummaries(
       ...(summary.roleId ? { roleId: summary.roleId } : {}),
       ...(summary.roleName ? { roleName: summary.roleName } : {}),
       ...(summary.onAsk ? { onAsk: summary.onAsk } : {}),
+      ...(summary.workId ? { workId: summary.workId as SessionItem["workId"] } : {}),
+      ...(summary.workContextMeta
+        ? {
+            workContextMeta: {
+              ...summary.workContextMeta,
+              sections: [...summary.workContextMeta.sections],
+            },
+          }
+        : {}),
       ...(summary.delegationDepth !== undefined
         ? { delegationDepth: summary.delegationDepth }
         : {}),

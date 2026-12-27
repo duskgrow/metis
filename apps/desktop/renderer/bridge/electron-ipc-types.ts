@@ -367,6 +367,7 @@ export interface ElectronDesktopApi {
       cwd?: string;
       workspaceId?: string;
       sessionId?: string;
+      workId?: string;
       provider?: string;
       engineId?: string;
       model?: string;

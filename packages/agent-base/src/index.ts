@@ -40,7 +40,8 @@ const SHELL_TOOL_NAMES = new Set([
 const FILE_MUTATION_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch'])
 
 const METIS_WORK_READ_TOOLS = new Set(['work_query', 'work_recall'])
-const METIS_WORK_WRITE_TOOLS = new Set(['work_mutate', 'work_signal'])
+const METIS_WORK_SIGNAL_TOOLS = new Set(['work_signal'])
+const METIS_WORK_WRITE_TOOLS = new Set(['work_mutate'])
 const METIS_CONFIG_PROPOSE_TOOL = 'config_propose'
 
 const MCP_SERVER_INPUT_KEYS = ['ServerName', 'serverName', 'server_name', 'server'] as const
@@ -250,7 +251,9 @@ export function classifyDshMcpAccess(
   if (annotations?.readOnlyHint === true) return 'read'
   if (isMetisWorkMcpServer(parsed.mcpServer) && parsed.mcpTool !== undefined) {
     const toolLower = parsed.mcpTool.trim().toLowerCase()
-    if (METIS_WORK_READ_TOOLS.has(toolLower)) return 'read'
+    if (METIS_WORK_READ_TOOLS.has(toolLower) || METIS_WORK_SIGNAL_TOOLS.has(toolLower)) {
+      return 'read'
+    }
     if (METIS_WORK_WRITE_TOOLS.has(toolLower)) return 'write'
   }
   return 'unknown'
@@ -320,12 +323,20 @@ export interface MetisDelegationServiceLike {
   ): Promise<MetisNativeToolResult>
 }
 
+export interface MetisWorkToolDefinitionLike {
+  readonly name: MetisWorkToolName
+  readonly description: string
+  readonly inputSchema?: Readonly<Record<string, unknown>>
+  readonly parameters?: Readonly<Record<string, unknown>>
+}
+
 export interface MetisWorkServiceLike {
   callTool(
     ctx: MetisNativeToolCallContext,
     tool: MetisWorkToolName,
     args: Record<string, unknown>,
   ): Promise<MetisNativeToolResult>
+  getToolDefinitionsForSession?(sessionId: string): readonly MetisWorkToolDefinitionLike[] | undefined
 }
 
 export interface MetisConfigProposePreview {
@@ -357,6 +368,7 @@ export interface MetisSessionPolicyProvider {
   readonly getDeniedToolNames?: (sessionId: string) => readonly string[] | undefined
   readonly getSessionCapabilities?: (sessionId: string) => readonly string[] | undefined
   readonly getSessionOrigin?: (sessionId: string) => string | undefined
+  readonly onPolicyChanged?: (listener: (sessionId: string) => void) => () => void
 }
 
 export interface DshNativeToolOutputDefinitionLike {
@@ -478,6 +490,7 @@ export interface AgentBaseContextLike {
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
   readonly metisWorkService?: MetisWorkServiceLike
+  readonly agents?: { get?(sessionId: string): DshAgentLike | undefined }
   readonly workingDirectory?: { get?(session: unknown): unknown }
   readonly systemPrompt?: DshSystemPromptServiceLike
   readonly tools?: ToolsServiceLike
@@ -585,6 +598,8 @@ interface ToolScopeLike {
 const METIS_IDENTITY_SECTION_ORDER = 10
 const METIS_SESSION_PROMPT_SECTION_ORDER = 50
 const RESERVED_PTC_TRANSPORT_TOOL = 'run_code'
+const MAX_TRACKED_LIVE_AGENTS = 512
+const METIS_AGENT_BASE_POLICY_MANAGED_SYMBOL = Symbol.for('metis.agentBase.policyManaged')
 
 function nonEmptyTrimmedString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -1179,15 +1194,12 @@ const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = 
 export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[] = [
   {
     name: 'work_query',
-    description: 'Read work, list, ready frontier, graph, digest, status, or subs.',
+    description: 'Query work, list, frontier, or graph.',
     parameters: {
       type: 'object',
       properties: {
-        op: {
-          type: 'string',
-          enum: ['show', 'list', 'ready', 'frontier', 'digest', 'graph', 'status', 'subs'],
-        },
-        id: { type: 'string' },
+        op: { type: 'string', enum: ['show', 'list', 'frontier', 'graph'] },
+        workId: { type: 'string' },
         status: { type: 'array', items: { type: 'string' } },
         project: { type: 'string' },
         limit: { type: 'integer' },
@@ -1207,30 +1219,26 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
   },
   {
     name: 'work_mutate',
-    description:
-      'Create/update/transition work, edge, supersede, compost, inherit, artifact, mount, or handback.',
+    description: 'Create/update/transition work or edges.',
     parameters: {
       type: 'object',
       properties: {
-        op: {
+        op: { type: 'string', enum: ['create', 'update', 'transition', 'edge'] },
+        workId: { type: 'string' },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        livingSpec: { type: 'string' },
+        status: { type: 'string', enum: ['shaping', 'ready', 'active', 'blocked', 'review'] },
+        acceptance: { type: 'array', items: { type: 'string' } },
+        parentId: { type: 'string' },
+        toWorkId: { type: 'string' },
+        edgeKind: {
           type: 'string',
-          enum: [
-            'create',
-            'update',
-            'transition',
-            'edge',
-            'supersede',
-            'compost',
-            'inherit',
-            'artifact',
-            'mount',
-            'handback',
-          ],
+          enum: ['parent_of', 'blocks', 'supersedes', 'contradicts', 'discovered_from', 'relates_to'],
         },
-        id: { type: 'string' },
+        remove: { type: 'boolean' },
+        reason: { type: 'string' },
         rev: { type: 'integer' },
-        data: { type: 'object' },
-        override: { type: 'object' },
       },
       required: ['op'],
     },
@@ -1246,13 +1254,14 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
   },
   {
     name: 'work_recall',
-    description: 'Chain-of-recall: search memory, fetch artifact L1/L2/L3, run, or events.',
+    description: 'Recall memory, artifact, events, or run.',
     parameters: {
       type: 'object',
       properties: {
         op: { type: 'string', enum: ['search', 'artifact', 'events', 'run'] },
-        id: { type: 'string' },
-        q: { type: 'string' },
+        workId: { type: 'string' },
+        targetId: { type: 'string' },
+        query: { type: 'string' },
         layer: { type: 'string', enum: ['l1', 'l2', 'l3'] },
         afterSeq: { type: 'integer' },
         maxBytes: { type: 'integer' },
@@ -1273,18 +1282,37 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
   },
   {
     name: 'work_signal',
-    description: 'Emit human_action, friction, andon, review_rating, or ack_read signal.',
+    description: 'Emit work signal or artifact.',
     parameters: {
       type: 'object',
       properties: {
         op: {
           type: 'string',
-          enum: ['human_action', 'friction', 'andon', 'review_rating', 'ack_read'],
+          enum: [
+            'stage_ready',
+            'needs_input',
+            'propose_split',
+            'report_blocker',
+            'report_artifact',
+            'update_spec',
+          ],
         },
         workId: { type: 'string' },
-        runId: { type: 'string' },
         summary: { type: 'string' },
-        payload: { type: 'object' },
+        targetStage: { type: 'string', enum: ['ready', 'active', 'review'] },
+        artifactKind: {
+          type: 'string',
+          enum: ['spec', 'decision', 'proof', 'note', 'lesson', 'digest'],
+        },
+        title: { type: 'string' },
+        path: { type: 'string' },
+        content: { type: 'string' },
+        blockerWorkId: { type: 'string' },
+        nonBlocking: { type: 'boolean' },
+        children: { type: 'array', items: { type: 'object' } },
+        livingSpec: { type: 'string' },
+        acceptance: { type: 'array', items: { type: 'string' } },
+        expectedOutputs: { type: 'array', items: { type: 'object' } },
       },
       required: ['op'],
     },
@@ -1299,6 +1327,59 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
     },
   },
 ]
+
+const METIS_WORK_TOOL_SPEC_BY_NAME: ReadonlyMap<
+  MetisWorkToolName,
+  NativeToolSpec<MetisWorkToolName>
+> = new Map(METIS_WORK_TOOL_SPECS.map((spec) => [spec.name, spec]))
+
+function resolveDynamicWorkToolSpecs(
+  workService: MetisWorkServiceLike,
+  sessionId: string,
+  ctx: AgentBaseContextLike,
+): readonly NativeToolSpec<MetisWorkToolName>[] {
+  if (typeof workService.getToolDefinitionsForSession !== 'function') {
+    return METIS_WORK_TOOL_SPECS
+  }
+  try {
+    const dynamicDefs = workService.getToolDefinitionsForSession(sessionId)
+    if (!Array.isArray(dynamicDefs)) {
+      return METIS_WORK_TOOL_SPECS
+    }
+    const specs: NativeToolSpec<MetisWorkToolName>[] = []
+    const seen = new Set<string>()
+    for (const def of dynamicDefs) {
+      if (!def || typeof def !== 'object') continue
+      const base = METIS_WORK_TOOL_SPEC_BY_NAME.get(def.name)
+      if (!base || seen.has(def.name)) continue
+      seen.add(def.name)
+      const rawParams = def.inputSchema ?? def.parameters
+      const parameters =
+        rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+          ? (rawParams as Record<string, unknown>)
+          : base.parameters
+      specs.push({
+        name: base.name,
+        description:
+          typeof def.description === 'string' && def.description.trim().length > 0
+            ? def.description
+            : base.description,
+        parameters,
+        ...(base.concurrencySafe !== undefined ? { concurrencySafe: base.concurrencySafe } : {}),
+        ...(base.presentCall !== undefined ? { presentCall: base.presentCall } : {}),
+      })
+    }
+    return specs
+  } catch (error) {
+    safeLogWarn(
+      ctx,
+      `[metis-base] failed to resolve dynamic work tool definitions for session "${sessionId}": ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+    return METIS_WORK_TOOL_SPECS
+  }
+}
 
 function requiredCapabilityForWorkTool(tool: MetisWorkToolName): 'work.read' | 'work.signal' | 'work.mutate' {
   if (tool === 'work_mutate') return 'work.mutate'
@@ -1609,7 +1690,9 @@ export function decideMetisDshToolPermission(
   }
   if (!mode || mode === 'full-access') return 'allow'
   const strippedLower = strippedToolName.toLowerCase()
-  if (METIS_WORK_READ_TOOLS.has(strippedLower)) return 'allow'
+  if (METIS_WORK_READ_TOOLS.has(strippedLower) || METIS_WORK_SIGNAL_TOOLS.has(strippedLower)) {
+    return 'allow'
+  }
   if (METIS_WORK_WRITE_TOOLS.has(strippedLower)) {
     return mode === 'plan' ? 'deny' : 'ask'
   }
@@ -1660,11 +1743,61 @@ export function apply(
   const brandName = config.brandName ?? 'Metis'
   const personaNote = config.personaNote?.trim()
   const scopedPromptRegisteredAgents = new WeakSet<object>()
+  const agentPolicyDisposers = new WeakMap<
+    object,
+    {
+      readonly restrict: (() => void)[]
+      readonly nativeTools: (() => void)[]
+      readonly prompt: (() => void)[]
+    }
+  >()
+  const trackedAgentsBySessionId = new Map<string, DshAgentLike>()
+  const subscribedPolicyProviders = new WeakSet<object>()
   const pendingApprovalByCallId = new Map<string, PendingApprovalEnrichment>()
   const pendingApprovalByFallbackKey = new Map<
     string,
     PendingApprovalEnrichment[]
   >()
+
+  const disposeRecordedCallbacks = (callbacks: (() => void)[]): void => {
+    for (let i = callbacks.length - 1; i >= 0; i -= 1) {
+      try {
+        callbacks[i]?.()
+      } catch {
+        // Best-effort cleanup of stale DSH tool/restrict/prompt registrations.
+      }
+    }
+    callbacks.length = 0
+  }
+
+  const recordTrackedAgent = (sessionId: string, agent: DshAgentLike): void => {
+    if (trackedAgentsBySessionId.has(sessionId)) {
+      trackedAgentsBySessionId.delete(sessionId)
+    }
+    trackedAgentsBySessionId.set(sessionId, agent)
+    while (trackedAgentsBySessionId.size > MAX_TRACKED_LIVE_AGENTS) {
+      const oldest = trackedAgentsBySessionId.keys().next().value
+      if (oldest === undefined) break
+      trackedAgentsBySessionId.delete(oldest)
+    }
+  }
+
+  const resolveTrackedLiveAgent = (sessionId: string): DshAgentLike | undefined => {
+    const tracked = trackedAgentsBySessionId.get(sessionId)
+    if (tracked) return tracked
+    const agentsSvc = (safeGetService(ctx, 'agents') ??
+      safeReadServiceProperty(ctx, 'agents')) as
+      | { get?(id: string): DshAgentLike | undefined }
+      | undefined
+    if (typeof agentsSvc?.get === 'function') {
+      try {
+        return agentsSvc.get(sessionId)
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
 
   const pruneExpiredApprovals = (nowMs: number): void => {
     for (const [key, entry] of pendingApprovalByCallId) {
@@ -2120,18 +2253,20 @@ export function apply(
       { prepend: true },
     )
 
-    ctx.on('agent/created', (payload: unknown) => {
-      const agent =
-        typeof payload === 'object' && payload !== null && 'agent' in payload
-          ? (payload as { readonly agent?: DshAgentLike }).agent
-          : undefined
-      if (!agent) return
-
-      const sessionId =
-        extractDshSessionId(agent.session) ?? extractDshSessionId(agent)
-      if (sessionId === undefined) return
+    const reconcileAgentPolicy = (agent: DshAgentLike, sessionId: string): void => {
+      let disposerBucket = agentPolicyDisposers.get(agent)
+      if (!disposerBucket) {
+        disposerBucket = { restrict: [], nativeTools: [], prompt: [] }
+        agentPolicyDisposers.set(agent, disposerBucket)
+      } else {
+        disposeRecordedCallbacks(disposerBucket.nativeTools)
+        disposeRecordedCallbacks(disposerBucket.restrict)
+        disposeRecordedCallbacks(disposerBucket.prompt)
+        scopedPromptRegisteredAgents.delete(agent)
+      }
 
       const policyProvider = resolveMetisSessionPolicyProvider(ctx, agent.ctx)
+      ensurePolicySubscription(policyProvider)
       const agentTools = resolveAgentToolsService(agent)
 
       let isSidecarOrigin = false
@@ -2186,7 +2321,10 @@ export function apply(
         )
         if (validDenied.length > 0) {
           try {
-            agentTools.restrict({ deny: validDenied })
+            const disposeRestrict = agentTools.restrict({ deny: validDenied })
+            if (typeof disposeRestrict === 'function') {
+              disposerBucket.restrict.push(disposeRestrict as () => void)
+            }
           } catch (error) {
             safeLogWarn(
               ctx,
@@ -2208,7 +2346,10 @@ export function apply(
         )
         if (validDenied.length > 0) {
           try {
-            agentTools.restrict({ deny: validDenied })
+            const disposeRestrict = agentTools.restrict({ deny: validDenied })
+            if (typeof disposeRestrict === 'function') {
+              disposerBucket.restrict.push(disposeRestrict as () => void)
+            }
           } catch (error) {
             safeLogWarn(
               ctx,
@@ -2258,7 +2399,7 @@ export function apply(
             for (const spec of METIS_DELEGATION_TOOL_SPECS) {
               if (deniedSet.has(spec.name)) continue
               try {
-                agentTools.register(
+                const disposeTool = agentTools.register(
                   buildNativeToolDefinition(
                     spec,
                     ctx,
@@ -2268,6 +2409,9 @@ export function apply(
                       delegationService.callTool(callCtx, tool, args),
                   ),
                 )
+                if (typeof disposeTool === 'function') {
+                  disposerBucket.nativeTools.push(disposeTool as () => void)
+                }
               } catch (error) {
                 safeLogWarn(
                   ctx,
@@ -2288,7 +2432,7 @@ export function apply(
             for (const spec of METIS_CONFIG_TOOL_SPECS) {
               if (deniedSet.has(spec.name)) continue
               try {
-                agentTools.register(
+                const disposeTool = agentTools.register(
                   buildNativeToolDefinition(
                     spec,
                     ctx,
@@ -2298,6 +2442,9 @@ export function apply(
                       configService.callTool(callCtx, tool, args),
                   ),
                 )
+                if (typeof disposeTool === 'function') {
+                  disposerBucket.nativeTools.push(disposeTool as () => void)
+                }
               } catch (error) {
                 safeLogWarn(
                   ctx,
@@ -2311,14 +2458,15 @@ export function apply(
 
           const workService = resolveMetisWorkService(ctx, agent.ctx)
           if (workService !== undefined) {
-            for (const spec of METIS_WORK_TOOL_SPECS) {
+            const workSpecs = resolveDynamicWorkToolSpecs(workService, sessionId, ctx)
+            for (const spec of workSpecs) {
               if (deniedSet.has(spec.name)) continue
               const requiredCap = requiredCapabilityForWorkTool(spec.name)
               if (capabilitySet !== undefined && !capabilitySet.has(requiredCap)) {
                 continue
               }
               try {
-                agentTools.register(
+                const disposeTool = agentTools.register(
                   buildNativeToolDefinition(
                     spec,
                     ctx,
@@ -2328,6 +2476,9 @@ export function apply(
                       workService.callTool(callCtx, tool, args),
                   ),
                 )
+                if (typeof disposeTool === 'function') {
+                  disposerBucket.nativeTools.push(disposeTool as () => void)
+                }
               } catch (error) {
                 safeLogWarn(
                   ctx,
@@ -2361,12 +2512,15 @@ export function apply(
             if (!sectionId || !content || seenIds.has(sectionId)) continue
             seenIds.add(sectionId)
             try {
-              agentSystemPrompt.section({
+              const disposeSection = agentSystemPrompt.section({
                 name: sectionId,
                 order: METIS_SESSION_PROMPT_SECTION_ORDER + orderOffset,
                 text: content,
                 interpolate: false,
               })
+              if (typeof disposeSection === 'function') {
+                disposerBucket.prompt.push(disposeSection as () => void)
+              }
               registeredAny = true
               orderOffset += 1
             } catch (error) {
@@ -2383,6 +2537,84 @@ export function apply(
           }
         }
       }
+
+      try {
+        Object.defineProperty(agent, METIS_AGENT_BASE_POLICY_MANAGED_SYMBOL, {
+          value: true,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        })
+      } catch {
+        // Ignore frozen or non-extensible agent objects in mocks.
+      }
+    }
+
+    const ensurePolicySubscription = (
+      policyProvider: MetisSessionPolicyProvider | undefined,
+    ): void => {
+      if (
+        !policyProvider ||
+        typeof policyProvider.onPolicyChanged !== 'function' ||
+        subscribedPolicyProviders.has(policyProvider)
+      ) {
+        return
+      }
+      subscribedPolicyProviders.add(policyProvider)
+      const unsubscribe = policyProvider.onPolicyChanged((changedSessionId) => {
+        const sid = nonEmptyTrimmedString(changedSessionId)
+        if (!sid) return
+        const liveAgent = resolveTrackedLiveAgent(sid)
+        if (!liveAgent) return
+        reconcileAgentPolicy(liveAgent, sid)
+      })
+      if (typeof unsubscribe === 'function' && typeof ctx.effect === 'function') {
+        try {
+          ctx.effect(() => unsubscribe)
+        } catch {
+          // Best-effort disposer attachment.
+        }
+      }
+    }
+
+    // Eagerly attach when `metisSessionPolicy` is already provided at plugin init.
+    ensurePolicySubscription(resolveMetisSessionPolicyProvider(ctx))
+
+    ctx.on('agent/created', (payload: unknown) => {
+      const agent =
+        typeof payload === 'object' && payload !== null && 'agent' in payload
+          ? (payload as { readonly agent?: DshAgentLike }).agent
+          : undefined
+      if (!agent) return
+
+      const sessionId =
+        extractDshSessionId(agent.session) ?? extractDshSessionId(agent)
+      if (sessionId === undefined) return
+
+      recordTrackedAgent(sessionId, agent)
+      reconcileAgentPolicy(agent, sessionId)
     })
+
+    const handleAgentTeardown = (payload: unknown): void => {
+      const agent =
+        typeof payload === 'object' && payload !== null && 'agent' in payload
+          ? (payload as { readonly agent?: DshAgentLike }).agent
+          : undefined
+      const sidFromPayload =
+        typeof payload === 'object' && payload !== null && 'sessionId' in payload
+          ? nonEmptyTrimmedString((payload as { readonly sessionId?: unknown }).sessionId)
+          : undefined
+      const sessionId =
+        sidFromPayload ??
+        (agent ? extractDshSessionId(agent.session) ?? extractDshSessionId(agent) : undefined)
+      if (sessionId !== undefined) {
+        const current = trackedAgentsBySessionId.get(sessionId)
+        if (!agent || current === agent) {
+          trackedAgentsBySessionId.delete(sessionId)
+        }
+      }
+    }
+    ctx.on('agent/disposed', handleAgentTeardown)
+    ctx.on('agent/closed', handleAgentTeardown)
   }
 }

@@ -315,7 +315,7 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
       }),
     ),
   );
-  assert.ok(shapingDrawerHtml.includes(">整理就绪<"));
+  assert.ok(shapingDrawerHtml.includes(">标记就绪<"));
   assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-shaping"'));
   assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-done"'));
   assert.equal(shapingDrawerHtml.includes(">待审<"), false);

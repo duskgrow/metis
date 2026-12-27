@@ -728,7 +728,7 @@ describe('Work OS v2 M1: Schema v4, ExecutionLeases, Binary CAS, Bidirectional G
     assert.equal(liveNeedsInput.stopReason, 'needs_input')
   })
 
-  it('allows new structured work_signal ops in readOnly MCP roles while keeping byte budget <= 2048 B', async (t) => {
+  it('enforces role-scoped V2 work_signal ops in readOnly roles with monotonic byte budgets <= 2350 B', async (t) => {
     const cleanup = createLifoCleanup(t)
     const dataDir = createTempDir(cleanup)
     const kernel = createWorkKernel({
@@ -738,70 +738,112 @@ describe('Work OS v2 M1: Schema v4, ExecutionLeases, Binary CAS, Bidirectional G
     })
     cleanup.add(() => kernel.close())
 
-    // Verify exact MCP schema byte budget lock
+    // Verify monotonic 5-role MCP schema byte budget lock
+    const explorerBytes = getWorkMcpToolsByteSize('explorer')
+    const reviewerBytes = getWorkMcpToolsByteSize('reviewer')
+    const workerBytes = getWorkMcpToolsByteSize('worker')
+    const plannerBytes = getWorkMcpToolsByteSize('planner')
     const execBytes = getWorkMcpToolsByteSize('execute')
     const askBytes = getWorkMcpToolsByteSize('ask')
-    assert.equal(execBytes, 1726)
-    assert.equal(askBytes, 1292)
-    assert.ok(execBytes <= 2048, `execute MCP schema must stay <= 2048 B, got ${execBytes}`)
+    assert.equal(askBytes, explorerBytes)
+    assert.ok(explorerBytes < reviewerBytes)
+    assert.ok(reviewerBytes < workerBytes)
+    assert.ok(workerBytes < plannerBytes)
+    assert.ok(plannerBytes <= 1850, `planner MCP schema must stay <= 1850 B, got ${plannerBytes}`)
+    assert.ok(execBytes <= 2350, `execute MCP schema must stay <= 2350 B, got ${execBytes}`)
 
     const work = (await kernel.createWork({ title: 'Read-only signal target work', status: 'shaping' })).work
+    const plannerServer = createWorkMcpServer(kernel, {
+      role: 'planner',
+      boundWorkId: work.id,
+      actor: 'planner-1',
+    })
+    const workerServer = createWorkMcpServer(kernel, {
+      role: 'worker',
+      boundWorkId: work.id,
+      actor: 'worker-1',
+    })
     const auditServer = createWorkMcpServer(kernel, {
       role: 'audit',
       boundWorkId: work.id,
       actor: 'reviewer-1',
     })
+    assert.equal(plannerServer.isReadOnlyRole, true)
+    assert.equal(workerServer.isReadOnlyRole, true)
     assert.equal(auditServer.isReadOnlyRole, true)
 
-    // All 5 new ops succeed in readOnly mode without work_mutate!
-    const stageReady = (await auditServer.callTool('work_signal', {
+    // 1. planner: stage_ready, needs_input, propose_split, update_spec succeed without work_mutate
+    const stageReady = (await plannerServer.callTool('work_signal', {
       op: 'stage_ready',
       summary: 'Spec clarified and ready for execution',
-      payload: { targetStage: 'ready' },
+      targetStage: 'ready',
     })) as { event: { type: string; payload: Record<string, unknown> } }
     assert.equal(stageReady.event.type, 'signal.stage_ready')
     assert.equal(stageReady.event.payload.targetStage, 'ready')
 
-    const needsInput = (await auditServer.callTool('work_signal', {
+    const needsInput = (await plannerServer.callTool('work_signal', {
       op: 'needs_input',
       summary: 'Should we keep backward-compat route alias?',
       payload: { options: ['Keep', 'Remove'] },
     })) as { event: { type: string } }
     assert.equal(needsInput.event.type, 'signal.needs_input')
 
-    const proposeSplit = (await auditServer.callTool('work_signal', {
+    const proposeSplit = (await plannerServer.callTool('work_signal', {
       op: 'propose_split',
       summary: 'Proposed 2 independent milestone slices',
-      payload: {
-        children: [
-          {
-            tempId: 'c1',
-            title: 'Deliver backend lease storage',
-            boundaryReason: 'independent_deliverable',
-            expectedOutputs: [{ title: 'Schema v4 migration' }],
-          },
-        ],
-      },
+      children: [
+        {
+          tempId: 'c1',
+          title: 'Deliver backend lease storage',
+          boundaryReason: 'independent_deliverable',
+          expectedOutputs: [{ title: 'Schema v4 migration' }],
+        },
+      ],
     })) as { event: { type: string }; validation?: { valid: boolean } }
     assert.equal(proposeSplit.event.type, 'signal.propose_split')
     assert.equal(proposeSplit.validation?.valid, true)
 
-    const reportBlocker = (await auditServer.callTool('work_signal', {
+    const updatedSpec = (await plannerServer.callTool('work_signal', {
+      op: 'update_spec',
+      summary: 'Finalized shaping living spec',
+      livingSpec: '## Plan\nDeliver lease storage cleanly.',
+      acceptance: ['All tests pass'],
+    })) as { work: { livingSpec: string; acceptance: readonly string[] }; event: { type: string } }
+    assert.equal(updatedSpec.event.type, 'signal.update_spec')
+    assert.equal(updatedSpec.work.livingSpec, '## Plan\nDeliver lease storage cleanly.')
+    assert.deepEqual(updatedSpec.work.acceptance, ['All tests pass'])
+
+    // 2. worker: report_blocker succeeds, while report_artifact(review) is denied
+    const reportBlocker = (await workerServer.callTool('work_signal', {
       op: 'report_blocker',
       summary: 'Waiting for upstream schema lock',
       payload: { kind: 'upstream_work' },
     })) as { event: { type: string } }
     assert.equal(reportBlocker.event.type, 'signal.report_blocker')
 
+    // 3. audit/reviewer: report_artifact(review) persists CAS artifact + signal; propose_split is denied
     const reportArtifact = (await auditServer.callTool('work_signal', {
       op: 'report_artifact',
       summary: 'Independent review completed',
-      payload: { kind: 'review', title: 'M1 Review', verdict: 'approved' },
-    })) as { event: { type: string; payload: Record<string, unknown> } }
+      artifactKind: 'review',
+      title: 'M1 Review',
+      verdict: 'approved',
+    })) as { event: { type: string; payload: Record<string, unknown> }; artifact?: { id: string; kind: string } }
     assert.equal(reportArtifact.event.type, 'signal.report_artifact')
     assert.equal(reportArtifact.event.payload.verdict, 'approved')
+    assert.equal(reportArtifact.artifact?.kind, 'review')
 
-    // Work record itself remained strictly untouched by readOnly role (only append-only signals written)
+    await assert.rejects(
+      () =>
+        auditServer.callTool('work_signal', {
+          op: 'propose_split',
+          summary: 'Reviewer cannot propose split',
+          children: [{ title: 'Blocked', boundaryReason: 'independent_deliverable' }],
+        }),
+      (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_FORBIDDEN_IN_ASK_MODE',
+    )
+
+    // Work status itself remained strictly untouched by readOnly roles
     assert.equal(kernel.requireWork(work.id).status, 'shaping')
 
     // Existing mutating signals (review_rating, ack_read) and work_mutate remain blocked in readOnly role

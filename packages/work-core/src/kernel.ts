@@ -87,6 +87,9 @@ import type {
 import {
   compileBootContext,
   type CompileBootContextRequest,
+  compileSessionWorkContext,
+  type CompileSessionWorkContextOptions,
+  type CompiledSessionWorkContext,
   type PendingRunInputRecord,
   readPendingRunInputsFromRepo,
   rotateRunIfNeeded,
@@ -553,9 +556,33 @@ export class WorkKernel {
         }
       }
 
+      let nextTraits: Record<string, unknown> | undefined
+      if (
+        nextStatus !== current.status &&
+        current.traits.lastStageReady !== undefined &&
+        current.traits.lastStageReady !== null
+      ) {
+        const rawHint = current.traits.lastStageReady
+        const hintFromStage =
+          rawHint && typeof rawHint === 'object' && !Array.isArray(rawHint)
+            ? (rawHint as Record<string, unknown>).fromStage
+            : undefined
+        const preserveShapingReadyHint =
+          current.status === 'shaping' &&
+          nextStatus === 'ready' &&
+          (hintFromStage === undefined || hintFromStage === null || hintFromStage === 'shaping')
+        if (!preserveShapingReadyHint) {
+          nextTraits = {
+            ...current.traits,
+            lastStageReady: null,
+          }
+        }
+      }
+
       const work = this.repo.updateWork(id, {
         status: nextStatus,
         cadenceState: nextCadenceState,
+        ...(nextTraits !== undefined ? { traits: nextTraits } : {}),
         expectedRevision: opts.expectedRevision,
       })
 
@@ -850,6 +877,13 @@ export class WorkKernel {
       ...req,
       attentionPolicy: req.attentionPolicy ?? this.attentionPolicy,
     })
+  }
+
+  compileSessionWorkContext(
+    workId: WorkId,
+    opts?: CompileSessionWorkContextOptions,
+  ): CompiledSessionWorkContext {
+    return compileSessionWorkContext(this.repo, workId, opts)
   }
 
   rotateRunIfNeeded(runId: RunId, opts?: RotateRunOptions): RotateRunResult {

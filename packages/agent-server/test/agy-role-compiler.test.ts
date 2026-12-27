@@ -827,12 +827,12 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
         'allow',
       )
 
-      // Planner restricts allowedSubagentTypes strictly to ['explorer', 'reviewer']
+      // Planner restricts allowedSubagentTypes strictly to ['explorer'] (D2)
       const plannerRoleForSub = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
       const compiledPlannerForSub = compiler.compileRole(plannerRoleForSub)
       const plannerPolicyPath = compiledPlannerForSub.writeSessionPolicy('conv-planner-sub', workspaceDir)
       const plannerPolicy = JSON.parse(readFileSync(plannerPolicyPath, 'utf8')) as AgySessionHookPolicyFile
-      assert.deepEqual(plannerPolicy.allowedSubagentTypes, ['explorer', 'reviewer'])
+      assert.deepEqual(plannerPolicy.allowedSubagentTypes, ['explorer'])
       assert.equal(
         evaluateAgyPolicyDecision(plannerPolicy, {
           name: 'invoke_subagent',
@@ -845,7 +845,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
           name: 'invoke_subagent',
           args: { TypeName: 'reviewer' },
         }).decision,
-        'allow',
+        'deny',
       )
       assert.equal(
         evaluateAgyPolicyDecision(plannerPolicy, {

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { MetisSessionArtifact } from '@metis/protocol'
 import {
   type Artifact,
@@ -20,6 +20,10 @@ import type {
 } from './metis-file-artifact-store.ts'
 import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
 import type { WorkHostEventBus } from './work-event-bus.ts'
+import {
+  captureInPlaceGitBaseline,
+  type InPlaceGitBaselineSnapshot,
+} from './work-leases.ts'
 
 const MAX_HARVESTED_DIFF_BYTES = 64 * 1024
 
@@ -32,6 +36,7 @@ export interface WorkArtifactBridgeOptions {
   readonly hasLedgerOnDisk: () => boolean
   readonly runGitDiff?: (
     checkoutPath: string,
+    attributedPaths?: readonly string[],
   ) => Promise<{
     readonly stat: string
     readonly statusShort: string
@@ -54,6 +59,11 @@ export interface HarvestRunCompletionArtifactsInput {
   readonly workId: WorkId
   readonly runId: RunId
   readonly checkoutPath?: string | null
+  readonly isolationKind?: 'none' | 'git_worktree'
+  readonly baselineSnapshot?: InPlaceGitBaselineSnapshot | null
+  readonly touchedPaths?: ReadonlySet<string>
+  readonly ranShellExec?: boolean
+  readonly hasConcurrentInPlacePeer?: boolean
   readonly stage?: WorkStatus | null
   readonly originRoleId?: string | null
   readonly assistantText?: string
@@ -63,6 +73,184 @@ export interface HarvestRunCompletionArtifactsInput {
     readonly summary: string
   }>
   readonly actor?: string
+}
+
+export interface RunTouchedPathsSummary {
+  readonly touchedPaths: ReadonlySet<string>
+  readonly ranShellExec: boolean
+}
+
+const WRITE_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  'write',
+  'write_file',
+  'write_to_file',
+  'edit',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'patch',
+  'delete_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
+  'notebook_edit',
+  'create_file',
+])
+
+const SHELL_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  'run_command',
+  'bash',
+  'shell',
+  'exec',
+  'execute',
+  'terminal_exec',
+  'mcp__metis-terminal__run_command',
+])
+
+const APPLY_PATCH_PATH_RE = /^\*{3}\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/gm
+
+function normalizeRelativeWorkspacePath(
+  rawPath: string,
+  checkoutPath: string | null | undefined,
+): string | null {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.includes('\0')) return null
+  if (checkoutPath && checkoutPath.trim().length > 0) {
+    const absRoot = resolve(checkoutPath)
+    const absTarget = isAbsolute(trimmed) ? resolve(trimmed) : resolve(absRoot, trimmed)
+    const rel = relative(absRoot, absTarget)
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
+      return null
+    }
+    return rel.replace(/\\/g, '/')
+  }
+  if (isAbsolute(trimmed)) return null
+  const posix = trimmed.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!posix || posix === '..' || posix.startsWith('../')) return null
+  return posix
+}
+
+function collectPathsFromToolInput(
+  input: unknown,
+  checkoutPath: string | null | undefined,
+  out: Set<string>,
+): void {
+  if (!input || typeof input !== 'object') return
+  const rec = input as Record<string, unknown>
+  const pathKeys = [
+    'path',
+    'file_path',
+    'filePath',
+    'TargetFile',
+    'AbsolutePath',
+    'target_path',
+    'targetPath',
+    'old_path',
+    'new_path',
+    'source',
+    'destination',
+  ]
+  for (const key of pathKeys) {
+    const val = rec[key]
+    if (typeof val === 'string') {
+      const rel = normalizeRelativeWorkspacePath(val, checkoutPath)
+      if (rel) out.add(rel)
+    }
+  }
+  if (Array.isArray(rec.paths)) {
+    for (const item of rec.paths) {
+      if (typeof item === 'string') {
+        const rel = normalizeRelativeWorkspacePath(item, checkoutPath)
+        if (rel) out.add(rel)
+      }
+    }
+  }
+  const patchText =
+    typeof rec.patch === 'string'
+      ? rec.patch
+      : typeof rec.diff === 'string'
+        ? rec.diff
+        : typeof rec.input === 'string'
+          ? rec.input
+          : undefined
+  if (patchText) {
+    APPLY_PATCH_PATH_RE.lastIndex = 0
+    let match: RegExpExecArray | null = APPLY_PATCH_PATH_RE.exec(patchText)
+    while (match !== null) {
+      const candidate = match[1]?.trim()
+      if (candidate) {
+        const rel = normalizeRelativeWorkspacePath(candidate, checkoutPath)
+        if (rel) out.add(rel)
+      }
+      match = APPLY_PATCH_PATH_RE.exec(patchText)
+    }
+  }
+}
+
+/**
+ * Extract workspace-relative POSIX paths touched by mutating tool calls and
+ * whether any shell execution occurred during a Run (across primary + child sessions).
+ */
+export function extractRunTouchedRelativePaths(
+  sessionEvents: readonly unknown[],
+  checkoutPath?: string | null,
+): RunTouchedPathsSummary {
+  const touchedPaths = new Set<string>()
+  let ranShellExec = false
+
+  for (const rawEv of sessionEvents) {
+    if (!rawEv || typeof rawEv !== 'object') continue
+    const ev = rawEv as Record<string, unknown>
+    if (ev.kind !== 'tool_call') continue
+
+    const rawName =
+      typeof ev.toolName === 'string'
+        ? ev.toolName
+        : typeof ev.name === 'string'
+          ? ev.name
+          : ''
+    const normName = rawName.trim().toLowerCase()
+    const baseName = normName.includes('__') ? normName.slice(normName.lastIndexOf('__') + 2) : normName
+    const toolKind = typeof ev.toolKind === 'string' ? ev.toolKind.trim().toLowerCase() : ''
+
+    if (
+      toolKind === 'execute' ||
+      SHELL_TOOL_NAME_SET.has(normName) ||
+      SHELL_TOOL_NAME_SET.has(baseName)
+    ) {
+      ranShellExec = true
+    }
+
+    const isWriteTool =
+      toolKind === 'edit' ||
+      toolKind === 'delete' ||
+      toolKind === 'move' ||
+      WRITE_TOOL_NAME_SET.has(normName) ||
+      WRITE_TOOL_NAME_SET.has(baseName)
+
+    if (!isWriteTool) continue
+
+    collectPathsFromToolInput(ev, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.viewPayload, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.input, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.rawInput, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.args, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.arguments, checkoutPath, touchedPaths)
+    if (Array.isArray(ev.locations)) {
+      for (const loc of ev.locations) {
+        if (loc && typeof loc === 'object' && typeof (loc as Record<string, unknown>).path === 'string') {
+          const rel = normalizeRelativeWorkspacePath(
+            (loc as Record<string, unknown>).path as string,
+            checkoutPath,
+          )
+          if (rel) touchedPaths.add(rel)
+        }
+      }
+    }
+  }
+
+  return { touchedPaths, ranShellExec }
 }
 
 export interface HarvestRunCompletionArtifactsResult {
@@ -188,7 +376,10 @@ function parseGitShortStat(shortStat: string): {
   }
 }
 
-async function defaultCollectGitDiff(checkoutPath: string): Promise<{
+async function defaultCollectGitDiff(
+  checkoutPath: string,
+  attributedPaths?: readonly string[],
+): Promise<{
   readonly stat: string
   readonly statusShort: string
   readonly unifiedDiff: string
@@ -199,11 +390,15 @@ async function defaultCollectGitDiff(checkoutPath: string): Promise<{
   if (!existsSync(checkoutPath) || !existsSync(join(checkoutPath, '.git'))) {
     return null
   }
+  if (attributedPaths !== undefined && attributedPaths.length === 0) {
+    return null
+  }
+  const pathspecArgs = attributedPaths ? ['--', ...attributedPaths] : []
   const [statusShortRaw, shortStatRaw, diffStatRaw, unifiedRaw] = await Promise.all([
-    execGitText(checkoutPath, ['status', '--short']),
-    execGitText(checkoutPath, ['diff', '--shortstat', 'HEAD']),
-    execGitText(checkoutPath, ['diff', '--stat', 'HEAD']),
-    execGitText(checkoutPath, ['diff', 'HEAD']),
+    execGitText(checkoutPath, ['status', '--short', ...pathspecArgs]),
+    execGitText(checkoutPath, ['diff', '--shortstat', 'HEAD', ...pathspecArgs]),
+    execGitText(checkoutPath, ['diff', '--stat', 'HEAD', ...pathspecArgs]),
+    execGitText(checkoutPath, ['diff', 'HEAD', ...pathspecArgs]),
   ])
 
   const statusShort = (statusShortRaw ?? '').trim()
@@ -453,45 +648,106 @@ export class WorkArtifactBridge {
 
     let diffArtifact: Artifact | null = null
     if (input.checkoutPath && input.checkoutPath.trim().length > 0) {
-      const collector = this.options.runGitDiff ?? defaultCollectGitDiff
-      const diffData = await collector(input.checkoutPath).catch(() => null)
-      if (diffData && (diffData.filesChanged > 0 || diffData.unifiedDiff.trim().length > 0)) {
-        const diffContent = [
-          diffData.stat ? `# Diff Stat\n${diffData.stat}` : '',
-          diffData.unifiedDiff ? `\n# Unified Diff\n${diffData.unifiedDiff}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n')
-        const contentHash = sha256Hex(diffContent)
-        const sourceRef = `git-diff:${runId}`
-        const dup = existing.find(
-          (a) => a.kind === 'diff' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+      let attributedPaths: readonly string[] | undefined
+      let skipDiffHarvest = false
+
+      if (input.isolationKind === 'none' && !this.options.runGitDiff) {
+        const currentSnapshot = await captureInPlaceGitBaseline(input.checkoutPath).catch(
+          () => null,
         )
-        if (dup) {
-          diffArtifact = dup
-        } else {
-          const l1Summary = `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`
-          diffArtifact = kernel.recordArtifact({
-            workId,
-            runId,
-            kind: 'diff',
-            title: `代码变更摘要 (${diffData.filesChanged} 文件)`,
-            content: diffContent,
-            l1Summary,
-            l2Detail: {
-              filesChanged: diffData.filesChanged,
-              insertions: diffData.insertions,
-              deletions: diffData.deletions,
-              stat: diffData.stat,
-              statusShort: diffData.statusShort,
-            },
-            stage,
-            originRoleId: input.originRoleId ?? null,
-            mimeType: 'text/x-diff',
-            encoding: 'utf8',
-            sourceRef,
-            actor,
-          })
+        if (currentSnapshot) {
+          const currentDirtyKeys = new Set(Object.keys(currentSnapshot.dirtyFingerprints))
+          const touchedInDirty: string[] = []
+          if (input.touchedPaths) {
+            for (const p of input.touchedPaths) {
+              if (currentDirtyKeys.has(p)) {
+                touchedInDirty.push(p)
+              }
+            }
+          }
+
+          if (input.hasConcurrentInPlacePeer === true) {
+            attributedPaths = [...new Set(touchedInDirty)].sort()
+            if (attributedPaths.length === 0) {
+              skipDiffHarvest = true
+              kernel.appendEvent({
+                workId,
+                runId,
+                actor,
+                type: 'artifact.diff_skipped_shared_dirty_tree',
+                payload: {
+                  reason: 'concurrent_in_place_peer_without_attributed_paths',
+                  dirtyCount: currentDirtyKeys.size,
+                },
+              })
+            }
+          } else if (input.baselineSnapshot) {
+            const baselineFp = input.baselineSnapshot.dirtyFingerprints
+            const deltaPaths: string[] = []
+            for (const [relPath, fp] of Object.entries(currentSnapshot.dirtyFingerprints)) {
+              if (baselineFp[relPath] !== fp) {
+                deltaPaths.push(relPath)
+              }
+            }
+            const union = new Set<string>(touchedInDirty)
+            if (input.ranShellExec === true) {
+              for (const p of deltaPaths) union.add(p)
+            }
+            attributedPaths = [...union].sort()
+            if (attributedPaths.length === 0) {
+              skipDiffHarvest = true
+            }
+          } else {
+            attributedPaths = [...new Set(touchedInDirty)].sort()
+            if (attributedPaths.length === 0) {
+              skipDiffHarvest = true
+            }
+          }
+        }
+      }
+
+      if (!skipDiffHarvest) {
+        const collector = this.options.runGitDiff ?? defaultCollectGitDiff
+        const diffData = await collector(input.checkoutPath, attributedPaths).catch(() => null)
+        if (diffData && (diffData.filesChanged > 0 || diffData.unifiedDiff.trim().length > 0)) {
+          const diffContent = [
+            diffData.stat ? `# Diff Stat\n${diffData.stat}` : '',
+            diffData.unifiedDiff ? `\n# Unified Diff\n${diffData.unifiedDiff}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+          const contentHash = sha256Hex(diffContent)
+          const sourceRef = `git-diff:${runId}`
+          const dup = existing.find(
+            (a) => a.kind === 'diff' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+          )
+          if (dup) {
+            diffArtifact = dup
+          } else {
+            const l1Summary = `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`
+            diffArtifact = kernel.recordArtifact({
+              workId,
+              runId,
+              kind: 'diff',
+              title: `代码变更摘要 (${diffData.filesChanged} 文件)`,
+              content: diffContent,
+              l1Summary,
+              l2Detail: {
+                filesChanged: diffData.filesChanged,
+                insertions: diffData.insertions,
+                deletions: diffData.deletions,
+                stat: diffData.stat,
+                statusShort: diffData.statusShort,
+                ...(attributedPaths ? { attributedPaths } : {}),
+              },
+              stage,
+              originRoleId: input.originRoleId ?? null,
+              mimeType: 'text/x-diff',
+              encoding: 'utf8',
+              sourceRef,
+              actor,
+            })
+          }
         }
       }
     }

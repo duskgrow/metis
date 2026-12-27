@@ -705,21 +705,21 @@ describe('Phase 1 Slice P1-C: Work write bus, isolation, atomic dispatch, triage
     assert.equal(sanitized.includes('<system-reminder>'), false)
     assert.equal(sanitized.includes('\ufffd'), false)
 
-    // 2. Verify bypass closures & shim exact byte budgets
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
-    assert.deepStrictEqual(
-      getCapabilityMcpTools('metis-work', 'execute'),
-      getWorkMcpToolDefinitions('execute'),
-    )
+    // 2. Verify bypass closures & shim exact zero-drift byte budgets
+    for (const role of ['explorer', 'reviewer', 'worker', 'planner', 'orchestrator'] as const) {
+      assert.equal(getCapabilityMcpToolsByteSize('metis-work', role), getWorkMcpToolsByteSize(role))
+      assert.deepStrictEqual(
+        getCapabilityMcpTools('metis-work', role),
+        getWorkMcpToolDefinitions(role),
+      )
+    }
+    assert.ok(getWorkMcpToolsByteSize('orchestrator') <= 2_560)
     const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
     const orchestrator = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
     assert.equal(shouldAttachMetisWork(orchestrator, 'sidecar'), false)
-    assert.equal(resolveWorkMcpRoleForSession(explorer, 'user'), 'ask')
-    assert.equal(resolveWorkMcpRoleForSession(orchestrator, 'sidecar'), 'ask')
-    assert.equal(resolveWorkMcpRoleForSession(orchestrator, 'user'), 'execute')
+    assert.equal(resolveWorkMcpRoleForSession(explorer, 'user'), 'explorer')
+    assert.equal(resolveWorkMcpRoleForSession(orchestrator, 'sidecar'), 'explorer')
+    assert.equal(resolveWorkMcpRoleForSession(orchestrator, 'user'), 'orchestrator')
     const catalog = createHostMcpCatalogProvider(
       {},
       { builtinServers: [buildWorkMcpCatalogSummary()] },

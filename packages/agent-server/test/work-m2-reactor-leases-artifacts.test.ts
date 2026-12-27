@@ -177,19 +177,18 @@ function createSteppableClock(initialIso = '2026-12-27T00:00:00.000Z'): {
 }
 
 describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Autopilot & Hygiene', () => {
-  it('syncs MCP shim exact byte budgets (1726/1292 vs 1716/1282) and allows read-only roles to call all 5 new work_signal ops without work_mutate', async () => {
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
-    assert.equal(
-      getWorkMcpToolsByteSize('execute') - getCapabilityMcpToolsByteSize('metis-work', 'execute'),
-      10,
-    )
-    assert.equal(
-      getWorkMcpToolsByteSize('ask') - getCapabilityMcpToolsByteSize('metis-work', 'ask'),
-      10,
-    )
+  it('syncs MCP shim exact byte budgets (zero drift, <= 2560 B) and enforces role-scoped work_signal ops without work_mutate', async () => {
+    for (const role of ['explorer', 'reviewer', 'worker', 'planner', 'orchestrator'] as const) {
+      assert.equal(
+        getCapabilityMcpToolsByteSize('metis-work', role),
+        getWorkMcpToolsByteSize(role),
+        `zero-drift MCP byte budget for ${role}`,
+      )
+    }
+    assert.ok(getWorkMcpToolsByteSize('explorer') < getWorkMcpToolsByteSize('worker'))
+    assert.ok(getWorkMcpToolsByteSize('worker') <= getWorkMcpToolsByteSize('planner'))
+    assert.ok(getWorkMcpToolsByteSize('planner') <= 1_850)
+    assert.ok(getWorkMcpToolsByteSize('orchestrator') <= 2_560)
 
     const tempDir = mkdtempSync(join(tmpdir(), 'metis-m2-signals-'))
     const metisHome = join(tempDir, 'metis-home')
@@ -235,12 +234,26 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
             op,
             workId,
             summary: `${roleId}:${op}`,
-            payload:
-              op === 'propose_split'
-                ? { children: [{ title: 'Slice A', boundaryReason: 'independent_deliverable' }] }
-                : op === 'report_blocker'
-                  ? { title: 'Follow-up item', nonBlocking: true }
-                  : { verdict: 'okay' },
+            ...(op === 'propose_split'
+              ? {
+                  children: [
+                    {
+                      title: 'Slice A',
+                      boundaryReason: 'independent_deliverable',
+                      expectedOutputs: [{ kind: 'spec', title: 'Slice A output' }],
+                    },
+                    {
+                      title: 'Slice B',
+                      boundaryReason: 'independent_deliverable',
+                      expectedOutputs: [{ kind: 'spec', title: 'Slice B output' }],
+                    },
+                  ],
+                }
+              : op === 'report_blocker'
+                ? { title: 'Follow-up item', nonBlocking: true }
+                : op === 'report_artifact'
+                  ? { artifactKind: 'note', title: `${roleId} note`, content: 'verified summary' }
+                  : {}),
           })
           if (expectedAllowedOpsByRole[roleId].has(op)) {
             assert.equal(res.isError, false, `${roleId} should be permitted to call work_signal(${op})`)
@@ -735,7 +748,10 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
       // Cycle 2 -> rework 2 (review -> active)
       // Cycle 3 -> hits maxAutoRework=2 -> stays in review + friction.recorded!
       for (let cycle = 1; cycle <= 3; cycle += 1) {
-        mainSession.events = [{ kind: 'assistant_message', text: `Implementation attempt ${cycle}` }]
+        mainSession.events = [
+          { kind: 'tool_call', toolName: 'edit_file', path: 'src/feature.ts' },
+          { kind: 'assistant_message', text: `Implementation attempt ${cycle}` },
+        ]
         mainSession.state = 'idle'
         await service.getReactor().processSessionChange(mainSession.sessionId)
 
@@ -812,6 +828,7 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
         await service.createItem({
           title: 'Child 1',
           status: 'active',
+          autonomy: 'auto',
           parentId: parent.id,
           traits: { plannedChild: true },
         })
@@ -820,6 +837,7 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
         await service.createItem({
           title: 'Child 2',
           status: 'blocked',
+          autonomy: 'auto',
           parentId: parent.id,
           blockedByIds: [child1.id],
           traits: { plannedChild: true },
@@ -835,6 +853,7 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
       })
       const s1 = fakeHost.sessions.get(d1.sessionId)!
       s1.events = [
+        { kind: 'tool_call', toolName: 'edit_file', path: 'src/child1.ts' },
         { kind: 'tool_result', toolName: 'run_command', command: 'pnpm test', exitCode: 0, summary: '12 tests passed' },
         { kind: 'assistant_message', text: 'Done!' },
       ]
@@ -854,6 +873,7 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
       })
       const s2 = fakeHost.sessions.get(d2.sessionId)!
       s2.events = [
+        { kind: 'tool_call', toolName: 'edit_file', path: 'src/child2.ts' },
         { kind: 'tool_result', toolName: 'run_command', command: 'pnpm build && pnpm test', exitCode: 0, summary: 'build + 8 tests passed' },
         { kind: 'assistant_message', text: 'Done!' },
       ]
@@ -1010,23 +1030,29 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
           expectedOutputs: [{ kind: 'spec', title: 'Summary', path: 'out.md' }],
           acceptance: ['Done item', 'Failed item', 'Pending item'],
           traits: {
-            acceptanceState: {
-              'Done item': 'passed',
-              'Failed item': 'failed',
-            },
+            acceptanceChecks: [
+              { text: 'Done item', verdict: 'passed' },
+              { text: 'Failed item', verdict: 'failed' },
+            ],
           },
         })
       ).body.work
 
-      // Verify enhanced context compiler includes stage, expectedOutputs, tri-state acceptance, and work_signal instructions
-      const ctxText = service.buildWorkContextForSession(wAuto.id) ?? ''
-      assert.ok(ctxText.includes('Stage: ready'))
-      assert.ok(ctxText.includes('Expected Outputs:'))
-      assert.ok(ctxText.includes('[x] Done item'))
-      assert.ok(ctxText.includes('[!] Failed item'))
-      assert.ok(ctxText.includes('[ ] Pending item'))
-      assert.ok(ctxText.includes('stage_ready') && ctxText.includes('needs_input'))
-      assert.ok(ctxText.length <= 2800)
+      // Verify execution context preview compiler includes stage, expectedOutputs, tri-state acceptance, and stage/signal guidance
+      const preview = service.getItem(wAuto.id, {
+        includeContextPreview: true,
+        previewRoleId: 'orchestrator',
+      }).contextPreview
+      assert.ok(preview, 'includeContextPreview=true should return compiled work_snapshot preview')
+      const ctxText = preview.text
+      assert.equal(preview.stage, 'ready')
+      assert.ok(ctxText.includes('status=ready'))
+      assert.ok(ctxText.includes('expectedOutputs:'))
+      assert.ok(ctxText.includes('- [passed] Done item'))
+      assert.ok(ctxText.includes('- [failed] Failed item'))
+      assert.ok(ctxText.includes('- [pending] Pending item'))
+      assert.ok(ctxText.includes('[STAGE_DIRECTIVE]'))
+      assert.ok(preview.byteLength <= 3600)
 
       assert.deepEqual(await service.getReactor().runAutopilotTick(), [])
 

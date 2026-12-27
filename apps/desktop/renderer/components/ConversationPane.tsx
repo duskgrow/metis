@@ -13,6 +13,7 @@ import {
   Archive,
   ArrowDown,
   ArrowLeft,
+  ArrowRight,
   ArrowUpRight,
   Bot,
   Check,
@@ -37,6 +38,7 @@ import {
   RotateCcw,
   Server,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -72,6 +74,7 @@ import type {
   ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
+  HostSessionWorkContextMeta,
   HostStatus,
   InlineDiffComment,
   MessageItem,
@@ -81,7 +84,9 @@ import type {
   SendMessageResult,
   SessionItem,
   WorkConflictResolution,
+  WorkContextPreviewDto,
   WorkGlassBoxCardDto,
+  WorkHandoffDispatchOptions,
   WorkId,
   WorkRecordDto,
   WorkStatus,
@@ -377,6 +382,11 @@ export interface ConversationPaneProps {
   onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
   onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
   onGoalHandoff?: (req: GoalHandoffRequest) => void | Promise<void>;
+  onHandoffWorkDispatch?: (
+    work: WorkRecordDto,
+    cwd?: string | null,
+    opts?: WorkHandoffDispatchOptions,
+  ) => void | Promise<void>;
 }
 
 interface ActiveQuoteSelection {
@@ -1483,6 +1493,7 @@ export function ConversationPane({
   onBindToWork,
   onUnbindFromWork,
   onGoalHandoff,
+  onHandoffWorkDispatch,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge();
   const kb = useKeyboard();
@@ -1559,10 +1570,10 @@ export function ConversationPane({
     () => availableWorks ?? nodeWorkState?.works ?? [],
     [availableWorks, nodeWorkState?.works],
   );
-  const boundWorkId =
-    sessionId && nodeWorkState?.bridge?.sessionBindings
-      ? nodeWorkState.bridge.sessionBindings[sessionId]
-      : undefined;
+  const boundWorkId = session?.isDraft
+    ? session.pendingWorkId
+    : ((sessionId && nodeWorkState?.bridge?.sessionBindings?.[sessionId]) ??
+        session?.workId);
   const effectiveLinkedWork = useMemo(() => {
     if (linkedWork !== undefined) return linkedWork;
     if (!boundWorkId) return null;
@@ -1581,7 +1592,74 @@ export function ConversationPane({
       .map((e) => workById.get(e.toId))
       .filter((w): w is WorkRecordDto => Boolean(w));
   }, [effectiveAvailableWorks, effectiveLinkedWork, nodeWorkState?.graph?.edges]);
+  const effectiveWorkContextMeta = useMemo<HostSessionWorkContextMeta | null>(() => {
+    if (!session || !effectiveLinkedWork) return null;
+    if (session.workContextMeta) return session.workContextMeta;
+    if (!session.isDraft) return null;
+    return {
+      workId: effectiveLinkedWork.id,
+      injected: false,
+      deliveryMode: "pending_first_turn",
+      injectedRevision: 0,
+      currentWorkRevision: effectiveLinkedWork.revision,
+      currentStage: effectiveLinkedWork.status,
+      stale: false,
+      byteLength: 0,
+      sections: [
+        "WORK_HEADER",
+        ...(effectiveLinkedWork.livingSpec.trim() ? ["LIVING_SPEC"] : []),
+        ...(effectiveLinkedWork.acceptance.length > 0
+          ? ["ACCEPTANCE_AND_OUTPUTS"]
+          : []),
+        "STAGE_DIRECTIVE",
+      ],
+      artifactCount: effectiveLinkedWorkCard?.l3.artifactRefs.length ?? 0,
+      blockerCount: 0,
+    };
+  }, [
+    effectiveLinkedWork,
+    effectiveLinkedWorkCard?.l3.artifactRefs.length,
+    session,
+  ]);
+  const boundTopLevelSessions = useMemo<readonly SessionItem[]>(() => {
+    if (!effectiveLinkedWork || !sessionHostId) return [];
+    const bindings = nodeWorkState?.bridge?.sessionBindings ?? {};
+    const list: SessionItem[] = [];
+    const seen = new Set<string>();
+    const addIfMatch = (s: SessionItem | null | undefined) => {
+      if (!s || s.archived || s.origin === "subagent" || s.origin === "sidecar") {
+        return;
+      }
+      if (s.hostId !== sessionHostId) return;
+      if (
+        bindings[s.id] === effectiveLinkedWork.id ||
+        s.workId === effectiveLinkedWork.id ||
+        s.pendingWorkId === effectiveLinkedWork.id
+      ) {
+        if (!seen.has(s.id)) {
+          seen.add(s.id);
+          list.push(s);
+        }
+      }
+    };
+    for (const s of snapshot.sessions) addIfMatch(s);
+    addIfMatch(snapshot.draftSession);
+    return list;
+  }, [
+    effectiveLinkedWork,
+    nodeWorkState?.bridge?.sessionBindings,
+    sessionHostId,
+    snapshot.draftSession,
+    snapshot.sessions,
+  ]);
   const [threadWorkBusy, setThreadWorkBusy] = useState(false);
+  const [dismissedStageReadyKey, setDismissedStageReadyKey] = useState<
+    string | null
+  >(null);
+  const [stageReadyIsolate, setStageReadyIsolate] = useState(false);
+  useEffect(() => {
+    setStageReadyIsolate(false);
+  }, [effectiveLinkedWork?.id]);
   const [threadSendBackModal, setThreadSendBackModal] = useState<{
     readonly open: boolean;
     readonly mode: "active" | "shaping";
@@ -1732,6 +1810,11 @@ export function ConversationPane({
       await onUnbindFromWork(sessionId);
       return;
     }
+    if (session?.isDraft) {
+      bridge.setDraftPendingWorkId?.(sessionId, null);
+      emitInfoToast("已取消事项关联");
+      return;
+    }
     if (!bridge.bindSessionToWork) return;
     const res = await bridge.bindSessionToWork(sessionHostId, {
       action: "unbind",
@@ -1740,7 +1823,7 @@ export function ConversationPane({
     if (res.ok) {
       emitInfoToast("已取消事项关联");
     }
-  }, [sessionId, sessionHostId, onUnbindFromWork, bridge]);
+  }, [session?.isDraft, sessionId, sessionHostId, onUnbindFromWork, bridge]);
   const sessionGitStatus = useMemo(() => {
     const trimmed = sessionCwd.trim();
     if (!sessionHostId || !trimmed) return undefined;
@@ -1749,6 +1832,94 @@ export function ConversationPane({
       snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, sessionCwd)]
     );
   }, [sessionHostId, sessionCwd, snapshot.gitStatusByCwd]);
+  const supportsIsolatedCheckout = Boolean(sessionGitStatus?.isGitRepo);
+  const handleFetchContextPreview = useCallback(async (): Promise<WorkContextPreviewDto | null> => {
+    if (!effectiveLinkedWork || !sessionHostId || !bridge.getWorkDetail) {
+      return null;
+    }
+    const res = await bridge.getWorkDetail(sessionHostId, effectiveLinkedWork.id, {
+      includeContextPreview: true,
+      ...(session?.roleId ? { previewRoleId: session.roleId } : {}),
+    });
+    return res.ok ? (res.detail?.contextPreview ?? null) : null;
+  }, [bridge, effectiveLinkedWork, session?.roleId, sessionHostId]);
+  const handleThreadHandoffDispatch = useCallback(
+    async (opts?: WorkHandoffDispatchOptions) => {
+      if (!effectiveLinkedWork || !sessionHostId || threadWorkBusy) return;
+      const mergedOpts: WorkHandoffDispatchOptions = {
+        ...opts,
+        ...(opts?.handoffFromSessionId === undefined && session && !session.isDraft
+          ? { handoffFromSessionId: session.id }
+          : {}),
+        ...(opts?.handoffSummary === undefined &&
+        effectiveLinkedWork.stageReady?.summary
+          ? { handoffSummary: effectiveLinkedWork.stageReady.summary }
+          : {}),
+      };
+      if (onHandoffWorkDispatch) {
+        setThreadWorkBusy(true);
+        try {
+          await onHandoffWorkDispatch(
+            effectiveLinkedWork,
+            opts?.cwd ?? (sessionCwd || null),
+            mergedOpts,
+          );
+        } finally {
+          setThreadWorkBusy(false);
+        }
+        return;
+      }
+      if (!bridge.dispatchWork) return;
+      setThreadWorkBusy(true);
+      try {
+        const resolvedCwd = (opts?.cwd ?? sessionCwd)?.trim() || undefined;
+        const res = await bridge.dispatchWork(sessionHostId, {
+          title: effectiveLinkedWork.title,
+          workId: effectiveLinkedWork.id,
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+          roleId: mergedOpts.roleId ?? "orchestrator",
+          ...(mergedOpts.isolation ? { isolation: mergedOpts.isolation } : {}),
+          ...(mergedOpts.createWorktree !== undefined
+            ? { createWorktree: mergedOpts.createWorktree }
+            : {}),
+          ...(mergedOpts.handoffFromSessionId
+            ? { handoffFromSessionId: mergedOpts.handoffFromSessionId }
+            : {}),
+          ...(mergedOpts.handoffSummary
+            ? { handoffSummary: mergedOpts.handoffSummary }
+            : {}),
+          ...(effectiveLinkedWork.projectKey
+            ? { projectKey: effectiveLinkedWork.projectKey }
+            : {}),
+        });
+        if (!res?.ok || !res.data) {
+          emitInfoToast(res?.error ?? "移交执行失败，请稍后重试");
+          return;
+        }
+        await refreshLinkedWorkAfterAction(sessionHostId);
+        if (
+          mergedOpts.openSessionAfterDispatch !== false &&
+          res.data.sessionId
+        ) {
+          if (onSelectSession) onSelectSession(res.data.sessionId);
+          else void bridge.selectSession(res.data.sessionId, { hostId: sessionHostId });
+        }
+      } finally {
+        setThreadWorkBusy(false);
+      }
+    },
+    [
+      bridge,
+      effectiveLinkedWork,
+      onHandoffWorkDispatch,
+      onSelectSession,
+      refreshLinkedWorkAfterAction,
+      session,
+      sessionCwd,
+      sessionHostId,
+      threadWorkBusy,
+    ],
+  );
 
   const handleRefreshGit = useCallback(
     (opts?: {
@@ -3613,7 +3784,9 @@ export function ConversationPane({
         }
         onBindToWork={canMutateWorkBinding ? handleBindSessionWork : undefined}
         onUnbindFromWork={
-          canMutateWorkBinding || onUnbindFromWork
+          canMutateWorkBinding ||
+          onUnbindFromWork ||
+          (session.isDraft && Boolean(effectiveLinkedWork))
             ? handleUnbindSessionWork
             : undefined
         }
@@ -3627,6 +3800,21 @@ export function ConversationPane({
           artifactCount={effectiveLinkedWorkCard?.l3.artifactRefs.length ?? 0}
           runsCount={effectiveLinkedWorkCard?.l3.runIds.length ?? 0}
           busy={threadWorkBusy}
+          isDraftSession={session.isDraft === true}
+          workContextMeta={effectiveWorkContextMeta}
+          contextNodeId={sessionHostId || null}
+          contextRoleId={session.roleId ?? null}
+          onFetchContextPreview={
+            bridge.getWorkDetail ? handleFetchContextPreview : undefined
+          }
+          boundTopLevelSessions={boundTopLevelSessions}
+          rolesCatalog={snapshot.rolesByNode?.[sessionHostId]}
+          supportsIsolatedCheckout={supportsIsolatedCheckout}
+          onHandoffDispatch={handleThreadHandoffDispatch}
+          onEnterSession={(sid) => {
+            if (onSelectSession) onSelectSession(sid);
+            else void bridge.selectSession(sid, { hostId: sessionHostId });
+          }}
           workDockOpen={workDockOpen}
           onOpenWorkDock={onToggleWorkDock ?? onOpenWorkDock}
           onApprove={() => {
@@ -4792,6 +4980,85 @@ export function ConversationPane({
                       </button>
                     </span>
                   </div>
+                </div>
+              )}
+            {effectiveLinkedWork?.stageReady &&
+              !isSubagent &&
+              (effectiveLinkedWork.status === "shaping" ||
+                effectiveLinkedWork.status === "ready") &&
+              (effectiveLinkedWork.stageReady.targetStage == null ||
+                effectiveLinkedWork.stageReady.targetStage === "ready" ||
+                effectiveLinkedWork.stageReady.targetStage === "active") &&
+              dismissedStageReadyKey !==
+                `${effectiveLinkedWork.id}:${effectiveLinkedWork.stageReady.emittedAt}` && (
+                <div
+                  className="thread-stage-ready-banner"
+                  role="status"
+                  data-testid="thread-stage-ready-banner"
+                >
+                  <span className="thread-stage-ready-text">
+                    <Sparkles size={12} aria-hidden="true" />
+                    <span>
+                      ✦ 阶段成果已就绪：「{effectiveLinkedWork.stageReady.summary}」
+                    </span>
+                  </span>
+                  <span className="thread-stage-ready-actions">
+                    {supportsIsolatedCheckout && (
+                      <button
+                        type="button"
+                        className={`thread-stage-ready-isolate-chip${
+                          stageReadyIsolate ? " is-active" : ""
+                        }`}
+                        aria-pressed={stageReadyIsolate}
+                        disabled={threadWorkBusy}
+                        data-testid="thread-stage-ready-isolate-toggle"
+                        title="在独立 Git Worktree 隔离分支中执行"
+                        onClick={() => setStageReadyIsolate((v) => !v)}
+                      >
+                        <GitBranch size={11} aria-hidden="true" />
+                        <span>隔离分支</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-primary thread-stage-ready-handoff-btn"
+                      disabled={threadWorkBusy}
+                      data-testid="thread-stage-ready-handoff-btn"
+                      onClick={() =>
+                        void handleThreadHandoffDispatch({
+                          roleId: "orchestrator",
+                          isolation:
+                            stageReadyIsolate && supportsIsolatedCheckout
+                              ? "isolated"
+                              : "in_place",
+                          ...(stageReadyIsolate && supportsIsolatedCheckout
+                            ? { createWorktree: true }
+                            : {}),
+                          handoffFromSessionId: session.isDraft
+                            ? undefined
+                            : session.id,
+                          handoffSummary:
+                            effectiveLinkedWork.stageReady?.summary,
+                        })
+                      }
+                    >
+                      <span>移交编排执行</span>
+                      <ArrowRight size={11} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="thread-stage-ready-dismiss-btn"
+                      disabled={threadWorkBusy}
+                      data-testid="thread-stage-ready-dismiss-btn"
+                      onClick={() =>
+                        setDismissedStageReadyKey(
+                          `${effectiveLinkedWork.id}:${effectiveLinkedWork.stageReady!.emittedAt}`,
+                        )
+                      }
+                    >
+                      继续在此讨论
+                    </button>
+                  </span>
                 </div>
               )}
             <FloatingComposer

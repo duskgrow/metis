@@ -1208,10 +1208,24 @@ describe('MetisDelegationService', () => {
       )
       assert.equal(allowedExplorer.isError, undefined)
 
-      // 2. reviewer is strictly one_shot read-only: even when mode='continuable' is requested,
-      //    it clamps to one_shot and rejects agent_send!
-      const reviewerSpawn = await service.callTool(
+      // 2. planner no longer delegates to reviewer (D2); standalone non-Work orchestrator can still spawn reviewer,
+      //    and reviewer is strictly one_shot read-only (clamps mode='continuable' to one_shot and rejects agent_send)!
+      const plannerReviewerDenied = await service.callTool(
         { sessionId: 'planner-root', cwd: workspace },
+        'agent_spawn',
+        { role: 'reviewer', prompt: 'audit plan', mode: 'continuable', wait: true },
+      )
+      assert.equal(plannerReviewerDenied.isError, true)
+      assert.match(JSON.stringify(plannerReviewerDenied.result), /not permitted/i)
+
+      sessionMetaStore.set({
+        sessionId: 'orch-standalone-c2',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        delegationDepth: 0,
+      })
+      const reviewerSpawn = await service.callTool(
+        { sessionId: 'orch-standalone-c2', cwd: workspace },
         'agent_spawn',
         { role: 'reviewer', prompt: 'audit plan', mode: 'continuable', wait: true },
       )
@@ -1228,7 +1242,7 @@ describe('MetisDelegationService', () => {
       assert.equal(reviewerCreateReq.onAsk, 'deny')
 
       const sendToReviewer = await service.callTool(
-        { sessionId: 'planner-root', cwd: workspace },
+        { sessionId: 'orch-standalone-c2', cwd: workspace },
         'agent_send',
         { child_session_id: reviewerPayload.child_session_id, prompt: 'follow up' },
       )
@@ -2880,10 +2894,12 @@ describe('MetisDelegationService', () => {
       assert.equal(kernel.getSubscription(METIS_SESSION_CHANNEL_ID, orchId)?.workId, workId)
       assert.equal(kernel.getRun(orchRunId as never)?.kind, 'execute')
       assert.equal(kernel.getRun(orchRunId as never)?.status, 'running')
-      assert.match(hostRuntime.sessions.get(orchId)!.request.workContext ?? '', new RegExp(workId))
+      assert.equal(hostRuntime.sessions.get(orchId)!.request.workId, workId)
+      assert.equal(hostRuntime.sessions.get(orchId)!.request.workContext, undefined)
       assert.equal(policyRegistry.getSessionBinding(orchId)?.workId, workId)
 
-      // 6. Orchestrator omits work_id -> worker (wait:true), reviewer (wait_ms), explorer (notify_on_complete:false) ALL auto-inherit workId!
+      // 6. Orchestrator omits work_id -> worker (wait:true) and explorer (notify_on_complete:false) auto-inherit workId,
+      //    while reviewer is structurally blocked for Work-bound sessions (D2)!
       const workerPromise = service.callTool(
         { sessionId: orchId, cwd: workspace },
         'agent_spawn',
@@ -2905,25 +2921,40 @@ describe('MetisDelegationService', () => {
       assert.equal(workerRun.status, 'completed')
       assert.ok(workerRun.endedAt !== null)
 
-      // Reviewer with soft wait_ms -> errors out -> Run transitions to 'failed'
-      const reviewerPromise = service.callTool(
+      // D2: Work-bound orchestrator attempting to spawn reviewer MUST be rejected structurally!
+      const blockedReviewerRes = await service.callTool(
         { sessionId: orchId, cwd: workspace },
         'agent_spawn',
         { role: 'reviewer', title: '对抗审查', prompt: 'Review diff', wait_ms: 500 },
       )
+      assert.equal(blockedReviewerRes.isError, true)
+      assert.equal(
+        (blockedReviewerRes.result as { code?: string }).code,
+        'WORK_BOUND_AUDIT_ROLE_FORBIDDEN',
+      )
+
+      // Second worker with soft wait_ms -> errors out -> Run transitions to 'failed'
+      const failingWorkerPromise = service.callTool(
+        { sessionId: orchId, cwd: workspace },
+        'agent_spawn',
+        { role: 'worker', title: '失败切片', prompt: 'Failing slice', wait_ms: 500 },
+      )
       await new Promise((r) => setTimeout(r, 15))
-      const reviewerId = [...hostRuntime.sessions.keys()].find(
-        (id) => hostRuntime.sessions.get(id)!.request.parentSessionId === orchId && hostRuntime.sessions.get(id)!.request.roleId === 'reviewer',
+      const failingWorkerId = [...hostRuntime.sessions.keys()].find(
+        (id) =>
+          id !== workerId &&
+          hostRuntime.sessions.get(id)!.request.parentSessionId === orchId &&
+          hostRuntime.sessions.get(id)!.request.roleId === 'worker',
       )!
-      assert.ok(reviewerId)
-      hostRuntime.setSessionState(reviewerId, 'error')
-      const reviewerRes = await reviewerPromise
-      const reviewerPayload = reviewerRes.result as { work_id?: string; run_id?: string }
-      assert.equal(reviewerPayload.work_id, workId)
-      const reviewerRun = kernel.getRun(reviewerPayload.run_id as never)!
-      assert.equal(reviewerRun.kind, 'audit')
-      assert.equal(reviewerRun.status, 'failed')
-      assert.ok(reviewerRun.endedAt !== null)
+      assert.ok(failingWorkerId)
+      hostRuntime.setSessionState(failingWorkerId, 'error')
+      const failingWorkerRes = await failingWorkerPromise
+      const failingWorkerPayload = failingWorkerRes.result as { work_id?: string; run_id?: string }
+      assert.equal(failingWorkerPayload.work_id, workId)
+      const failingWorkerRun = kernel.getRun(failingWorkerPayload.run_id as never)!
+      assert.equal(failingWorkerRun.kind, 'execute')
+      assert.equal(failingWorkerRun.status, 'failed')
+      assert.ok(failingWorkerRun.endedAt !== null)
 
       // Explorer with notify_on_complete: false -> completes asynchronously -> syncChildLifecycleFromSummary transitions Run to 'completed'
       const explorerSpawn = await service.callTool(
@@ -2958,7 +2989,7 @@ describe('MetisDelegationService', () => {
       )
       assert.ok(workNode.activeSubagents.some((s) => s.sessionId === orchId))
       assert.ok(workNode.activeSubagents.some((s) => s.sessionId === workerId))
-      assert.ok(workNode.activeSubagents.some((s) => s.sessionId === reviewerId))
+      assert.ok(workNode.activeSubagents.some((s) => s.sessionId === failingWorkerId))
 
       // 8. Orchestrator completes turn 1 -> Run completed; continuable agent_send turn 2 -> Run resumes in-place; agent_cancel -> Run cancelled
       hostRuntime.pushAssistantReply(orchId, 'Orchestrator turn 1 done')

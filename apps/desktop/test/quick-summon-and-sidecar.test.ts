@@ -1136,14 +1136,38 @@ test('QuickSummonBar preserves native Tab/Shift+Tab, switches modes via Mod+1/2/
     })
     assert.equal(bar.getAttribute('data-mode'), 'dispatch')
 
-    // In dispatch mode, Tab order includes node, workspace, role pills
+    // In dispatch mode, Tab order includes node, workspace, and start-mode radiogroup
     const dispatchFocusIds = bar
       .querySelectorAll('button, input, select')
       .filter((el) => !el.disabled && el.tabIndex >= 0)
       .map((el) => el.getAttribute('data-testid'))
     assert.ok(dispatchFocusIds.includes('quick-summon-node-select'))
     assert.ok(dispatchFocusIds.includes('quick-summon-workspace-select'))
-    assert.ok(dispatchFocusIds.includes('quick-summon-role-select'))
+    assert.ok(dispatchFocusIds.includes('quick-summon-start-mode-plan'))
+    assert.equal(
+      bar.querySelector('[data-testid="quick-summon-role-select"]'),
+      null,
+      'legacy role select must be removed from QuickSummonBar',
+    )
+    assert.equal(
+      bar.querySelector('[data-testid="quick-summon-worktree-toggle"]'),
+      null,
+      'isolation branch toggle must be removed from QuickSummonBar',
+    )
+    assert.equal(
+      bar.querySelector('[data-testid="quick-summon-plan-first-toggle"]'),
+      null,
+      'legacy planFirst toggle must be replaced by 2-option start-mode radiogroup',
+    )
+    const footerText = bar.querySelector('.qs-footer-hint')?.textContent ?? ''
+    assert.ok(
+      !footerText.includes('Tab'),
+      `footer must not show inaccurate Tab hint, got: ${footerText}`,
+    )
+    assert.ok(
+      footerText.includes('⌘1/2/3') || footerText.includes('Ctrl+1/2/3'),
+      `footer must advertise real mode switch shortcut, got: ${footerText}`,
+    )
 
     await act(async () => {
       dispatchKey(input, { key: '3', metaKey: true })
@@ -1269,14 +1293,16 @@ test('QuickSummonBar offline-node dispatch hard-disables submit and offers switc
     const input = container.querySelector('[data-testid="quick-summon-input"]')!
     const submitBtn = container.querySelector('[data-testid="quick-summon-submit-btn"]')!
     const offlineGuard = container.querySelector('[data-testid="quick-summon-offline-guard"]')!
-    const roleSelect = container.querySelector('[data-testid="quick-summon-role-select"]')!
+    const startModeGroup = container.querySelector('[data-testid="quick-summon-start-mode"]')!
+    const planRadio = container.querySelector('[data-testid="quick-summon-start-mode-plan"]')!
+    const researchRadio = container.querySelector('[data-testid="quick-summon-start-mode-research"]')!
 
     assert.ok(offlineGuard, 'Offline guard banner must appear for offline node')
-    assert.equal(roleSelect.value, 'orchestrator', 'Default dispatch role must be orchestrator')
-    assert.deepEqual(
-      roleSelect.options.map((o) => o.value),
-      ['orchestrator', 'planner', 'explorer'],
-    )
+    assert.equal(startModeGroup.getAttribute('role'), 'radiogroup')
+    assert.equal(planRadio.getAttribute('aria-checked'), 'true', 'Default start mode must be 先出方案 (planner)')
+    assert.equal(researchRadio.getAttribute('aria-checked'), 'false')
+    assert.equal(container.querySelector('[data-testid="quick-summon-role-select"]'), null)
+    assert.equal(container.querySelector('[data-testid="quick-summon-worktree-toggle"]'), null)
 
     await act(async () => {
       setInputValue(input, '后台运行集成测试')
@@ -1316,13 +1342,7 @@ test('QuickSummonBar offline-node dispatch hard-disables submit and offers switc
     )
     assert.equal(submitBtn.disabled, false)
 
-    // Submit dispatches to online node with selected role & workspace
-    const activeRoleSelect = container.querySelector(
-      '[data-testid="quick-summon-role-select"]',
-    )!
-    await act(async () => {
-      setSelectValue(activeRoleSelect, 'planner')
-    })
+    // Submit dispatches to online node with default 先出方案 (planner + planFirst + in_place)
     const activeSubmitBtn = container.querySelector(
       '[data-testid="quick-summon-submit-btn"]',
     )!
@@ -1334,6 +1354,8 @@ test('QuickSummonBar offline-node dispatch hard-disables submit and offers switc
     assert.equal(dispatchCalls[0]!.nodeId, 'local')
     assert.equal(dispatchCalls[0]!.req.cwd, '/repo/metis')
     assert.equal(dispatchCalls[0]!.req.roleId, 'planner')
+    assert.equal(dispatchCalls[0]!.req.planFirst, true)
+    assert.equal(dispatchCalls[0]!.req.isolation, 'in_place')
     assert.equal(dispatchedCount, 1)
     assert.equal(closedCount, 1)
   } finally {
@@ -4394,15 +4416,13 @@ test('QuickSummonBar accepts image attachments in capture (media artifact), disp
     assert.equal(
       container.querySelector('[data-testid="quick-summon-worktree-toggle"]'),
       null,
-      'non-git folder workspace must hide isolated checkout toggle',
+      'QuickSummonBar must not render isolated checkout toggle',
     )
-    const planFirstBtn = container.querySelector(
-      '[data-testid="quick-summon-plan-first-toggle"]',
+    const startPlanBtn = container.querySelector(
+      '[data-testid="quick-summon-start-mode-plan"]',
     )!
-    assert.ok(planFirstBtn, 'dispatch mode must expose planFirst toggle')
-    await act(async () => {
-      planFirstBtn.click()
-    })
+    assert.ok(startPlanBtn, 'dispatch mode must expose 先出方案 start-mode radio')
+    assert.equal(startPlanBtn.getAttribute('aria-checked'), 'true')
     submitBtn = container.querySelector(
       '[data-testid="quick-summon-submit-btn"]',
     )!
@@ -4415,6 +4435,7 @@ test('QuickSummonBar accepts image attachments in capture (media artifact), disp
     const sent = dispatchCalls[0]!
     assert.equal(sent.nodeId, 'local')
     assert.equal(sent.req.prompt, '按截图修复问题')
+    assert.equal(sent.req.roleId, 'planner')
     assert.equal(sent.req.isolation, 'in_place')
     assert.equal(sent.req.planFirst, true)
     assert.deepEqual(sent.req.attachments, [
@@ -4708,6 +4729,723 @@ test('P1-5: QuickSummonBar capture mode surfaces honest onCaptureError when imag
       captureErrors[0]!.error.includes('1 张图片附件保存失败'),
       `expected honest attachment failure message, got: ${captureErrors[0]!.error}`,
     )
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('Stream C: QuickSummonBar 2-option start mode sends explorer/planFirst:false/in_place for 只读调研 and zero isolation toggle on git repos', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const { QuickSummonBar } = await import(
+    '../renderer/components/QuickSummonBar.tsx'
+  )
+
+  const dispatchCalls: Array<{ nodeId: string; req: WorkDispatchRequest }> = []
+  const hosts: HostNode[] = [
+    {
+      id: 'local',
+      name: 'Local',
+      isLocal: true,
+      status: 'online',
+      endpoint: 'local',
+      projects: ['metis'],
+      workspaceEntries: [
+        {
+          id: 'ws-metis',
+          project: 'metis',
+          cwd: '/repo/metis',
+          isGitRepo: true,
+          branch: 'main',
+        },
+      ],
+      pendingCount: 0,
+      runningCount: 0,
+    },
+  ]
+  const bridge = createStubBridge({
+    dispatchWork: async (nodeId, req) => {
+      dispatchCalls.push({ nodeId, req })
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          work: {
+            id: 'wrk_research_1' as WorkId,
+            title: req.title,
+            summary: req.prompt ?? req.title,
+            livingSpec: '',
+            status: 'active',
+            cadence: 'once',
+            cadenceState: {},
+            autonomy: 'observe',
+            prototypeMode: false,
+            workspaceMountId: null,
+            projectKey: 'metis',
+            acceptance: [],
+            anchors: [],
+            traits: { researchOnly: true },
+            priorityScore: 50,
+            ttlAt: null,
+            revision: 1,
+            createdAt: '2026-12-27T00:00:00Z',
+            updatedAt: '2026-12-27T00:00:00Z',
+          },
+          run: {
+            id: 'run_res_1',
+            workId: 'wrk_research_1' as WorkId,
+            kind: 'ask',
+            executorId: 'ses-res-1',
+            status: 'running',
+            inputsDelivered: 1,
+            inputsRead: 0,
+            spawnsUsed: 0,
+            contextWatermark: 0,
+            summary: req.title,
+            stage: 'active',
+            startedAt: '2026-12-27T00:00:00Z',
+            endedAt: null,
+          },
+          sessionId: 'ses-res-1',
+          cwd: '/repo/metis',
+        },
+      }
+    },
+  })
+
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(QuickSummonBar, {
+          open: true,
+          initialMode: 'dispatch',
+          bridge,
+          hosts,
+          activeNodeId: 'local',
+          isMac: false,
+          onClose: () => {},
+        }),
+      )
+    })
+
+    // Even on a git repo, QuickSummonBar must NOT expose createWorktree or orchestrator direct execute
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-worktree-toggle"]'),
+      null,
+    )
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-role-select"]'),
+      null,
+    )
+    const footerHint = container.querySelector('.qs-footer-hint')?.textContent ?? ''
+    assert.ok(footerHint.includes('Ctrl+1/2/3'))
+    assert.ok(!footerHint.includes('Tab'))
+
+    // Select 只读调研 radio
+    const researchRadio = container.querySelector(
+      '[data-testid="quick-summon-start-mode-research"]',
+    )!
+    assert.ok(researchRadio)
+    await act(async () => {
+      researchRadio.click()
+    })
+    assert.equal(researchRadio.getAttribute('aria-checked'), 'true')
+
+    const input = container.querySelector('[data-testid="quick-summon-input"]')!
+    await act(async () => {
+      setInputValue(input, '调研认证模块的鉴权链路')
+    })
+    const submitBtn = container.querySelector(
+      '[data-testid="quick-summon-submit-btn"]',
+    )!
+    await act(async () => {
+      submitBtn.click()
+      await flushMicrotasks()
+    })
+
+    assert.equal(dispatchCalls.length, 1)
+    assert.equal(dispatchCalls[0]!.req.roleId, 'explorer')
+    assert.equal(dispatchCalls[0]!.req.planFirst, false)
+    assert.equal(dispatchCalls[0]!.req.isolation, 'in_place')
+    assert.equal(dispatchCalls[0]!.req.createWorktree, undefined)
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('Stream C: ThreadHeader renders 4-layer Work breadcrumb on drafts (0ms unbind) and role badges in sibling switcher', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const { MetisBridgeContext } = await import('../renderer/bridge/context.tsx')
+  const { KeyboardProvider } = await import('../renderer/keyboard/context.tsx')
+  const { ThreadHeader } = await import(
+    '../renderer/components/ThreadHeader.tsx'
+  )
+
+  const work: WorkRecordDto = {
+    id: 'wrk_draft_1' as WorkId,
+    title: '认证链路重构',
+    summary: '梳理鉴权入口',
+    livingSpec: '## 方案\n统一 token 校验',
+    status: 'shaping',
+    cadence: 'once',
+    cadenceState: {},
+    autonomy: 'observe',
+    prototypeMode: false,
+    workspaceMountId: null,
+    projectKey: 'metis',
+    acceptance: ['单测通过'],
+    anchors: [],
+    traits: {},
+    priorityScore: 60,
+    ttlAt: null,
+    revision: 2,
+    createdAt: '2026-12-27T00:00:00Z',
+    updatedAt: '2026-12-27T00:00:00Z',
+  }
+
+  let unboundCalls = 0
+  const draftSession = {
+    id: 'draft:local:ws-metis',
+    isDraft: true,
+    pendingWorkId: work.id,
+    title: '新会话',
+    hostId: 'local',
+    hostName: 'Local',
+    isRemote: false,
+    project: 'metis',
+    cwd: '/repo/metis',
+    branch: 'main',
+    status: 'idle' as const,
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: '草稿',
+    roleId: 'planner',
+    telemetry: {
+      hostName: 'Local',
+      branch: 'main',
+      mcpConnected: 0,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: '',
+    },
+  }
+  const peerPlannerSession = {
+    ...draftSession,
+    id: 'ses-peer-plan',
+    isDraft: false,
+    pendingWorkId: undefined,
+    workId: work.id,
+    title: '立项规划会话',
+    roleId: 'planner',
+  }
+  const peerSession = {
+    ...draftSession,
+    id: 'ses-peer-orch',
+    isDraft: false,
+    pendingWorkId: undefined,
+    workId: work.id,
+    title: '执行主会话',
+    roleId: 'orchestrator',
+  }
+  const snapshot = {
+    fixture: 'normal',
+    isLiveMode: false,
+    zoomFactor: 1,
+    themePreference: 'light',
+    defaultDensity: 'standard',
+    hiddenHostIds: [],
+    effortByModel: {},
+    modelCatalogByNode: {},
+    providersByNode: {},
+    mcpServersByNode: {},
+    mcpCatalogByNode: {},
+    externalEnginesByNode: {},
+    quotaByNodeSource: {},
+    hosts: [
+      {
+        id: 'local',
+        name: 'Local',
+        isLocal: true,
+        status: 'online',
+        endpoint: 'local',
+        projects: ['metis'],
+        pendingCount: 0,
+        runningCount: 0,
+      },
+    ],
+    sessions: [peerPlannerSession, peerSession],
+    draftSession,
+    activeSessionId: draftSession.id,
+    activeWorkspace: { hostId: 'local', project: 'metis', cwd: '/repo/metis' },
+    messagesBySession: {},
+    pendingApprovalsBySession: {},
+    pendingQuestionsBySession: {},
+    queuedMessagesBySession: {},
+    workItems: [],
+    workByNode: {
+      local: {
+        status: 'ready',
+        works: [work],
+        bridge: {
+          ok: true,
+          nodes: [],
+          clusters: [],
+          feed: [],
+          pendingInteractions: [],
+          sessionBindings: {
+            [peerPlannerSession.id]: work.id,
+            [peerSession.id]: work.id,
+          },
+          telemetry: {
+            runningSessions: 0,
+            pendingApprovals: 0,
+            pendingQuestions: 0,
+            activeWorks: 1,
+            reviewWorks: 0,
+            blockedWorks: 0,
+          },
+        },
+      },
+    },
+    identityFingerprint: 'fp',
+    hubUrl: '',
+    hubConnected: false,
+    directNodes: [],
+    settingsByNode: {},
+    terminals: [],
+    gitStatusByCwd: {},
+    worktreesByRepo: {},
+  } as unknown as DesktopSnapshot
+
+  const bridge = createStubBridge({})
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot, mode: 'mock' } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ThreadHeader, {
+              session: draftSession,
+              linkedWork: work,
+              density: 'standard',
+              onChangeDensity: () => {},
+              onRename: () => {},
+              onToggleArchive: () => {},
+              onOpenWorkHome: () => {},
+              onOpenBridge: () => {},
+              onUnbindFromWork: () => {
+                unboundCalls += 1
+              },
+            }),
+          ),
+        ),
+      )
+    })
+
+    // Draft session MUST render the linked work breadcrumb & unbind [×] button
+    const workBtn = container.querySelector('[data-testid="thread-work-home-btn"]')
+    assert.ok(workBtn, 'draft session bound to pendingWorkId must show Work breadcrumb')
+    assert.ok(workBtn.textContent?.includes('认证链路重构'))
+    const unbindBtn = container.querySelector('[data-testid="thread-work-unbind-btn"]')!
+    assert.ok(unbindBtn, 'draft Work breadcrumb must expose 0ms unbind [×]')
+    await act(async () => {
+      unbindBtn.click()
+    })
+    assert.equal(unboundCalls, 1)
+
+    // Re-render on materialized session to verify sibling switcher popover role badges
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot, mode: 'mock' } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ThreadHeader, {
+              session: peerPlannerSession,
+              linkedWork: work,
+              density: 'standard',
+              onChangeDensity: () => {},
+              onRename: () => {},
+              onToggleArchive: () => {},
+              onOpenWorkHome: () => {},
+              onOpenBridge: () => {},
+            }),
+          ),
+        ),
+      )
+    })
+    const switcherTrigger = container.querySelector(
+      '[data-testid="thread-session-switcher-trigger"]',
+    )
+    assert.ok(switcherTrigger)
+    await act(async () => {
+      switcherTrigger.click()
+    })
+    const roleBadge = container.querySelector(
+      `[data-testid="thread-sibling-role-${peerSession.id}"]`,
+    )
+    assert.ok(roleBadge, 'sibling session option must display role badge')
+    assert.equal(roleBadge.textContent?.trim(), '任务编排')
+    const plannerBadge = container.querySelector(
+      `[data-testid="thread-sibling-role-${peerPlannerSession.id}"]`,
+    )
+    assert.equal(plannerBadge?.textContent?.trim(), '架构规划')
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('Stream C: ConversationPane renders WorkStageBar on draft pendingWorkId and single-line thread-stage-ready-banner with Git isolation + handoff + dismiss', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const { MetisBridgeContext } = await import('../renderer/bridge/context.tsx')
+  const { KeyboardProvider } = await import('../renderer/keyboard/context.tsx')
+  const { ConversationPane } = await import(
+    '../renderer/components/ConversationPane.tsx'
+  )
+
+  const work: WorkRecordDto = {
+    id: 'wrk_ready_banner_1' as WorkId,
+    title: '阶段交接与上下文胶囊',
+    summary: '实现执行上下文注入与交接条',
+    livingSpec: '## 方案\n执行上下文注入',
+    status: 'shaping',
+    cadence: 'once',
+    cadenceState: {},
+    autonomy: 'observe',
+    prototypeMode: false,
+    workspaceMountId: null,
+    projectKey: 'metis',
+    acceptance: ['零 XML 泄漏'],
+    anchors: [],
+    traits: {},
+    stageReady: {
+      fromStage: 'shaping',
+      targetStage: 'ready',
+      summary: '方案与验收清单已定稿，可移交编排执行',
+      originRoleId: 'planner',
+      sessionId: 'ses-planner-1',
+      emittedAt: '2026-12-27T11:30:00Z',
+    },
+    priorityScore: 70,
+    ttlAt: null,
+    revision: 3,
+    createdAt: '2026-12-27T00:00:00Z',
+    updatedAt: '2026-12-27T11:30:00Z',
+  }
+
+  const draftSession = {
+    id: 'draft:local:ws-metis',
+    isDraft: true,
+    pendingWorkId: work.id,
+    title: '新会话',
+    hostId: 'local',
+    hostName: 'Local',
+    isRemote: false,
+    project: 'metis',
+    cwd: '/repo/metis',
+    branch: 'main',
+    status: 'idle' as const,
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: '草稿',
+    roleId: 'planner',
+    telemetry: {
+      hostName: 'Local',
+      branch: 'main',
+      mcpConnected: 0,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: '',
+    },
+  }
+
+  const handoffCalls: Array<{
+    workId: string
+    cwd?: string | null
+    opts?: Record<string, unknown>
+  }> = []
+  let clearedPendingSessionId: string | null = null
+
+  const snapshot = {
+    fixture: 'normal',
+    isLiveMode: false,
+    zoomFactor: 1,
+    themePreference: 'light',
+    defaultDensity: 'standard',
+    hiddenHostIds: [],
+    effortByModel: {},
+    modelCatalogByNode: {},
+    providersByNode: {},
+    mcpServersByNode: {},
+    mcpCatalogByNode: {},
+    externalEnginesByNode: {},
+    quotaByNodeSource: {},
+    hosts: [
+      {
+        id: 'local',
+        name: 'Local',
+        isLocal: true,
+        status: 'online',
+        endpoint: 'local',
+        projects: ['metis'],
+        pendingCount: 0,
+        runningCount: 0,
+      },
+    ],
+    sessions: [],
+    draftSession,
+    activeSessionId: draftSession.id,
+    activeWorkspace: { hostId: 'local', project: 'metis', cwd: '/repo/metis' },
+    messagesBySession: { [draftSession.id]: [] },
+    pendingApprovalsBySession: {},
+    pendingQuestionsBySession: {},
+    queuedMessagesBySession: {},
+    workItems: [],
+    workByNode: {
+      local: {
+        status: 'ready',
+        works: [work],
+        bridge: {
+          ok: true,
+          nodes: [],
+          clusters: [],
+          feed: [],
+          pendingInteractions: [],
+          sessionBindings: {},
+          telemetry: {
+            runningSessions: 0,
+            pendingApprovals: 0,
+            pendingQuestions: 0,
+            activeWorks: 0,
+            reviewWorks: 0,
+            blockedWorks: 0,
+          },
+        },
+      },
+    },
+    identityFingerprint: 'fp',
+    hubUrl: '',
+    hubConnected: false,
+    directNodes: [],
+    settingsByNode: {},
+    terminals: [],
+    gitStatusByCwd: {
+      'local::/repo/metis': {
+        cwd: '/repo/metis',
+        pathExists: true,
+        isGitRepo: true,
+        repoRoot: '/repo/metis',
+        isWorktree: false,
+        branch: 'main',
+        detached: false,
+        refreshedAt: Date.now(),
+      },
+    },
+    worktreesByRepo: {},
+  } as unknown as DesktopSnapshot
+
+  const bridge = createStubBridge({
+    setDraftPendingWorkId: (sid, wid) => {
+      if (wid === null) clearedPendingSessionId = sid
+    },
+  })
+
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot, mode: 'mock' } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ConversationPane, {
+              snapshot,
+              session: draftSession,
+              activeWorkspace: snapshot.activeWorkspace,
+              sidebarOpen: true,
+              onRenameSession: () => {},
+              onToggleArchiveSession: () => {},
+              onCreateSession: () => {},
+              onSendPrompt: () => {},
+              onStopRun: () => {},
+              onResolveApproval: async () => true,
+              onAnswerQuestion: async () => true,
+              onReconnectHost: () => {},
+              onHandoffWorkDispatch: (w, cwd, opts) => {
+                handoffCalls.push({
+                  workId: w.id,
+                  cwd,
+                  opts: opts as Record<string, unknown>,
+                })
+              },
+            }),
+          ),
+        ),
+      )
+    })
+
+    // WorkStageBar renders on draft session bound to pendingWorkId
+    assert.ok(
+      container.querySelector('[data-testid="work-stage-bar-thread"]'),
+      'draft session with pendingWorkId must render WorkStageBar(variant="thread")',
+    )
+
+    // Unbind [×] clears pendingWorkId locally in 0ms
+    const unbindBtn = container.querySelector('[data-testid="thread-work-unbind-btn"]')!
+    assert.ok(unbindBtn)
+    await act(async () => {
+      unbindBtn.click()
+    })
+    assert.equal(clearedPendingSessionId, draftSession.id)
+
+    // Single-line stage_ready banner renders with summary, Git isolation toggle, handoff button & dismiss button
+    const banner = container.querySelector('[data-testid="thread-stage-ready-banner"]')!
+    assert.ok(banner, 'stageReady hint must render thread-stage-ready-banner above composer')
+    assert.ok(banner.textContent?.includes('方案与验收清单已定稿，可移交编排执行'))
+
+    const isolateChip = container.querySelector(
+      '[data-testid="thread-stage-ready-isolate-toggle"]',
+    )!
+    assert.ok(isolateChip, 'git workspace must expose optional 隔离分支 toggle on stage-ready banner')
+    assert.equal(isolateChip.getAttribute('aria-pressed'), 'false')
+    await act(async () => {
+      isolateChip.click()
+    })
+    assert.equal(isolateChip.getAttribute('aria-pressed'), 'true')
+
+    const handoffBtn = container.querySelector(
+      '[data-testid="thread-stage-ready-handoff-btn"]',
+    )!
+    await act(async () => {
+      handoffBtn.click()
+    })
+    assert.equal(handoffCalls.length, 1)
+    assert.equal(handoffCalls[0]!.workId, work.id)
+    assert.equal(handoffCalls[0]!.opts?.roleId, 'orchestrator')
+    assert.equal(handoffCalls[0]!.opts?.isolation, 'isolated')
+    assert.equal(handoffCalls[0]!.opts?.createWorktree, true)
+    assert.equal(
+      handoffCalls[0]!.opts?.handoffSummary,
+      '方案与验收清单已定稿，可移交编排执行',
+    )
+
+    // Dismiss button hides banner for current emittedAt
+    const dismissBtn = container.querySelector(
+      '[data-testid="thread-stage-ready-dismiss-btn"]',
+    )!
+    await act(async () => {
+      dismissBtn.click()
+    })
+    assert.equal(
+      container.querySelector('[data-testid="thread-stage-ready-banner"]'),
+      null,
+    )
+
+    // Regression (Major #3): thread-stage-ready-banner MUST NEVER render in review, done,
+    // or active states, nor when targetStage is 'review', even if a stale stageReady exists!
+    const staleStates: Array<{
+      readonly status: WorkRecordDto['status']
+      readonly targetStage: WorkRecordDto['status']
+    }> = [
+      { status: 'review', targetStage: 'review' },
+      { status: 'done', targetStage: 'active' },
+      { status: 'active', targetStage: 'review' },
+      { status: 'shaping', targetStage: 'review' },
+    ]
+    for (const [idx, caseSpec] of staleStates.entries()) {
+      const staleWork: WorkRecordDto = {
+        ...work,
+        status: caseSpec.status,
+        stageReady: {
+          fromStage: caseSpec.status,
+          targetStage: caseSpec.targetStage,
+          summary: `Stale banner check #${idx}`,
+          originRoleId: 'orchestrator',
+          sessionId: draftSession.id,
+          emittedAt: `2026-12-27T11:0${idx}:00.000Z`,
+        },
+      }
+      const staleSnapshot = {
+        ...snapshot,
+        workByNode: {
+          ...snapshot.workByNode,
+          local: {
+            ...snapshot.workByNode.local!,
+            works: [staleWork],
+          },
+        },
+      } as unknown as DesktopSnapshot
+      await act(async () => {
+        root.render(
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge, snapshot: staleSnapshot, mode: 'mock' } },
+            React.createElement(
+              KeyboardProvider,
+              null,
+              React.createElement(ConversationPane, {
+                snapshot: staleSnapshot,
+                session: draftSession,
+                activeWorkspace: staleSnapshot.activeWorkspace,
+                sidebarOpen: true,
+                onRenameSession: () => {},
+                onToggleArchiveSession: () => {},
+                onCreateSession: () => {},
+                onSendPrompt: () => {},
+                onStopRun: () => {},
+                onResolveApproval: async () => true,
+                onAnswerQuestion: async () => true,
+                onReconnectHost: () => {},
+                onHandoffWorkDispatch: (w, cwd, opts) => {
+                  handoffCalls.push({
+                    workId: w.id,
+                    cwd,
+                    opts: opts as Record<string, unknown>,
+                  })
+                },
+              }),
+            ),
+          ),
+        )
+      })
+      assert.equal(
+        container.querySelector('[data-testid="thread-stage-ready-banner"]'),
+        null,
+        `thread-stage-ready-banner must be hidden when status=${caseSpec.status} targetStage=${caseSpec.targetStage}`,
+      )
+    }
   } finally {
     await act(async () => {
       root.unmount()

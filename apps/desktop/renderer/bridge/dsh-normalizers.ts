@@ -629,8 +629,33 @@ export function normalizeSessions(
     const asOfSeq = num(row.asOfSeq) ?? num(row.lastSeq);
     const parentSessionId =
       str(row.parentSessionId) ?? str(projSub?.parentSessionId);
+    const workId = str(row.workId) as SessionItem["workId"] | undefined;
+    const rawWorkContextMeta = isRec(row.workContextMeta)
+      ? row.workContextMeta
+      : undefined;
+    const workContextMeta: SessionItem["workContextMeta"] =
+      rawWorkContextMeta &&
+      typeof rawWorkContextMeta.workId === "string" &&
+      typeof rawWorkContextMeta.injected === "boolean" &&
+      typeof rawWorkContextMeta.deliveryMode === "string" &&
+      typeof rawWorkContextMeta.injectedRevision === "number" &&
+      typeof rawWorkContextMeta.byteLength === "number" &&
+      Array.isArray(rawWorkContextMeta.sections) &&
+      typeof rawWorkContextMeta.artifactCount === "number" &&
+      typeof rawWorkContextMeta.blockerCount === "number"
+        ? {
+            ...(rawWorkContextMeta as unknown as NonNullable<
+              SessionItem["workContextMeta"]
+            >),
+            sections: rawWorkContextMeta.sections.filter(
+              (s): s is string => typeof s === "string",
+            ),
+          }
+        : undefined;
     const item: SessionItem = {
       id,
+      ...(workId ? { workId } : {}),
+      ...(workContextMeta ? { workContextMeta } : {}),
       title,
       hostId: host.id,
       hostName: host.name,

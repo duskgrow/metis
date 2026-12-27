@@ -625,6 +625,28 @@ import {
   type ReactorTimerFunctions,
   type WorkLifecycleReactorOptions,
 } from "./work-reactor.ts";
+export {
+  parseWorkToolPolicyEnv,
+  resolveWorkMcpRoleProfile,
+  resolveWorkToolPolicyForMetisRole,
+  type ResolveWorkToolPolicyForMetisRoleOptions,
+} from "./work-tool-policy.ts";
+export { isAuditOrReviewerRole } from "./prompt-stack.ts";
+export {
+  captureInPlaceGitBaseline,
+  type InPlaceGitBaselineSnapshot,
+} from "./work-leases.ts";
+export {
+  extractRunTouchedRelativePaths,
+  type RunTouchedPathsSummary,
+} from "./work-artifact-bridge.ts";
+export type {
+  HostExecutionContextNotice,
+  HostSystemExecutionTurnInput,
+  PreparedTurnExecutionContext,
+  WorkSessionExecutionBridge,
+} from "./host-runtime.ts";
+export type { SessionWorkDeliveryCursor } from "./session-policy-registry.ts";
 import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
@@ -2239,11 +2261,10 @@ export function apply(
   const delegationWorkBinder = createDelegationWorkBinder({
     getWorkService: () => workServiceRef,
     roleRegistry,
-    onChildWorkBound: (childSessionId, workId, workContext) => {
+    onChildWorkBound: (childSessionId, workId) => {
       if (workId !== null || sessionPolicyRegistry.getSessionBinding(childSessionId)) {
         sessionPolicyRegistry.bindSessionRole(childSessionId, {
           workId,
-          workContext,
         });
       }
     },
@@ -2383,13 +2404,14 @@ export function apply(
       sessionPolicyRegistry.setDshWorkPolicy(sessionId, policy);
     },
     resolveRoleIdForWorkKind: (runKind) => roleRegistry.resolveRoleForWorkKind(runKind).id,
-    onSessionWorkContextChanged: (sessionId, workContext) => {
-      if (workContext !== null || sessionPolicyRegistry.getSessionBinding(sessionId)) {
-        sessionPolicyRegistry.bindSessionRole(sessionId, { workContext });
+    onSessionWorkBound: (sessionId, workId) => {
+      if (workId !== null || sessionPolicyRegistry.getSessionBinding(sessionId)) {
+        sessionPolicyRegistry.bindSessionRole(sessionId, { workId });
       }
     },
   });
   workServiceRef = workService;
+  hostRuntime.setWorkSessionBridge(workService.asWorkSessionExecutionBridge());
   internalCapabilityBridge.setWorkHandler(
     createInternalWorkCapabilityHandler(workService),
   );

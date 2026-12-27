@@ -23,19 +23,27 @@ import {
   type WorkKernel,
   type WorkStatus,
 } from '@metis/work-core'
+import type { HostSystemExecutionTurnInput } from './host-runtime.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
-import type { WorkArtifactBridge } from './work-artifact-bridge.ts'
+import {
+  extractRunTouchedRelativePaths,
+  type WorkArtifactBridge,
+} from './work-artifact-bridge.ts'
 import {
   detectAndSerializeFileOverlap,
   listGitCheckoutModifiedFiles,
 } from './work-auto-deps.ts'
 import type { WorkHostEventBus } from './work-event-bus.ts'
 import type { MetisHostRuntimeLike } from './work-executor-driver.ts'
-import type { WorkLeaseCoordinator } from './work-leases.ts'
+import {
+  captureInPlaceGitBaseline,
+  type InPlaceGitBaselineSnapshot,
+  type WorkLeaseCoordinator,
+} from './work-leases.ts'
 
-export const DEFAULT_MAX_AUTO_REWORK = 2
+export const DEFAULT_MAX_AUTO_REWORK = 3
 export const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3
 export const DEFAULT_MAX_AUTO_NUDGES = 1
 export const DEFAULT_MAX_AUTO_CONCURRENCY = 2
@@ -45,6 +53,10 @@ export const DEFAULT_CASCADE_DELAY_MS = 1_500
 export interface ReactorHostRuntimeLike extends MetisHostRuntimeLike {
   listSessions?(): Promise<{ readonly sessions?: readonly HostSessionSummary[] }>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
+  sendSystemExecutionTurn?(
+    sessionId: string,
+    input: HostSystemExecutionTurnInput,
+  ): Promise<unknown>
 }
 
 export interface ReactorTimerFunctions {
@@ -65,7 +77,7 @@ export interface WorkLifecycleReactorOptions {
   readonly roleRegistry?: MetisRoleRegistry
   readonly leaseCoordinator: WorkLeaseCoordinator
   readonly artifactBridge: WorkArtifactBridge
-  readonly buildWorkContextForSession: (workId: WorkId) => string | null
+  readonly buildWorkContextForSession?: (workId: WorkId) => string | null
   readonly dispatchWorkForAutopilot: (work: Work) => Promise<void>
   readonly runHygienePass: (actor?: string) => Promise<WorkHygieneResponse>
   readonly fallbackCwd?: string
@@ -464,6 +476,7 @@ export class WorkLifecycleReactor {
   private readonly lastHandledWorkEventSeqByRunId = new Map<RunId, number>()
   private readonly lastHandledWorkEventSeqByWorkId = new Map<WorkId, number>()
   private readonly sessionEventCursorBySessionId = new Map<string, SessionEventCursor>()
+  private readonly inPlaceBaselineByRunId = new Map<RunId, InPlaceGitBaselineSnapshot>()
 
   constructor(options: WorkLifecycleReactorOptions) {
     this.options = options
@@ -532,8 +545,16 @@ export class WorkLifecycleReactor {
     this.lastHandledWorkEventSeqByRunId.clear()
     this.lastHandledWorkEventSeqByWorkId.clear()
     this.sessionEventCursorBySessionId.clear()
+    this.inPlaceBaselineByRunId.clear()
     this.autopilotTickInFlight = null
     this.autopilotRescheduleRequested = false
+  }
+
+  /** Record a run-start `in_place` Git baseline snapshot for attributed diff harvesting. */
+  recordInPlaceBaseline(runId: RunId, snapshot: InPlaceGitBaselineSnapshot | null | undefined): void {
+    if (!snapshot) return
+    this.inPlaceBaselineByRunId.set(runId, snapshot)
+    pruneMapCapacity(this.inPlaceBaselineByRunId)
   }
 
   // -------------------------------------------------------------------------
@@ -958,6 +979,7 @@ export class WorkLifecycleReactor {
   private pruneSettledRunTracking(runId: RunId): void {
     this.nudgeCountByRunId.delete(runId)
     this.lastHandledWorkEventSeqByRunId.delete(runId)
+    this.inPlaceBaselineByRunId.delete(runId)
   }
 
   private setLiveExecution(workId: WorkId, live: WorkLiveExecutionDto): void {
@@ -1108,8 +1130,14 @@ export class WorkLifecycleReactor {
     let run = existingRun
     let updatedWork = work
 
+    const resolvedRoleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
     const isAudit = run?.kind === 'audit' || roleId === 'reviewer'
     const isAsk = run?.kind === 'ask' || roleId === 'explorer'
+    const isReadOnlyRole = Boolean(
+      (roleId && READ_ONLY_ROLE_IDS.has(roleId)) ||
+        resolvedRoleSpec?.permissions.sandbox === 'read-only',
+    )
+    const isNonExecutionReadOnly = isReadOnlyRole && work.status !== 'shaping'
 
     if (!run || run.status !== 'running') {
       if (run && run.status === 'paused') {
@@ -1120,10 +1148,11 @@ export class WorkLifecycleReactor {
           endedAt: null,
         })
       } else {
-        const activeLease = kernel.findActiveWriteLeaseForWork(work.id)
+        const activeLease =
+          isAudit || isAsk || isReadOnlyRole ? null : kernel.findActiveWriteLeaseForWork(work.id)
         run = kernel.startRun({
           workId: work.id,
-          kind: isAudit ? 'audit' : isAsk ? 'ask' : 'execute',
+          kind: isAudit ? 'audit' : isAsk || isNonExecutionReadOnly ? 'ask' : 'execute',
           executorId: isAudit ? `audit:reviewer:${sessionId}` : `session:${sessionId}`,
           status: 'running',
           leaseId: activeLease?.id ?? null,
@@ -1132,13 +1161,13 @@ export class WorkLifecycleReactor {
         })
         kernel.bindSessionToWork(sessionId, work.id, {
           runId: run.id,
-          mode: isAudit || isAsk ? 'ask_only' : 'direct',
+          mode: isAudit || isAsk || isNonExecutionReadOnly ? 'ask_only' : 'direct',
           actor: 'system:reactor',
         })
       }
     }
 
-    if (work.status === 'ready' && !isAudit && !isAsk) {
+    if (work.status === 'ready' && !isAudit && !isAsk && !isReadOnlyRole) {
       updatedWork = kernel.transitionWork(work.id, 'active', {
         reason: 'session_running',
         actor: 'system:reactor',
@@ -1146,9 +1175,27 @@ export class WorkLifecycleReactor {
       run = kernel.updateRun(run.id, { stage: 'active' })
     }
 
+    if (
+      run.kind === 'execute' &&
+      !isReadOnlyRole &&
+      !this.inPlaceBaselineByRunId.has(run.id) &&
+      prevState !== 'running'
+    ) {
+      const lease =
+        (run.leaseId ? kernel.getLease(run.leaseId) : null) ??
+        kernel.findActiveWriteLeaseForWork(work.id)
+      const checkoutPath = lease?.checkoutPath ?? this.resolveCheckoutPathForRun(kernel, updatedWork, run)
+      if (checkoutPath && (!lease || lease.isolationKind === 'none')) {
+        const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
+        if (baseline) {
+          this.recordInPlaceBaseline(run.id, baseline)
+        }
+      }
+    }
+
     const liveState: WorkLiveExecutionState = isAudit
       ? 'auditing'
-      : updatedWork.status === 'shaping'
+      : updatedWork.status === 'shaping' || (isReadOnlyRole && roleId === 'planner')
         ? 'discussing'
         : 'running'
 
@@ -1660,154 +1707,474 @@ export class WorkLifecycleReactor {
       return
     }
 
-    // 6. Active execute work: verify expectedOutputs (bounded 1 auto-nudge, else stalled)
-    if (work.status === 'active' && activeRun.kind === 'execute') {
-      const checkoutPath = this.resolveCheckoutPathForRun(kernel, work, activeRun)
-      const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
-      if (missingOutputs.length > 0) {
-        const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
-        if (
-          nudgesUsed < this.maxAutoNudges &&
-          work.autonomy !== 'off' &&
-          this.options.hostRuntime?.sendPrompt
-        ) {
-          advanceTurnWatermarks(allSessionEvents)
-          this.nudgeCountByRunId.set(activeRun.id, nudgesUsed + 1)
-          pruneMapCapacity(this.nudgeCountByRunId)
-          const missingList = missingOutputs
-            .map((o) => `- ${o.title}${o.path ? ` (${o.path})` : ''}`)
-            .join('\n')
-          kernel.appendEvent({
-            workId: work.id,
-            runId: activeRun.id,
-            actor: 'system:reactor',
-            type: 'run.auto_nudged',
-            payload: {
-              nudgeCount: nudgesUsed + 1,
-              missingOutputs: missingOutputs.map((o) => o.title),
-            },
-          })
-          try {
-            await this.options.hostRuntime.sendPrompt({
-              sessionId,
-              text: `以下预期产出尚未完成，请补齐后再提交验收（若需人类输入请调用 work_signal(needs_input)）：\n${missingList}`,
-              mode: 'send',
-            })
-            return
-          } catch (nudgeErr) {
-            const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
-            const summary = `自动补齐提示发送失败：${errMsg.slice(0, 200)}`
+    // 6. Active stage handling (strict child-run guard, role/autonomy gating, attributed diff harvest)
+    if (work.status === 'active') {
+      const stageReadyTarget =
+        typeof stageReadySignal?.payload.targetStage === 'string'
+          ? stageReadySignal.payload.targetStage.trim().toLowerCase()
+          : null
+      const hasStageReadyForReview =
+        Boolean(stageReadySignal) && (!stageReadyTarget || stageReadyTarget === 'review')
+      const resolvedRoleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
+      const isReadOnlyRole = Boolean(
+        (roleId && READ_ONLY_ROLE_IDS.has(roleId)) ||
+          resolvedRoleSpec?.permissions.sandbox === 'read-only',
+      )
+      const isExplorerRole =
+        roleId === 'explorer' ||
+        resolvedRoleSpec?.runtime?.workRole === 'ask' ||
+        (!roleId && activeRun.kind === 'ask')
+
+      // Never auto-promote `active -> review` while ANY delegated/sibling child Run on
+      // this Work is still `running` or `queued`!
+      const otherActiveChildRuns = kernel
+        .listRuns({ workId: work.id, statuses: ['running', 'queued'], limit: 20 })
+        .filter((r) => r.id !== activeRun.id && r.kind !== 'audit')
+      if (otherActiveChildRuns.length > 0) {
+        return
+      }
+
+      // 6a. Read-only roles on `active` work: NEVER auto-promote or harvest Git diff unless
+      // an `explorer` research owner explicitly signals `stage_ready(targetStage='review')`.
+      if (isReadOnlyRole || activeRun.kind === 'ask') {
+        if (isExplorerRole && hasStageReadyForReview) {
+          const checkoutPath = this.resolveCheckoutPathForRun(kernel, work, activeRun)
+          const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
+          if (missingOutputs.length > 0) {
+            const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
+            if (nudgesUsed < this.maxAutoNudges && work.autonomy !== 'off' && this.options.hostRuntime) {
+              advanceTurnWatermarks(allSessionEvents)
+              this.nudgeCountByRunId.set(activeRun.id, nudgesUsed + 1)
+              pruneMapCapacity(this.nudgeCountByRunId)
+              const missingLabels = missingOutputs.map((o) =>
+                o.path ? `${o.title} (${o.path})` : o.title,
+              )
+              kernel.appendEvent({
+                workId: work.id,
+                runId: activeRun.id,
+                actor: 'system:reactor',
+                type: 'run.auto_nudged',
+                payload: {
+                  nudgeCount: nudgesUsed + 1,
+                  missingOutputs: missingOutputs.map((o) => o.title),
+                },
+              })
+              try {
+                if (typeof this.options.hostRuntime.sendSystemExecutionTurn === 'function') {
+                  await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+                    kind: 'missing_outputs_nudge',
+                    workId: work.id,
+                    missingOutputs: missingLabels,
+                  })
+                } else {
+                  await this.options.hostRuntime.sendPrompt({
+                    sessionId,
+                    text: `以下预期产出尚未完成，请补齐后再提交验收：\n${missingLabels.map((m) => `- ${m}`).join('\n')}`,
+                    mode: 'send',
+                  })
+                }
+                return
+              } catch (nudgeErr) {
+                const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
+                const summary = `自动补齐提示发送失败：${errMsg.slice(0, 200)}`
+                kernel.updateRun(activeRun.id, {
+                  status: 'failed',
+                  stopReason: 'error',
+                  stage: 'active',
+                  summary,
+                })
+                this.pruneSettledRunTracking(activeRun.id)
+                const live: WorkLiveExecutionDto = {
+                  state: 'failed',
+                  runId: activeRun.id,
+                  sessionId,
+                  roleId,
+                  stage: 'active',
+                  stopReason: 'error',
+                  summary,
+                  updatedAt: this.clock.nowIso(),
+                }
+                this.setLiveExecution(work.id, live)
+                this.publishRunAndWork(work, activeRun.id, sessionId, 'failed', 'error', live, true)
+                return
+              }
+            }
+            advanceTurnWatermarks(allSessionEvents)
+            const missingSummary = `缺少预期产出：${missingOutputs.map((o) => o.title).join('、')}`
             kernel.updateRun(activeRun.id, {
-              status: 'failed',
-              stopReason: 'error',
+              status: 'paused',
+              stopReason: 'stalled',
               stage: 'active',
-              summary,
+              summary: missingSummary,
             })
-            this.pruneSettledRunTracking(activeRun.id)
             const live: WorkLiveExecutionDto = {
-              state: 'failed',
+              state: 'stalled',
               runId: activeRun.id,
               sessionId,
               roleId,
               stage: 'active',
-              stopReason: 'error',
-              summary,
+              stopReason: 'stalled',
+              summary: missingSummary,
               updatedAt: this.clock.nowIso(),
             }
             this.setLiveExecution(work.id, live)
-            this.publishRunAndWork(work, activeRun.id, sessionId, 'failed', 'error', live, true)
+            this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'stalled', live, true)
             return
           }
+
+          // Research-only explorer explicitly signaled stage_ready(review) -> skip Git diff harvest,
+          // retain report_artifact outputs, and promote active -> review!
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
+          const structuredProofs = extractStructuredProofs(sessionEvents, recentWorkEvents)
+          if (structuredProofs.length > 0) {
+            await this.options.artifactBridge
+              .harvestRunCompletionArtifacts({
+                kernel,
+                workId: work.id,
+                runId: activeRun.id,
+                checkoutPath: null,
+                stage: 'active',
+                originRoleId: roleId ?? 'explorer',
+                toolProofs: structuredProofs,
+                actor: 'system:reactor',
+              })
+              .catch(() => {})
+          }
+          kernel.updateRun(activeRun.id, {
+            status: 'completed',
+            stopReason: 'ready_for_review',
+            stage: 'review',
+            summary:
+              (typeof stageReadySignal?.payload.summary === 'string' &&
+                stageReadySignal.payload.summary) ||
+              lastAssistantText.slice(0, 240) ||
+              'Research ready for review',
+          })
+          const updatedWork = kernel.transitionWork(work.id, 'review', {
+            reason: 'signal_stage_ready',
+            actor: 'system:reactor',
+          }).work
+          const live: WorkLiveExecutionDto = {
+            state: 'awaiting_human',
+            runId: activeRun.id,
+            sessionId,
+            roleId: roleId ?? 'explorer',
+            stage: 'review',
+            stopReason: 'ready_for_review',
+            summary: '调研完成，进入验收阶段',
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(updatedWork.id, live)
+          this.publishRunAndWork(
+            updatedWork,
+            activeRun.id,
+            sessionId,
+            'completed',
+            'ready_for_review',
+            live,
+            true,
+          )
+          await this.evaluateWorkInReview(kernel, updatedWork.id, activeRun.id)
+          return
         }
 
+        // Read-only session without explicit explorer stage_ready(review): settle cleanly, keep `active`.
         advanceTurnWatermarks(allSessionEvents)
-        const missingSummary = `缺少预期产出：${missingOutputs.map((o) => o.title).join('、')}`
+        this.pruneSettledRunTracking(activeRun.id)
         kernel.updateRun(activeRun.id, {
-          status: 'paused',
-          stopReason: 'stalled',
+          status: 'completed',
+          stopReason: 'completed',
           stage: 'active',
-          summary: missingSummary,
+          summary: lastAssistantText.slice(0, 240) || 'Completed',
         })
         const live: WorkLiveExecutionDto = {
-          state: 'stalled',
+          state: 'idle',
           runId: activeRun.id,
           sessionId,
           roleId,
           stage: 'active',
-          stopReason: 'stalled',
-          summary: missingSummary,
+          stopReason: 'completed',
+          summary: lastAssistantText.slice(0, 200) || null,
           updatedAt: this.clock.nowIso(),
         }
         this.setLiveExecution(work.id, live)
-        this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'stalled', live, true)
+        this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
         return
       }
 
-      // Outputs satisfied -> harvest Git diff & real structured verification proofs, transition active -> review!
-      advanceTurnWatermarks(allSessionEvents)
-      this.pruneSettledRunTracking(activeRun.id)
-      const structuredProofs = extractStructuredProofs(sessionEvents, recentWorkEvents)
-      await this.options.artifactBridge
-        .harvestRunCompletionArtifacts({
-          kernel,
-          workId: work.id,
+      // 6b. Write-capable `execute` run on `active` work
+      if (activeRun.kind === 'execute') {
+        // In `observe` (default) or `off`, casual discussion / intermediate turns WITHOUT
+        // explicit `work_signal(stage_ready, targetStage='review')` MUST stay `active`!
+        if (work.autonomy !== 'auto' && !hasStageReadyForReview) {
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
+          kernel.updateRun(activeRun.id, {
+            status: 'completed',
+            stopReason: 'completed',
+            stage: 'active',
+            summary: lastAssistantText.slice(0, 240) || 'Turn completed (awaiting stage_ready)',
+          })
+          const live: WorkLiveExecutionDto = {
+            state: 'idle',
+            runId: activeRun.id,
+            sessionId,
+            roleId,
+            stage: 'active',
+            stopReason: 'completed',
+            summary: lastAssistantText.slice(0, 200) || null,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(work.id, live)
+          this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+          return
+        }
+
+        const checkoutPath = this.resolveCheckoutPathForRun(kernel, work, activeRun)
+        const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
+        if (missingOutputs.length > 0) {
+          const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
+          if (
+            nudgesUsed < this.maxAutoNudges &&
+            work.autonomy !== 'off' &&
+            this.options.hostRuntime
+          ) {
+            advanceTurnWatermarks(allSessionEvents)
+            this.nudgeCountByRunId.set(activeRun.id, nudgesUsed + 1)
+            pruneMapCapacity(this.nudgeCountByRunId)
+            const missingLabels = missingOutputs.map((o) =>
+              o.path ? `${o.title} (${o.path})` : o.title,
+            )
+            kernel.appendEvent({
+              workId: work.id,
+              runId: activeRun.id,
+              actor: 'system:reactor',
+              type: 'run.auto_nudged',
+              payload: {
+                nudgeCount: nudgesUsed + 1,
+                missingOutputs: missingOutputs.map((o) => o.title),
+              },
+            })
+            try {
+              if (typeof this.options.hostRuntime.sendSystemExecutionTurn === 'function') {
+                await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+                  kind: 'missing_outputs_nudge',
+                  workId: work.id,
+                  missingOutputs: missingLabels,
+                })
+              } else {
+                await this.options.hostRuntime.sendPrompt({
+                  sessionId,
+                  text: `以下预期产出尚未完成，请补齐后再提交验收（若需人类输入请调用 work_signal(needs_input)）：\n${missingLabels.map((m) => `- ${m}`).join('\n')}`,
+                  mode: 'send',
+                })
+              }
+              return
+            } catch (nudgeErr) {
+              const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
+              const summary = `自动补齐提示发送失败：${errMsg.slice(0, 200)}`
+              kernel.updateRun(activeRun.id, {
+                status: 'failed',
+                stopReason: 'error',
+                stage: 'active',
+                summary,
+              })
+              this.pruneSettledRunTracking(activeRun.id)
+              const live: WorkLiveExecutionDto = {
+                state: 'failed',
+                runId: activeRun.id,
+                sessionId,
+                roleId,
+                stage: 'active',
+                stopReason: 'error',
+                summary,
+                updatedAt: this.clock.nowIso(),
+              }
+              this.setLiveExecution(work.id, live)
+              this.publishRunAndWork(work, activeRun.id, sessionId, 'failed', 'error', live, true)
+              return
+            }
+          }
+
+          advanceTurnWatermarks(allSessionEvents)
+          const missingSummary = `缺少预期产出：${missingOutputs.map((o) => o.title).join('、')}`
+          kernel.updateRun(activeRun.id, {
+            status: 'paused',
+            stopReason: 'stalled',
+            stage: 'active',
+            summary: missingSummary,
+          })
+          const live: WorkLiveExecutionDto = {
+            state: 'stalled',
+            runId: activeRun.id,
+            sessionId,
+            roleId,
+            stage: 'active',
+            stopReason: 'stalled',
+            summary: missingSummary,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(work.id, live)
+          this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'stalled', live, true)
+          return
+        }
+
+        // Gather touched file paths across primary session + delegated child sessions on this Work
+        const childSessions = this.options.sessionPolicyRegistry?.listChildSessions(sessionId) ?? []
+        const childEventsList: unknown[] = []
+        for (const childMeta of childSessions) {
+          if (childMeta.workId && childMeta.workId !== work.id) continue
+          const childEvs = await this.fetchRecentSessionEvents(childMeta.sessionId)
+          childEventsList.push(...childEvs)
+        }
+        const combinedTurnEvents =
+          childEventsList.length > 0 ? [...sessionEvents, ...childEventsList] : sessionEvents
+        const touchedSummary = extractRunTouchedRelativePaths(combinedTurnEvents, checkoutPath)
+        const hasSatisfiedDeclaredOutputs =
+          work.expectedOutputs.length > 0 && missingOutputs.length === 0
+        const hasReportArtifactSignal = recentWorkEvents.some(
+          (ev) => ev.type === 'signal.report_artifact',
+        )
+        const hasMutatingToolOrArtifact =
+          touchedSummary.touchedPaths.size > 0 || hasReportArtifactSignal
+
+        const activeLease =
+          (activeRun.leaseId ? kernel.getLease(activeRun.leaseId) : null) ??
+          kernel.findActiveWriteLeaseForWork(work.id)
+        const isolationKind: 'none' | 'git_worktree' | undefined = activeLease
+          ? activeLease.isolationKind === 'none'
+            ? 'none'
+            : 'git_worktree'
+          : checkoutPath
+            ? 'none'
+            : undefined
+        const storedBaseline =
+          this.inPlaceBaselineByRunId.get(activeRun.id) ??
+          (activeLease &&
+          isRecord(activeLease.metadata.baselineSnapshot) &&
+          isRecord(activeLease.metadata.baselineSnapshot.dirtyFingerprints)
+            ? (activeLease.metadata.baselineSnapshot as unknown as InPlaceGitBaselineSnapshot)
+            : null)
+        const hasConcurrentInPlacePeer = Boolean(
+          activeLease &&
+            activeLease.isolationKind === 'none' &&
+            kernel
+              .listLeases({
+                mountId: activeLease.mountId,
+                status: 'active',
+                access: 'read_write',
+                limit: 20,
+              })
+              .some((l) => l.workId !== work.id && l.isolationKind === 'none'),
+        )
+
+        const structuredProofs = extractStructuredProofs(combinedTurnEvents, recentWorkEvents)
+
+        // In `auto` mode, require real delivery evidence (stage_ready, satisfied declared outputs,
+        // mutating tool/artifact, or harvested attributed diff/proof) before promoting `active -> review`.
+        const harvested = await this.options.artifactBridge
+          .harvestRunCompletionArtifacts({
+            kernel,
+            workId: work.id,
+            runId: activeRun.id,
+            checkoutPath,
+            isolationKind,
+            baselineSnapshot: storedBaseline,
+            touchedPaths: touchedSummary.touchedPaths,
+            ranShellExec: touchedSummary.ranShellExec,
+            hasConcurrentInPlacePeer,
+            stage: 'active',
+            originRoleId: roleId,
+            toolProofs: structuredProofs,
+            actor: 'system:reactor',
+          })
+          .catch(() => ({ diffArtifact: null, proofArtifact: null }))
+
+        const hasRealDeliverable =
+          hasStageReadyForReview ||
+          hasSatisfiedDeclaredOutputs ||
+          hasMutatingToolOrArtifact ||
+          harvested.diffArtifact !== null ||
+          harvested.proofArtifact !== null
+
+        if (!hasRealDeliverable) {
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
+          kernel.updateRun(activeRun.id, {
+            status: 'completed',
+            stopReason: 'completed',
+            stage: 'active',
+            summary: lastAssistantText.slice(0, 240) || 'Turn completed without deliverables',
+          })
+          const live: WorkLiveExecutionDto = {
+            state: 'idle',
+            runId: activeRun.id,
+            sessionId,
+            roleId,
+            stage: 'active',
+            stopReason: 'completed',
+            summary: lastAssistantText.slice(0, 200) || null,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(work.id, live)
+          this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+          return
+        }
+
+        // Deliverables verified -> transition active -> review!
+        advanceTurnWatermarks(allSessionEvents)
+        this.pruneSettledRunTracking(activeRun.id)
+
+        let updatedWork = work
+        if (Number(work.traits.consecutiveErrorCount ?? 0) > 0) {
+          updatedWork = kernel.updateWork(work.id, {
+            mergeTraits: { consecutiveErrorCount: 0 },
+            actor: 'system:reactor',
+          })
+        }
+
+        kernel.updateRun(activeRun.id, {
+          status: 'completed',
+          stopReason: 'ready_for_review',
+          stage: 'review',
+          summary:
+            (typeof stageReadySignal?.payload.summary === 'string' &&
+              stageReadySignal.payload.summary) ||
+            lastAssistantText.slice(0, 240) ||
+            'Ready for review',
+        })
+
+        updatedWork = kernel.transitionWork(updatedWork.id, 'review', {
+          reason: stageReadySignal ? 'signal_stage_ready' : 'run_ready_for_review',
+          actor: 'system:reactor',
+        }).work
+
+        const live: WorkLiveExecutionDto = {
+          state: 'awaiting_human',
           runId: activeRun.id,
-          checkoutPath,
-          stage: 'active',
-          originRoleId: roleId,
-          toolProofs: structuredProofs,
-          actor: 'system:reactor',
-        })
-        .catch(() => {})
+          sessionId,
+          roleId,
+          stage: 'review',
+          stopReason: 'ready_for_review',
+          summary: '执行完成，进入验收阶段',
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(updatedWork.id, live)
+        this.publishRunAndWork(
+          updatedWork,
+          activeRun.id,
+          sessionId,
+          'completed',
+          'ready_for_review',
+          live,
+          true,
+        )
 
-      let updatedWork = work
-      if (Number(work.traits.consecutiveErrorCount ?? 0) > 0) {
-        updatedWork = kernel.updateWork(work.id, {
-          mergeTraits: { consecutiveErrorCount: 0 },
-          actor: 'system:reactor',
-        })
+        // Trigger independent read-only machine review / auto-pass rollup.
+        await this.evaluateWorkInReview(kernel, updatedWork.id, activeRun.id)
+        return
       }
-
-      kernel.updateRun(activeRun.id, {
-        status: 'completed',
-        stopReason: 'ready_for_review',
-        stage: 'review',
-        summary:
-          (typeof stageReadySignal?.payload.summary === 'string' &&
-            stageReadySignal.payload.summary) ||
-          lastAssistantText.slice(0, 240) ||
-          'Ready for review',
-      })
-
-      updatedWork = kernel.transitionWork(updatedWork.id, 'review', {
-        reason: stageReadySignal ? 'signal_stage_ready' : 'run_ready_for_review',
-        actor: 'system:reactor',
-      }).work
-
-      const live: WorkLiveExecutionDto = {
-        state: 'awaiting_human',
-        runId: activeRun.id,
-        sessionId,
-        roleId,
-        stage: 'review',
-        stopReason: 'ready_for_review',
-        summary: '执行完成，进入验收阶段',
-        updatedAt: this.clock.nowIso(),
-      }
-      this.setLiveExecution(updatedWork.id, live)
-      this.publishRunAndWork(
-        updatedWork,
-        activeRun.id,
-        sessionId,
-        'completed',
-        'ready_for_review',
-        live,
-        true,
-      )
-
-      // Trigger independent read-only machine review / fast-track rollup.
-      await this.evaluateWorkInReview(kernel, updatedWork.id, activeRun.id)
-      return
     }
 
     // Fallback (ask run or other status)
@@ -1988,7 +2355,16 @@ export class WorkLifecycleReactor {
 
     const resolvedExecRun =
       (latestExecuteRunId ? kernel.getRun(latestExecuteRunId) : null) ??
+      kernel
+        .listRuns({ workId, kind: 'execute', limit: 20 })
+        .find((r) => !r.executorId.startsWith('delegation:')) ??
       kernel.listRuns({ workId, kind: 'execute', limit: 1 })[0] ??
+      (work.traits.researchOnly === true
+        ? (kernel
+            .listRuns({ workId, kind: 'ask', limit: 20 })
+            .find((r) => !r.executorId.startsWith('delegation:')) ??
+          kernel.listRuns({ workId, kind: 'ask', limit: 1 })[0])
+        : null) ??
       null
     const resolvedExecRunId = resolvedExecRun?.id ?? latestExecuteRunId ?? null
     const workerSessionId = resolveWorkerSessionIdForRun(resolvedExecRun)
@@ -2136,7 +2512,6 @@ export class WorkLifecycleReactor {
       auditCwd = acquired.lease.checkoutPath || mount.rootPath
     }
 
-    const workContext = this.options.buildWorkContextForSession(work.id) ?? undefined
     let createdSessionId: string | null = null
     let auditRun: Run | null = null
     try {
@@ -2144,7 +2519,7 @@ export class WorkLifecycleReactor {
         cwd: auditCwd,
         roleId: 'reviewer',
         title: `[审查] ${work.title}`,
-        ...(workContext ? { workContext } : {}),
+        workId: work.id,
       })
       createdSessionId = created.sessionId
 
@@ -2194,17 +2569,25 @@ export class WorkLifecycleReactor {
         payload: { status: 'running', kind: 'audit', liveExecution: live },
       })
 
-      const prompt = [
-        `请以独立只读审查者（reviewer）身份审查事项 ${work.id}「${work.title}」的当前产出与变更。`,
-        '检查正确性、边界条件、验收标准与证据完整性。',
-        '请明确给出结论：无阻塞项请包含 OKAY，存在必须修复的阻塞问题请包含 CHANGES_REQUESTED 并列出简明修复要点（也可调用 work_signal(report_artifact) 上报 verdict）。',
-      ].join('\n')
-
-      await hostRuntime.sendPrompt({
-        sessionId: createdSessionId,
-        text: prompt,
-        mode: 'send',
-      })
+      if (typeof hostRuntime.sendSystemExecutionTurn === 'function') {
+        await hostRuntime.sendSystemExecutionTurn(createdSessionId, {
+          kind: 'work_snapshot',
+          workId: work.id,
+          noticeLabel: '独立验收',
+          noticeDetail: `独立只读审查事项 ${work.id}`,
+        })
+      } else {
+        const prompt = [
+          `请以独立只读审查者（reviewer）身份审查事项 ${work.id}「${work.title}」的当前产出与变更。`,
+          '检查正确性、边界条件、验收标准与证据完整性。',
+          '请调用 work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...) 提交结构化结论。',
+        ].join('\n')
+        await hostRuntime.sendPrompt({
+          sessionId: createdSessionId,
+          text: prompt,
+          mode: 'send',
+        })
+      }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       if (auditRun) {
@@ -2300,7 +2683,9 @@ export class WorkLifecycleReactor {
         ? 'changes_requested'
         : explicitVerdictRaw === 'approved' || explicitVerdictRaw === 'okay'
           ? 'approved'
-          : parseReviewVerdict(assistantText)
+          : explicitVerdictRaw === 'ambiguous'
+            ? 'ambiguous'
+            : parseReviewVerdict(assistantText)
 
     const summaryText =
       (typeof reportArtifactEvent?.payload.summary === 'string' &&
@@ -2314,7 +2699,16 @@ export class WorkLifecycleReactor {
 
     const reviewedRunId =
       meta?.reviewedRunId ??
+      kernel
+        .listRuns({ workId: work.id, kind: 'execute', limit: 20 })
+        .find((r) => !r.executorId.startsWith('delegation:'))?.id ??
       kernel.listRuns({ workId: work.id, kind: 'execute', limit: 1 })[0]?.id ??
+      (work.traits.researchOnly === true
+        ? (kernel
+            .listRuns({ workId: work.id, kind: 'ask', limit: 20 })
+            .find((r) => !r.executorId.startsWith('delegation:'))?.id ??
+          kernel.listRuns({ workId: work.id, kind: 'ask', limit: 1 })[0]?.id)
+        : null) ??
       null
     const snapshotKey =
       meta?.snapshotKey ?? this.computeReviewSnapshotKey(kernel, work.id, reviewedRunId)
@@ -2385,36 +2779,80 @@ export class WorkLifecycleReactor {
     await this.evaluateWorkInReview(kernel, work.id, reviewedRunId)
   }
 
-  private async selectWriteCapableExecuteSession(
+  private async selectExecutionSessionForRework(
     kernel: WorkKernel,
-    workId: WorkId,
+    work: Work,
   ): Promise<string | null> {
+    const workId = work.id
+    const allowResearchExplorer = work.traits.researchOnly === true
     const activeSubs = kernel.listSubscriptions({
       workId,
       channelId: METIS_SESSION_CHANNEL_ID,
       activeOnly: true,
     })
-    const latestExecRun = kernel.listRuns({ workId, kind: 'execute', limit: 1 })[0] ?? null
+    const latestExecRun =
+      kernel
+        .listRuns({ workId, kind: 'execute', limit: 20 })
+        .find((r) => !r.executorId.startsWith('delegation:')) ??
+      (allowResearchExplorer
+        ? kernel
+            .listRuns({ workId, kind: 'ask', limit: 20 })
+            .find((r) => !r.executorId.startsWith('delegation:'))
+        : undefined) ??
+      null
     const preferredSessionId = resolveWorkerSessionIdForRun(latestExecRun)
 
-    const orderedSubs = [...activeSubs].sort((a, b) => {
-      if (preferredSessionId && a.threadKey === preferredSessionId) return -1
-      if (preferredSessionId && b.threadKey === preferredSessionId) return 1
-      return 0
-    })
+    const rankSub = (sid: string): number => {
+      if (preferredSessionId && sid === preferredSessionId) return 0
+      const roleId = this.options.sessionPolicyRegistry?.getSessionBinding(sid)?.roleId
+      if (roleId === 'orchestrator') return 1
+      return 2
+    }
+    const orderedSubs = [...activeSubs].sort(
+      (a, b) => rankSub(a.threadKey.trim()) - rankSub(b.threadKey.trim()),
+    )
 
     for (const sub of orderedSubs) {
-      if (sub.mode === 'ask_only') continue
+      if (!allowResearchExplorer && sub.mode === 'ask_only') continue
       const sid = sub.threadKey.trim()
       if (!sid) continue
       const binding = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
-      if (binding?.roleId && READ_ONLY_ROLE_IDS.has(binding.roleId)) continue
+      if (
+        binding?.origin === 'subagent' ||
+        binding?.origin === 'sidecar' ||
+        Boolean(binding?.parentSessionId) ||
+        binding?.subagentMode === 'one-shot'
+      ) {
+        continue
+      }
+      if (binding?.roleId === 'reviewer' || binding?.roleId === 'planner') continue
+      const resolvedRole = binding?.roleId
+        ? this.options.roleRegistry?.getRole(binding.roleId)
+        : undefined
+      const isReadOnlyRole = Boolean(
+        (binding?.roleId && READ_ONLY_ROLE_IDS.has(binding.roleId)) ||
+          resolvedRole?.permissions.sandbox === 'read-only',
+      )
+      if (!allowResearchExplorer && isReadOnlyRole) {
+        continue
+      }
       if (sub.runId) {
         const subRun = kernel.getRun(sub.runId)
-        if (subRun && (subRun.kind === 'audit' || subRun.kind === 'ask')) continue
+        if (subRun && (subRun.kind === 'audit' || subRun.executorId.startsWith('delegation:'))) {
+          continue
+        }
+        if (!allowResearchExplorer && subRun && subRun.kind === 'ask') continue
       }
       const summary = await this.inspectSessionSummary(sid)
-      if (summary?.archived) continue
+      if (
+        summary?.archived ||
+        summary?.origin === 'subagent' ||
+        summary?.origin === 'sidecar' ||
+        Boolean(summary?.parentSessionId) ||
+        summary?.subagentMode === 'one-shot'
+      ) {
+        continue
+      }
       return sid
     }
     return null
@@ -2471,8 +2909,11 @@ export class WorkLifecycleReactor {
         ? reviewArtifact.l2Detail.findings.trim()
         : reviewArtifact.l1Summary
 
-    const targetSessionId = await this.selectWriteCapableExecuteSession(kernel, work.id)
-    const canSendToExisting = Boolean(targetSessionId && this.options.hostRuntime?.sendPrompt)
+    const targetSessionId = await this.selectExecutionSessionForRework(kernel, work)
+    const canSendToExisting = Boolean(
+      targetSessionId &&
+        (this.options.hostRuntime?.sendSystemExecutionTurn || this.options.hostRuntime?.sendPrompt),
+    )
     const canDispatchFresh = Boolean(!canSendToExisting && this.options.hostRuntime)
 
     if (!canSendToExisting && !canDispatchFresh) {
@@ -2483,7 +2924,7 @@ export class WorkLifecycleReactor {
         roleId: 'reviewer',
         stage: 'review',
         stopReason: 'error',
-        summary: '未找到可写执行会话，无法自动返工，请人工处理',
+        summary: '未找到可执行返工会话，无法自动返工，请人工处理',
         updatedAt: this.clock.nowIso(),
       }
       this.setLiveExecution(work.id, live)
@@ -2505,7 +2946,7 @@ export class WorkLifecycleReactor {
 
     const nextReworkCount = reworkCount + 1
 
-    if (canSendToExisting && targetSessionId && this.options.hostRuntime?.sendPrompt) {
+    if (canSendToExisting && targetSessionId && this.options.hostRuntime) {
       let updatedWork = kernel.updateWork(work.id, {
         mergeTraits: { autoReworkCount: nextReworkCount },
         actor: 'system:reviewer',
@@ -2515,27 +2956,64 @@ export class WorkLifecycleReactor {
         actor: 'system:reviewer',
       }).work
 
+      const isResearchWork = updatedWork.traits.researchOnly === true
+      const activeWriteLease = isResearchWork
+        ? null
+        : kernel.findActiveWriteLeaseForWork(updatedWork.id)
       const reworkRun = kernel.startRun({
         workId: updatedWork.id,
-        kind: 'execute',
+        kind: isResearchWork ? 'ask' : 'execute',
         executorId: `session:${targetSessionId}`,
         status: 'running',
-        leaseId: kernel.findActiveWriteLeaseForWork(updatedWork.id)?.id ?? null,
+        leaseId: activeWriteLease?.id ?? null,
         stage: 'active',
         summary: `auto_rework:${nextReworkCount}/${this.maxAutoRework}`,
       })
       kernel.bindSessionToWork(targetSessionId, updatedWork.id, {
         runId: reworkRun.id,
-        mode: 'direct',
+        mode: isResearchWork ? 'ask_only' : 'direct',
         actor: 'system:reviewer',
       })
 
+      if (!isResearchWork) {
+        const checkoutPath =
+          activeWriteLease?.checkoutPath ??
+          this.resolveCheckoutPathForRun(kernel, updatedWork, reworkRun)
+        if (checkoutPath && (!activeWriteLease || activeWriteLease.isolationKind === 'none')) {
+          const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
+          if (baseline) this.recordInPlaceBaseline(reworkRun.id, baseline)
+        }
+      }
+
+      const findingLines = findings
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .slice(0, 6)
+
       try {
-        await this.options.hostRuntime.sendPrompt({
-          sessionId: targetSessionId,
-          text: `独立审查发现了阻塞问题（第 ${nextReworkCount}/${this.maxAutoRework} 次自动返工），请针对以下意见修复并重新验证：\n\n${findings}`,
-          mode: 'send',
-        })
+        if (typeof this.options.hostRuntime.sendSystemExecutionTurn === 'function') {
+          await this.options.hostRuntime.sendSystemExecutionTurn(targetSessionId, {
+            kind: 'review_feedback',
+            workId: updatedWork.id,
+            fromStage: 'review',
+            transitionReason: `auto_rework:${nextReworkCount}/${this.maxAutoRework}`,
+            reviewFeedback: {
+              round: nextReworkCount,
+              maxRounds: this.maxAutoRework,
+              reviewArtifactId: reviewArtifact.id,
+              verdict: 'changes_requested',
+              summary: reviewArtifact.l1Summary || findings.slice(0, 180),
+              findings: findingLines,
+            },
+          })
+        } else {
+          await this.options.hostRuntime.sendPrompt({
+            sessionId: targetSessionId,
+            text: `独立审查发现了阻塞问题（第 ${nextReworkCount}/${this.maxAutoRework} 次自动返工），请针对以下意见修复并重新验证：\n\n${findings}`,
+            mode: 'send',
+          })
+        }
       } catch (reworkErr) {
         const errMsg = reworkErr instanceof Error ? reworkErr.message : String(reworkErr)
         const failSummary = `自动返工派发失败：${errMsg.slice(0, 200)}`
@@ -2677,17 +3155,32 @@ export class WorkLifecycleReactor {
   }
 
   /**
-   * Fast-track verified `plannedChild` sub-works (`review -> done`), release
-   * clean managed leases, unlock downstream works, schedule debounced Autopilot
-   * frontier tick, and auto-advance parent Epic to `review` once all children
-   * reach terminal states.
+   * Auto-pass ANY qualifying Work item (`review -> done`) once independent read-only
+   * `reviewer` approves and all outputs & safety guardrails pass (removing the old
+   * `plannedChild`-only restriction), release clean managed leases, unlock downstream
+   * works, schedule debounced Autopilot frontier tick, and roll up parent Epics.
    */
+  async tryAutoPassAndParentRollup(kernel: WorkKernel, workId: WorkId): Promise<boolean> {
+    return this.tryFastTrackAndParentRollup(kernel, workId)
+  }
+
   async tryFastTrackAndParentRollup(kernel: WorkKernel, workId: WorkId): Promise<boolean> {
     const work = kernel.getWork(workId)
     if (!work || work.status !== 'review') return false
-    if (work.traits.plannedChild !== true) return false
+    if (work.autonomy === 'off') return false
 
-    const resolvedExecRun = kernel.listRuns({ workId: work.id, kind: 'execute', limit: 1 })[0] ?? null
+    const resolvedExecRun =
+      kernel
+        .listRuns({ workId: work.id, kind: 'execute', limit: 20 })
+        .find((r) => !r.executorId.startsWith('delegation:')) ??
+      kernel.listRuns({ workId: work.id, kind: 'execute', limit: 1 })[0] ??
+      (work.traits.researchOnly === true
+        ? (kernel
+            .listRuns({ workId: work.id, kind: 'ask', limit: 20 })
+            .find((r) => !r.executorId.startsWith('delegation:')) ??
+          kernel.listRuns({ workId: work.id, kind: 'ask', limit: 1 })[0])
+        : null) ??
+      null
     const resolvedExecRunId = resolvedExecRun?.id ?? null
     const workerSessionId = resolveWorkerSessionIdForRun(resolvedExecRun)
     const snapshotKey = this.computeReviewSnapshotKey(kernel, work.id, resolvedExecRunId)
@@ -2698,7 +3191,7 @@ export class WorkLifecycleReactor {
       resolvedExecRun ?? ({
         id: 'run_none' as RunId,
         workId: work.id,
-        kind: 'execute',
+        kind: work.traits.researchOnly === true ? 'ask' : 'execute',
         executorId: '',
         status: 'completed',
         inputsDelivered: 0,
@@ -2749,7 +3242,9 @@ export class WorkLifecycleReactor {
         typeof art.l2Detail.passedCount === 'number' ? art.l2Detail.passedCount : 1
       return failedCount === 0 && passedCount > 0
     })
-    if (!hasPassingReview && !hasPassingProof) return false
+    const legacyPlannedChildProofOnly =
+      work.traits.plannedChild === true && !this.autoReviewEnabled && hasPassingProof
+    if (!hasPassingReview && !legacyPlannedChildProofOnly) return false
 
     const card = kernel.buildWorkCard(work.id)
     if (
@@ -2761,17 +3256,24 @@ export class WorkLifecycleReactor {
       return false
     }
 
+    if (hasPassingReview) {
+      kernel.updateWork(work.id, {
+        mergeTraits: { autoPassedByReview: true },
+        actor: 'system:auto_pass',
+      })
+    }
+
     const transitioned = kernel.transitionWork(work.id, 'done', {
-      reason: 'planned_child_verified_fast_track',
-      actor: 'system:fast_track',
+      reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
+      actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
     })
     this.clearWorkLiveState(work.id)
 
     await this.options.leaseCoordinator
       .releaseWorkLeases(kernel, work.id, {
         cleanupIfClean: true,
-        actor: 'system:fast_track',
-        reason: 'fast_track_done',
+        actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
+        reason: hasPassingReview ? 'independent_review_approved' : 'fast_track_done',
       })
       .catch(() => {})
 
@@ -2780,7 +3282,10 @@ export class WorkLifecycleReactor {
       workId: transitioned.work.id,
       projectKey: transitioned.work.projectKey,
       work: transitioned.work,
-      payload: { reason: 'fast_track_done', unlockedCount: transitioned.unlockedWorks.length },
+      payload: {
+        reason: hasPassingReview ? 'independent_review_approved' : 'fast_track_done',
+        unlockedCount: transitioned.unlockedWorks.length,
+      },
     })
 
     for (const unlocked of transitioned.unlockedWorks) {

@@ -6714,3 +6714,146 @@ test("sessions:follow and chat:history fall back once to plain session address o
     await adapter.dispose();
   }
 });
+
+test("Stream C: work:get forwards includeContextPreview & previewRoleId and work:dispatch supports optional cwd + handoff fields", async () => {
+  const fetchCalls: Array<{
+    path: string;
+    method: string;
+    body?: Record<string, unknown>;
+  }> = [];
+
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      async fetchJson(path, init) {
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        fetchCalls.push({ path, method, body });
+
+        if (path.startsWith("/api/metis/work/item") && method === "GET") {
+          return {
+            ok: true,
+            work: { id: "wrk_ctx_1", title: "Context Preview", status: "shaping" },
+            card: {},
+            children: [],
+            parents: [],
+            parentProgress: {
+              parentId: "wrk_ctx_1",
+              total: 0,
+              done: 0,
+              active: 0,
+              review: 0,
+              ready: 0,
+              blocked: 0,
+              shaping: 0,
+              superseded: 0,
+              composted: 0,
+              completionRatio: 0,
+              allChildrenTerminal: true,
+            },
+            edges: [],
+            artifacts: [],
+            runs: [],
+            events: [],
+            heritagePreview: {
+              sourceWorkId: "wrk_ctx_1",
+              sourceTitle: "Context Preview",
+              sourceStatus: "shaping",
+              sourceProjectKey: null,
+              extractedAt: "2026-12-27T00:00:00Z",
+              livingSpec: "",
+              acceptance: [],
+              items: [],
+            },
+            mount: null,
+            linkedCwd: null,
+            contextPreview: {
+              workId: "wrk_ctx_1",
+              revision: 2,
+              stage: "shaping",
+              roleId: "planner",
+              text: "[WORK_HEADER]\nwork_id=wrk_ctx_1",
+              byteLength: 32,
+              maxBytes: 3600,
+              hash: "h1",
+              sections: ["WORK_HEADER"],
+              artifactCount: 0,
+              blockerCount: 0,
+            },
+          };
+        }
+
+        if (path === "/api/metis/work/dispatch" && method === "POST") {
+          return {
+            ok: true,
+            work: { id: body?.workId ?? "wrk_ctx_1", status: "active" },
+            run: { id: "run_1" },
+            sessionId: "ses-handoff-1",
+            cwd: "/repo/mounted",
+          };
+        }
+
+        throw new Error(`unexpected fetchJson: ${method} ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-stream-c",
+  });
+
+  try {
+    const getRes = await adapter.call<{
+      contextPreview?: { roleId?: string; text: string };
+    }>("local-private", "work:get", {
+      nodeId: "local-private",
+      workId: "wrk_ctx_1",
+      includeContextPreview: true,
+      previewRoleId: "planner",
+    });
+    assert.equal(getRes.ok, true);
+    if (getRes.ok) {
+      assert.equal(getRes.data.contextPreview?.roleId, "planner");
+    }
+    const getCall = fetchCalls.find((c) => c.path.startsWith("/api/metis/work/item"));
+    assert.ok(getCall);
+    assert.ok(getCall.path.includes("includeContextPreview=1"));
+    assert.ok(getCall.path.includes("previewRoleId=planner"));
+
+    // Existing workId allows omitting cwd and forwards handoffFromSessionId + handoffSummary
+    const dispatchRes = await adapter.call<{ sessionId: string }>(
+      "local-private",
+      "work:dispatch",
+      {
+        nodeId: "local-private",
+        title: "Handoff existing work",
+        workId: "wrk_ctx_1",
+        roleId: "orchestrator",
+        handoffFromSessionId: "ses-planner-1",
+        handoffSummary: "方案已定稿，请开始实施",
+      },
+    );
+    assert.equal(dispatchRes.ok, true);
+    const dispatchCall = fetchCalls.find((c) => c.path === "/api/metis/work/dispatch");
+    assert.ok(dispatchCall);
+    assert.equal(dispatchCall.body?.cwd, undefined);
+    assert.equal(dispatchCall.body?.workId, "wrk_ctx_1");
+    assert.equal(dispatchCall.body?.handoffFromSessionId, "ses-planner-1");
+    assert.equal(dispatchCall.body?.handoffSummary, "方案已定稿，请开始实施");
+
+    // New work without workId and without cwd is still rejected
+    const invalidRes = await adapter.call("local-private", "work:dispatch", {
+      nodeId: "local-private",
+      title: "Missing both cwd and workId",
+    });
+    assert.equal(invalidRes.ok, false);
+  } finally {
+    await adapter.dispose();
+  }
+});
