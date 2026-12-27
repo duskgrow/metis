@@ -2807,6 +2807,16 @@ describe('MetisDelegationService', () => {
       const workId = createdWork.body.work.id as WorkId
 
       const rootSessionId = 'orch-root-work5'
+      hostRuntime.registerSession({
+        sessionId: rootSessionId,
+        engineId: 'acp:agy',
+        protocol: 'acp',
+        cwd: workspace,
+        state: 'idle',
+        title: '顶层主控对话',
+        origin: 'user',
+        roleId: 'orchestrator',
+      })
       policyRegistry.bindSessionRole(rootSessionId, {
         roleId: 'orchestrator',
         origin: 'user',
@@ -2935,7 +2945,7 @@ describe('MetisDelegationService', () => {
       // Parent orchestrator Run spawnsUsed incremented for all 3 inherited children
       assert.equal(kernel.getRun(orchRunId as never)!.spawnsUsed, 3)
 
-      // 7. Bridge deduplication: node.boundSessions contains orchId ONLY (not worker/reviewer/explorer), while activeSubagents includes children
+      // 7. Bridge deduplication (P1-1): node.boundSessions resolves ONLY top-level ancestor rootSessionId (never leaking subagent orchId/worker/reviewer/explorer), while activeSubagents includes subagents
       const bridge = await workService.getBridge()
       const workNode =
         bridge.standaloneWorks.find((n) => n.work.id === workId) ??
@@ -2943,9 +2953,10 @@ describe('MetisDelegationService', () => {
       assert.ok(workNode)
       assert.deepEqual(
         workNode.boundSessions.map((s) => s.sessionId),
-        [orchId],
-        'boundSessions must deduplicate child subagents whose parent is bound to the same workId',
+        [rootSessionId],
+        'boundSessions must resolve top-level ancestor and never leak subagents',
       )
+      assert.ok(workNode.activeSubagents.some((s) => s.sessionId === orchId))
       assert.ok(workNode.activeSubagents.some((s) => s.sessionId === workerId))
       assert.ok(workNode.activeSubagents.some((s) => s.sessionId === reviewerId))
 

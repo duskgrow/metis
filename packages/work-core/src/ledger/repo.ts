@@ -24,8 +24,10 @@ import {
   type ExecutionLease,
   type IdGen,
   isActiveWorkStatus,
+  isMainlineWorkStatus,
   type LeaseId,
   type ListSidecarThreadsFilter,
+  type MainlineWorkStatus,
   MAX_SIDECAR_MESSAGES_PER_THREAD,
   MAX_UNPROMOTED_SIDECAR_THREADS,
   type MountId,
@@ -917,6 +919,43 @@ export class WorkRepo {
         throw new WorkKernelError('ERR_INVALID_INPUT', 'Work title must not be empty')
       }
 
+      const nextStatus = patch.status ?? current.status
+      let resolvedTraits: Readonly<Record<string, unknown>> = patch.traits ?? current.traits
+      const enteringBlockedFromMainline =
+        nextStatus === 'blocked' &&
+        current.status !== 'blocked' &&
+        isMainlineWorkStatus(current.status)
+      const leavingBlockedToMainline =
+        current.status === 'blocked' &&
+        isMainlineWorkStatus(nextStatus) &&
+        resolvedTraits.blockedFromStage !== undefined
+      const clearingDiscussing =
+        nextStatus !== 'shaping' &&
+        current.status !== nextStatus &&
+        resolvedTraits.discussing === true
+
+      if (
+        enteringBlockedFromMainline ||
+        leavingBlockedToMainline ||
+        clearingDiscussing
+      ) {
+        const mutableTraits: Record<string, unknown> = { ...resolvedTraits }
+        const callerExplicitlyChangedBlockedFrom =
+          patch.traits !== undefined &&
+          'blockedFromStage' in patch.traits &&
+          patch.traits.blockedFromStage !== current.traits.blockedFromStage
+        if (enteringBlockedFromMainline && !callerExplicitlyChangedBlockedFrom) {
+          mutableTraits.blockedFromStage = current.status
+        }
+        if (leavingBlockedToMainline) {
+          delete mutableTraits.blockedFromStage
+        }
+        if (clearingDiscussing) {
+          delete mutableTraits.discussing
+        }
+        resolvedTraits = mutableTraits
+      }
+
       const now = this.store.clock.nowIso()
       this.store.run(
         `UPDATE works SET
@@ -944,7 +983,7 @@ export class WorkRepo {
           nextTitle,
           patch.summary ?? current.summary,
           patch.livingSpec ?? current.livingSpec,
-          patch.status ?? current.status,
+          nextStatus,
           patch.cadence ?? current.cadence,
           JSON.stringify(patch.cadenceState ?? current.cadenceState),
           patch.autonomy ?? current.autonomy,
@@ -953,7 +992,7 @@ export class WorkRepo {
           patch.projectKey !== undefined ? patch.projectKey : current.projectKey,
           JSON.stringify(patch.acceptance ?? current.acceptance),
           JSON.stringify(patch.anchors ?? current.anchors),
-          JSON.stringify(patch.traits ?? current.traits),
+          JSON.stringify(resolvedTraits),
           JSON.stringify(patch.expectedOutputs ?? current.expectedOutputs),
           patch.sizingTier !== undefined ? patch.sizingTier : current.sizingTier,
           patch.priorityScore ?? current.priorityScore,
@@ -1546,10 +1585,15 @@ export class WorkRepo {
 
   createArtifact(input: CreateArtifactRecordInput): Artifact {
     return this.store.transaction(() => {
-      this.requireWork(input.workId)
+      const work = this.requireWork(input.workId)
       if (input.runId) {
         this.requireRun(input.runId)
       }
+
+      const resolvedStage: MainlineWorkStatus =
+        input.stage !== undefined && input.stage !== null && isMainlineWorkStatus(input.stage)
+          ? input.stage
+          : resolveMainlineStageForWork(this, work)
 
       if (input.contentHash !== undefined && !SHA256_HEX_RE.test(input.contentHash)) {
         throw new WorkKernelError(
@@ -1602,7 +1646,7 @@ export class WorkRepo {
           input.freshness ?? 'fresh',
           input.l1Summary ?? '',
           JSON.stringify(input.l2Detail ?? {}),
-          input.stage ?? null,
+          resolvedStage,
           input.originRoleId ?? null,
           input.mimeType ?? null,
           computedByteLength,
@@ -2431,4 +2475,60 @@ export class WorkRepo {
       return { thread, work, artifact }
     })
   }
+}
+
+/**
+ * Resolve the canonical mainline stage (`shaping | ready | active | review | done`)
+ * for a Work at artifact write time:
+ * - Mainline status -> use directly.
+ * - `blocked` -> inspect `work.traits.blockedFromStage`, else most recent `work.status_changed`
+ *   event's mainline stage (`from` when transitioning to `blocked`, else `to` / `from`), fallback `'active'`.
+ * - Terminal (`composted` | `superseded`) -> most recent mainline stage from `work.status_changed`
+ *   (or `blockedFromStage`), fallback `'done'`.
+ */
+export function resolveMainlineStageForWork(repo: WorkRepo, work: Work): MainlineWorkStatus {
+  if (isMainlineWorkStatus(work.status)) {
+    return work.status
+  }
+  if (work.status === 'blocked') {
+    if (isMainlineWorkStatus(work.traits.blockedFromStage)) {
+      return work.traits.blockedFromStage
+    }
+    const statusEvents = repo.listEvents({
+      workId: work.id,
+      type: 'work.status_changed',
+      order: 'desc',
+      limit: 30,
+    })
+    for (const ev of statusEvents) {
+      if (ev.payload.to === 'blocked' && isMainlineWorkStatus(ev.payload.from)) {
+        return ev.payload.from
+      }
+      if (isMainlineWorkStatus(ev.payload.to)) {
+        return ev.payload.to
+      }
+      if (isMainlineWorkStatus(ev.payload.from)) {
+        return ev.payload.from
+      }
+    }
+    return 'active'
+  }
+  const statusEvents = repo.listEvents({
+    workId: work.id,
+    type: 'work.status_changed',
+    order: 'desc',
+    limit: 30,
+  })
+  for (const ev of statusEvents) {
+    if (isMainlineWorkStatus(ev.payload.to)) {
+      return ev.payload.to
+    }
+    if (isMainlineWorkStatus(ev.payload.from)) {
+      return ev.payload.from
+    }
+  }
+  if (isMainlineWorkStatus(work.traits.blockedFromStage)) {
+    return work.traits.blockedFromStage
+  }
+  return 'done'
 }

@@ -5,10 +5,8 @@ import {
   ArrowRight,
   Bot,
   CalendarCheck,
-  Check,
   ChevronDown,
   ChevronRight,
-  Edit3,
   FileDiff,
   FileText,
   FolderGit2,
@@ -16,9 +14,9 @@ import {
   GitBranch,
   History,
   Link2,
-  Lock,
   MessageSquarePlus,
   MessageSquareText,
+  MoreHorizontal,
   Play,
   Plus,
   RefreshCw,
@@ -26,25 +24,23 @@ import {
   Sparkles,
   Sprout,
   Unlink,
-  Unlock,
   X,
 } from "lucide-react";
 import type { WorkRunKind } from "@metis/protocol/work";
 import { useMetisBridge } from "../bridge/context";
 import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
-import { buildSafeImageDataUrl } from "../bridge/media-attachments";
-import {
-  dirnamePosixOrHost,
-  type OpenFileReferenceOptions,
-  type ParsedFileReference,
+import type {
+  OpenFileReferenceOptions,
+  ParsedFileReference,
 } from "../bridge/path-utils";
 import type {
   CapabilityPackDto,
   SessionItem,
+  WorkActionRequest,
   WorkArtifactId,
-  WorkArtifactReadResponse,
   WorkBridgeNodeDto,
   WorkBridgeResponse,
+  WorkConflictResolution,
   WorkDecayingReviewRating,
   WorkDetailResponse,
   WorkEdgeDto,
@@ -56,23 +52,31 @@ import type {
   WorkStatus,
   WorkspaceEntry,
 } from "../bridge/types";
-import { MarkdownBody } from "./MarkdownBody";
 import { WorkInteractiveDag } from "./WorkInteractiveDag";
 import { WorkStatusMark } from "./WorkStatusMark";
+import {
+  WorkAcceptanceSection,
+  WorkInlineDecisionStrip,
+  WorkSendBackModal,
+  WorkSpecSection,
+  WorkStageArtifactsSection,
+  WorkStageBar,
+  WorkSubitemsSection,
+  getStageSectionOrder,
+  requiresApproveFriction,
+  resolvePrimaryTopLevelSession,
+  type WorkSendBackResult,
+  type WorkSendBackSubmitPayload,
+} from "./WorkSharedSections";
 import {
   BRIDGE_EDITABLE_STATUSES,
   extractWorkWorkspaces,
   formatBridgeRelativeTime,
   formatWorkEventHuman,
   isCapabilityPackInstalled,
-  isWorkSpecLocked,
 } from "./bridge-view-utils";
 import {
-  MEDIA_ARTIFACT_PREVIEW_MAX_BYTES,
-  WORK_ARTIFACT_KIND_LABEL,
   WORK_ISOLATION_LABEL,
-  WORK_MAINLINE_STAGES,
-  WORK_STAGE_SHORT_LABEL,
   WORK_STATUS_LABEL,
   formatWorkAccessibleLabel,
   formatWorkEdgeSourceLabel,
@@ -80,9 +84,7 @@ import {
   formatWorkRoleLabel,
   formatWorkRunStatusLabel,
   isWorkTerminal,
-  type WorkMainlineStage,
 } from "./work-view-utils";
-import { resolveArtifactMainlineStage } from "./WorkGlassCard";
 
 export interface WorkItemHomeViewProps {
   readonly nodeId: string;
@@ -113,9 +115,14 @@ export interface WorkItemHomeViewProps {
     options?: OpenFileReferenceOptions,
   ) => void;
   readonly onRequestFriction?: (
-    action: "compost" | "supersede" | "resolve_conflict",
+    action: "approve" | "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
     card?: WorkGlassBoxCardDto,
+    opts?: {
+      readonly resolution?: WorkConflictResolution;
+      readonly explicitChecklist?: readonly string[];
+      readonly toStatus?: WorkStatus;
+    },
   ) => void;
   readonly onAskMetis?: (work: WorkRecordDto) => void;
   readonly onUpdated?: () => Promise<void> | void;
@@ -176,20 +183,33 @@ export function WorkItemHomeView({
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Living spec inline editing
-  const [editingSpec, setEditingSpec] = useState(false);
-  const [draftSpec, setDraftSpec] = useState("");
+  // Header overflow menu (replaces legacy status <select> + houses manual override / destructive ops)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Unified 2-way send-back modal
+  const [sendBackModal, setSendBackModal] = useState<{
+    readonly open: boolean;
+    readonly mode: "active" | "shaping";
+    readonly criterion: string | null;
+  }>({ open: false, mode: "active", criterion: null });
+
+  // Jump-to-artifact focus from acceptance evidence links
+  const [focusedArt, setFocusedArt] = useState<{
+    readonly id: WorkArtifactId;
+    readonly nonce: number;
+  } | null>(null);
 
   // Delayed mount inline picker
   const [mountPickerOpen, setMountPickerOpen] = useState(false);
   const [mountPathInput, setMountPathInput] = useState("");
 
-  // Add child sub-item inline input
-  const [newChildTitle, setNewChildTitle] = useState("");
+  // Add child sub-item loading state
   const [addingChild, setAddingChild] = useState(false);
 
-  // Bind existing session picker
+  // Bind existing session picker & subagents accordion
   const [bindPickerOpen, setBindPickerOpen] = useState(false);
+  const [subagentsExpanded, setSubagentsExpanded] = useState(true);
 
   // Low-frequency edge editor
   const [edgeFormOpen, setEdgeFormOpen] = useState(false);
@@ -200,15 +220,8 @@ export function WorkItemHomeView({
   );
   const [edgeReason, setEdgeReason] = useState("");
 
-  // Expanded output document preview
-  const [expandedArtId, setExpandedArtId] = useState<WorkArtifactId | null>(null);
-  const [artContentMap, setArtContentMap] = useState<
-    Record<string, WorkArtifactReadResponse>
-  >({});
-  const [artLoadingId, setArtLoadingId] = useState<WorkArtifactId | null>(null);
-
-  // Collapsible history
-  const [historyOpen, setHistoryOpen] = useState(false);
+  // Collapsible history toggle in right rail
+  const [historyExpanded, setHistoryExpanded] = useState(false);
 
   const mountedRef = useRef(true);
   const nodeIdRef = useRef(nodeId);
@@ -223,6 +236,29 @@ export function WorkItemHomeView({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (moreMenuRef.current && target && !moreMenuRef.current.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [moreMenuOpen]);
 
   const loadDetail = useCallback(
     async (opts?: { readonly silent?: boolean }) => {
@@ -282,12 +318,11 @@ export function WorkItemHomeView({
   );
 
   useEffect(() => {
-    setEditingSpec(false);
-    setDraftSpec("");
     setMountPickerOpen(false);
     setBindPickerOpen(false);
-    setNewChildTitle("");
-    setExpandedArtId(null);
+    setMoreMenuOpen(false);
+    setSendBackModal({ open: false, mode: "active", criterion: null });
+    setFocusedArt(null);
     setNotice(null);
     void loadDetail();
   }, [loadDetail, nodeId, workId]);
@@ -317,6 +352,7 @@ export function WorkItemHomeView({
   }, [bridgeData, workId]);
 
   const work = detail?.work ?? bridgeNode?.work ?? fallbackWork;
+  const card = detail?.card ?? null;
 
   const worksById = useMemo(() => {
     const map = new Map<WorkId, WorkRecordDto>();
@@ -439,47 +475,6 @@ export function WorkItemHomeView({
     [bridge, nodeId, effectiveWorkCwd],
   );
 
-  const expandedArtifactBaseDir = useMemo(() => {
-    if (!expandedArtId || !detail) return null;
-    const art = detail.artifacts.find((a) => a.id === expandedArtId);
-    if (!art?.l2Detail) return null;
-    const candidates = [
-      art.l2Detail.filePath,
-      art.l2Detail.path,
-      art.l2Detail.relativePath,
-      art.l2Detail.sourcePath,
-    ];
-    for (const candidate of candidates) {
-      if (typeof candidate === "string" && candidate.trim()) {
-        return dirnamePosixOrHost(candidate.trim()) || null;
-      }
-    }
-    return null;
-  }, [expandedArtId, detail]);
-
-  const handleOpenExpandedArtifactFile = useMemo(() => {
-    if (!onOpenFile) return undefined;
-    return (target: ParsedFileReference) => {
-      onOpenFile(target, {
-        ...(effectiveWorkCwd ? { baseCwd: effectiveWorkCwd } : {}),
-        ...(expandedArtifactBaseDir
-          ? { baseDir: expandedArtifactBaseDir }
-          : {}),
-      });
-    };
-  }, [onOpenFile, effectiveWorkCwd, expandedArtifactBaseDir]);
-
-  const expandedArtifactImageResolver = useMemo(
-    () =>
-      createMarkdownImageResolver({
-        bridge,
-        nodeId,
-        workspaceCwd: effectiveWorkCwd,
-        baseDir: expandedArtifactBaseDir,
-      }),
-    [bridge, nodeId, effectiveWorkCwd, expandedArtifactBaseDir],
-  );
-
   const codeWorkspaceEnabled = isCapabilityPackInstalled(
     installedPacks,
     "code_workspace",
@@ -493,8 +488,29 @@ export function WorkItemHomeView({
     "recurring_habits",
   );
 
-  // Merge bound sessions from bridge bindings + live snapshot sessions
-  const boundSessions = useMemo(() => {
+  // Merge bound sessions from bridge bindings + live snapshot sessions, strictly separating
+  // current-host top-level sessions vs subagents while excluding archived/sidecar/cross-host IDs.
+  const { topLevelBoundSessions, allSubagents, primaryTopLevelSession } = useMemo(() => {
+    const hostSessions = sessions.filter((s) => s.hostId === nodeId);
+    const allHostSessionById = new Map<string, SessionItem>();
+    const activeHostSessionById = new Map<string, SessionItem>();
+    const subagentsByParent = new Map<string, SessionItem[]>();
+
+    for (const s of hostSessions) {
+      allHostSessionById.set(s.id, s);
+      if (s.archived) continue;
+      activeHostSessionById.set(s.id, s);
+      if (s.origin === "subagent" && s.parentSessionId) {
+        const list = subagentsByParent.get(s.parentSessionId) ?? [];
+        list.push(s);
+        subagentsByParent.set(s.parentSessionId, list);
+      }
+    }
+
+    const activeBridgeSubagentsById = new Map(
+      (bridgeNode?.activeSubagents ?? []).map((sub) => [sub.sessionId, sub]),
+    );
+
     const boundIds = new Set<string>();
     for (const s of bridgeNode?.boundSessions ?? []) {
       boundIds.add(s.sessionId);
@@ -504,46 +520,78 @@ export function WorkItemHomeView({
         if (wid === workId) boundIds.add(sid);
       }
     }
-
-    const sessionById = new Map<string, SessionItem>();
-    const subagentsByParent = new Map<string, SessionItem[]>();
-    for (const s of sessions) {
-      if (s.archived) continue;
-      sessionById.set(s.id, s);
-      if (s.origin === "subagent" && s.parentSessionId) {
-        const list = subagentsByParent.get(s.parentSessionId) ?? [];
-        list.push(s);
-        subagentsByParent.set(s.parentSessionId, list);
+    for (const s of hostSessions) {
+      if (!s.archived && s.pendingWorkId === workId) {
+        boundIds.add(s.id);
       }
     }
 
-    const out: Array<{
+    const topIds = new Set<string>();
+    const subMap = new Map<
+      string,
+      { readonly id: string; readonly label: string; readonly status: string }
+    >();
+
+    for (const sid of boundIds) {
+      const known = allHostSessionById.get(sid);
+      if (known) {
+        if (known.archived || known.origin === "sidecar") continue;
+        if (known.origin === "subagent") {
+          subMap.set(known.id, {
+            id: known.id,
+            label: known.subagentLabel ?? known.subagentName ?? known.title,
+            status: known.status,
+          });
+          const parentTop = resolvePrimaryTopLevelSession({
+            activeSession: known,
+            allSessions: hostSessions,
+          });
+          if (parentTop) topIds.add(parentTop.id);
+          continue;
+        }
+        topIds.add(known.id);
+        continue;
+      }
+
+      // Skip IDs belonging to a different host
+      if (sessions.some((s) => s.id === sid && s.hostId !== nodeId)) {
+        continue;
+      }
+
+      // Never promote a known bridge subagent into topLevelBoundSessions
+      const bridgeSub = activeBridgeSubagentsById.get(sid);
+      if (bridgeSub) {
+        subMap.set(bridgeSub.sessionId, {
+          id: bridgeSub.sessionId,
+          label: bridgeSub.label,
+          status: bridgeSub.state,
+        });
+        if (bridgeSub.parentSessionId) {
+          const parentTop = resolvePrimaryTopLevelSession({
+            activeSession: allHostSessionById.get(bridgeSub.parentSessionId),
+            allSessions: hostSessions,
+          });
+          if (parentTop) topIds.add(parentTop.id);
+        }
+        continue;
+      }
+
+      topIds.add(sid);
+    }
+
+    const topList: Array<{
       readonly sessionId: string;
       readonly title: string;
       readonly status: string;
+      readonly roleLabel: string;
       readonly model?: string;
       readonly updatedLabel?: string;
-      readonly subagents: ReadonlyArray<{
-        readonly id: string;
-        readonly label: string;
-        readonly status: string;
-      }>;
+      readonly session?: SessionItem;
     }> = [];
 
-    for (const sid of boundIds) {
-      const live = sessionById.get(sid);
-      if (
-        live?.origin === "subagent" &&
-        live.parentSessionId &&
-        boundIds.has(live.parentSessionId)
-      ) {
-        continue;
-      }
+    for (const sid of topIds) {
+      const live = activeHostSessionById.get(sid);
       const summary = bridgeNode?.boundSessions.find((b) => b.sessionId === sid);
-      const subMap = new Map<
-        string,
-        { readonly id: string; readonly label: string; readonly status: string }
-      >();
       for (const sub of subagentsByParent.get(sid) ?? []) {
         subMap.set(sub.id, {
           id: sub.id,
@@ -560,20 +608,64 @@ export function WorkItemHomeView({
           });
         }
       }
-      out.push({
+      topList.push({
         sessionId: sid,
-        title: live?.title ?? summary?.title ?? "关联对话",
+        title: live?.title ?? summary?.title ?? "主控对话",
         status: live?.status ?? summary?.state ?? "idle",
+        roleLabel:
+          live?.roleName?.trim() ||
+          formatWorkRoleLabel(live?.roleId) ||
+          "顶层主会话",
         model: live?.model ?? summary?.model,
         updatedLabel: live?.updatedLabel,
-        subagents: [...subMap.values()],
+        session: live,
       });
     }
-    return out;
-  }, [bridgeData?.sessionBindings, bridgeNode, sessions, workId]);
+
+    const boundLiveSessions = [...boundIds]
+      .map((sid) => activeHostSessionById.get(sid))
+      .filter((s): s is SessionItem => Boolean(s));
+    const resolvedPrimary = resolvePrimaryTopLevelSession({
+      boundSessions: boundLiveSessions,
+      allSessions: hostSessions,
+      preferredSessionId: work?.liveExecution?.sessionId ?? null,
+    });
+
+    // Ensure resolvedPrimary appears first if present
+    if (resolvedPrimary) {
+      topList.sort((a, b) =>
+        a.sessionId === resolvedPrimary.id
+          ? -1
+          : b.sessionId === resolvedPrimary.id
+            ? 1
+            : 0,
+      );
+    }
+
+    return {
+      topLevelBoundSessions: topList,
+      allSubagents: [...subMap.values()],
+      primaryTopLevelSession:
+        resolvedPrimary ??
+        (topList[0]
+          ? {
+              id: topList[0].sessionId,
+              title: topList[0].title,
+              hostId: nodeId,
+            }
+          : null),
+    };
+  }, [
+    bridgeData?.sessionBindings,
+    bridgeNode,
+    nodeId,
+    sessions,
+    work?.liveExecution?.sessionId,
+    workId,
+  ]);
 
   const unboundHostSessions = useMemo(() => {
-    const boundSet = new Set(boundSessions.map((s) => s.sessionId));
+    const boundSet = new Set(topLevelBoundSessions.map((s) => s.sessionId));
     return sessions.filter(
       (s) =>
         !s.archived &&
@@ -583,7 +675,7 @@ export function WorkItemHomeView({
         s.hostId === nodeId &&
         !boundSet.has(s.id),
     );
-  }, [boundSessions, nodeId, sessions]);
+  }, [nodeId, sessions, topLevelBoundSessions]);
 
   const mergedEdges = useMemo(() => {
     const seen = new Set<string>();
@@ -598,6 +690,20 @@ export function WorkItemHomeView({
     }
     return out;
   }, [detail?.edges, graphEdges]);
+
+  const incomingBlockers = useMemo(
+    () => mergedEdges.filter((e) => e.kind === "blocks" && e.toId === workId),
+    [mergedEdges, workId],
+  );
+
+  const replacementWorkId = useMemo(() => {
+    const edge = mergedEdges.find(
+      (e) =>
+        e.kind === "supersedes" && (e.toId === workId || e.fromId === workId),
+    );
+    if (!edge) return null;
+    return edge.toId === workId ? edge.fromId : edge.toId;
+  }, [mergedEdges, workId]);
 
   const neighborhoodWorks = useMemo(() => {
     const map = new Map<
@@ -638,7 +744,6 @@ export function WorkItemHomeView({
   );
 
   const relations = useMemo(() => {
-    const edges = mergedEdges;
     const upstream: Array<{
       readonly id: WorkId;
       readonly title: string;
@@ -670,7 +775,7 @@ export function WorkItemHomeView({
     const seenDown = new Set<WorkId>();
     const seenConf = new Set<string>();
 
-    for (const e of edges) {
+    for (const e of mergedEdges) {
       if (e.kind === "blocks" && e.toId === workId && !seenUp.has(e.fromId)) {
         seenUp.add(e.fromId);
         const peer = worksById.get(e.fromId);
@@ -719,8 +824,104 @@ export function WorkItemHomeView({
     return { upstream, downstream, conflicts };
   }, [mergedEdges, workId, worksById]);
 
+  const performHomeWorkAction = async (
+    req: WorkActionRequest,
+    successNotice?: string,
+  ) => {
+    if (!bridge.performWorkAction || busyAction) return null;
+    const targetNodeId = nodeIdRef.current;
+    setBusyAction(`action:${req.action}`);
+    setError(null);
+    try {
+      const res = await bridge.performWorkAction(targetNodeId, req);
+      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return null;
+      if (!res.ok) {
+        if (
+          res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
+          work &&
+          onRequestFriction &&
+          (req.action === "approve" ||
+            req.action === "compost" ||
+            req.action === "supersede" ||
+            req.action === "resolve_conflict")
+        ) {
+          onRequestFriction(req.action, work, card ?? undefined, {
+            ...(req.resolution ? { resolution: req.resolution } : {}),
+            ...(res.requiredChecklist
+              ? { explicitChecklist: res.requiredChecklist }
+              : {}),
+            ...(req.toStatus ? { toStatus: req.toStatus } : {}),
+          });
+          return null;
+        }
+        setError(res.error ?? "执行操作失败");
+        return null;
+      }
+      if (successNotice) setNotice(successNotice);
+      await loadDetail({ silent: true });
+      await onUpdated?.();
+      return res.result ?? null;
+    } finally {
+      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleApproveWork = () => {
+    if (!work || busyAction) return;
+    const isConflict = card?.kind === "conflict";
+    if (requiresApproveFriction(work, card) && onRequestFriction) {
+      onRequestFriction(
+        isConflict ? "resolve_conflict" : "approve",
+        work,
+        card ?? undefined,
+        isConflict ? { resolution: "supersede_peer" } : undefined,
+      );
+      return;
+    }
+    void performHomeWorkAction(
+      { workId: work.id, action: "approve" },
+      "已确认通过并归档完成",
+    );
+  };
+
   const handleStatusChange = async (nextStatus: WorkStatus) => {
-    if (!work || !bridge.updateWork || busyAction) return;
+    if (!work || busyAction) return;
+    if (
+      nextStatus === "done" &&
+      work.status !== "done" &&
+      requiresApproveFriction(work, card)
+    ) {
+      const isConflict = card?.kind === "conflict";
+      if (onRequestFriction) {
+        onRequestFriction(
+          isConflict ? "resolve_conflict" : "approve",
+          work,
+          card ?? undefined,
+          isConflict
+            ? { resolution: "supersede_peer" }
+            : work.status !== "review"
+              ? { toStatus: "done" }
+              : undefined,
+        );
+        return;
+      }
+      await performHomeWorkAction(
+        {
+          workId: work.id,
+          action: isConflict ? "resolve_conflict" : "approve",
+          ...(isConflict
+            ? { resolution: "supersede_peer" as const }
+            : work.status !== "review"
+              ? { toStatus: "done" as const }
+              : {}),
+        },
+        "已确认通过并归档完成",
+      );
+      return;
+    }
+    if (!bridge.updateWork) return;
     const targetNodeId = nodeIdRef.current;
     setBusyAction("status");
     setError(null);
@@ -735,7 +936,7 @@ export function WorkItemHomeView({
         return;
       }
       setNotice(`已更新状态为「${WORK_STATUS_LABEL[nextStatus]}」`);
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -744,7 +945,60 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleSaveSpec = async () => {
+  const handleSendBackSubmit = async (
+    payload: WorkSendBackSubmitPayload,
+  ): Promise<WorkSendBackResult> => {
+    if (!work || !bridge.performWorkAction) {
+      return { ok: false, error: "当前节点不支持退回操作" };
+    }
+    const targetNodeId = nodeIdRef.current;
+    setBusyAction("redirect");
+    setError(null);
+    try {
+      const res = await bridge.performWorkAction(targetNodeId, {
+        workId: work.id,
+        action: "redirect",
+        toStatus: payload.toStatus,
+        note: payload.note,
+        ...(payload.criterion ? { criterion: payload.criterion } : {}),
+        dispatchFollowup: payload.dispatchFollowup,
+      });
+      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) {
+        return { ok: true };
+      }
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? "退回失败" };
+      }
+      const deliveredSid = res.result?.deliveredToSessionId;
+      const followupErr = res.result?.followupError;
+      if (followupErr) {
+        setNotice(
+          `已退回至「${WORK_STATUS_LABEL[payload.toStatus]}」，但主对话投递提示：${followupErr}`,
+        );
+      } else if (deliveredSid) {
+        setNotice(
+          payload.toStatus === "shaping"
+            ? "已退回「立项」并自动送入主对话重议方案"
+            : "已退回「执行」并自动送入主对话继续修改",
+        );
+      } else {
+        setNotice(`已退回至「${WORK_STATUS_LABEL[payload.toStatus]}」并记录反馈`);
+      }
+      await loadDetail({ silent: true });
+      await onUpdated?.();
+      return {
+        ok: true,
+        deliveredToSessionId: deliveredSid,
+        followupError: followupErr,
+      };
+    } finally {
+      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleSaveSpec = async (nextSpec: string) => {
     if (!work || !bridge.updateWork || busyAction) return;
     const targetNodeId = nodeIdRef.current;
     setBusyAction("spec");
@@ -752,17 +1006,16 @@ export function WorkItemHomeView({
     try {
       const res = await bridge.updateWork(targetNodeId, {
         workId: work.id,
-        livingSpec: draftSpec,
+        livingSpec: nextSpec,
         lockSpec: true,
       });
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!res.ok) {
-        setError(res.error ?? "保存事项说明失败");
+        setError(res.error ?? "保存方案说明失败");
         return;
       }
-      setEditingSpec(false);
       setNotice("已保存并锁定你的修改，助手不会自动覆盖");
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -786,8 +1039,8 @@ export function WorkItemHomeView({
         setError(res.error ?? "解除锁定失败");
         return;
       }
-      setNotice("已解除锁定，助手可以继续协助更新说明");
-      await loadDetail();
+      setNotice("已解除锁定，助手可以继续协助更新方案说明");
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -796,54 +1049,24 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleToggleAcceptance = async (itemText: string) => {
-    if (!work || !bridge.updateWork || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    const prevMap =
-      work.traits.acceptanceDone && typeof work.traits.acceptanceDone === "object"
-        ? (work.traits.acceptanceDone as Record<string, boolean>)
-        : {};
-    const nextMap = { ...prevMap, [itemText]: !prevMap[itemText] };
-    setBusyAction(`acc:${itemText}`);
-    try {
-      const res = await bridge.updateWork(targetNodeId, {
-        workId: work.id,
-        traits: { ...work.traits, acceptanceDone: nextMap },
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok) {
-        setError(res.error ?? "更新检查项失败");
-        return;
-      }
-      await loadDetail();
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
-  };
-
-  const handleAddChildWork = async () => {
-    const title = newChildTitle.trim();
-    if (!work || !title || !bridge.createWork || addingChild) return;
+  const handleAddChildWork = async (title: string) => {
+    if (!work || !title.trim() || !bridge.createWork || addingChild) return;
     const targetNodeId = nodeIdRef.current;
     setAddingChild(true);
     setError(null);
     try {
       const res = await bridge.createWork(targetNodeId, {
-        title,
+        title: title.trim(),
         parentId: work.id,
         projectKey: work.projectKey,
         skipDedup: true,
       });
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!res.ok) {
-        setError(res.error ?? "添加子项失败");
+        setError(res.error ?? "添加子事项失败");
         return;
       }
-      setNewChildTitle("");
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -879,7 +1102,32 @@ export function WorkItemHomeView({
       setMountPickerOpen(false);
       setMountPathInput("");
       setNotice(`已关联目录：${clean}`);
-      await loadDetail();
+      await loadDetail({ silent: true });
+      await onUpdated?.();
+    } finally {
+      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleUnmountDir = async () => {
+    if (!work || !bridge.mountWorkWorkspace || busyAction) return;
+    const targetNodeId = nodeIdRef.current;
+    setBusyAction("unmount");
+    setError(null);
+    try {
+      const res = await bridge.mountWorkWorkspace(targetNodeId, {
+        workId: work.id,
+        op: "unmount",
+      });
+      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
+      if (!res.ok) {
+        setError(res.error ?? "取消关联失败");
+        return;
+      }
+      setNotice("已取消工作目录关联");
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -913,32 +1161,7 @@ export function WorkItemHomeView({
         return;
       }
       setNotice("已派发后台执行会话");
-      await loadDetail();
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
-  };
-
-  const handleToggleChildStatus = async (child: WorkRecordDto) => {
-    if (!bridge.updateWork || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    const nextStatus: WorkStatus = child.status === "done" ? "ready" : "done";
-    setBusyAction(`child:${child.id}`);
-    setError(null);
-    try {
-      const res = await bridge.updateWork(targetNodeId, {
-        workId: child.id,
-        status: nextStatus,
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok) {
-        setError(res.error ?? "更新子项状态失败");
-        return;
-      }
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -973,7 +1196,7 @@ export function WorkItemHomeView({
       setEdgeFormOpen(false);
       setEdgeReason("");
       setNotice("已添加关联关系");
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -1004,7 +1227,7 @@ export function WorkItemHomeView({
         return;
       }
       setNotice("已移除关联关系");
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -1052,31 +1275,6 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleUnmountDir = async () => {
-    if (!work || !bridge.mountWorkWorkspace || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    setBusyAction("unmount");
-    setError(null);
-    try {
-      const res = await bridge.mountWorkWorkspace(targetNodeId, {
-        workId: work.id,
-        op: "unmount",
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok) {
-        setError(res.error ?? "取消关联失败");
-        return;
-      }
-      setNotice("已取消工作目录关联");
-      await loadDetail();
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
-  };
-
   const handleCreateBoundSession = async () => {
     if (!work || busyAction) return;
     const targetNodeId = nodeIdRef.current;
@@ -1094,17 +1292,11 @@ export function WorkItemHomeView({
             (work.projectKey &&
               ws.project.toLowerCase() === work.projectKey.toLowerCase()),
         ) ?? hostWorkspaces[0];
-      const recommendedRoleId =
-        work.status === "shaping"
-          ? "planner"
-          : work.status === "review"
-            ? "reviewer"
-            : "orchestrator";
       const created = await bridge.createSession(
         targetNodeId,
         matchedWs?.id,
         undefined,
-        { pendingWorkId: work.id, roleId: recommendedRoleId },
+        { pendingWorkId: work.id, roleId: "orchestrator" },
       );
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!created) {
@@ -1181,29 +1373,11 @@ export function WorkItemHomeView({
   };
 
   const handleReviewRating = async (rating: WorkDecayingReviewRating) => {
-    if (!work || !bridge.performWorkAction || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    setBusyAction(`rating:${rating}`);
-    setError(null);
-    try {
-      const res = await bridge.performWorkAction(targetNodeId, {
-        workId: work.id,
-        action: "review_rating",
-        rating,
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok) {
-        setError(res.error ?? "记录复习结果失败");
-        return;
-      }
-      setNotice("已记录本次记忆复习，已按规律调整下次复习间隔");
-      await loadDetail();
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
+    if (!work) return;
+    await performHomeWorkAction(
+      { workId: work.id, action: "review_rating", rating },
+      "已记录本次记忆复习，已按规律调整下次复习间隔",
+    );
   };
 
   const handleRecurringCheckIn = async (outcome: WorkLifeCheckInOutcome) => {
@@ -1226,7 +1400,7 @@ export function WorkItemHomeView({
           ? `今天已完成：连续 ${res.result.currentStreak} 次（历史最佳 ${res.result.bestStreak} 次）`
           : `今天已跳过，历史最佳 ${res.result.bestStreak} 次已保留`,
       );
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -1250,7 +1424,7 @@ export function WorkItemHomeView({
         setError(res.error ?? "开启功能失败");
         return;
       }
-      await loadDetail();
+      await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
       if (mountedRef.current && nodeIdRef.current === targetNodeId) {
@@ -1259,52 +1433,19 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleToggleArtifact = async (
-    artId: WorkArtifactId,
-    kind?: string,
-  ) => {
-    if (expandedArtId === artId) {
-      setExpandedArtId(null);
-      return;
-    }
-    setExpandedArtId(artId);
-    if (artContentMap[artId] || !bridge.readWorkArtifact) return;
-    const targetNodeId = nodeIdRef.current;
-    setArtLoadingId(artId);
-    try {
-      const res = await bridge.readWorkArtifact(targetNodeId, {
-        artifactId: artId,
-        layer: "l3",
-        maxBytes:
-          kind === "media" ? MEDIA_ARTIFACT_PREVIEW_MAX_BYTES : 128 * 1024,
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (res.ok && res.data) {
-        setArtContentMap((prev) => ({ ...prev, [artId]: res.data! }));
-      }
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setArtLoadingId(null);
-      }
+  const openSession = (sid: string) => {
+    if (onSelectSession) {
+      onSelectSession(sid, nodeId);
+    } else {
+      void bridge.selectSession(sid, { hostId: nodeId });
     }
   };
 
   const childrenWorks = detail?.children ?? [];
-  const acceptanceItems = work?.acceptance ?? [];
-  const acceptanceDoneMap =
-    work?.traits.acceptanceDone && typeof work.traits.acceptanceDone === "object"
-      ? (work.traits.acceptanceDone as Readonly<Record<string, unknown>>)
-      : {};
-
-  const subTotal =
-    childrenWorks.length > 0 ? childrenWorks.length : acceptanceItems.length;
-  const subDone =
-    childrenWorks.length > 0
-      ? childrenWorks.filter((c) => c.status === "done").length
-      : acceptanceItems.filter((a) => acceptanceDoneMap[a] === true).length;
-
-  const specLocked = work ? isWorkSpecLocked(work) : false;
+  const acceptanceChecks =
+    detail?.acceptanceChecks ?? card?.l2.acceptanceChecks;
   const linkedCwd = detail?.linkedCwd ?? detail?.mount?.rootPath ?? null;
+  const runsCount = detail?.runs.length ?? 0;
 
   const reviewStats = useMemo(() => {
     if (!work) return "";
@@ -1341,10 +1482,92 @@ export function WorkItemHomeView({
   }, [work]);
 
   const crumbProject = work?.projectKey?.trim() || workspaces[0] || "";
+  const isBusy = busyAction !== null;
+
+  const openInspectorTarget =
+    work && effectiveWorkCwd && codeWorkspaceEnabled && onOpenWorkInspector
+      ? () =>
+          onOpenWorkInspector({
+            hostId: nodeId,
+            cwd: effectiveWorkCwd,
+            project: work.projectKey ?? undefined,
+            tab: supportsDiff ? "diff" : "files",
+          })
+      : undefined;
+
+  const sectionOrder = work ? getStageSectionOrder(work.status) : [];
+
+  const renderOrderedMainSection = (key: (typeof sectionOrder)[number]) => {
+    if (!work) return null;
+    if (key === "acceptance") {
+      return (
+        <WorkAcceptanceSection
+          key="acceptance"
+          work={work}
+          acceptanceChecks={acceptanceChecks}
+          busy={isBusy}
+          onJumpArtifact={(artId) =>
+            setFocusedArt((prev) => ({
+              id: artId,
+              nonce: (prev?.nonce ?? 0) + 1,
+            }))
+          }
+          onFlagCriterion={(text) =>
+            setSendBackModal({ open: true, mode: "active", criterion: text })
+          }
+        />
+      );
+    }
+    if (key === "artifacts") {
+      return (
+        <WorkStageArtifactsSection
+          key="artifacts"
+          nodeId={nodeId}
+          work={work}
+          card={card}
+          artifacts={detail?.artifacts}
+          runsCount={runsCount}
+          effectiveCwd={effectiveWorkCwd}
+          supportsDiff={supportsDiff}
+          codeWorkspaceEnabled={codeWorkspaceEnabled}
+          focusedArtifactId={focusedArt?.id ?? null}
+          focusedArtifactNonce={focusedArt?.nonce ?? 0}
+          onOpenInspector={openInspectorTarget}
+          onOpenFile={handleOpenWorkFile}
+          resolveImageSrc={workImageResolver}
+        />
+      );
+    }
+    if (key === "subitems") {
+      return (
+        <WorkSubitemsSection
+          key="subitems"
+          workId={work.id}
+          childrenWorks={childrenWorks}
+          onSelectWork={onSelectWork}
+          onAddChildWork={bridge.createWork ? handleAddChildWork : undefined}
+          addingChild={addingChild}
+        />
+      );
+    }
+    return (
+      <WorkSpecSection
+        key="spec"
+        work={work}
+        fallbackProse={card?.l2.rationale || work.summary || ""}
+        allowEdit={Boolean(bridge.updateWork)}
+        busy={busyAction === "spec" || busyAction === "unlock"}
+        onSaveSpec={handleSaveSpec}
+        onUnlockSpec={handleUnlockSpec}
+        onOpenFile={handleOpenWorkFile}
+        resolveImageSrc={workImageResolver}
+      />
+    );
+  };
 
   return (
     <div className="bridge-home-view" data-testid="work-item-home-view">
-      {/* Top 44px Breadcrumb Header */}
+      {/* 1. Top 44px Breadcrumb Header */}
       <header className="work-header bridge-home-header">
         <nav
           className="work-header-left bridge-home-crumbs"
@@ -1387,48 +1610,54 @@ export function WorkItemHomeView({
         </nav>
 
         <div className="work-header-right">
-          {work && !isWorkTerminal(work.status) && bridge.dispatchWork && (
+          {work && primaryTopLevelSession ? (
             <button
               type="button"
               className="work-btn work-btn-sm work-btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => void handleDispatchWork()}
-              data-testid="work-home-dispatch-btn"
+              onClick={() => openSession(primaryTopLevelSession.id)}
+              title={`进入顶层主对话：${primaryTopLevelSession.title}`}
+              data-testid="work-home-enter-main-session"
             >
-              <Play size={11} aria-hidden="true" />
-              <span>{busyAction === "dispatch" ? "派发中…" : "派发执行"}</span>
+              <span>进入主对话 →</span>
             </button>
-          )}
-          {work &&
-            effectiveWorkCwd &&
-            codeWorkspaceEnabled &&
-            onOpenWorkInspector && (
+          ) : (
+            work &&
+            !isWorkTerminal(work.status) &&
+            bridge.dispatchWork && (
               <button
                 type="button"
-                className="work-btn work-btn-sm work-btn-secondary"
-                onClick={() =>
-                  onOpenWorkInspector({
-                    hostId: nodeId,
-                    cwd: effectiveWorkCwd,
-                    project: work.projectKey ?? undefined,
-                    tab: supportsDiff ? "diff" : "files",
-                  })
-                }
-                title={
-                  supportsDiff
-                    ? `无需进入会话，直接审阅 ${effectiveWorkCwd} 的文件与改动`
-                    : `无需进入会话，直接浏览 ${effectiveWorkCwd} 的文件`
-                }
-                data-testid="work-home-open-inspector"
+                className="work-btn work-btn-sm work-btn-primary"
+                disabled={isBusy}
+                onClick={() => void handleDispatchWork()}
+                data-testid="work-home-dispatch-btn"
               >
-                {supportsDiff ? (
-                  <FileDiff size={12} aria-hidden="true" />
-                ) : (
-                  <FileText size={12} aria-hidden="true" />
-                )}
-                <span>{supportsDiff ? "查看文件与 Diff" : "查看文件"}</span>
+                <Play size={11} aria-hidden="true" />
+                <span>{busyAction === "dispatch" ? "派发中…" : "派发执行"}</span>
               </button>
-            )}
+            )
+          )}
+
+          {openInspectorTarget && (
+            <button
+              type="button"
+              className="work-btn work-btn-sm work-btn-secondary"
+              onClick={openInspectorTarget}
+              title={
+                supportsDiff
+                  ? `直接审阅 ${effectiveWorkCwd} 的文件与改动`
+                  : `直接浏览 ${effectiveWorkCwd} 的文件`
+              }
+              data-testid="work-home-open-inspector"
+            >
+              {supportsDiff ? (
+                <FileDiff size={12} aria-hidden="true" />
+              ) : (
+                <FileText size={12} aria-hidden="true" />
+              )}
+              <span>{supportsDiff ? "查看文件与 Diff" : "查看文件"}</span>
+            </button>
+          )}
+
           {work && onAskMetis && (
             <button
               type="button"
@@ -1440,45 +1669,169 @@ export function WorkItemHomeView({
               <span>问 Metis</span>
             </button>
           )}
-          {work && (
-            <select
-              className="bridge-status-select"
-              aria-label="事项状态"
-              value={work.status}
-              disabled={busyAction !== null}
-              onChange={(e) => void handleStatusChange(e.target.value as WorkStatus)}
-              data-testid="work-home-status-select"
+
+          {/* Overflow ··· menu: manual status override, dispatch, refresh, supersede/compost */}
+          <div className="work-stage-more-wrap" ref={moreMenuRef}>
+            <button
+              type="button"
+              className="work-icon-btn"
+              aria-label="更多事项操作"
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              data-testid="work-home-more-btn"
             >
-              {BRIDGE_EDITABLE_STATUSES.map((st) => (
-                <option key={st} value={st}>
-                  {WORK_STATUS_LABEL[st]}
-                </option>
-              ))}
-              {!BRIDGE_EDITABLE_STATUSES.includes(work.status) && (
-                <option value={work.status}>
-                  {WORK_STATUS_LABEL[work.status]}
-                </option>
-              )}
-            </select>
-          )}
-          <button
-            type="button"
-            className="work-icon-btn"
-            disabled={loading}
-            onClick={() => void loadDetail()}
-            aria-label="刷新事项主页"
-            title="刷新"
-          >
-            <RefreshCw size={13} className={loading ? "spin" : ""} />
-          </button>
+              <MoreHorizontal size={14} />
+            </button>
+
+            {moreMenuOpen && work && (
+              <div
+                className="work-stage-more-menu work-home-more-menu"
+                role="menu"
+                data-testid="work-home-more-menu"
+              >
+                <div className="work-stage-menu-group-label">手动调整状态</div>
+                <div className="wk-home-status-override-grid">
+                  {BRIDGE_EDITABLE_STATUSES.map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={work.status === st}
+                      className={`work-stage-autonomy-btn${
+                        work.status === st ? " is-active" : ""
+                      }`}
+                      disabled={isBusy}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void handleStatusChange(st);
+                      }}
+                      data-testid={`work-home-status-opt-${st}`}
+                    >
+                      {WORK_STATUS_LABEL[st]}
+                    </button>
+                  ))}
+                </div>
+                <div className="work-stage-menu-sep" />
+                {!isWorkTerminal(work.status) &&
+                  bridge.dispatchWork &&
+                  primaryTopLevelSession && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="work-stage-menu-item"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void handleDispatchWork();
+                      }}
+                      data-testid="work-home-dispatch-btn"
+                    >
+                      <Play size={12} aria-hidden="true" />
+                      <span>派发后台执行</span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="work-stage-menu-item"
+                  disabled={loading}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void loadDetail();
+                  }}
+                >
+                  <RefreshCw size={12} className={loading ? "spin" : ""} aria-hidden="true" />
+                  <span>刷新事项主页</span>
+                </button>
+                {onRequestFriction &&
+                  work.status !== "composted" &&
+                  work.status !== "superseded" && (
+                    <>
+                      <div className="work-stage-menu-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="work-stage-menu-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onRequestFriction("supersede", work, card ?? undefined);
+                        }}
+                      >
+                        <RotateCcw size={12} aria-hidden="true" />
+                        <span>替换为新方案</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="work-stage-menu-item is-danger"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onRequestFriction("compost", work, card ?? undefined);
+                        }}
+                      >
+                        <Archive size={12} aria-hidden="true" />
+                        <span>放弃并归档</span>
+                      </button>
+                    </>
+                  )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* Main Scroll Surface */}
+      {/* 2. Shared Calm 5-Step Stage Bar (Replaces legacy top <select>) */}
+      {work && (
+        <WorkStageBar
+          work={work}
+          variant="page"
+          acceptanceChecks={acceptanceChecks}
+          childrenWorks={childrenWorks}
+          artifactCount={detail?.artifacts.length ?? 0}
+          runsCount={runsCount}
+          busy={isBusy}
+          onApprove={handleApproveWork}
+          onOpenSendBack={(mode) =>
+            setSendBackModal({ open: true, mode, criterion: null })
+          }
+          onTransition={(nextStatus) =>
+            void performHomeWorkAction(
+              { workId: work.id, action: "transition", toStatus: nextStatus },
+              `已流转至「${WORK_STATUS_LABEL[nextStatus]}」`,
+            )
+          }
+          onDispatch={bridge.dispatchWork ? () => void handleDispatchWork() : undefined}
+          onOverrideBlock={() =>
+            void performHomeWorkAction(
+              {
+                workId: work.id,
+                action: "override_block",
+                ...(incomingBlockers[0]
+                  ? { blockerWorkId: incomingBlockers[0].fromId }
+                  : {}),
+              },
+              "已忽略误阻塞并恢复推进",
+            )
+          }
+          onReopen={() =>
+            void performHomeWorkAction(
+              { workId: work.id, action: "reopen", toStatus: "ready" },
+              "已重新打开事项",
+            )
+          }
+        />
+      )}
+
+      {/* 3. Responsive 2-Column Scroll Surface */}
       <div className="work-scroll">
-        <div className="bridge-home-container">
+        <div className="wk-home-shell">
           {notice && (
-            <div className="work-notice-banner tone-info" role="status">
+            <div
+              className="work-notice-banner tone-info"
+              role="status"
+              data-testid="work-home-notice"
+            >
               <span>{notice}</span>
             </div>
           )}
@@ -1501,17 +1854,14 @@ export function WorkItemHomeView({
               </button>
             </div>
           ) : (
-            <>
-              {/* Title + Cross-workspace badges + Delayed directory mount */}
-              <section className="bridge-home-hero">
-                <div className="bridge-home-hero-top">
+            <div className="wk-home-grid">
+              {/* LEFT MAIN COLUMN: Same stage-aware priority order & shared atomic sections as Drawer */}
+              <div className="wk-home-col-main" data-testid="work-home-main-col">
+                <section className="wk-home-hero">
                   <h1 className="bridge-home-title">{work.title}</h1>
                   {work.summary && (
                     <p className="bridge-home-summary">{work.summary}</p>
                   )}
-                </div>
-
-                <div className="bridge-home-meta-row">
                   <div className="bridge-home-badges">
                     <span className={`bridge-pill-status status-${work.status}`}>
                       <WorkStatusMark status={work.status} size={12} decorative />
@@ -1536,296 +1886,199 @@ export function WorkItemHomeView({
                       更新于 {formatBridgeRelativeTime(work.updatedAt)}
                     </span>
                   </div>
+                </section>
 
-                  {codeWorkspaceEnabled && (
-                    <div className="bridge-home-mount-bar">
-                      {linkedCwd ? (
-                        <>
-                          <span className="bridge-mount-path mono" title={linkedCwd}>
-                            <FolderGit2 size={12} aria-hidden="true" />
-                            <span>{linkedCwd}</span>
-                          </span>
-                          <button
-                            type="button"
-                            className="work-btn work-btn-xs work-btn-ghost"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleUnmountDir()}
-                            data-testid="work-home-unmount-btn"
-                          >
-                            <FolderMinus size={11} aria-hidden="true" />
-                            <span>取消关联</span>
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-secondary"
-                          disabled={busyAction !== null}
-                          onClick={() => setMountPickerOpen((v) => !v)}
-                          data-testid="work-home-mount-trigger"
-                        >
-                          <Plus size={11} aria-hidden="true" />
-                          <span>关联目录</span>
-                        </button>
+                {/* Flat Inline Decision Strip (stage buttons live on top WorkStageBar, so showActions=false avoids double buttons) */}
+                <WorkInlineDecisionStrip
+                  work={work}
+                  card={card}
+                  acceptanceChecks={acceptanceChecks}
+                  incomingBlockers={incomingBlockers}
+                  worksById={worksById}
+                  replacementWorkId={replacementWorkId}
+                  showActions={false}
+                  busy={isBusy}
+                  fsrsMeta={reviewStats}
+                  lifeMeta={habitStats}
+                  onOverrideBlock={(blockerWorkId) =>
+                    void performHomeWorkAction(
+                      {
+                        workId: work.id,
+                        action: "override_block",
+                        ...(blockerWorkId ? { blockerWorkId } : {}),
+                      },
+                      "已忽略误阻塞",
+                    )
+                  }
+                  onSelectWork={onSelectWork}
+                  onReawaken={() =>
+                    void performHomeWorkAction(
+                      { workId: work.id, action: "reawaken" },
+                      "已立即唤醒至就绪",
+                    )
+                  }
+                  onOpenInherit={() => void handleInheritToNew()}
+                  onResolveConflict={(resolution) => {
+                    if (onRequestFriction) {
+                      onRequestFriction("resolve_conflict", work, card ?? undefined, {
+                        resolution,
+                      });
+                    }
+                  }}
+                />
+
+                {/* Priority-Ordered Shared Sections */}
+                {sectionOrder.map((secKey) => renderOrderedMainSection(secKey))}
+
+                {/* Pack-Gated Slot 1: Spaced Review */}
+                {spacedReviewEnabled && (
+                  <section
+                    className="wk-section is-pack-slot"
+                    data-testid="pack-slot-spaced-review"
+                  >
+                    <div className="wk-sec-head">
+                      <span className="wk-sec-title">
+                        <Sparkles size={13} aria-hidden="true" />
+                        <span>复习记忆</span>
+                      </span>
+                      {reviewStats && (
+                        <span className="wk-sec-hint">{reviewStats}</span>
                       )}
                     </div>
-                  )}
-                </div>
-
-                {mountPickerOpen && (
-                  <div
-                    className="bridge-mount-picker"
-                    data-testid="work-home-mount-picker"
-                  >
-                    {hostWorkspaces.length > 0 && (
-                      <div className="bridge-mount-presets">
-                        {hostWorkspaces.map((ws) => (
+                    {work.cadence === "decaying" ? (
+                      <div className="bridge-pack-btn-row">
+                        {REVIEW_RATING_BUTTONS.map((btn) => (
                           <button
-                            key={ws.id}
+                            key={btn.rating}
                             type="button"
-                            className="work-btn work-btn-xs work-btn-secondary"
-                            onClick={() =>
-                              void handleMountDir(
-                                ws.cwd,
-                                ws.isGitRepo ? "git" : "folder",
-                              )
-                            }
+                            className="work-btn work-btn-sm work-btn-secondary"
+                            disabled={isBusy}
+                            onClick={() => void handleReviewRating(btn.rating)}
+                            data-testid={`work-review-rate-${btn.rating}`}
                           >
-                            <FolderGit2 size={11} aria-hidden="true" />
-                            <span>{ws.project}</span>
+                            {btn.label}
                           </button>
                         ))}
                       </div>
-                    )}
-                    <div className="bridge-mount-custom-row">
-                      <input
-                        type="text"
-                        className="work-text-input mono"
-                        placeholder="输入本机或远端目录路径，例如 ~/project/metis"
-                        value={mountPathInput}
-                        onChange={(e) => setMountPathInput(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-primary"
-                        disabled={!mountPathInput.trim() || busyAction !== null}
-                        onClick={() => void handleMountDir(mountPathInput)}
-                      >
-                        确定关联
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </section>
-
-              {/* Single Living 事项说明 (NO duplicate notes tab!) */}
-              <section
-                className="bridge-home-section"
-                data-testid="work-home-spec-section"
-              >
-                <div className="bridge-section-head">
-                  <div className="bridge-section-title-group">
-                    <FileText size={14} aria-hidden="true" />
-                    <h3 className="bridge-section-title">事项说明</h3>
-                    {specLocked && (
-                      <span
-                        className="bridge-spec-lock-badge"
-                        data-testid="work-home-spec-locked"
-                      >
-                        <Lock size={11} aria-hidden="true" />
-                        <span>已锁定你的修改（助手不会覆盖）</span>
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="bridge-section-actions">
-                    {specLocked && !editingSpec && (
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-ghost"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleUnlockSpec()}
-                        data-testid="work-home-unlock-spec"
-                      >
-                        <Unlock size={11} aria-hidden="true" />
-                        <span>解除锁定</span>
-                      </button>
-                    )}
-                    {!editingSpec && (
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-secondary"
-                        disabled={busyAction !== null}
-                        onClick={() => {
-                          setDraftSpec(work.livingSpec || "");
-                          setEditingSpec(true);
-                        }}
-                        data-testid="work-home-edit-spec"
-                      >
-                        <Edit3 size={11} aria-hidden="true" />
-                        <span>直接编辑</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {editingSpec ? (
-                  <div className="bridge-spec-editor">
-                    <textarea
-                      className="bridge-spec-textarea mono"
-                      rows={8}
-                      value={draftSpec}
-                      onChange={(e) => setDraftSpec(e.target.value)}
-                      placeholder="用 Markdown 写下背景、目标、约束或关键决策…"
-                      data-testid="work-home-spec-textarea"
-                    />
-                    <div className="bridge-spec-editor-foot">
-                      <span className="work-muted-hint">
-                        保存后将自动锁定，避免助手在后台意外覆盖你的手写内容
-                      </span>
-                      <div className="bridge-spec-editor-btns">
+                    ) : (
+                      <div className="bridge-pack-enable-row">
+                        <span className="work-muted-hint">
+                          当前事项尚未启用间隔复习计划
+                        </span>
                         <button
                           type="button"
-                          className="work-btn work-btn-sm work-btn-secondary"
-                          disabled={busyAction === "spec"}
-                          onClick={() => setEditingSpec(false)}
+                          className="work-btn work-btn-xs work-btn-secondary"
+                          disabled={isBusy}
+                          onClick={() => void handleEnableCadence("decaying")}
                         >
-                          取消
+                          开启间隔复习
                         </button>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Pack-Gated Slot 2: Recurring Habits */}
+                {recurringHabitsEnabled && (
+                  <section
+                    className="wk-section is-pack-slot"
+                    data-testid="pack-slot-recurring-habits"
+                  >
+                    <div className="wk-sec-head">
+                      <span className="wk-sec-title">
+                        <CalendarCheck size={13} aria-hidden="true" />
+                        <span>周期记录</span>
+                      </span>
+                      {habitStats && (
+                        <span className="wk-sec-hint">{habitStats}</span>
+                      )}
+                    </div>
+                    {work.cadence === "recurring" ? (
+                      <div className="bridge-pack-btn-row">
                         <button
                           type="button"
                           className="work-btn work-btn-sm work-btn-primary"
-                          disabled={busyAction === "spec"}
-                          onClick={() => void handleSaveSpec()}
-                          data-testid="work-home-save-spec"
+                          disabled={isBusy}
+                          onClick={() => void handleRecurringCheckIn("completed")}
+                          data-testid="work-habit-completed"
                         >
-                          <Check size={12} aria-hidden="true" />
-                          <span>
-                            {busyAction === "spec" ? "保存中…" : "保存修改"}
-                          </span>
+                          今天完成
+                        </button>
+                        <button
+                          type="button"
+                          className="work-btn work-btn-sm work-btn-secondary"
+                          disabled={isBusy}
+                          onClick={() => void handleRecurringCheckIn("skipped")}
+                          data-testid="work-habit-skipped"
+                        >
+                          今天跳过
                         </button>
                       </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="bridge-spec-reader">
-                    {work.livingSpec && work.livingSpec.trim().length > 0 ? (
-                      <MarkdownBody
-                        content={work.livingSpec}
-                        onOpenFile={handleOpenWorkFile}
-                        resolveImageSrc={workImageResolver}
-                      />
                     ) : (
-                      <div className="work-muted-hint">
-                        还没有填写详细说明，点击右上角「直接编辑」补充目标与约束。
+                      <div className="bridge-pack-enable-row">
+                        <span className="work-muted-hint">
+                          当前事项尚未设为周期习惯
+                        </span>
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-secondary"
+                          disabled={isBusy}
+                          onClick={() => void handleEnableCadence("recurring")}
+                        >
+                          开启周期记录
+                        </button>
                       </div>
                     )}
-                  </div>
+                  </section>
                 )}
-              </section>
+              </div>
 
-              {/* Bound Real Sessions + New Session in Work */}
-              <section
-                className="bridge-home-section"
-                data-testid="work-home-sessions-section"
-              >
-                <div className="bridge-section-head">
-                  <div className="bridge-section-title-group">
-                    <MessageSquareText size={14} aria-hidden="true" />
-                    <h3 className="bridge-section-title">关联对话</h3>
-                    <span className="work-count-chip tnum">
-                      {boundSessions.length}
+              {/* RIGHT GOVERNANCE RAIL: Primary Session & Subagents, Workspace & Leases, Dependencies & DAG, Activity Log */}
+              <aside className="wk-home-col-rail" data-testid="work-home-rail">
+                {/* Rail Card 1: 主对话与子代理 */}
+                <section
+                  className="wk-rail-card"
+                  data-testid="work-home-sessions-section"
+                >
+                  <div className="wk-sec-head">
+                    <span className="wk-sec-title">
+                      <MessageSquareText size={13} aria-hidden="true" />
+                      <span>主对话与子代理</span>
                     </span>
+                    <span className="wk-sec-hint">唯一主入口</span>
                   </div>
 
-                  <div className="bridge-section-actions">
-                    {unboundHostSessions.length > 0 && (
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-secondary"
-                        onClick={() => setBindPickerOpen((v) => !v)}
-                      >
-                        <Link2 size={11} aria-hidden="true" />
-                        <span>关联已有对话</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="work-btn work-btn-sm work-btn-primary"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleCreateBoundSession()}
-                      data-testid="work-home-new-session"
-                    >
-                      <MessageSquarePlus size={12} aria-hidden="true" />
-                      <span>
-                        {busyAction === "create_session"
-                          ? "创建中…"
-                          : "+ 在此事项下新建对话"}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {bindPickerOpen && unboundHostSessions.length > 0 && (
-                  <div className="bridge-bind-picker">
-                    {unboundHostSessions.slice(0, 8).map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className="bridge-bind-option"
-                        onClick={() => void handleBindSession(s.id)}
-                      >
-                        <span className="bridge-bind-option-title">
-                          {s.title}
-                        </span>
-                        <span className="work-muted-hint mono">{s.project}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {boundSessions.length === 0 ? (
-                  <div className="bridge-empty-inline">
-                    暂未关联任何对话。点击右上角「+ 在此事项下新建对话」直接开始执行。
-                  </div>
-                ) : (
-                  <div className="bridge-session-list">
-                    {boundSessions.map((s) => (
-                      <div key={s.sessionId} className="bridge-session-row">
-                        <div className="bridge-session-row-main">
+                  {topLevelBoundSessions.length > 0 ? (
+                    <div className="wk-rail-session-stack">
+                      {topLevelBoundSessions.map((s, idx) => (
+                        <div key={s.sessionId} className="wk-rail-session-row">
                           <button
                             type="button"
-                            className="bridge-session-link"
-                            onClick={() =>
-                              onSelectSession
-                                ? onSelectSession(s.sessionId, nodeId)
-                                : void bridge.selectSession(s.sessionId, {
-                                    hostId: nodeId,
-                                  })
-                            }
+                            className={`bridge-session-link ${
+                              idx === 0
+                                ? "wk-session-primary-btn"
+                                : "wk-session-secondary-btn"
+                            }`}
+                            onClick={() => openSession(s.sessionId)}
                           >
-                            <span
-                              className={`bridge-session-dot is-${s.status}`}
-                            />
-                            <span className="bridge-session-title">
-                              {s.title}
-                            </span>
-                            {s.model && (
-                              <span className="bridge-session-model mono">
-                                {s.model}
+                            <div className="wk-session-btn-copy">
+                              <strong className="wk-session-btn-title">
+                                <span
+                                  className={`bridge-session-dot is-${s.status}`}
+                                />
+                                <span>{s.title}</span>
+                              </strong>
+                              <span className="wk-session-btn-meta">
+                                {s.roleLabel}
+                                {s.model ? ` · ${s.model}` : ""}
                               </span>
-                            )}
-                            {s.updatedLabel && (
-                              <span className="work-muted-hint mono tnum">
-                                {s.updatedLabel}
-                              </span>
-                            )}
-                            <ArrowRight size={12} aria-hidden="true" />
+                            </div>
+                            <span className="wk-session-go">进入 →</span>
                           </button>
                           <button
                             type="button"
                             className="work-icon-btn"
-                            disabled={busyAction !== null}
+                            disabled={isBusy}
                             onClick={() => void handleUnbindSession(s.sessionId)}
                             aria-label="解除对话关联"
                             title="解除对话关联"
@@ -1833,250 +2086,284 @@ export function WorkItemHomeView({
                             <Unlink size={12} />
                           </button>
                         </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="work-muted-hint">
+                      暂未关联顶层主对话，新建或关联后即可同步推进。
+                    </div>
+                  )}
 
-                        {s.subagents.length > 0 && (
-                          <div className="bridge-subagent-chips">
-                            {s.subagents.map((sub) => (
-                              <button
-                                key={sub.id}
-                                type="button"
-                                className={`bridge-subagent-chip is-${sub.status}`}
-                                onClick={() =>
-                                  (onOpenSubagent ?? onSelectSession)?.(
-                                    sub.id,
-                                    nodeId,
-                                  )
-                                }
-                              >
-                                <span
-                                  className={`bridge-session-dot is-${sub.status}`}
-                                />
-                                <span>↳ {sub.label}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {/* Sub-items & Acceptance Checklist */}
-              <section
-                className="bridge-home-section"
-                data-testid="work-home-subitems-section"
-              >
-                <div className="bridge-section-head">
-                  <div className="bridge-section-title-group">
-                    <Check size={14} aria-hidden="true" />
-                    <h3 className="bridge-section-title">子项与验收清单</h3>
-                    <span className="bridge-subtask-badge tnum">
-                      子项 {subDone}/{subTotal} 完成
-                    </span>
-                  </div>
-                </div>
-
-                {childrenWorks.length > 0 && (
-                  <div className="bridge-subitem-list">
-                    {childrenWorks.map((child) => (
-                      <div key={child.id} className="bridge-subitem-row-wrap">
-                        <input
-                          type="checkbox"
-                          className="bridge-subitem-check"
-                          checked={child.status === "done"}
-                          disabled={busyAction !== null}
-                          aria-label={`切换子项「${child.title}」完成状态`}
-                          onChange={() => void handleToggleChildStatus(child)}
-                          data-testid={`work-home-child-toggle-${child.id}`}
-                        />
-                        <button
-                          type="button"
-                          className="bridge-subitem-row"
-                          onClick={() => onSelectWork(child.id)}
-                        >
-                          <WorkStatusMark
-                            status={child.status}
-                            size={12}
-                            decorative
-                          />
-                          <span className="bridge-subitem-title">
-                            {child.title}
-                          </span>
-                          <span
-                            className={`bridge-subitem-status status-${child.status}`}
-                          >
-                            {WORK_STATUS_LABEL[child.status]}
-                          </span>
-                          <ArrowRight size={12} aria-hidden="true" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {acceptanceItems.length > 0 && (
-                  <div className="bridge-checklist">
-                    {acceptanceItems.map((itemText) => {
-                      const done = acceptanceDoneMap[itemText] === true;
-                      return (
-                        <label
-                          key={itemText}
-                          className={`bridge-check-item ${done ? "is-done" : ""}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={done}
-                            disabled={busyAction !== null}
-                            onChange={() => void handleToggleAcceptance(itemText)}
-                          />
-                          <span>{itemText}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="bridge-add-subitem-row">
-                  <input
-                    type="text"
-                    className="work-text-input"
-                    placeholder="添加一条新的子事项…"
-                    value={newChildTitle}
-                    disabled={addingChild}
-                    onChange={(e) => setNewChildTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void handleAddChildWork();
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="work-btn work-btn-sm work-btn-secondary"
-                    disabled={addingChild || !newChildTitle.trim()}
-                    onClick={() => void handleAddChildWork()}
-                  >
-                    <Plus size={12} aria-hidden="true" />
-                    <span>{addingChild ? "添加中…" : "添加子项"}</span>
-                  </button>
-                </div>
-              </section>
-
-              {/* Execution Leases (VCS-agnostic isolation checkouts) */}
-              {(detail?.leases?.length ?? 0) > 0 && (
-                <section
-                  className="bridge-home-section"
-                  data-testid="work-home-leases-section"
-                >
-                  <div className="bridge-section-head">
-                    <div className="bridge-section-title-group">
-                      <FolderGit2 size={14} aria-hidden="true" />
-                      <h3 className="bridge-section-title">执行环境租约</h3>
-                      <span className="work-count-chip tnum">
-                        {detail!.leases!.length}
+                  <div className="wk-rail-actions-row">
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-primary"
+                      disabled={isBusy}
+                      onClick={() => void handleCreateBoundSession()}
+                      data-testid="work-home-new-session"
+                    >
+                      <MessageSquarePlus size={11} aria-hidden="true" />
+                      <span>
+                        {busyAction === "create_session"
+                          ? "创建中…"
+                          : "+ 新建主对话"}
                       </span>
-                    </div>
-                  </div>
-                  <div className="bridge-leases-list">
-                    {detail!.leases!.map((lease) => (
-                      <div
-                        key={lease.id}
-                        className={`bridge-lease-row is-${lease.status}`}
-                        data-testid={`work-home-lease-${lease.id}`}
-                      >
-                        <div className="bridge-lease-main">
-                          <span className="work-micro-tag tone-muted">
-                            {WORK_ISOLATION_LABEL[lease.isolationKind]}
-                          </span>
-                          <span className="work-micro-tag tone-muted">
-                            {lease.access === "read_only" ? "只读" : "读写"}
-                          </span>
-                          <span
-                            className="bridge-lease-path mono"
-                            title={lease.checkoutPath}
-                          >
-                            {lease.checkoutPath}
-                          </span>
-                          {lease.refName && (
-                            <span className="work-micro-tag tone-muted mono">
-                              {lease.refName}
-                            </span>
-                          )}
-                        </div>
-                        <div className="bridge-lease-meta mono tnum">
-                          <span>
-                            {LEASE_STATUS_LABEL[lease.status] ?? lease.status}
-                          </span>
-                          <span>{formatBridgeRelativeTime(lease.createdAt)}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {/* Upstream Blockers, Downstream Impacted & 1-Hop Interactive Neighborhood Subgraph */}
-              {(hasNeighborhoodEdges ||
-                relations.upstream.length > 0 ||
-                relations.downstream.length > 0 ||
-                relations.conflicts.length > 0 ||
-                Boolean(bridge.mutateWorkEdge)) && (
-                <section
-                  className="bridge-home-section"
-                  data-testid="work-home-deps-section"
-                >
-                  <div className="bridge-section-head">
-                    <div className="bridge-section-title-group">
-                      <GitBranch size={14} aria-hidden="true" />
-                      <h3 className="bridge-section-title">前后依赖与关联</h3>
-                    </div>
-                    {bridge.mutateWorkEdge && allWorks.length > 1 && (
+                    </button>
+                    {unboundHostSessions.length > 0 && (
                       <button
                         type="button"
                         className="work-btn work-btn-xs work-btn-secondary"
-                        onClick={() => setEdgeFormOpen((v) => !v)}
-                        data-testid="work-home-edge-add-trigger"
+                        onClick={() => setBindPickerOpen((v) => !v)}
                       >
-                        <Plus size={11} aria-hidden="true" />
-                        <span>管理关联</span>
+                        <Link2 size={11} aria-hidden="true" />
+                        <span>关联已有</span>
                       </button>
                     )}
                   </div>
 
-                  {edgeFormOpen && bridge.mutateWorkEdge && (
-                    <div
-                      className="work-inline-panel stacked"
-                      data-testid="work-home-edge-form"
-                    >
-                      <div className="work-inline-row">
-                        <select
-                          className="work-select-mini"
-                          aria-label="关系方向"
-                          value={edgeDirection}
-                          onChange={(e) =>
-                            setEdgeDirection(
-                              e.target.value as "upstream" | "downstream",
-                            )
-                          }
+                  {bindPickerOpen && unboundHostSessions.length > 0 && (
+                    <div className="bridge-bind-picker">
+                      {unboundHostSessions.slice(0, 6).map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className="bridge-bind-option"
+                          onClick={() => void handleBindSession(s.id)}
                         >
-                          <option value="upstream">前置依赖（对方阻塞我）</option>
-                          <option value="downstream">下游依赖（我阻塞对方）</option>
-                        </select>
-                        <select
-                          className="work-select-mini"
-                          aria-label="关系类型"
-                          value={edgeKind}
-                          onChange={(e) =>
-                            setEdgeKind(e.target.value as WorkEdgeKind)
-                          }
+                          <span className="bridge-bind-option-title">
+                            {s.title}
+                          </span>
+                          <span className="work-muted-hint mono">{s.project}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {allSubagents.length > 0 && (
+                    <div className="wk-rail-subagents">
+                      <button
+                        type="button"
+                        className="wk-rail-subagents-toggle"
+                        aria-expanded={subagentsExpanded}
+                        onClick={() => setSubagentsExpanded((v) => !v)}
+                        data-testid="work-home-subagents-toggle"
+                      >
+                        <span>
+                          {subagentsExpanded ? "▾" : "▸"} ↳ 附属子代理 (
+                          {allSubagents.length})
+                        </span>
+                      </button>
+                      {subagentsExpanded && (
+                        <div className="wk-rail-subagents-list">
+                          {allSubagents.map((sub) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              className="wk-rail-subagent-item"
+                              onClick={() =>
+                                (onOpenSubagent ?? onSelectSession)?.(
+                                  sub.id,
+                                  nodeId,
+                                )
+                              }
+                            >
+                              <span className="wk-rail-subagent-name">
+                                ↳ {sub.label}
+                              </span>
+                              <span
+                                className={`bridge-session-dot is-${sub.status}`}
+                                title={sub.status}
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* Rail Card 2: 工作目录与执行租约 */}
+                {codeWorkspaceEnabled && (
+                  <section
+                    className="wk-rail-card"
+                    data-testid="work-home-leases-section"
+                  >
+                    <div className="wk-sec-head">
+                      <span className="wk-sec-title">
+                        <FolderGit2 size={13} aria-hidden="true" />
+                        <span>工作目录与执行租约</span>
+                      </span>
+                      {detail?.mount && (
+                        <span className="wk-tag mono">
+                          {detail.mount.driver === "git" ? "Git" : "目录"}
+                        </span>
+                      )}
+                    </div>
+
+                    {linkedCwd ? (
+                      <div className="wk-rail-cwd-row">
+                        <span className="wk-rail-cwd mono" title={linkedCwd}>
+                          {linkedCwd}
+                        </span>
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-ghost"
+                          disabled={isBusy}
+                          onClick={() => void handleUnmountDir()}
+                          data-testid="work-home-unmount-btn"
                         >
-                          <option value="blocks">阻塞</option>
-                          <option value="relates_to">关联</option>
-                          <option value="contradicts">分歧</option>
-                        </select>
+                          <FolderMinus size={11} aria-hidden="true" />
+                          <span>取消关联</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="work-btn work-btn-xs work-btn-secondary"
+                        disabled={isBusy}
+                        onClick={() => setMountPickerOpen((v) => !v)}
+                        data-testid="work-home-mount-trigger"
+                      >
+                        <Plus size={11} aria-hidden="true" />
+                        <span>关联工作目录</span>
+                      </button>
+                    )}
+
+                    {mountPickerOpen && (
+                      <div
+                        className="bridge-mount-picker"
+                        data-testid="work-home-mount-picker"
+                      >
+                        {hostWorkspaces.length > 0 && (
+                          <div className="bridge-mount-presets">
+                            {hostWorkspaces.map((ws) => (
+                              <button
+                                key={ws.id}
+                                type="button"
+                                className="work-btn work-btn-xs work-btn-secondary"
+                                onClick={() =>
+                                  void handleMountDir(
+                                    ws.cwd,
+                                    ws.isGitRepo ? "git" : "folder",
+                                  )
+                                }
+                              >
+                                <FolderGit2 size={11} aria-hidden="true" />
+                                <span>{ws.project}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="bridge-mount-custom-row">
+                          <input
+                            type="text"
+                            className="work-text-input mono"
+                            placeholder="输入目录路径，如 ~/project/metis"
+                            value={mountPathInput}
+                            onChange={(e) => setMountPathInput(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-primary"
+                            disabled={!mountPathInput.trim() || isBusy}
+                            onClick={() => void handleMountDir(mountPathInput)}
+                          >
+                            确定
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(detail?.leases?.length ?? 0) > 0 && (
+                      <div className="wk-rail-leases">
+                        {detail!.leases!.map((lease) => (
+                          <div
+                            key={lease.id}
+                            className={`wk-lease-row is-${lease.status}`}
+                            data-testid={`work-home-lease-${lease.id}`}
+                          >
+                            <div className="wk-lease-row-top">
+                              <span className="wk-lease-kind">
+                                {WORK_ISOLATION_LABEL[lease.isolationKind]} ·{" "}
+                                {lease.access === "read_only" ? "只读" : "读写"}
+                              </span>
+                              <span className="wk-tag">
+                                {LEASE_STATUS_LABEL[lease.status] ?? lease.status}
+                              </span>
+                            </div>
+                            <span
+                              className="wk-lease-path mono"
+                              title={lease.checkoutPath}
+                            >
+                              {lease.checkoutPath}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Rail Card 3: 前后依赖与邻域图谱 */}
+                {(hasNeighborhoodEdges ||
+                  relations.upstream.length > 0 ||
+                  relations.downstream.length > 0 ||
+                  relations.conflicts.length > 0 ||
+                  Boolean(bridge.mutateWorkEdge)) && (
+                  <section
+                    className="wk-rail-card"
+                    data-testid="work-home-deps-section"
+                  >
+                    <div className="wk-sec-head">
+                      <span className="wk-sec-title">
+                        <GitBranch size={13} aria-hidden="true" />
+                        <span>前后依赖与邻域图谱</span>
+                      </span>
+                      {bridge.mutateWorkEdge && allWorks.length > 1 && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-secondary"
+                          onClick={() => setEdgeFormOpen((v) => !v)}
+                          data-testid="work-home-edge-add-trigger"
+                        >
+                          <Plus size={11} aria-hidden="true" />
+                          <span>管理</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {edgeFormOpen && bridge.mutateWorkEdge && (
+                      <div
+                        className="work-inline-panel stacked"
+                        data-testid="work-home-edge-form"
+                      >
+                        <div className="work-inline-row">
+                          <select
+                            className="work-select-mini"
+                            aria-label="关系方向"
+                            value={edgeDirection}
+                            onChange={(e) =>
+                              setEdgeDirection(
+                                e.target.value as "upstream" | "downstream",
+                              )
+                            }
+                          >
+                            <option value="upstream">前置（阻塞我）</option>
+                            <option value="downstream">下游（我阻塞）</option>
+                          </select>
+                          <select
+                            className="work-select-mini"
+                            aria-label="关系类型"
+                            value={edgeKind}
+                            onChange={(e) =>
+                              setEdgeKind(e.target.value as WorkEdgeKind)
+                            }
+                          >
+                            <option value="blocks">阻塞</option>
+                            <option value="relates_to">关联</option>
+                            <option value="contradicts">分歧</option>
+                          </select>
+                        </div>
                         <select
                           className="work-select-input"
                           aria-label="目标事项"
@@ -2092,519 +2379,284 @@ export function WorkItemHomeView({
                               </option>
                             ))}
                         </select>
+                        <div className="work-inline-row">
+                          <input
+                            type="text"
+                            className="work-text-input"
+                            placeholder="原因（可选）"
+                            value={edgeReason}
+                            onChange={(e) => setEdgeReason(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-primary"
+                            disabled={!edgeTargetId || isBusy}
+                            onClick={() => void handleAddEdge()}
+                            data-testid="work-home-edge-submit"
+                          >
+                            添加
+                          </button>
+                        </div>
                       </div>
-                      <div className="work-inline-row">
-                        <input
-                          type="text"
-                          className="work-text-input"
-                          placeholder="说明原因（可选）"
-                          value={edgeReason}
-                          onChange={(e) => setEdgeReason(e.target.value)}
+                    )}
+
+                    {hasNeighborhoodEdges && (
+                      <div className="bridge-home-neighborhood-dag-wrap">
+                        <WorkInteractiveDag
+                          works={neighborhoodWorks}
+                          edges={mergedEdges}
+                          mode="neighborhood"
+                          centerWorkId={workId}
+                          direction="LR"
+                          onSelectWork={(targetId) => {
+                            if (targetId !== workId) onSelectWork(targetId);
+                          }}
+                          testId="work-home-neighborhood-dag"
                         />
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-primary"
-                          disabled={!edgeTargetId || busyAction !== null}
-                          onClick={() => void handleAddEdge()}
-                          data-testid="work-home-edge-submit"
-                        >
-                          添加关系
-                        </button>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {hasNeighborhoodEdges && (
-                    <div className="bridge-home-neighborhood-dag-wrap">
-                      <WorkInteractiveDag
-                        works={neighborhoodWorks}
-                        edges={mergedEdges}
-                        mode="neighborhood"
-                        centerWorkId={workId}
-                        direction="LR"
-                        onSelectWork={(targetId) => {
-                          if (targetId !== workId) onSelectWork(targetId);
-                        }}
-                        testId="work-home-neighborhood-dag"
-                      />
-                    </div>
-                  )}
-
-                  {(relations.upstream.length > 0 ||
-                    relations.downstream.length > 0 ||
-                    relations.conflicts.length > 0) && (
-                    <div className="bridge-deps-grid">
-                      {relations.upstream.length > 0 && (
-                        <div className="bridge-deps-col">
-                          <div className="bridge-deps-label">前置依赖</div>
-                          {relations.upstream.map((u) => {
-                            const depLabel = u.status
-                              ? formatWorkAccessibleLabel(u.title, u.status)
-                              : u.hasTitle
-                                ? u.title
-                                : u.id;
-                            const srcLabel = formatWorkEdgeSourceLabel(u.source);
-                            return (
-                              <div key={u.id} className="bridge-dep-card-wrap">
-                                <button
-                                  type="button"
-                                  className="bridge-dep-card"
-                                  onClick={() => onSelectWork(u.id)}
-                                  title={depLabel}
-                                  aria-label={depLabel}
-                                >
-                                  {u.status && (
-                                    <WorkStatusMark
-                                      status={u.status}
-                                      size={12}
-                                      pulse={false}
-                                      decorative
-                                    />
-                                  )}
-                                  <span className="bridge-dep-title">
-                                    {u.title}
-                                  </span>
-                                  {srcLabel && (
-                                    <span className="work-micro-tag tone-muted">
-                                      {srcLabel}
-                                    </span>
-                                  )}
-                                  <ArrowRight size={12} aria-hidden="true" />
-                                </button>
-                                {bridge.mutateWorkEdge && (
-                                  <button
-                                    type="button"
-                                    className="work-icon-btn"
-                                    disabled={busyAction !== null}
-                                    onClick={() =>
-                                      void handleRemoveEdge(
-                                        u.id,
-                                        work.id,
-                                        "blocks",
-                                      )
-                                    }
-                                    aria-label={`移除前置依赖 ${u.title}`}
-                                    title="移除关系"
-                                  >
-                                    <X size={11} />
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {relations.downstream.length > 0 && (
-                        <div className="bridge-deps-col">
-                          <div className="bridge-deps-label">下游受影响事项</div>
-                          {relations.downstream.map((d) => {
-                            const depLabel = d.status
-                              ? formatWorkAccessibleLabel(d.title, d.status)
-                              : d.hasTitle
-                                ? d.title
-                                : d.id;
-                            const srcLabel = formatWorkEdgeSourceLabel(d.source);
-                            return (
-                              <div key={d.id} className="bridge-dep-card-wrap">
-                                <button
-                                  type="button"
-                                  className="bridge-dep-card"
-                                  onClick={() => onSelectWork(d.id)}
-                                  title={depLabel}
-                                  aria-label={depLabel}
-                                >
-                                  {d.status && (
-                                    <WorkStatusMark
-                                      status={d.status}
-                                      size={12}
-                                      pulse={false}
-                                      decorative
-                                    />
-                                  )}
-                                  <span className="bridge-dep-title">
-                                    {d.title}
-                                  </span>
-                                  {srcLabel && (
-                                    <span className="work-micro-tag tone-muted">
-                                      {srcLabel}
-                                    </span>
-                                  )}
-                                  <ArrowRight size={12} aria-hidden="true" />
-                                </button>
-                                {bridge.mutateWorkEdge && (
-                                  <button
-                                    type="button"
-                                    className="work-icon-btn"
-                                    disabled={busyAction !== null}
-                                    onClick={() =>
-                                      void handleRemoveEdge(
-                                        work.id,
-                                        d.id,
-                                        "blocks",
-                                      )
-                                    }
-                                    aria-label={`移除下游依赖 ${d.title}`}
-                                    title="移除关系"
-                                  >
-                                    <X size={11} />
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {relations.conflicts.length > 0 && (
-                        <div className="bridge-deps-col">
-                          <div className="bridge-deps-label">替代 / 分歧关系</div>
-                          {relations.conflicts.map((c) => (
-                            <div
-                              key={`${c.kind}:${c.id}`}
-                              className="bridge-dep-card-wrap"
-                            >
+                    {relations.upstream.length > 0 && (
+                      <div className="wk-rail-dep-group">
+                        <div className="bridge-deps-label">前置依赖</div>
+                        {relations.upstream.map((u) => {
+                          const depLabel = u.status
+                            ? formatWorkAccessibleLabel(u.title, u.status)
+                            : u.hasTitle
+                              ? u.title
+                              : u.id;
+                          const srcLabel = formatWorkEdgeSourceLabel(u.source);
+                          return (
+                            <div key={u.id} className="bridge-dep-card-wrap">
                               <button
                                 type="button"
-                                className="bridge-dep-card is-conflict"
-                                onClick={() => onSelectWork(c.id)}
-                                title={c.hasTitle ? c.title : c.id}
+                                className="bridge-dep-card"
+                                onClick={() => onSelectWork(u.id)}
+                                title={depLabel}
+                                aria-label={depLabel}
                               >
-                                <span className="bridge-dep-tag">
-                                  {c.kind === "contradicts" ? "分歧" : "替代"}
-                                </span>
+                                {u.status && (
+                                  <WorkStatusMark
+                                    status={u.status}
+                                    size={11}
+                                    pulse={false}
+                                    decorative
+                                  />
+                                )}
                                 <span className="bridge-dep-title">
-                                  {c.title}
+                                  {u.title}
                                 </span>
-                                <ArrowRight size={12} aria-hidden="true" />
+                                {srcLabel && (
+                                  <span className="work-micro-tag tone-muted">
+                                    {srcLabel}
+                                  </span>
+                                )}
+                                <ArrowRight size={11} aria-hidden="true" />
                               </button>
                               {bridge.mutateWorkEdge && (
                                 <button
                                   type="button"
                                   className="work-icon-btn"
-                                  disabled={busyAction !== null}
+                                  disabled={isBusy}
                                   onClick={() =>
-                                    void handleRemoveEdge(
-                                      c.fromId,
-                                      c.toId,
-                                      c.kind,
-                                    )
+                                    void handleRemoveEdge(u.id, work.id, "blocks")
                                   }
-                                  aria-label={`移除关系 ${c.title}`}
-                                  title="移除关系"
+                                  aria-label={`移除前置依赖 ${u.title}`}
                                 >
                                   <X size={11} />
                                 </button>
                               )}
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-              )}
+                          );
+                        })}
+                      </div>
+                    )}
 
-              {/* Pack-Gated Slot 1: Spaced Review (ONLY when spaced_review pack is installed) */}
-              {spacedReviewEnabled && (
-                <section
-                  className="bridge-home-section is-pack-slot"
-                  data-testid="pack-slot-spaced-review"
-                >
-                  <div className="bridge-section-head">
-                    <div className="bridge-section-title-group">
-                      <Sparkles size={14} aria-hidden="true" />
-                      <h3 className="bridge-section-title">复习记忆</h3>
-                      {reviewStats && (
-                        <span className="work-muted-hint">{reviewStats}</span>
-                      )}
-                    </div>
-                  </div>
-                  {work.cadence === "decaying" ? (
-                    <div className="bridge-pack-btn-row">
-                      {REVIEW_RATING_BUTTONS.map((btn) => (
-                        <button
-                          key={btn.rating}
-                          type="button"
-                          className="work-btn work-btn-sm work-btn-secondary"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleReviewRating(btn.rating)}
-                          data-testid={`work-review-rate-${btn.rating}`}
-                        >
-                          {btn.label}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="bridge-pack-enable-row">
-                      <span className="work-muted-hint">
-                        当前事项尚未启用间隔复习计划
-                      </span>
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-secondary"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleEnableCadence("decaying")}
-                      >
-                        开启间隔复习
-                      </button>
-                    </div>
-                  )}
-                </section>
-              )}
+                    {relations.downstream.length > 0 && (
+                      <div className="wk-rail-dep-group">
+                        <div className="bridge-deps-label">下游受影响</div>
+                        {relations.downstream.map((d) => {
+                          const depLabel = d.status
+                            ? formatWorkAccessibleLabel(d.title, d.status)
+                            : d.hasTitle
+                              ? d.title
+                              : d.id;
+                          const srcLabel = formatWorkEdgeSourceLabel(d.source);
+                          return (
+                            <div key={d.id} className="bridge-dep-card-wrap">
+                              <button
+                                type="button"
+                                className="bridge-dep-card"
+                                onClick={() => onSelectWork(d.id)}
+                                title={depLabel}
+                                aria-label={depLabel}
+                              >
+                                {d.status && (
+                                  <WorkStatusMark
+                                    status={d.status}
+                                    size={11}
+                                    pulse={false}
+                                    decorative
+                                  />
+                                )}
+                                <span className="bridge-dep-title">
+                                  {d.title}
+                                </span>
+                                {srcLabel && (
+                                  <span className="work-micro-tag tone-muted">
+                                    {srcLabel}
+                                  </span>
+                                )}
+                                <ArrowRight size={11} aria-hidden="true" />
+                              </button>
+                              {bridge.mutateWorkEdge && (
+                                <button
+                                  type="button"
+                                  className="work-icon-btn"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleRemoveEdge(work.id, d.id, "blocks")
+                                  }
+                                  aria-label={`移除下游依赖 ${d.title}`}
+                                >
+                                  <X size={11} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
-              {/* Pack-Gated Slot 2: Recurring Habits (ONLY when recurring_habits pack is installed) */}
-              {recurringHabitsEnabled && (
-                <section
-                  className="bridge-home-section is-pack-slot"
-                  data-testid="pack-slot-recurring-habits"
-                >
-                  <div className="bridge-section-head">
-                    <div className="bridge-section-title-group">
-                      <CalendarCheck size={14} aria-hidden="true" />
-                      <h3 className="bridge-section-title">周期记录</h3>
-                      {habitStats && (
-                        <span className="work-muted-hint">{habitStats}</span>
-                      )}
-                    </div>
-                  </div>
-                  {work.cadence === "recurring" ? (
-                    <div className="bridge-pack-btn-row">
-                      <button
-                        type="button"
-                        className="work-btn work-btn-sm work-btn-primary"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleRecurringCheckIn("completed")}
-                        data-testid="work-habit-completed"
-                      >
-                        今天完成
-                      </button>
-                      <button
-                        type="button"
-                        className="work-btn work-btn-sm work-btn-secondary"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleRecurringCheckIn("skipped")}
-                        data-testid="work-habit-skipped"
-                      >
-                        今天跳过
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="bridge-pack-enable-row">
-                      <span className="work-muted-hint">
-                        当前事项尚未设为周期习惯
-                      </span>
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-secondary"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleEnableCadence("recurring")}
-                      >
-                        开启周期记录
-                      </button>
-                    </div>
-                  )}
-                </section>
-              )}
+                    {relations.conflicts.length > 0 && (
+                      <div className="wk-rail-dep-group">
+                        <div className="bridge-deps-label">替代 / 分歧</div>
+                        {relations.conflicts.map((c) => (
+                          <div
+                            key={`${c.kind}:${c.id}`}
+                            className="bridge-dep-card-wrap"
+                          >
+                            <button
+                              type="button"
+                              className="bridge-dep-card is-conflict"
+                              onClick={() => onSelectWork(c.id)}
+                              title={c.hasTitle ? c.title : c.id}
+                            >
+                              <span className="bridge-dep-tag">
+                                {c.kind === "contradicts" ? "分歧" : "替代"}
+                              </span>
+                              <span className="bridge-dep-title">{c.title}</span>
+                              <ArrowRight size={11} aria-hidden="true" />
+                            </button>
+                            {bridge.mutateWorkEdge && (
+                              <button
+                                type="button"
+                                className="work-icon-btn"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleRemoveEdge(c.fromId, c.toId, c.kind)
+                                }
+                                aria-label={`移除关系 ${c.title}`}
+                              >
+                                <X size={11} />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
 
-              {/* Runs & Stage-Grouped Artifacts Timeline (superseding retired L3 modal) */}
-              {((detail?.runs.length ?? 0) > 0 ||
-                (detail?.artifacts.length ?? 0) > 0 ||
-                (detail?.heritagePreview.items.length ?? 0) > 0) && (
+                {/* Rail Card 4: 流转记录 (Runs + Events + Heritage) */}
                 <section
-                  className="bridge-home-section"
+                  className="wk-rail-card"
                   data-testid="work-home-runs-section"
                 >
-                  <div className="bridge-section-head">
-                    <div className="bridge-section-title-group">
-                      <FileText size={14} aria-hidden="true" />
-                      <h3 className="bridge-section-title">
-                        运行轨迹与分阶段产出
-                      </h3>
-                    </div>
+                  <div className="wk-sec-head">
+                    <span className="wk-sec-title">
+                      <History size={13} aria-hidden="true" />
+                      <span>流转记录</span>
+                      <span className="wk-tag tnum">
+                        {(detail?.runs.length ?? 0) + (detail?.events.length ?? 0)}
+                      </span>
+                    </span>
                     {(work.status === "composted" ||
                       work.status === "superseded") && (
                       <button
                         type="button"
                         className="work-btn work-btn-xs work-btn-accent"
-                        disabled={busyAction !== null}
+                        disabled={isBusy}
                         onClick={() => void handleInheritToNew()}
                         data-testid="work-home-inherit-btn"
                       >
                         <Sprout size={11} aria-hidden="true" />
-                        <span>复用经验新建事项</span>
+                        <span>复用经验</span>
                       </button>
                     )}
                   </div>
 
                   {detail && detail.runs.length > 0 && (
-                    <div className="bridge-runs-timeline">
-                      <div className="bridge-deps-label">
-                        执行与复核记录 ({detail.runs.length})
-                      </div>
+                    <div className="wk-rail-runs-list">
                       {detail.runs.map((run) => (
                         <div
                           key={run.id}
-                          className={`bridge-run-row status-${run.status}`}
+                          className={`wk-rail-run-row status-${run.status}`}
                           data-testid={`work-home-run-${run.id}`}
                         >
-                          <div className="bridge-run-left">
-                            <Bot size={12} aria-hidden="true" />
-                            <span className="work-micro-tag tone-muted">
-                              {RUN_KIND_LABEL[run.kind] ?? run.kind}
+                          <div className="wk-rail-run-top">
+                            <span className="wk-rail-run-kind">
+                              <Bot size={11} aria-hidden="true" />
+                              <span>{RUN_KIND_LABEL[run.kind] ?? run.kind}</span>
                             </span>
-                            <span className="bridge-run-summary">
-                              {run.summary ||
-                                formatWorkExecutorLabel(run.executorId)}
+                            <span className="wk-sec-hint mono tnum">
+                              {formatWorkRunStatusLabel(run.status)} ·{" "}
+                              {formatBridgeRelativeTime(run.startedAt)}
                             </span>
                           </div>
-                          <div className="bridge-run-meta mono tnum">
-                            {run.stage && (
-                              <span>{WORK_STATUS_LABEL[run.stage]}</span>
-                            )}
-                            <span>{formatWorkRunStatusLabel(run.status)}</span>
-                            <span>{formatBridgeRelativeTime(run.startedAt)}</span>
+                          <div className="wk-rail-run-summary">
+                            {run.summary || formatWorkExecutorLabel(run.executorId)}
                           </div>
                         </div>
                       ))}
                     </div>
                   )}
 
-                  {detail && detail.artifacts.length > 0 && (
-                    <div className="bridge-stage-artifacts-groups">
-                      {WORK_MAINLINE_STAGES.map((stage: WorkMainlineStage) => {
-                        const stageItems = detail.artifacts.filter(
-                          (art) =>
-                            resolveArtifactMainlineStage(
-                              art.stage,
-                              art.kind,
-                              work.status,
-                            ) === stage,
-                        );
-                        if (stageItems.length === 0) return null;
-                        return (
-                          <div key={stage} className="bridge-stage-art-group">
-                            <div className="bridge-deps-label">
-                              {WORK_STAGE_SHORT_LABEL[stage]}阶段 (
-                              {stageItems.length})
-                            </div>
-                            <div className="bridge-outputs-list">
-                              {stageItems.map((art) => {
-                                const isOpen = expandedArtId === art.id;
-                                const loaded = artContentMap[art.id];
-                                const cas = loaded?.cas;
-                                const isBinaryOrMedia =
-                                  art.kind === "media" ||
-                                  cas?.encoding === "base64";
-                                const safeImgUrl =
-                                  isBinaryOrMedia &&
-                                  cas &&
-                                  !cas.truncated &&
-                                  cas.encoding === "base64" &&
-                                  cas.content
-                                    ? buildSafeImageDataUrl(
-                                        cas.content,
-                                        cas.mimeType ??
-                                          art.mimeType ??
-                                          "image/png",
-                                      )
-                                    : null;
-
-                                return (
-                                  <div
-                                    key={art.id}
-                                    className="bridge-output-item"
-                                  >
-                                    <button
-                                      type="button"
-                                      className="bridge-output-head"
-                                      onClick={() =>
-                                        void handleToggleArtifact(
-                                          art.id,
-                                          art.kind,
-                                        )
-                                      }
-                                    >
-                                      {isOpen ? (
-                                        <ChevronDown
-                                          size={12}
-                                          aria-hidden="true"
-                                        />
-                                      ) : (
-                                        <ChevronRight
-                                          size={12}
-                                          aria-hidden="true"
-                                        />
-                                      )}
-                                      <span className="work-micro-tag tone-muted">
-                                        {WORK_ARTIFACT_KIND_LABEL[art.kind]}
-                                      </span>
-                                      <span className="bridge-output-title">
-                                        {art.title}
-                                      </span>
-                                      {art.originRoleId && (
-                                        <span
-                                          className="work-micro-tag tone-muted"
-                                          title={art.originRoleId}
-                                        >
-                                          {formatWorkRoleLabel(
-                                            art.originRoleId,
-                                          )}
-                                        </span>
-                                      )}
-                                      <span className="work-muted-hint mono tnum">
-                                        {formatBridgeRelativeTime(art.createdAt)}
-                                      </span>
-                                    </button>
-                                    {isOpen && (
-                                      <div className="bridge-output-body">
-                                        {artLoadingId === art.id ? (
-                                          <span className="work-muted-hint">
-                                            正在读取文档内容…
-                                          </span>
-                                        ) : isBinaryOrMedia ? (
-                                          safeImgUrl ? (
-                                            <img
-                                              src={safeImgUrl}
-                                              alt={art.title}
-                                              className="work-stage-media-preview"
-                                            />
-                                          ) : (
-                                            <div
-                                              className="work-muted-hint"
-                                              data-testid="work-media-preview-fallback"
-                                            >
-                                              该附件过大或格式暂不支持内联预览
-                                            </div>
-                                          )
-                                        ) : cas?.content ? (
-                                          <MarkdownBody
-                                            content={cas.content}
-                                            compact
-                                            onOpenFile={
-                                              handleOpenExpandedArtifactFile
-                                            }
-                                            resolveImageSrc={
-                                              expandedArtifactImageResolver
-                                            }
-                                          />
-                                        ) : (
-                                          <p>{art.l1Summary}</p>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
+                  {detail && detail.events.length > 0 ? (
+                    <div className="wk-rail-events">
+                      {[...detail.events]
+                        .reverse()
+                        .slice(0, historyExpanded ? undefined : 5)
+                        .map((evt) => (
+                          <div key={evt.id} className="wk-rail-event-row">
+                            <span className="wk-rail-event-time mono tnum">
+                              {formatBridgeRelativeTime(evt.ts)}
+                            </span>
+                            <span className="wk-rail-event-text">
+                              {formatWorkEventHuman(evt)}
+                            </span>
                           </div>
-                        );
-                      })}
+                        ))}
+                      {detail.events.length > 5 && (
+                        <button
+                          type="button"
+                          className="work-link-btn"
+                          onClick={() => setHistoryExpanded((v) => !v)}
+                        >
+                          {historyExpanded
+                            ? "收起早期记录"
+                            : `查看全部 ${detail.events.length} 条记录`}
+                        </button>
+                      )}
                     </div>
+                  ) : (
+                    !detail?.runs.length && (
+                      <div className="work-muted-hint">暂无流转记录</div>
+                    )
                   )}
 
                   {detail && detail.heritagePreview.items.length > 0 && (
-                    <div className="bridge-refs-block">
+                    <div className="wk-rail-heritage">
                       <div className="bridge-deps-label">可复用历史经验</div>
                       {detail.heritagePreview.items.map((refItem) => (
                         <div
@@ -2620,81 +2672,26 @@ export function WorkItemHomeView({
                     </div>
                   )}
                 </section>
-              )}
-
-              {/* Plain 历史记录 */}
-              <section className="bridge-home-section">
-                <button
-                  type="button"
-                  className="bridge-section-head bridge-section-collapse-btn"
-                  aria-expanded={historyOpen}
-                  onClick={() => setHistoryOpen((v) => !v)}
-                >
-                  <div className="bridge-section-title-group">
-                    <History size={14} aria-hidden="true" />
-                    <h3 className="bridge-section-title">历史记录</h3>
-                    <span className="work-count-chip tnum">
-                      {detail?.events.length ?? 0}
-                    </span>
-                  </div>
-                  {historyOpen ? (
-                    <ChevronDown size={14} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={14} aria-hidden="true" />
-                  )}
-                </button>
-
-                {historyOpen && (
-                  <div className="bridge-history-list">
-                    {!detail || detail.events.length === 0 ? (
-                      <div className="work-muted-hint">暂无历史记录</div>
-                    ) : (
-                      [...detail.events].reverse().map((evt) => (
-                        <div key={evt.id} className="bridge-history-row">
-                          <span className="bridge-history-text">
-                            {formatWorkEventHuman(evt)}
-                          </span>
-                          <span className="work-muted-hint mono tnum">
-                            {formatBridgeRelativeTime(evt.ts)}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
-              </section>
-
-              {/* Calm destructive footer actions */}
-              {onRequestFriction &&
-                work.status !== "composted" &&
-                work.status !== "superseded" && (
-                  <div className="bridge-home-danger-foot">
-                    <button
-                      type="button"
-                      className="work-btn work-btn-xs work-btn-ghost"
-                      onClick={() =>
-                        onRequestFriction("supersede", work, detail?.card)
-                      }
-                    >
-                      <RotateCcw size={11} aria-hidden="true" />
-                      <span>替换为新方案</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="work-btn work-btn-xs work-btn-ghost"
-                      onClick={() =>
-                        onRequestFriction("compost", work, detail?.card)
-                      }
-                    >
-                      <Archive size={11} aria-hidden="true" />
-                      <span>放弃并归档</span>
-                    </button>
-                  </div>
-                )}
-            </>
+              </aside>
+            </div>
           )}
         </div>
       </div>
+
+      {/* Unified 2-way Send-Back Modal */}
+      {work && (
+        <WorkSendBackModal
+          open={sendBackModal.open}
+          workTitle={work.title}
+          initialMode={sendBackModal.mode}
+          criterion={sendBackModal.criterion}
+          busy={isBusy}
+          onClose={() =>
+            setSendBackModal({ open: false, mode: "active", criterion: null })
+          }
+          onSubmit={handleSendBackSubmit}
+        />
+      )}
     </div>
   );
 }

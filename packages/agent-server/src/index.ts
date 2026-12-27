@@ -524,11 +524,13 @@ import {
   createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  resolvePrimaryTopLevelSessionId,
   sanitizeViewportSnippet,
   type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
   type MetisWorkWorkspaceGitServiceLike,
+  type ResolvePrimaryTopLevelSessionOptions,
   type WorkRouteDef,
 } from "./work-http.ts";
 import {
@@ -736,11 +738,13 @@ export {
   createDelegationWorkBinder,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  resolvePrimaryTopLevelSessionId,
   sanitizeViewportSnippet,
   type CreateDelegationWorkBinderOptions,
   type MetisWorkHostRuntimeLike,
   type MetisWorkServiceOptions,
   type MetisWorkWorkspaceGitServiceLike,
+  type ResolvePrimaryTopLevelSessionOptions,
   type WorkRouteDef,
 };
 export {

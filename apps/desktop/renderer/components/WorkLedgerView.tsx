@@ -49,6 +49,7 @@ import type {
   PendingInteractionTarget,
   SessionItem,
   WorkActionRequest,
+  WorkActionResponse,
   WorkAskQuoteContextDto,
   WorkAutonomyLevel,
   WorkAutopilotStatusDto,
@@ -78,6 +79,7 @@ import { WorkGraphView } from "./WorkGraphView";
 import type { WorkDagViewport } from "./WorkInteractiveDag";
 import { WorkItemHomeView } from "./WorkItemHomeView";
 import { WorkLensPanel } from "./WorkLensPanel";
+import { requiresApproveFriction } from "./WorkSharedSections";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
   DEFAULT_CAPABILITY_PACKS,
@@ -209,16 +211,11 @@ function resolveConflictResolutionFromActionId(
   return "supersede_peer";
 }
 
-function isFrictionGatedReviewCard(card: WorkGlassBoxCardDto): boolean {
-  const primaryCardAction = card.l1.actions.find((a) => a.primary);
-  return Boolean(
-    card.kind === "conflict" ||
-      card.l1.intentionalFriction ||
-      card.l1.risk === "high" ||
-      card.l1.risk === "critical" ||
-      !card.l1.reversible ||
-      (primaryCardAction?.requiresChecklist?.length ?? 0) > 0,
-  );
+function isFrictionGatedReviewCard(
+  card: WorkGlassBoxCardDto,
+  work?: WorkRecordDto | null,
+): boolean {
+  return requiresApproveFriction(work, card);
 }
 
 function hasActionableShapingProposal(work: WorkRecordDto): boolean {
@@ -600,7 +597,7 @@ export function WorkLedgerView({
       if (e.key !== "Escape") return;
       if (
         document.querySelector(
-          ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop",
+          ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop, .work-split-menu-pop",
         )
       ) {
         return;
@@ -1671,6 +1668,7 @@ export function WorkLedgerView({
         readonly reason?: string;
         readonly hostId?: string;
         readonly candidateWorks?: readonly WorkRecordDto[];
+        readonly toStatus?: WorkStatus;
       },
     ) => {
       frictionHostIdRef.current = opts?.hostId ?? effectiveHostIdRef.current;
@@ -1680,6 +1678,7 @@ export function WorkLedgerView({
         action,
         work,
         card,
+        ...(opts?.toStatus ? { toStatus: opts.toStatus } : {}),
         ...(opts?.resolution ? { resolution: opts.resolution } : {}),
         ...(opts?.explicitChecklist
           ? { explicitChecklist: opts.explicitChecklist }
@@ -1764,6 +1763,7 @@ export function WorkLedgerView({
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);
         setDrawerRefreshSeq((n) => n + 1);
+        setHomeRefreshSeq((n) => n + 1);
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setFrictionBusy(false);
@@ -1807,10 +1807,11 @@ export function WorkLedgerView({
     await loadHostWorkData(hostId);
     if (ledgerTabRef.current === "graph") void loadGraph(hostId);
     setDrawerRefreshSeq((n) => n + 1);
+    setHomeRefreshSeq((n) => n + 1);
   };
 
   const handleQuickWorkAction = useCallback(
-    async (req: WorkActionRequest): Promise<boolean> => {
+    async (req: WorkActionRequest): Promise<WorkActionResponse | boolean> => {
       const hostId = effectiveHostIdRef.current;
       const workId = req.workId;
       if (!hostId || !workId || !bridge.performWorkAction) return false;
@@ -1847,7 +1848,8 @@ export function WorkLedgerView({
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);
         setDrawerRefreshSeq((n) => n + 1);
-        return true;
+        setHomeRefreshSeq((n) => n + 1);
+        return res.result ?? true;
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setBusyWorkId(null);
@@ -1901,6 +1903,7 @@ export function WorkLedgerView({
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);
         setDrawerRefreshSeq((n) => n + 1);
+        setHomeRefreshSeq((n) => n + 1);
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setBusyWorkId(null);
@@ -1927,6 +1930,7 @@ export function WorkLedgerView({
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);
         setDrawerRefreshSeq((n) => n + 1);
+        setHomeRefreshSeq((n) => n + 1);
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setBusyWorkId(null);
@@ -2433,7 +2437,7 @@ export function WorkLedgerView({
           (activeEl as HTMLElement).isContentEditable ||
           Boolean(
             activeEl.closest?.(
-              '.cm-editor, .xterm, .popover-menu, .session-context-menu, .work-stage-more-menu, [contenteditable="true"], [role="dialog"], [role="menu"]',
+              '.cm-editor, .xterm, .popover-menu, .session-context-menu, .work-stage-more-menu, .work-split-menu-pop, [contenteditable="true"], [role="dialog"], [role="menu"]',
             ),
           ))
       ) {
@@ -2447,7 +2451,7 @@ export function WorkLedgerView({
       }
       if (
         document.querySelector(
-          ".modal-backdrop, .cmdk-modal, .work-modal-backdrop, .quick-summon-bar, .popover-menu, .session-context-menu, .work-stage-more-menu",
+          ".modal-backdrop, .cmdk-modal, .work-modal-backdrop, .quick-summon-bar, .popover-menu, .session-context-menu, .work-stage-more-menu, .work-split-menu-pop",
         )
       ) {
         return;
@@ -2485,8 +2489,14 @@ export function WorkLedgerView({
         if (curWork && curWork.status === "review") {
           e.preventDefault();
           const card = getCardForWork(curWork);
-          if (isFrictionGatedReviewCard(card)) {
-            handleRequestFriction("approve", curWork, card);
+          if (isFrictionGatedReviewCard(card, curWork)) {
+            const isConflict = card.kind === "conflict";
+            handleRequestFriction(
+              isConflict ? "resolve_conflict" : "approve",
+              curWork,
+              card,
+              isConflict ? { resolution: "supersede_peer" } : undefined,
+            );
           } else {
             const actionHostId = effectiveHostIdRef.current;
             const nextCandidate =
@@ -3010,13 +3020,14 @@ export function WorkLedgerView({
               disabled={busyWorkId === work.id}
               onClick={(e) => {
                 e.stopPropagation();
-                if (
-                  card.l1.intentionalFriction ||
-                  card.l1.risk === "high" ||
-                  card.l1.risk === "critical" ||
-                  !card.l1.reversible
-                ) {
-                  handleRequestFriction("approve", work, card);
+                if (isFrictionGatedReviewCard(card, work)) {
+                  const isConflict = card.kind === "conflict";
+                  handleRequestFriction(
+                    isConflict ? "resolve_conflict" : "approve",
+                    work,
+                    card,
+                    isConflict ? { resolution: "supersede_peer" } : undefined,
+                  );
                 } else {
                   void handleQuickWorkAction({
                     workId: work.id,
@@ -3583,6 +3594,7 @@ export function WorkLedgerView({
           pendingItems={inspectedPendingItems}
           activeSession={inspectedActiveSession}
           boundSessions={inspectedBoundSessions}
+          allSessions={hostSessions}
           effectiveCwd={inspectedWorkCwd}
           codeWorkspaceEnabled={codeWorkspaceEnabled}
           busy={busyWorkId === inspectedWork.id}
@@ -3669,8 +3681,9 @@ export function WorkLedgerView({
           }
           onOpenWorkInspector={onOpenWorkInspector}
           onOpenFile={onOpenFile}
-          onRequestFriction={(action, work, card) =>
+          onRequestFriction={(action, work, card, opts) =>
             handleRequestFriction(action, work, card, {
+              ...opts,
               hostId: workItemHostId,
               candidateWorks: workItemAllKnownWorks,
             })
@@ -3948,7 +3961,7 @@ export function WorkLedgerView({
 
       {frictionRequest && (
         <WorkFrictionConfirm
-          key={`${frictionRequest.work.id}:${frictionRequest.action}:${frictionRequest.batchWorks?.length ?? 1}`}
+          key={`${frictionRequest.work.id}:${frictionRequest.action}:${frictionRequest.resolution ?? ""}:${frictionRequest.batchWorks?.length ?? 1}`}
           request={frictionRequest}
           busy={frictionBusy}
           error={frictionError}

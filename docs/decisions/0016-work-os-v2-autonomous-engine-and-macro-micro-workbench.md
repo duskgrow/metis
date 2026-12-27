@@ -35,8 +35,11 @@
   5. **`shaping` 阶段收敛**：收到 `signal.stage_ready` 时推进至目标态（`ready` 或 `active`），否则保留 `shaping` / `discussing`；
   6. **`active` 执行期产出校验**：依据 `works.expected_outputs_json`（路径做 canonical 沙箱 containment 校验，防止绝对路径/穿越/符号链接逃逸）与新鲜 `artifacts` 核验预期产出——缺项时至多自动追问补齐 1 次（`DEFAULT_MAX_AUTO_NUDGES = 1`），仍缺失则标记 `paused` / `stalled`；齐备后自动采集 Git Diff 与真实结构化工具/信号验证证据（严禁从自由文本臆造通过结论），推进 `active → review`。
 - **错误熔断与弃用强停回收**：执行出错时区分 `quota_exceeded` 与 `error`，连续失败达阈值（`DEFAULT_MAX_CONSECUTIVE_ERRORS = 3`）触发 L3 安灯并自动挂起为 `blocked`；事项执行 `compost` 或 `supersede` 弃用时，按「子会话优先、主会话随后」顺序强停并归档绑定会话、解除 `workContext` 绑定，并同步回收全部活跃 `ExecutionLease`。
+- **单一顶层主会话锚定与双向 `redirect` 闭环**：
+  - 服务端（`resolvePrimaryTopLevelSessionId`）与客户端共享一致的顶层主会话解析规则：严格排除 `origin === 'subagent' | 'sidecar'` 与已归档会话，优先锚定 `orchestrator` 主控对话（若仅绑定子代理，则沿 `parentSessionId` 带环路保护上溯至最近顶层主会话），确保子代理绝不顶替事项的「进入主对话」或人工反馈投递主入口；
+  - `action: 'redirect'` 支持显式双向分流与主会话自动闭环——`toStatus: 'active'`（**退回修改**）切回执行态并清除 `traits.discussing`；`toStatus: 'shaping'`（**重议方案**）切回立项态并写入 `traits.discussing = true`，同步暂停 Autopilot 前沿派发与 `shaping` 阶段的 `stage_ready` 自动推进（直至人工 `approve` 或离开 `shaping` 清除）；当携带明确人工意见（及可选关联验收标准 `criterion`）且未设 `dispatchFollowup: false` 时，自动向该事项顶层主会话投递结构化反馈消息并在响应中回传 `deliveredToSessionId` / `followupError`。
 - **独立只读 `reviewer` 去重与限次自动返工**：进入 `review` 后按 `snapshotKey = ${execRunId}:${diffHash}:${refName}` 校验是否已有同一快照的独立 `reviewer` 有效复核产物（必须满足 `originRoleId === 'reviewer'`、独立 `runId` 且 `reviewerSessionId !== workerSessionId`），避免重复审计；复核结论解析器采用否定语境感知且 fail-closed（`approved | changes_requested | ambiguous`，模糊结论强制交由 `awaiting_human`）；判定 `changes_requested` 时在 `DEFAULT_MAX_AUTO_REWORK = 2` 上限内自动回流执行会话或重新派发返工，达上限记录 `friction.recorded` 并交还人类决策。
-- **Autopilot 前沿调度与周期 Hygiene 心跳**：单飞串行化 `runAutopilotTick()` 仅对 `status === 'ready'` 且 `autonomy === 'auto'` 的前沿事项在并发上限（`DEFAULT_MAX_AUTO_CONCURRENCY = 2`）内自动派发，受审阅背压阀（默认 `8`）与同仓文件热点串行守卫双重约束，上游解锁后以 `1,500 ms` 防抖触发级联调度；后台每 `15 min` 运行被动 Hygiene 心跳（若磁盘尚无账本则跳过，严禁冷启动创建空库）；通过新增静态路由 `GET / POST /api/metis/work/autopilot` 暴露状态与一键暂停/恢复总闸。
+- **Autopilot 前沿调度与周期 Hygiene 心跳**：单飞串行化 `runAutopilotTick()` 仅对 `status === 'ready'`、`autonomy === 'auto'` 且 `traits.discussing !== true` 的前沿事项在并发上限（`DEFAULT_MAX_AUTO_CONCURRENCY = 2`）内自动派发，受审阅背压阀（默认 `8`）与同仓文件热点串行守卫双重约束，上游解锁后以 `1,500 ms` 防抖触发级联调度；后台每 `15 min` 运行被动 Hygiene 心跳（若磁盘尚无账本则跳过，严禁冷启动创建空库）；通过新增静态路由 `GET / POST /api/metis/work/autopilot` 暴露状态与一键暂停/恢复总闸。
 
 ### 2. VCS 无关 `WorkspaceMount` 与 `ExecutionLease` 1:N 隔离抽象
 
@@ -55,7 +58,8 @@
   2. 增量扩列：`runs` 增加 `lease_id`、`stop_reason`、`stage`；`works` 增加 `expected_outputs_json`、`sizing_tier`（`atomic | milestone | epic`）；`work_edges` 增加 `source`（`human | planner | intake | hotspot | runtime | supersede | system`，默认 `'human'`）；
   3. 重建 `artifacts`（并同步重建 `artifacts_fts`）：扩展 `kind` 新增 `'review'` 与 `'media'`，增加 `stage`、`origin_role_id`、`mime_type`、`byte_length`、`encoding`（`utf8 | base64 | binary`）、`source_ref` 及 `(work_id, stage)` / `(work_id, source_ref, content_hash)` 索引。
 - **二进制安全 CAS 与 SVG 纵深防护**：在 `@metis/work-core` 新增 `readCasBlobBinary`，支持非 UTF-8 二进制载荷（图片、PDF 等）按原字节读写并以 Base64 经协议回传；对 `image/svg+xml` 强制优先判定为 UTF-8 文本，绝不作为不受控二进制或危险内联 HTML 渲染。
-- **双产物仓自动镜像（`WorkArtifactBridge`）**：监听 `MetisFileArtifactStore.onArtifactSaved` 并在回合结束时执行幂等兜底同步，将绑定事项的主会话与委派子会话产物按 `(workId, sourceRef, contentHash)` 去重镜像入 Work 账本（`review` 类型严格限定仅允许 `originRoleId === 'reviewer'` 产出），并在执行完成时自动收割 Git Diff（`diff`）与真实结构化验证证据（`proof`）。
+- **写入瞬间实态阶段盖戳与 `kind` / `stage` 正交**：`artifact.kind`（表达「产物是什么」，如 `media` / `spec` / `proof` / `diff` / `review` / `note`）与 `artifact.stage`（表达「产生于哪个主线阶段」）严格正交。事项进入 `blocked` 时由内核在 `traits.blockedFromStage` 记录受阻前主线阶段（恢复主线时清除）；`recordArtifact` / `createArtifact` 在未显式传入 `stage` 时通过 `resolveMainlineStageForWork` 强制写入非空主线阶段（`blocked` 按 `blockedFromStage` 或近期 `work.status_changed` 回落 `'active'`，终态按近期主线阶段回落 `'done'`）；`WorkArtifactBridge` 不再以 `shaping` 阶段覆写产物 `kind`，前后端均严禁按角色或文件类型反向猜测阶段。
+- **双产物仓自动镜像（`WorkArtifactBridge`）**：监听 `MetisFileArtifactStore.onArtifactSaved` 并在回合结束时执行幂等兜底同步，将绑定事项的主会话与委派子会话产物按 `(workId, sourceRef, contentHash)` 去重镜像入 Work 账本并盖戳当前实际主线阶段（`review` 类型严格限定仅允许 `originRoleId === 'reviewer'` 产出），并在执行完成时自动收割 Git Diff（`diff`）与真实结构化验证证据（`proof`）。
 
 ### 4. 机器自发依赖引擎、双向拆解护栏与子任务快速通道
 
@@ -74,18 +78,22 @@
   - `validateDecompositionProposal` 同时守住**下界（防过度拆分）**（拒绝空提案、微动作、缺合法 `boundaryReason`（`cross_workspace | independent_deliverable | external_gate | multi_milestone`）、缺 `expectedOutputs`、超深/超扇出与提案内成环）与**上界（防单卡过胖）**（跨子系统、可并行切片 `>= 2` 或预计文件数 `> 10` 时发出 `WARN_OVERSIZED_SINGLE_CARD`）；
   - **子任务快速通道（Fast-Track）与父级自动汇总**：物化的 `plannedChild` 跳过 `shaping` 直入 `ready` 或 `blocked`；完成执行并通过独立机器审查或真实测试证明（且低/中风险、可逆、无高危确认摩擦）后由反应器自动推进 `review → done`、释放干净租约、解锁下游，并在所有子任务进入终态时自动将父 Epic 汇总推入 `review`；同时在入库侧提供 0-Token L0 智能标题提炼（超 `48` 字符或多句/多行时提取首句作标题并保留全文入 `livingSpec`，尊重用户锁定的规范）。
 
-### 5. 可扩展宏观/微观桌面工作台（组件复用优先，退役 `WorkL3Drawer`）
+### 5. 三表面共享组件体系、对话内心流工作台与只读自证验收契约（退役 `WorkL3Drawer`）
 
-在既有 Desktop 组件体系上原位演进，消除盒中套盒与冗余抽屉：
+在既有 Desktop 组件体系上原位演进，将「主对话内」「全局总览右侧抽屉」「事项聚焦主页」统一至同一套纯净原子组件（`WorkSharedSections.tsx`），消除盒中套盒、术语割裂与冗余抽屉：
 
-- **实时事件流接入与 Autopilot 总闸**：`WorkLedgerView` 接入 `GET /api/metis/work/stream`（`useWorkStream`），顶栏提供 `Autopilot` 暂停/恢复状态胶囊与 **`列表 | 看板 | 图谱 | 透镜`** 四视图切换（默认着陆高密可扫视的 `列表`，支持按需切换 6 列冷热分层 `看板`——`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`——以及交互式 SVG DAG `图谱` 与三套用户态 `透镜`）。
-- **统一微观右侧抽屉（`WorkStageDrawer`）与退役 `WorkL3Drawer`**：将 `WorkGlassCard.tsx` 重构并收敛为单一阶段自适应右侧抽屉 **`WorkStageDrawer`**，彻底退役旧 `WorkL3Drawer` 与盒中套盒卡片：
-  - 顶部统一呈现 **5 步主线步进器**（`立项 shaping → 就绪 ready → 执行 active → 验收 review → 完成 done`）与 **3 旁路/终态**（`阻塞 blocked` / `已替换 superseded` / `已放弃 composted`）标识，叠加 `liveExecution` 实时态与 `ExecutionLease` 隔离微标；
-  - 按阶段动态呈现当前动作、内联 `PendingEnvelopeCard`、拆解提案一键物化（`materialize_split`）、误阻塞 1 键忽略（`override_block`）、分阶段多模态产物预览（安全 Data URL 图片预览）与自然中文盲区提示（`cards.ts` 仅在 `review`/`blocked` 检查验收与验证盲区，消除构想期伪告警）。
-- **随手唤起、事项主页与侧栏的能力对齐**：
-  - `QuickSummonBar` 的 `记一笔` 补齐图片附件支持（乐观落盘后自动以 `kind: 'media'`、`encoding: 'base64'` 存入该事项 CAS）；`派后台` 严格以 `supportsIsolatedCheckout` 门控隔离环境开关并发送 VCS 无关的 `isolation: 'isolated' | 'in_place'`；
-  - `WorkItemHomeView` 展示分阶段多模态产物、活跃/已释放 `execution_leases` 与带 `source` 溯源标注的依赖边；
-  - `Sidebar` 在展开工作区下完整保留可折叠的 **`隔离环境`** 分组（托管与外部 Worktree）与 `活跃事项`、`独立对话` 共存。
+- **只读机器自证验收契约（`acceptanceChecks`）与子事项（`children`）分家**：
+  - `@metis/work-core`（`cards.ts` `deriveWorkAcceptanceChecks`）结合显式 `traits.acceptanceChecks` 与新鲜通过的 `proof`/`review` 产物，为 `work.acceptance[]` 诚实推导 `verified | attention | pending` 三态核验结论与证据链接（主观/视觉/人工确认条款自动归为 `attention`，不伪造机器通过，也不再强迫人类逐条手打复选框），经 `GlassBoxCard.l2.acceptanceChecks` 与 `WorkDetailResponse.acceptanceChecks` 下发；
+  - 真实拆分的子 `Work`（`children`）独立渲染为 `WorkSubitemsSection`（由子卡自身状态机汇总，全完成自动折成 1 行），与只读验收契约 `WorkAcceptanceSection`（待关注项置顶、已自证项默认折为 1 行可展开摘要、悬停单条一键 `指出问题 →` 带入双向退回弹窗）彻底分家。
+- **三表面统一共享原子组件与阶段自适应排序**：
+  - 统一抽取 `WorkStageBar`（`thread | drawer | page` 三形态，承接 5 步主线轨、旁路/终态微标、自证摘要芯片与当前阶段情境动作含双向 `退回 ▾`）、`WorkSendBackModal`、`WorkInlineDecisionStrip`（扁平无嵌套单条内联横幅；`PendingEnvelopeCard` 回归独立待处理收件箱/总览定位，不再整块塞入抽屉与详情页）、`WorkAcceptanceSection`、`WorkStageArtifactsSection`（按 `artifact.stage` 原地分组手风琴：当前阶段默认展开、更早阶段各自收成 1 行，点选再读 L3 详情与安全图片预览，零阶段猜测）、`WorkSubitemsSection` 与 `WorkSpecSection`（统一称呼 `方案说明` / `阶段产物` / `子事项` / `验收标准`）；
+  - `WorkStageDrawer`（重构自 `WorkGlassCard.tsx`，彻底退役 `WorkL3Drawer`）与 `WorkItemHomeView`（响应式双栏页，顶部以 `WorkStageBar(variant="page")` 取代旧状态 `<select>`，手工流转收纳于 `···`）共用 `getStageSectionOrder` 阶段优先级：`review` 优先 `验收标准 → 阶段产物 → 子事项 → 方案说明`，`shaping` 优先 `方案说明 → 阶段产物`，`ready/active/blocked` 优先 `子事项 → 阶段产物`，`done`/终态优先 `阶段产物 → 验收标准`。
+- **对话内 `35px` 心流阶段条与互斥单一右侧停靠栏（`事项` | `文件与改动`）**：
+  - 绑定了事项的顶层主对话（非子代理）在 `ThreadHeader` 正下方常驻 `35px` 单行 `WorkStageBar(variant="thread")`，在对话内即可查看阶段、确认通过、发起双分流退回或一键滑出右侧事项抽屉；
+  - 对话画布右侧采用单一互斥停靠槽（`410px` 标准 / `540px` 展宽），顶部以 `事项`（复用 `WorkStageDrawer`）| `文件与改动`（复用 `InspectorPane`）双标签互斥切换，窄视口（`<= 1080px`）自动转为浮层抽屉，绝不同时并开两块右栏挤压聊天区。
+- **实时事件流接入、Autopilot 总闸与全表面能力对齐**：
+  - `WorkLedgerView` 接入 `GET /api/metis/work/stream`（`useWorkStream`），顶栏提供 `Autopilot` 暂停/恢复状态胶囊与 **`列表 | 看板 | 图谱 | 透镜`** 四视图切换（默认着陆高密可扫视的 `列表`，支持 6 列冷热分层 `看板`、交互式 SVG DAG `图谱` 与三套用户态 `透镜`）；
+  - `QuickSummonBar` 的 `记一笔` 支持图片附件（乐观落盘后以 `kind: 'media'`、`encoding: 'base64'` 存入该事项 CAS）；`派后台` 以 `supportsIsolatedCheckout` 门控隔离环境开关并发送 VCS 无关 `isolation: 'isolated' | 'in_place'`；`WorkItemHomeView` 右侧信息栏集中承载主对话与子代理树、逻辑目录与 `execution_leases` 状态、带 `source` 溯源标注的依赖邻域图与审计轨迹；`Sidebar` 在展开工作区下保留可折叠的 **`隔离环境`** 分组与 `活跃事项`、`独立对话` 共存。
 
 ## 影响与权衡
 

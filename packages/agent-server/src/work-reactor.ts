@@ -81,6 +81,11 @@ export interface WorkLifecycleReactorOptions {
     work: Work,
     checkoutPath: string,
   ) => Promise<readonly string[]> | readonly string[]
+  readonly resolvePrimarySessionId?: (
+    boundSids: readonly string[],
+    liveSessionById?: ReadonlyMap<string, HostSessionSummary>,
+    allSessionsById?: ReadonlyMap<string, HostSessionSummary>,
+  ) => string | null
   readonly timers?: Partial<ReactorTimerFunctions>
 }
 
@@ -668,6 +673,7 @@ export class WorkLifecycleReactor {
 
       const work = kernel.getWork(entry.work.id)
       if (!work || work.status !== 'ready' || work.autonomy !== 'auto') continue
+      if (work.traits.discussing === true) continue
       if (this.inFlightAutopilotWorkIds.has(work.id)) continue
       const existingRunning = kernel.listRuns({
         workId: work.id,
@@ -767,13 +773,30 @@ export class WorkLifecycleReactor {
     kernel: WorkKernel,
     work: Work,
     liveSessionById?: ReadonlyMap<string, HostSessionSummary>,
+    allSessionsById?: ReadonlyMap<string, HostSessionSummary>,
   ): WorkLiveExecutionDto {
     const tracked = this.liveExecutionByWorkId.get(work.id)
     const runs = kernel.listRuns({ workId: work.id, limit: 10 })
     const latestRun = runs[0] ?? null
     const runningRun = runs.find((r) => r.status === 'running') ?? null
     const boundSessions = kernel.getWorkSessions(work.id)
-    const primarySessionId = boundSessions[0] ?? tracked?.sessionId ?? null
+    const resolvePrimary = (candidates: readonly string[]): string | null => {
+      if (this.options.resolvePrimarySessionId) {
+        return this.options.resolvePrimarySessionId(candidates, liveSessionById, allSessionsById)
+      }
+      for (const sid of candidates) {
+        const sess = liveSessionById?.get(sid) ?? allSessionsById?.get(sid)
+        const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+        const origin = sess?.origin ?? policy?.origin
+        if (sess?.archived) continue
+        if (origin === 'subagent' || origin === 'sidecar') continue
+        return sid
+      }
+      return null
+    }
+    const primarySessionId =
+      resolvePrimary(boundSessions) ??
+      (tracked?.sessionId ? resolvePrimary([tracked.sessionId]) : null)
     const liveSess =
       primarySessionId && liveSessionById ? liveSessionById.get(primarySessionId) : undefined
 
@@ -831,7 +854,9 @@ export class WorkLifecycleReactor {
         (tracked.runId === runningRun.id ||
           (tracked.sessionId !== null && tracked.sessionId === primarySessionId))
       ) {
-        return tracked
+        return tracked.sessionId !== primarySessionId
+          ? { ...tracked, sessionId: primarySessionId }
+          : tracked
       }
       const state: WorkLiveExecutionState =
         runningRun.kind === 'audit'
@@ -852,7 +877,9 @@ export class WorkLifecycleReactor {
     }
 
     if (tracked && tracked.stage === work.status) {
-      return tracked
+      return tracked.sessionId !== primarySessionId
+        ? { ...tracked, sessionId: primarySessionId }
+        : tracked
     }
 
     if (work.status === 'review') {
@@ -1408,7 +1435,7 @@ export class WorkLifecycleReactor {
     await this.options.artifactBridge
       .syncSessionArtifactsToWork(kernel, sessionId, work.id, {
         runId: activeRun.id,
-        stage: work.status,
+        stage: kernel.resolveWorkMainlineStage(work),
         originRoleId: roleId,
       })
       .catch(() => {})
@@ -1574,7 +1601,7 @@ export class WorkLifecycleReactor {
     if (work.status === 'shaping') {
       advanceTurnWatermarks(allSessionEvents)
       this.pruneSettledRunTracking(activeRun.id)
-      if (stageReadySignal) {
+      if (stageReadySignal && work.traits.discussing !== true) {
         const requestedStage =
           typeof stageReadySignal.payload.targetStage === 'string'
             ? stageReadySignal.payload.targetStage.trim().toLowerCase()

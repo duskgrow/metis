@@ -80,8 +80,11 @@ import type {
   SendMessageOptions,
   SendMessageResult,
   SessionItem,
+  WorkConflictResolution,
+  WorkGlassBoxCardDto,
   WorkId,
   WorkRecordDto,
+  WorkStatus,
   WorkspaceFileNode,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
@@ -173,6 +176,14 @@ import {
 import type { SettingsTab } from "./SettingsModal";
 import { SubagentInstrumentBar } from "./SubagentInstrumentBar";
 import { ThreadHeader } from "./ThreadHeader";
+import {
+  WorkSendBackModal,
+  WorkStageBar,
+  requiresApproveFriction,
+  type WorkSendBackResult,
+  type WorkSendBackSubmitPayload,
+} from "./WorkSharedSections";
+import { WORK_STATUS_LABEL } from "./work-view-utils";
 import {
   formatElapsed,
   resolveActiveAssistantIndex,
@@ -343,6 +354,22 @@ export interface ConversationPaneProps {
   onOpenModelSettings?: (provider?: string) => void;
   isRegionActive?: boolean;
   linkedWork?: WorkRecordDto | null;
+  workDockOpen?: boolean;
+  onOpenWorkDock?: () => void;
+  onToggleWorkDock?: () => void;
+  onWorkActionCompleted?: (hostId: string) => void;
+  onRequestWorkFriction?: (
+    action: "approve" | "compost" | "supersede" | "resolve_conflict",
+    work: WorkRecordDto,
+    card?: WorkGlassBoxCardDto | null,
+    opts?: {
+      readonly resolution?: WorkConflictResolution;
+      readonly explicitChecklist?: readonly string[];
+      readonly reason?: string;
+      readonly hostId?: string;
+      readonly toStatus?: WorkStatus;
+    },
+  ) => void;
   onOpenWorkHome?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
   onFocusProjectInGraph?: (projectKey: string) => void;
@@ -1444,6 +1471,11 @@ export function ConversationPane({
   onOpenModelSettings,
   isRegionActive,
   linkedWork,
+  workDockOpen = false,
+  onOpenWorkDock,
+  onToggleWorkDock,
+  onWorkActionCompleted,
+  onRequestWorkFriction,
   onOpenWorkHome,
   onOpenBridge,
   onFocusProjectInGraph,
@@ -1536,6 +1568,142 @@ export function ConversationPane({
     if (!boundWorkId) return null;
     return effectiveAvailableWorks.find((w) => w.id === boundWorkId) ?? null;
   }, [linkedWork, boundWorkId, effectiveAvailableWorks]);
+  const effectiveLinkedWorkCard = effectiveLinkedWork
+    ? (nodeWorkState?.cardsByWorkId?.[effectiveLinkedWork.id] ?? null)
+    : null;
+  const effectiveLinkedWorkChildren = useMemo(() => {
+    if (!effectiveLinkedWork) return [] as readonly WorkRecordDto[];
+    const edges = nodeWorkState?.graph?.edges ?? [];
+    if (edges.length === 0) return [] as readonly WorkRecordDto[];
+    const workById = new Map(effectiveAvailableWorks.map((w) => [w.id, w]));
+    return edges
+      .filter((e) => e.kind === "parent_of" && e.fromId === effectiveLinkedWork.id)
+      .map((e) => workById.get(e.toId))
+      .filter((w): w is WorkRecordDto => Boolean(w));
+  }, [effectiveAvailableWorks, effectiveLinkedWork, nodeWorkState?.graph?.edges]);
+  const [threadWorkBusy, setThreadWorkBusy] = useState(false);
+  const [threadSendBackModal, setThreadSendBackModal] = useState<{
+    readonly open: boolean;
+    readonly mode: "active" | "shaping";
+    readonly criterion: string | null;
+  }>({ open: false, mode: "active", criterion: null });
+
+  const refreshLinkedWorkAfterAction = useCallback(
+    async (hostId: string) => {
+      await Promise.allSettled([
+        bridge.loadWorkDigest?.(hostId),
+        bridge.loadWorkBridge?.(hostId),
+      ]);
+      onWorkActionCompleted?.(hostId);
+    },
+    [bridge, onWorkActionCompleted],
+  );
+
+  const handleThreadWorkAction = useCallback(
+    async (
+      action: "approve" | "transition" | "override_block" | "reopen",
+      opts?: { readonly toStatus?: WorkRecordDto["status"]; readonly successMessage?: string },
+    ) => {
+      if (!effectiveLinkedWork || !sessionHostId || !bridge.performWorkAction || threadWorkBusy) {
+        return;
+      }
+      setThreadWorkBusy(true);
+      try {
+        const res = await bridge.performWorkAction(sessionHostId, {
+          workId: effectiveLinkedWork.id,
+          action,
+          ...(opts?.toStatus ? { toStatus: opts.toStatus } : {}),
+        });
+        if (!res.ok) {
+          if (
+            res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
+            action === "approve" &&
+            onRequestWorkFriction
+          ) {
+            const isConflict = effectiveLinkedWorkCard?.kind === "conflict";
+            onRequestWorkFriction(
+              isConflict ? "resolve_conflict" : "approve",
+              effectiveLinkedWork,
+              effectiveLinkedWorkCard,
+              {
+                ...(isConflict
+                  ? { resolution: "supersede_peer" as const }
+                  : {}),
+                ...(res.requiredChecklist
+                  ? { explicitChecklist: res.requiredChecklist }
+                  : {}),
+                hostId: sessionHostId,
+              },
+            );
+            return;
+          }
+          emitInfoToast(res.error ?? "事项操作失败，请稍后重试");
+          return;
+        }
+        emitInfoToast(opts?.successMessage ?? "事项状态已更新");
+        await refreshLinkedWorkAfterAction(sessionHostId);
+      } finally {
+        setThreadWorkBusy(false);
+      }
+    },
+    [
+      bridge,
+      effectiveLinkedWork,
+      effectiveLinkedWorkCard,
+      onRequestWorkFriction,
+      refreshLinkedWorkAfterAction,
+      sessionHostId,
+      threadWorkBusy,
+    ],
+  );
+
+  const handleThreadSendBackSubmit = useCallback(
+    async (payload: WorkSendBackSubmitPayload): Promise<WorkSendBackResult> => {
+      if (!effectiveLinkedWork || !sessionHostId || !bridge.performWorkAction) {
+        return { ok: false, error: "当前节点不支持退回操作" };
+      }
+      setThreadWorkBusy(true);
+      try {
+        const res = await bridge.performWorkAction(sessionHostId, {
+          workId: effectiveLinkedWork.id,
+          action: "redirect",
+          toStatus: payload.toStatus,
+          note: payload.note,
+          ...(payload.criterion ? { criterion: payload.criterion } : {}),
+          dispatchFollowup: payload.dispatchFollowup,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error ?? "退回失败" };
+        }
+        const deliveredSid = res.result?.deliveredToSessionId;
+        const followupErr = res.result?.followupError;
+        if (followupErr) {
+          emitInfoToast(
+            `已退回至「${WORK_STATUS_LABEL[payload.toStatus]}」，但主对话投递提示：${followupErr}`,
+          );
+        } else if (deliveredSid) {
+          emitInfoToast(
+            payload.toStatus === "shaping"
+              ? "已退回「立项」并自动送入主对话重议方案"
+              : "已退回「执行」并自动送入主对话继续修改",
+          );
+        } else {
+          emitInfoToast(
+            `已退回至「${WORK_STATUS_LABEL[payload.toStatus]}」并记录反馈`,
+          );
+        }
+        await refreshLinkedWorkAfterAction(sessionHostId);
+        return {
+          ok: true,
+          deliveredToSessionId: deliveredSid,
+          followupError: followupErr,
+        };
+      } finally {
+        setThreadWorkBusy(false);
+      }
+    },
+    [bridge, effectiveLinkedWork, refreshLinkedWorkAfterAction, sessionHostId],
+  );
   const canMutateWorkBinding =
     Boolean(onBindToWork || bridge.bindSessionToWork) &&
     nodeWorkState?.status !== "unsupported";
@@ -3450,6 +3618,79 @@ export function ConversationPane({
             : undefined
         }
       />
+      {effectiveLinkedWork && !isSubagent && (
+        <WorkStageBar
+          work={effectiveLinkedWork}
+          variant="thread"
+          acceptanceChecks={effectiveLinkedWorkCard?.l2.acceptanceChecks}
+          childrenWorks={effectiveLinkedWorkChildren}
+          artifactCount={effectiveLinkedWorkCard?.l3.artifactRefs.length ?? 0}
+          runsCount={effectiveLinkedWorkCard?.l3.runIds.length ?? 0}
+          busy={threadWorkBusy}
+          workDockOpen={workDockOpen}
+          onOpenWorkDock={onToggleWorkDock ?? onOpenWorkDock}
+          onApprove={() => {
+            if (!effectiveLinkedWork) return;
+            const isConflict = effectiveLinkedWorkCard?.kind === "conflict";
+            if (
+              requiresApproveFriction(
+                effectiveLinkedWork,
+                effectiveLinkedWorkCard,
+              ) &&
+              onRequestWorkFriction
+            ) {
+              onRequestWorkFriction(
+                isConflict ? "resolve_conflict" : "approve",
+                effectiveLinkedWork,
+                effectiveLinkedWorkCard,
+                {
+                  ...(isConflict
+                    ? { resolution: "supersede_peer" as const }
+                    : {}),
+                  hostId: sessionHostId,
+                },
+              );
+              return;
+            }
+            void handleThreadWorkAction("approve", {
+              successMessage: "已确认通过并归档完成",
+            });
+          }}
+          onOpenSendBack={(mode) =>
+            setThreadSendBackModal({ open: true, mode, criterion: null })
+          }
+          onTransition={(nextStatus) =>
+            void handleThreadWorkAction("transition", {
+              toStatus: nextStatus,
+              successMessage: `已流转至「${WORK_STATUS_LABEL[nextStatus]}」`,
+            })
+          }
+          onOverrideBlock={() =>
+            void handleThreadWorkAction("override_block", {
+              successMessage: "已忽略误阻塞并恢复推进",
+            })
+          }
+          onReopen={() =>
+            void handleThreadWorkAction("reopen", {
+              toStatus: "ready",
+              successMessage: "已重新打开事项",
+            })
+          }
+        />
+      )}
+      {effectiveLinkedWork && (
+        <WorkSendBackModal
+          open={threadSendBackModal.open}
+          workTitle={effectiveLinkedWork.title}
+          initialMode={threadSendBackModal.mode}
+          criterion={threadSendBackModal.criterion}
+          busy={threadWorkBusy}
+          onClose={() =>
+            setThreadSendBackModal({ open: false, mode: "active", criterion: null })
+          }
+          onSubmit={handleThreadSendBackSubmit}
+        />
+      )}
       {isSubagent && (
         <SubagentInstrumentBar
           session={session}

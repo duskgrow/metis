@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   METIS_WORK_ROUTES,
+  parseWorkAcceptanceCheckVerdict,
   parseWorkActionType,
   parseWorkArtifactKind,
   parseWorkDecompositionBoundaryReason,
@@ -13,8 +14,14 @@ import {
   parseWorkLiveExecutionState,
   parseWorkSizingTier,
   parseWorkStopReason,
+  WORK_ACCEPTANCE_CHECK_VERDICTS,
   WORK_ACTION_TYPES,
   WORK_ARTIFACT_KINDS,
+  type WorkAcceptanceCheckDto,
+  type WorkActionRequest,
+  type WorkActionResponse,
+  type WorkDetailResponse,
+  type WorkGlassBoxCardDto,
 } from '../src/work.ts'
 
 describe('Work OS v2 M1 Protocol Contracts', () => {
@@ -54,5 +61,45 @@ describe('Work OS v2 M1 Protocol Contracts', () => {
     assert.equal(parseWorkEdgeSource('supersede'), 'supersede')
     assert.equal(parseWorkDecompositionBoundaryReason('independent_deliverable'), 'independent_deliverable')
     assert.equal(parseWorkDispatchIsolationMode('in_place'), 'in_place')
+  })
+
+  it('supports v2.1 acceptance checks and two-way redirect action contracts', () => {
+    assert.deepEqual(WORK_ACCEPTANCE_CHECK_VERDICTS, ['verified', 'attention', 'pending'])
+    assert.equal(parseWorkAcceptanceCheckVerdict('VERIFIED'), 'verified')
+    assert.equal(parseWorkAcceptanceCheckVerdict('attention'), 'attention')
+    assert.equal(parseWorkAcceptanceCheckVerdict('pending'), 'pending')
+    assert.equal(parseWorkAcceptanceCheckVerdict('bogus'), undefined)
+
+    const check: WorkAcceptanceCheckDto = {
+      text: '单测与契约门禁通过',
+      verdict: 'verified',
+      evidence: 'CI Proof',
+      artifactId: 'art_001',
+      verifiedBy: 'ci',
+    }
+    const cardL2: Pick<WorkGlassBoxCardDto['l2'], 'acceptanceChecks'> = {
+      acceptanceChecks: [check],
+    }
+    const detailChecks: Pick<WorkDetailResponse, 'acceptanceChecks'> = {
+      acceptanceChecks: [check],
+    }
+    const redirectReq: WorkActionRequest = {
+      workId: 'wrk_1',
+      action: 'redirect',
+      toStatus: 'shaping',
+      note: '重新确认隔离边界',
+      criterion: '单测与契约门禁通过',
+      dispatchFollowup: true,
+    }
+    const redirectRes: Pick<WorkActionResponse, 'deliveredToSessionId' | 'followupError'> = {
+      deliveredToSessionId: 'sess_main_1',
+      followupError: null,
+    }
+    assert.equal(cardL2.acceptanceChecks?.[0]?.verdict, 'verified')
+    assert.equal(detailChecks.acceptanceChecks?.[0]?.artifactId, 'art_001')
+    assert.equal(redirectReq.criterion, '单测与契约门禁通过')
+    assert.equal(redirectReq.dispatchFollowup, true)
+    assert.equal(redirectRes.deliveredToSessionId, 'sess_main_1')
+    assert.equal(redirectRes.followupError, null)
   })
 })

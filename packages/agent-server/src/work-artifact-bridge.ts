@@ -7,6 +7,7 @@ import {
   type Artifact,
   type ArtifactEncoding,
   type ArtifactKind,
+  isMainlineWorkStatus,
   METIS_SESSION_CHANNEL_ID,
   type RunId,
   type WorkId,
@@ -118,7 +119,6 @@ export function isBinaryWorkArtifact(
 function mapSessionArtifactToWorkKind(
   artifact: MetisSessionArtifact,
   originRoleId: string | null,
-  stage: WorkStatus | null,
 ): ArtifactKind {
   if (isBinaryMimeOrKind(artifact.kind, artifact.mimeType)) {
     return 'media'
@@ -135,8 +135,7 @@ function mapSessionArtifactToWorkKind(
     typeHint === 'spec' ||
     typeHint === 'plan' ||
     typeHint === 'implementation_plan' ||
-    originRoleId === 'planner' ||
-    stage === 'shaping'
+    originRoleId === 'planner'
   ) {
     return 'spec'
   }
@@ -357,12 +356,15 @@ export class WorkArtifactBridge {
       return exactMatch
     }
 
-    const stage: WorkStatus | null = opts.stage ?? work.status
+    const stage: WorkStatus =
+      opts.stage !== undefined && opts.stage !== null && isMainlineWorkStatus(opts.stage)
+        ? opts.stage
+        : kernel.resolveWorkMainlineStage(work)
     const originRoleId =
       opts.originRoleId ?? sessionArtifact.originRoleId ?? null
     const binary = isBinaryMimeOrKind(sessionArtifact.kind, sessionArtifact.mimeType)
     const encoding: ArtifactEncoding = binary ? 'binary' : 'utf8'
-    const workKind = mapSessionArtifactToWorkKind(sessionArtifact, originRoleId, stage)
+    const workKind = mapSessionArtifactToWorkKind(sessionArtifact, originRoleId)
     const title =
       sessionArtifact.title?.trim() ||
       sessionArtifact.name?.trim() ||
@@ -442,7 +444,10 @@ export class WorkArtifactBridge {
     if (!work) {
       return { diffArtifact: null, proofArtifact: null }
     }
-    const stage = input.stage ?? work.status
+    const stage: WorkStatus =
+      input.stage !== undefined && input.stage !== null && isMainlineWorkStatus(input.stage)
+        ? input.stage
+        : kernel.resolveWorkMainlineStage(work)
     const actor = input.actor ?? 'system:artifact_bridge'
     const existing = kernel.listArtifacts({ workId, limit: 200 })
 

@@ -706,6 +706,25 @@ export interface WorkEventDto {
   readonly payload: Readonly<Record<string, unknown>>
 }
 
+export const WORK_ACCEPTANCE_CHECK_VERDICTS = ['verified', 'attention', 'pending'] as const
+export type WorkAcceptanceCheckVerdict = (typeof WORK_ACCEPTANCE_CHECK_VERDICTS)[number]
+
+export function parseWorkAcceptanceCheckVerdict(
+  value: unknown,
+): WorkAcceptanceCheckVerdict | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_ACCEPTANCE_CHECK_VERDICTS.find((v) => v === normalized)
+}
+
+export interface WorkAcceptanceCheckDto {
+  readonly text: string
+  readonly verdict: WorkAcceptanceCheckVerdict
+  readonly evidence?: string
+  readonly artifactId?: WorkArtifactId
+  readonly verifiedBy?: string
+}
+
 export interface WorkGlassBoxCardActionDto {
   readonly id: WorkCardActionId
   readonly label: string
@@ -749,6 +768,7 @@ export interface WorkGlassBoxCardDto {
       readonly artifactId?: WorkArtifactId
     }>
     readonly seamfulBlindspots: readonly string[]
+    readonly acceptanceChecks?: readonly WorkAcceptanceCheckDto[]
   }
   readonly l3: {
     readonly artifactRefs: ReadonlyArray<{
@@ -1081,6 +1101,7 @@ export interface WorkDetailResponse {
   readonly linkedCwd: string | null
   readonly leases?: readonly WorkExecutionLeaseDto[]
   readonly workspaceCapabilities?: WorkWorkspaceCapabilitiesDto | null
+  readonly acceptanceChecks?: readonly WorkAcceptanceCheckDto[]
 }
 
 // 5. POST /api/metis/work/item/update
@@ -1108,6 +1129,8 @@ export interface WorkUpdateRequest {
   readonly workspaces?: readonly string[]
   readonly actor?: string
   readonly override?: WorkGuardOverrideDto
+  readonly frictionAck?: WorkFrictionAckDto
+  readonly checkedItems?: readonly string[]
 }
 
 export interface WorkUpdateResponse {
@@ -1183,6 +1206,10 @@ export interface WorkActionRequest {
   readonly blockerWorkId?: WorkId
   /** Decomposition proposal payload for `materialize_split`. */
   readonly proposal?: WorkDecompositionProposalDto
+  /** Optional acceptance criterion text that triggered `redirect`. */
+  readonly criterion?: string
+  /** When `action === 'redirect'`, whether to automatically deliver structured feedback to the Work's top-level main session (defaults to `true` when `note` is non-empty). */
+  readonly dispatchFollowup?: boolean
 }
 
 export interface WorkActionResponse {
@@ -1197,6 +1224,10 @@ export interface WorkActionResponse {
   readonly compostResult?: WorkCompostResultDto
   readonly inheritResult?: WorkInheritResultDto
   readonly peerWork?: WorkRecordDto
+  /** Top-level session ID to which structured `redirect` feedback was delivered (null if skipped or unavailable). */
+  readonly deliveredToSessionId?: string | null
+  /** Best-effort delivery error message if `redirect` follow-up injection failed. */
+  readonly followupError?: string | null
 }
 
 // 7. GET /api/metis/work/graph

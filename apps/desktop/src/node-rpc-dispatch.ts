@@ -1229,6 +1229,12 @@ async function dispatchWork(
         ...(isRecord(p.proposal)
           ? { proposal: p.proposal as unknown as WorkDecompositionProposalDto }
           : {}),
+        ...(typeof p.criterion === "string" && p.criterion.trim()
+          ? { criterion: p.criterion.trim() }
+          : {}),
+        ...(typeof p.dispatchFollowup === "boolean"
+          ? { dispatchFollowup: p.dispatchFollowup }
+          : {}),
       };
       try {
         return ok(await workClient.performAction(req));

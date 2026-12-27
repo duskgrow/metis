@@ -5,6 +5,10 @@ import {
   type ElectronIpcResult,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
+export type {
+  WorkAcceptanceCheckDto,
+  WorkAcceptanceCheckVerdict,
+} from "@metis/protocol/work";
 import type {
   DesktopSnapshot,
   RendererBridge,

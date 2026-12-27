@@ -415,13 +415,13 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       assertions.push(`progressive sidebar expected collapsed workspaces by default, got ${collapsedWorkspaceCount}`)
     }
 
-    // List row click -> opens unified right WorkStageDrawer with 5-step stepper & artifacts
+    // List row click -> opens unified right WorkStageDrawer with shared WorkStageBar & in-place stage artifacts
     const listRow = page.locator('[data-testid="ledger-list-row-wrk_bridge_desktop"]')
     await listRow.waitFor({ state: 'visible', timeout: 5000 })
     await listRow.click()
     const stageDrawer = page.locator('[data-testid="work-stage-drawer"]')
     await stageDrawer.waitFor({ state: 'visible', timeout: 5000 })
-    await stageDrawer.locator('[data-testid="work-stage-stepper"]').waitFor({ state: 'visible', timeout: 5000 })
+    await stageDrawer.locator('[data-testid="work-stage-bar-drawer"]').waitFor({ state: 'visible', timeout: 5000 })
     await stageDrawer.locator('[data-testid="work-stage-artifacts"]').waitFor({ state: 'visible', timeout: 5000 })
     const listDrawerCheck = await page.evaluate((banned) => {
       const text = document.querySelector('[data-testid="work-stage-drawer"]')?.textContent ?? ''
@@ -434,8 +434,24 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     }, BANNED_JARGON)
     if (listDrawerCheck.overflow) assertions.push('work-stage-drawer (list split) horizontal overflow at dark/1440x900')
     if (listDrawerCheck.jargon.length > 0) assertions.push(`work-stage-drawer leaked banned copy: ${listDrawerCheck.jargon.join(', ')}`)
+    const nestedPendingCount = await stageDrawer.locator('[data-pending-id]').count()
+    if (nestedPendingCount > 0) assertions.push(`v2.1 WorkStageDrawer must NOT nest PendingEnvelopeCard, found count=${nestedPendingCount}`)
+    const accCheckboxesInDrawer = await stageDrawer.locator('[data-testid="work-stage-acceptance"] input[type="checkbox"]').count()
+    if (accCheckboxesInDrawer > 0) assertions.push(`v2.1 WorkAcceptanceSection must have ZERO checkboxes, found ${accCheckboxesInDrawer}`)
     const listDrawerSnap = join(SNAPSHOT_DIR, 'work-ledger-list-drawer-dark-1440x900.png')
     await page.screenshot({ path: listDrawerSnap }); captured.push(listDrawerSnap)
+
+    // Also inspect wrk_review_ipc in drawer -> verify flat review decision strip + multi-stage artifact accordion (review open, earlier collapsed)
+    const reviewRow = page.locator('[data-testid="ledger-list-row-wrk_review_ipc"]')
+    if (await reviewRow.isVisible().catch(() => false)) {
+      await reviewRow.click()
+      await stageDrawer.locator('[data-testid="work-inline-decision-review"]').waitFor({ state: 'visible', timeout: 5000 })
+      const reviewNestedCount = await stageDrawer.locator('[data-pending-id]').count()
+      if (reviewNestedCount > 0) assertions.push(`v2.1 review WorkStageDrawer must NOT nest PendingEnvelopeCard, found ${reviewNestedCount}`)
+      const reviewDrawerSnap = join(SNAPSHOT_DIR, 'work-v21-review-drawer-dark-1440x900.png')
+      await page.screenshot({ path: reviewDrawerSnap }); captured.push(reviewDrawerSnap)
+    }
+
     await page.keyboard.press('Escape')
     await stageDrawer.waitFor({ state: 'hidden', timeout: 5000 })
 
@@ -510,8 +526,15 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await home.waitFor({ state: 'visible', timeout: 5000 })
     await home.locator('[data-testid="work-home-neighborhood-dag"]').waitFor({ state: 'visible', timeout: 5000 })
     await home.locator('[data-testid="work-home-runs-section"]').waitFor({ state: 'visible', timeout: 5000 })
+    await home.locator('[data-testid="work-stage-bar-page"]').waitFor({ state: 'visible', timeout: 5000 })
+    await home.locator('[data-testid="work-home-main-col"]').waitFor({ state: 'visible', timeout: 5000 })
+    await home.locator('[data-testid="work-home-rail"]').waitFor({ state: 'visible', timeout: 5000 })
+    const legacySelectCount = await home.locator('[data-testid="work-home-status-select"]').count()
+    if (legacySelectCount > 0) assertions.push(`v2.1 WorkItemHomeView must replace legacy status <select>, found count=${legacySelectCount}`)
     const homeAskCount = await home.locator('[data-testid="work-home-ask-metis"]').count()
     if (homeAskCount < 1) assertions.push(`Phase 4 WorkItemHomeView must re-light work-home-ask-metis trigger, got count=${homeAskCount}`)
+    const homeUnifiedDarkSnap = join(SNAPSHOT_DIR, 'work-v21-home-unified-dark-1440x900.png')
+    await page.screenshot({ path: homeUnifiedDarkSnap }); captured.push(homeUnifiedDarkSnap)
 
     const homeCheck = await page.evaluate((banned) => {
       const text = document.querySelector('[data-testid="work-item-home-view"]')?.textContent ?? ''
@@ -556,6 +579,57 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.locator('[data-testid="thread-crumb-project-btn"]').waitFor({ state: 'visible', timeout: 5000 })
     await page.locator('[data-testid="thread-work-home-btn"]').waitFor({ state: 'visible', timeout: 5000 })
     await page.locator('[data-testid="main-pane"] .thread-title-btn').waitFor({ state: 'visible', timeout: 5000 })
+
+    // v2.1 In-Conversation Flow: 35px WorkStageBar + Single Exclusive Right-Dock ([事项] | [文件与改动]) + Dark/Light/Narrow snapshots
+    const threadStageBar = page.locator('[data-testid="work-stage-bar-thread"]')
+    await threadStageBar.waitFor({ state: 'visible', timeout: 5000 })
+    const threadBarBox = await threadStageBar.boundingBox()
+    if (!threadBarBox || threadBarBox.height > 44) {
+      assertions.push(`v2.1 thread WorkStageBar should stay sleek (~35px), got height=${threadBarBox?.height}`)
+    }
+    const signalChip = page.locator('[data-testid="thread-work-signal-chip"]')
+    await signalChip.click()
+    const threadWorkDock = page.locator('[data-testid="thread-work-dock"]')
+    await threadWorkDock.waitFor({ state: 'visible', timeout: 5000 })
+    const dualSideBySide = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="thread-work-dock"]')
+      const insp = document.querySelector('[data-testid="inspector-pane"]')
+      const dockVis = Boolean(dock && dock.getBoundingClientRect().width > 0)
+      const inspVis = Boolean(insp && insp.getAttribute('aria-hidden') !== 'true' && insp.getBoundingClientRect().width > 0)
+      return dockVis && inspVis
+    })
+    if (dualSideBySide) assertions.push('v2.1 thread-work-dock and inspector-pane must NEVER render side-by-side simultaneously')
+    const threadDockDarkSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-dark-1440x900.png')
+    await page.screenshot({ path: threadDockDarkSnap }); captured.push(threadDockDarkSnap)
+
+    // Switch single right-dock from [事项] -> [文件与改动] -> back to [事项]
+    await threadWorkDock.locator('[data-testid="right-dock-tab-inspector"]').click()
+    await inspector.waitFor({ state: 'visible', timeout: 5000 })
+    await threadWorkDock.waitFor({ state: 'hidden', timeout: 5000 })
+    await inspector.locator('[data-testid="right-dock-tab-work"]').click()
+    await threadWorkDock.waitFor({ state: 'visible', timeout: 5000 })
+    await inspector.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // Narrow 960x720 overlay verification (zero horizontal overflow)
+    await page.setViewportSize({ width: 960, height: 720 })
+    await page.waitForTimeout(80)
+    const narrowDockOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (narrowDockOverflow) assertions.push('v2.1 thread-work-dock horizontal overflow at dark/960x720')
+    const threadDockNarrowSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-dark-960x720.png')
+    await page.screenshot({ path: threadDockNarrowSnap }); captured.push(threadDockNarrowSnap)
+
+    // Light theme check at 1440x900
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+    await page.waitForTimeout(60)
+    const threadDockLightSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-light-1440x900.png')
+    await page.screenshot({ path: threadDockLightSnap }); captured.push(threadDockLightSnap)
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+
+    // Esc closes thread-work-dock cleanly without leaving session
+    await page.keyboard.press('Escape')
+    await threadWorkDock.waitFor({ state: 'hidden', timeout: 5000 })
+    await threadStageBar.waitFor({ state: 'visible', timeout: 5000 })
 
     // Mod+[ pops workbenchNavStack twice (L3 -> L2 -> L0) and restores memorized L0 zoom
     const modKey = process.platform === 'darwin' ? 'Meta' : 'Control'

@@ -550,9 +550,18 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
           `metis-work-client: performAction requires action to be one of ${WORK_ACTION_TYPES.join(' | ')}`,
         )
       }
+      const { criterion: rawCriterion, dispatchFollowup, ...rest } = req
+      const criterion = nonEmptyString(rawCriterion)
+      const payload: WorkActionRequest = {
+        ...rest,
+        workId,
+        action,
+        ...(criterion !== undefined ? { criterion } : {}),
+        ...(typeof dispatchFollowup === 'boolean' ? { dispatchFollowup } : {}),
+      }
       const raw = await transport.fetchJson(
         METIS_WORK_ROUTES.action,
-        jsonPostInit({ ...req, workId, action }),
+        jsonPostInit(payload),
       )
       return assertWorkOkResponse<WorkActionResponse>(raw, 'performAction')
     },

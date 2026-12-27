@@ -166,6 +166,7 @@ import {
   createWorkDispatcher,
   createWorkKernel,
   createWorkMcpServer,
+  deriveWorkAcceptanceChecks,
   isCoordinatorRun,
   type AnchorVerifier,
   type ArtifactId,
@@ -416,6 +417,28 @@ function extractStage1IntakeKeywords(title: string, summary: string): string {
 
 const FORGED_PROMPT_DELIMITER_TAG_RE =
   /<(\/?(?:PASSIVE_VIEWPORT_CONTEXT|METIS_[A-Z0-9_]+|system-reminder)\b[^>]*)>/gi
+
+const FORGED_REDIRECT_DELIMITER_TAG_RE =
+  /<(\/?(?:PASSIVE_VIEWPORT_CONTEXT|METIS_[A-Z0-9_-]*|system-reminder)\b[^>]*)>/gi
+
+const ALLOWED_REDIRECT_TARGET_STATUSES: ReadonlySet<WorkStatus> = new Set([
+  'active',
+  'shaping',
+  'ready',
+])
+
+function sanitizeRedirectPromptFragment(raw: string): string {
+  return raw.replace(FORGED_REDIRECT_DELIMITER_TAG_RE, '&lt;$1&gt;')
+}
+
+function isHighRiskOrIrreversibleCard(card: WorkGlassBoxCardDto): boolean {
+  return (
+    card.l1.intentionalFriction ||
+    card.l1.risk === 'high' ||
+    card.l1.risk === 'critical' ||
+    !card.l1.reversible
+  )
+}
 
 /**
  * Sanitize an untrusted passive viewport snippet before persisting or passing
@@ -898,6 +921,109 @@ function isExecutorUnavailableError(error: unknown): boolean {
   return false
 }
 
+export interface ResolvePrimaryTopLevelSessionOptions {
+  /** Optional archived-inclusive session lookup used to trace parent chains and detect archived sessions. */
+  readonly allSessionsById?: ReadonlyMap<string, HostSessionSummary>
+  /** Optional policy lookup (e.g. from `sessionPolicyRegistry`) for origin/parent/role resolution. */
+  readonly getSessionPolicy?: (sessionId: string) =>
+    | {
+        readonly origin?: string
+        readonly parentSessionId?: string
+        readonly roleId?: string
+      }
+    | undefined
+}
+
+function isNonTopLevelOrigin(origin: string | undefined): boolean {
+  return origin === 'subagent' || origin === 'sidecar'
+}
+
+/**
+ * Resolve a Work's primary top-level session ID without ever allowing a `subagent`
+ * or `sidecar` session to hijack the primary slot:
+ * 1. Strictly prefer direct non-archived top-level sessions (`origin !== 'subagent' && origin !== 'sidecar'`),
+ *    prioritizing `orchestrator` over auxiliary read-only roles (`reviewer` / `explorer`).
+ * 2. If only subagent sessions are bound, walk `parentSessionId` (with cycle guard) to resolve
+ *    the nearest non-archived top-level parent session.
+ * 3. Never return a `subagent`, `sidecar`, or archived session.
+ */
+export function resolvePrimaryTopLevelSessionId(
+  boundSids: readonly string[],
+  sessionById: ReadonlyMap<string, HostSessionSummary>,
+  opts: ResolvePrimaryTopLevelSessionOptions = {},
+): string | null {
+  const cleanedSids: string[] = []
+  const seen = new Set<string>()
+  for (const raw of boundSids) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    cleanedSids.push(trimmed)
+  }
+  if (cleanedSids.length === 0) return null
+
+  const knownInLiveDir = sessionById.size > 0 || (opts.allSessionsById?.size ?? 0) > 0
+  const inspect = (sid: string) => {
+    const live = sessionById.get(sid)
+    const all = opts.allSessionsById?.get(sid)
+    const sess = live ?? all
+    const policy = opts.getSessionPolicy?.(sid)
+    const origin = sess?.origin ?? policy?.origin
+    const parentSessionId = optStr(sess?.parentSessionId) ?? optStr(policy?.parentSessionId)
+    const archived = sess?.archived === true
+    const roleId = optStr(sess?.roleId) ?? optStr(policy?.roleId)
+    const existsInLiveDir = sess !== undefined
+    return { sess, origin, parentSessionId, archived, roleId, existsInLiveDir }
+  }
+  const scoreRole = (roleId: string | undefined): number => {
+    if (roleId === 'orchestrator') return 3
+    if (roleId !== 'reviewer' && roleId !== 'explorer') return 2
+    return 1
+  }
+
+  // Pass 1: direct non-archived top-level sessions.
+  let bestDirectSid: string | null = null
+  let bestDirectScore = -1
+  for (const sid of cleanedSids) {
+    const info = inspect(sid)
+    if (info.archived || isNonTopLevelOrigin(info.origin)) continue
+    if (knownInLiveDir && !info.existsInLiveDir) continue
+    const score = scoreRole(info.roleId)
+    if (score > bestDirectScore) {
+      bestDirectScore = score
+      bestDirectSid = info.sess?.sessionId ?? sid
+    }
+  }
+  if (bestDirectSid) return bestDirectSid
+
+  // Pass 2: walk `parentSessionId` (with cycle guard) from bound subagent sessions.
+  let bestParentSid: string | null = null
+  let bestParentScore = -1
+  for (const sid of cleanedSids) {
+    const start = inspect(sid)
+    if (start.origin !== 'subagent') continue
+    const visited = new Set<string>([sid])
+    let curParentId = start.parentSessionId
+    while (curParentId && !visited.has(curParentId)) {
+      visited.add(curParentId)
+      const parent = inspect(curParentId)
+      if (parent.origin === 'subagent') {
+        curParentId = parent.parentSessionId
+        continue
+      }
+      if (parent.archived || parent.origin === 'sidecar') break
+      if (knownInLiveDir && !parent.existsInLiveDir) break
+      const score = scoreRole(parent.roleId)
+      if (score > bestParentScore) {
+        bestParentScore = score
+        bestParentSid = parent.sess?.sessionId ?? curParentId
+      }
+      break
+    }
+  }
+  return bestParentSid
+}
+
 function resolveNonDestructiveTargetStatus(
   action: WorkActionType,
   currentStatus: WorkStatus,
@@ -1247,6 +1373,11 @@ export class MetisWorkService {
       cascadeDelayMs: options.cascadeDelayMs,
       autoReviewEnabled: options.autoReviewEnabled,
       listActiveCheckoutFiles: options.listActiveCheckoutFiles,
+      resolvePrimarySessionId: (boundSids, liveSessionById, allSessionsById) =>
+        resolvePrimaryTopLevelSessionId(boundSids, liveSessionById ?? new Map(), {
+          allSessionsById,
+          getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
+        }),
       timers: options.reactorTimers,
     })
   }
@@ -1283,17 +1414,51 @@ export class MetisWorkService {
     }
   }
 
+  private async loadLiveSessionMaps(): Promise<{
+    readonly liveSessions: readonly HostSessionSummary[]
+    readonly nonArchivedSessions: readonly HostSessionSummary[]
+    readonly liveSessionById: ReadonlyMap<string, HostSessionSummary>
+    readonly allSessionsById: ReadonlyMap<string, HostSessionSummary>
+  }> {
+    let liveSessions: readonly HostSessionSummary[] = []
+    if (typeof this.options.hostRuntime?.listSessions === 'function') {
+      try {
+        const listed = await this.options.hostRuntime.listSessions()
+        liveSessions = Array.isArray(listed?.sessions) ? listed.sessions : []
+      } catch {
+        liveSessions = []
+      }
+    }
+    const allSessionsById = new Map<string, HostSessionSummary>()
+    const liveSessionById = new Map<string, HostSessionSummary>()
+    const nonArchivedSessions: HostSessionSummary[] = []
+    for (const s of liveSessions) {
+      allSessionsById.set(s.sessionId, s)
+      if (!s.archived) {
+        nonArchivedSessions.push(s)
+        liveSessionById.set(s.sessionId, s)
+      }
+    }
+    return { liveSessions, nonArchivedSessions, liveSessionById, allSessionsById }
+  }
+
   private enrichWorkRecord(
     kernel: WorkKernel,
     work: Work,
     liveSessionById?: ReadonlyMap<string, HostSessionSummary>,
+    allSessionsById?: ReadonlyMap<string, HostSessionSummary>,
   ): WorkRecordDto {
     const activeLeases = kernel.listLeases({
       workId: work.id,
       status: 'active',
       limit: 20,
     })
-    const liveExecution = this.reactor.computeLiveExecution(kernel, work, liveSessionById)
+    const liveExecution = this.reactor.computeLiveExecution(
+      kernel,
+      work,
+      liveSessionById,
+      allSessionsById,
+    )
     return {
       ...work,
       expectedOutputs: work.expectedOutputs,
@@ -2168,7 +2333,13 @@ export class MetisWorkService {
     }
   }
 
-  getItem(workId: WorkId): WorkDetailResponse {
+  getItem(
+    workId: WorkId,
+    opts?: {
+      readonly liveSessionById?: ReadonlyMap<string, HostSessionSummary>
+      readonly allSessionsById?: ReadonlyMap<string, HostSessionSummary>
+    },
+  ): WorkDetailResponse {
     const { kernel } = this.ensureOpen()
     const work = kernel.requireWork(workId)
     const card = localizeCardChecklists(kernel.buildWorkCard(work.id))
@@ -2177,6 +2348,7 @@ export class MetisWorkService {
     const parentProgress = kernel.getParentProgress(work.id)
     const edges = kernel.listEdges(work.id, { direction: 'both' })
     const artifacts = kernel.listArtifacts({ workId: work.id, limit: 100 })
+    const acceptanceChecks = card.l2.acceptanceChecks ?? deriveWorkAcceptanceChecks(work, artifacts)
     const runs = kernel.listRuns({ workId: work.id, limit: 30 })
     const events = kernel
       .listEvents({ workId: work.id, order: 'desc', limit: 100 })
@@ -2208,10 +2380,14 @@ export class MetisWorkService {
 
     return {
       ok: true,
-      work: this.enrichWorkRecord(kernel, work),
+      work: this.enrichWorkRecord(kernel, work, opts?.liveSessionById, opts?.allSessionsById),
       card,
-      children: children.map((child) => this.enrichWorkRecord(kernel, child)),
-      parents: parents.map((parent) => this.enrichWorkRecord(kernel, parent)),
+      children: children.map((child) =>
+        this.enrichWorkRecord(kernel, child, opts?.liveSessionById, opts?.allSessionsById),
+      ),
+      parents: parents.map((parent) =>
+        this.enrichWorkRecord(kernel, parent, opts?.liveSessionById, opts?.allSessionsById),
+      ),
       parentProgress,
       edges,
       artifacts,
@@ -2222,7 +2398,14 @@ export class MetisWorkService {
       linkedCwd,
       leases,
       workspaceCapabilities,
+      acceptanceChecks,
     }
+  }
+
+  /** Async detail variant used by HTTP `GET /api/metis/work/item` to resolve live top-level sessions. */
+  async getItemLive(workId: WorkId): Promise<WorkDetailResponse> {
+    const { liveSessionById, allSessionsById } = await this.loadLiveSessionMaps()
+    return this.getItem(workId, { liveSessionById, allSessionsById })
   }
 
   async createItem(req: WorkCreateRequest): Promise<{
@@ -2563,6 +2746,25 @@ export class MetisWorkService {
       }
     }
 
+    if (req.status === 'done' && current.status !== 'done') {
+      const card = localizeCardChecklists(kernel.buildWorkCard(workId))
+      if (isHighRiskOrIrreversibleCard(card)) {
+        enforceWorkIntentionalFriction(
+          workId,
+          'approve',
+          card,
+          {
+            workId,
+            action: 'approve',
+            actor,
+            frictionAck: req.frictionAck,
+            checkedItems: req.checkedItems,
+          },
+          { forceFriction: true },
+        )
+      }
+    }
+
     const mergeTraits =
       req.workspaces !== undefined
         ? { workspaces: [...new Set(req.workspaces)] }
@@ -2751,6 +2953,18 @@ export class MetisWorkService {
       )
     }
 
+    if (
+      req.action === 'redirect' &&
+      req.toStatus !== undefined &&
+      !ALLOWED_REDIRECT_TARGET_STATUSES.has(req.toStatus)
+    ) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Action 'redirect' only allows toStatus in 'active' | 'shaping' | 'ready' (got '${req.toStatus}')`,
+        { workId, toStatus: req.toStatus },
+      )
+    }
+
     const resolvedTargetStatus = resolveNonDestructiveTargetStatus(
       req.action,
       current.status,
@@ -2781,10 +2995,13 @@ export class MetisWorkService {
       )
     }
 
+    const forceFriction =
+      (leavingBlocked || resolvedTargetStatus === 'done') &&
+      isHighRiskOrIrreversibleCard(cardBefore)
     const frictionAudit = withinUndoGrace
       ? { enforced: false, checkedItems: [] as readonly string[] }
       : this.enforceIntentionalFriction(workId, req.action, cardBefore, req, {
-          forceFriction: leavingBlocked && cardBefore.l1.intentionalFriction,
+          forceFriction,
         })
     const effectiveReason = optStr(req.reason) ?? optStr(req.frictionAck?.reason) ?? optStr(req.note)
 
@@ -2809,6 +3026,14 @@ export class MetisWorkService {
                 })
               : { work: current, unlockedWorks: [] as readonly Work[] }
 
+          const settledWork =
+            transitioned.work.traits.discussing === true && transitioned.work.status !== 'shaping'
+              ? kernel.updateWork(workId, {
+                  mergeTraits: { discussing: false },
+                  actor,
+                })
+              : transitioned.work
+
           const actionEvent = kernel.appendEvent({
             workId,
             actor,
@@ -2816,7 +3041,7 @@ export class MetisWorkService {
             payload: {
               action: 'approve',
               fromStatus: current.status,
-              toStatus: transitioned.work.status,
+              toStatus: settledWork.status,
               reason: effectiveReason ?? '',
               frictionEnforced: frictionAudit.enforced,
               checkedItems: frictionAudit.checkedItems,
@@ -2824,7 +3049,7 @@ export class MetisWorkService {
           })
 
           return {
-            work: transitioned.work,
+            work: settledWork,
             unlockedWorks: transitioned.unlockedWorks,
             eventSeq: actionEvent.seq,
           }
@@ -2856,12 +3081,41 @@ export class MetisWorkService {
       }
 
       case 'redirect': {
-        const note = optStr(req.note) ?? effectiveReason ?? 'Redirected by human'
+        if (req.toStatus !== undefined && !ALLOWED_REDIRECT_TARGET_STATUSES.has(req.toStatus)) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Action 'redirect' only allows toStatus in 'active' | 'shaping' | 'ready' (got '${req.toStatus}')`,
+            { workId, toStatus: req.toStatus },
+          )
+        }
+        const explicitNote = optStr(req.note) ?? effectiveReason
+        const note = explicitNote ?? 'Redirected by human'
+        const criterion = optStr(req.criterion)
+
+        let primarySidForFollowup: string | null = null
+        if (req.dispatchFollowup !== false && explicitNote) {
+          const boundSids = kernel.getWorkSessions(workId)
+          const { liveSessionById, allSessionsById } = await this.loadLiveSessionMaps()
+          primarySidForFollowup = resolvePrimaryTopLevelSessionId(boundSids, liveSessionById, {
+            allSessionsById,
+            getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
+          })
+        }
+        const willDeliverLiveFollowup =
+          req.dispatchFollowup !== false &&
+          Boolean(explicitNote) &&
+          primarySidForFollowup !== null &&
+          typeof this.options.hostRuntime?.sendPrompt === 'function'
+
         const targetStatus: WorkStatus =
           req.toStatus ??
-          (current.status === 'review' || current.status === 'active' || current.status === 'blocked'
-            ? 'ready'
-            : current.status)
+          (current.status === 'review' && willDeliverLiveFollowup
+            ? 'active'
+            : current.status === 'review' ||
+                current.status === 'active' ||
+                current.status === 'blocked'
+              ? 'ready'
+              : current.status)
 
         const { work, unlockedWorks, eventSeq } = kernel.store.transaction(() => {
           const transitioned =
@@ -2874,6 +3128,26 @@ export class MetisWorkService {
                 })
               : { work: current, unlockedWorks: [] as readonly Work[] }
 
+          const redirectTraits: Record<string, unknown> = {
+            redirectNote: note,
+            redirectAt: kernel.clock.nowIso(),
+            ...(criterion !== undefined
+              ? { redirectCriterion: criterion }
+              : { redirectCriterion: null }),
+            ...(targetStatus === 'shaping'
+              ? { discussing: true }
+              : targetStatus === 'active' || transitioned.work.traits.discussing === true
+                ? { discussing: false }
+                : {}),
+          }
+          const updatedWork = kernel.updateWork(workId, {
+            mergeTraits: redirectTraits,
+            ...(targetStatus === current.status && req.expectedRevision !== undefined
+              ? { expectedRevision: req.expectedRevision }
+              : {}),
+            actor,
+          })
+
           kernel.appendEvent({
             workId,
             actor,
@@ -2881,8 +3155,10 @@ export class MetisWorkService {
             payload: {
               category: 'human_redirect',
               reason: note,
+              ...(criterion ? { criterion } : {}),
               fromStatus: current.status,
-              toStatus: transitioned.work.status,
+              toStatus: updatedWork.status,
+              discussing: updatedWork.traits.discussing === true,
             },
           })
 
@@ -2893,17 +3169,60 @@ export class MetisWorkService {
             payload: {
               action: 'redirect',
               note,
+              ...(criterion ? { criterion } : {}),
               fromStatus: current.status,
-              toStatus: transitioned.work.status,
+              toStatus: updatedWork.status,
+              discussing: updatedWork.traits.discussing === true,
             },
           })
 
           return {
-            work: transitioned.work,
+            work: updatedWork,
             unlockedWorks: transitioned.unlockedWorks,
             eventSeq: actionEvent.seq,
           }
         })
+
+        this.reactor.clearWorkLiveState(work.id)
+
+        let deliveredToSessionId: string | null = null
+        let followupError: string | null = null
+        if (req.dispatchFollowup !== false && explicitNote && primarySidForFollowup) {
+          if (typeof this.options.hostRuntime?.sendPrompt === 'function') {
+            const modeLabel =
+              targetStatus === 'shaping'
+                ? '重议方案（已切回立项讨论并暂停自动派发）'
+                : targetStatus === 'active'
+                  ? '退回修改（已切回执行阶段）'
+                  : `退回调整（已切回 ${targetStatus}）`
+            const safeTitle = sanitizeRedirectPromptFragment(work.title)
+            const safeCriterion = criterion ? sanitizeRedirectPromptFragment(criterion) : undefined
+            const safeNote = sanitizeRedirectPromptFragment(explicitNote)
+            const feedbackSourceLabel = isOwnerAuthenticated ? '人类反馈' : '外部操作反馈'
+            const feedbackLines = [
+              `[事项退回反馈 · ${modeLabel}]`,
+              `事项：「${safeTitle}」(${work.id})`,
+              ...(safeCriterion ? [`涉及验收标准：${safeCriterion}`] : []),
+              `${feedbackSourceLabel}：${safeNote}`,
+              targetStatus === 'shaping'
+                ? '请先基于上述反馈与人类重新对齐方案，暂不自动进入执行阶段。'
+                : '请针对上述反馈补充修改并更新验证证据，完成后再提交验收。',
+            ]
+            try {
+              await this.options.hostRuntime.sendPrompt({
+                sessionId: primarySidForFollowup,
+                text: feedbackLines.join('\n'),
+                mode: 'send',
+                requestId: `work-redirect-${work.id}-${eventSeq}`,
+              })
+              deliveredToSessionId = primarySidForFollowup
+            } catch (err) {
+              followupError = err instanceof Error ? err.message : String(err)
+            }
+          } else {
+            followupError = 'Host runtime does not support sending follow-up messages'
+          }
+        }
 
         return {
           ok: true,
@@ -2912,6 +3231,8 @@ export class MetisWorkService {
           card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks,
           eventSeq,
+          deliveredToSessionId,
+          followupError,
         }
       }
 
@@ -2956,6 +3277,18 @@ export class MetisWorkService {
           return { work: updated, eventSeq: actionEvent.seq }
         })
 
+        if (work.status === 'done' && current.status !== 'done') {
+          this.reactor.clearWorkLiveState(work.id)
+          await this.leaseCoordinator
+            .releaseWorkLeases(kernel, work.id, {
+              cleanupIfClean: true,
+              actor,
+              reason: 'work_done',
+            })
+            .catch(() => {})
+          await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        }
+
         return {
           ok: true,
           action: 'defer',
@@ -2999,6 +3332,18 @@ export class MetisWorkService {
           return { work: updated, eventSeq: actionEvent.seq }
         })
 
+        if (work.status === 'done' && current.status !== 'done') {
+          this.reactor.clearWorkLiveState(work.id)
+          await this.leaseCoordinator
+            .releaseWorkLeases(kernel, work.id, {
+              cleanupIfClean: true,
+              actor,
+              reason: 'work_done',
+            })
+            .catch(() => {})
+          await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        }
+
         return {
           ok: true,
           action: 'takeover',
@@ -3035,6 +3380,21 @@ export class MetisWorkService {
             eventSeq: actionEvent.seq,
           }
         })
+
+        if (work.status === 'done' && current.status !== 'done') {
+          this.reactor.clearWorkLiveState(work.id)
+          await this.leaseCoordinator
+            .releaseWorkLeases(kernel, work.id, {
+              cleanupIfClean: true,
+              actor,
+              reason: 'work_done',
+            })
+            .catch(() => {})
+          await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        }
+        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
+          this.reactor.scheduleFrontierTick()
+        }
 
         return {
           ok: true,
@@ -3484,7 +3844,7 @@ export class MetisWorkService {
             freshness: artInput.freshness,
             l1Summary: artInput.l1Summary ?? title,
             l2Detail: artInput.l2Detail ?? {},
-            stage: artInput.stage ?? current.status,
+            stage: artInput.stage ?? undefined,
             originRoleId: artInput.originRoleId ?? null,
             mimeType: artInput.mimeType ?? null,
             encoding: storedEncoding,
@@ -4472,26 +4832,19 @@ export class MetisWorkService {
     const nowIso = kernel.clock.nowIso()
     const nowMs = kernel.clock.nowMs()
 
-    let liveSessions: readonly HostSessionSummary[] = []
-    if (typeof this.options.hostRuntime?.listSessions === 'function') {
-      try {
-        const listed = await this.options.hostRuntime.listSessions()
-        liveSessions = Array.isArray(listed?.sessions) ? listed.sessions : []
-      } catch {
-        liveSessions = []
-      }
-    }
-
-    const nonArchivedSessions = liveSessions.filter((s) => !s.archived)
-    const sessionById = new Map<string, HostSessionSummary>()
+    const { nonArchivedSessions, liveSessionById: sessionById, allSessionsById } =
+      await this.loadLiveSessionMaps()
     const subagentsByParent = new Map<string, HostSessionSummary[]>()
     for (const s of nonArchivedSessions) {
-      sessionById.set(s.sessionId, s)
       if (s.origin === 'subagent' && s.parentSessionId) {
         const list = subagentsByParent.get(s.parentSessionId) ?? []
         list.push(s)
         subagentsByParent.set(s.parentSessionId, list)
       }
+    }
+    const resolvePrimaryOpts: ResolvePrimaryTopLevelSessionOptions = {
+      allSessionsById,
+      getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
     }
 
     const sessionBindings = this.readSessionBindingsMap(kernel)
@@ -4543,7 +4896,7 @@ export class MetisWorkService {
       }
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSids = workSessionIdsMap.get(work.id) ?? []
-      const primarySid = boundSids[0]
+      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, resolvePrimaryOpts)
       const primarySession = primarySid ? sessionById.get(primarySid) : undefined
       const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
 
@@ -4625,7 +4978,7 @@ export class MetisWorkService {
       }
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSids = workSessionIdsMap.get(work.id) ?? []
-      const primarySid = boundSids[0]
+      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, resolvePrimaryOpts)
       const primarySession = primarySid ? sessionById.get(primarySid) : undefined
       const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
       const downstreamTitles = getDownstreamBlockedTitles(kernel, worksById, work.id)
@@ -4666,15 +5019,33 @@ export class MetisWorkService {
 
     for (const session of nonArchivedSessions) {
       const isSubagent = session.origin === 'subagent'
-      const parentSession =
-        isSubagent && session.parentSessionId
-          ? sessionById.get(session.parentSessionId)
-          : undefined
-      const boundWorkId =
-        sessionBindings[session.sessionId] ??
-        (isSubagent && session.parentSessionId
-          ? sessionBindings[session.parentSessionId]
-          : undefined)
+      let rootAncestorId: string | undefined
+      let rootAncestorSession: HostSessionSummary | undefined
+      let boundWorkId: WorkId | undefined = sessionBindings[session.sessionId]
+      if (isSubagent) {
+        const visited = new Set<string>([session.sessionId])
+        let curParentId =
+          optStr(session.parentSessionId) ??
+          optStr(this.options.sessionPolicyRegistry?.getSessionBinding(session.sessionId)?.parentSessionId)
+        while (curParentId && !visited.has(curParentId)) {
+          visited.add(curParentId)
+          if (!boundWorkId && sessionBindings[curParentId]) {
+            boundWorkId = sessionBindings[curParentId]
+          }
+          const parentLive = sessionById.get(curParentId) ?? allSessionsById.get(curParentId)
+          const parentPolicy = this.options.sessionPolicyRegistry?.getSessionBinding(curParentId)
+          const parentOrigin = parentLive?.origin ?? parentPolicy?.origin
+          if (parentOrigin === 'subagent') {
+            curParentId = optStr(parentLive?.parentSessionId) ?? optStr(parentPolicy?.parentSessionId)
+            continue
+          }
+          if (!parentLive?.archived && parentOrigin !== 'sidecar') {
+            rootAncestorId = parentLive?.sessionId ?? curParentId
+            rootAncestorSession = sessionById.get(rootAncestorId) ?? parentLive
+          }
+          break
+        }
+      }
       const boundWork = boundWorkId ? worksById.get(boundWorkId) : undefined
       const boundMount =
         boundWork?.workspaceMountId
@@ -4695,16 +5066,19 @@ export class MetisWorkService {
       const source = {
         ...(workspaceLabel ? { workspaceLabel } : {}),
         ...(boundWork ? { workId: boundWork.id, workTitle: boundWork.title } : {}),
-        sessionId: isSubagent ? (session.parentSessionId ?? session.sessionId) : session.sessionId,
         ...(isSubagent
           ? {
-              sessionTitle: parentSession?.title ?? session.title ?? session.parentSessionId,
+              ...(rootAncestorId ? { sessionId: rootAncestorId } : {}),
+              ...(rootAncestorSession?.title ?? rootAncestorId
+                ? { sessionTitle: rootAncestorSession?.title ?? rootAncestorId }
+                : {}),
               subagentId: session.sessionId,
               subagentTitle: session.subagentLabel ?? session.subagentName ?? session.title,
             }
-          : session.title
-            ? { sessionTitle: session.title }
-            : {}),
+          : {
+              sessionId: session.sessionId,
+              ...(session.title ? { sessionTitle: session.title } : {}),
+            }),
       }
 
       for (const perm of session.pendingPermissions ?? []) {
@@ -4892,15 +5266,38 @@ export class MetisWorkService {
     for (const work of scopedWorks) {
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSessionIds = workSessionIdsMap.get(work.id) ?? []
-      const boundSessionIdSet = new Set(boundSessionIds)
-      const topLevelBoundSessionIds = boundSessionIds.filter((sid) => {
-        const live = sessionById.get(sid)
-        return !(
-          live?.origin === 'subagent' &&
-          live.parentSessionId &&
-          boundSessionIdSet.has(live.parentSessionId)
-        )
-      })
+      const primarySid = resolvePrimaryTopLevelSessionId(
+        boundSessionIds,
+        sessionById,
+        resolvePrimaryOpts,
+      )
+      const topLevelBoundSessionIds: string[] = []
+      const seenTopLevel = new Set<string>()
+      if (primarySid) {
+        topLevelBoundSessionIds.push(primarySid)
+        seenTopLevel.add(primarySid)
+      }
+      for (const sid of boundSessionIds) {
+        if (seenTopLevel.has(sid)) continue
+        const live = sessionById.get(sid) ?? allSessionsById.get(sid)
+        const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+        const origin = live?.origin ?? policy?.origin
+        if (live?.archived || origin === 'sidecar') continue
+        if (origin === 'subagent') {
+          const resolvedParent = resolvePrimaryTopLevelSessionId(
+            [sid],
+            sessionById,
+            resolvePrimaryOpts,
+          )
+          if (resolvedParent && !seenTopLevel.has(resolvedParent)) {
+            seenTopLevel.add(resolvedParent)
+            topLevelBoundSessionIds.push(resolvedParent)
+          }
+          continue
+        }
+        seenTopLevel.add(sid)
+        topLevelBoundSessionIds.push(sid)
+      }
       const boundSessions: WorkBridgeSessionSummaryDto[] = topLevelBoundSessionIds.map((sid) => {
         const live = sessionById.get(sid)
         if (live) {
@@ -4924,7 +5321,8 @@ export class MetisWorkService {
 
       const activeSubagents: WorkBridgeSubagentSummaryDto[] = []
       const seenSubIds = new Set<string>()
-      for (const sid of boundSessionIds) {
+      const subagentSearchParents = new Set<string>([...boundSessionIds, ...topLevelBoundSessionIds])
+      for (const sid of subagentSearchParents) {
         for (const sub of subagentsByParent.get(sid) ?? []) {
           if (seenSubIds.has(sub.sessionId)) continue
           seenSubIds.add(sub.sessionId)
@@ -4935,6 +5333,24 @@ export class MetisWorkService {
             state: sub.state,
             ...(sub.subagentMode ? { mode: sub.subagentMode } : {}),
             ...(sub.model ? { model: sub.model } : {}),
+          })
+        }
+      }
+      for (const sid of boundSessionIds) {
+        const live = sessionById.get(sid)
+        if (live?.origin === 'subagent' && !seenSubIds.has(live.sessionId)) {
+          seenSubIds.add(live.sessionId)
+          activeSubagents.push({
+            sessionId: live.sessionId,
+            parentSessionId: live.parentSessionId ?? primarySid ?? '',
+            label:
+              optStr(live.subagentLabel) ??
+              optStr(live.subagentName) ??
+              optStr(live.title) ??
+              live.sessionId,
+            state: live.state,
+            ...(live.subagentMode ? { mode: live.subagentMode } : {}),
+            ...(live.model ? { model: live.model } : {}),
           })
         }
       }
@@ -4956,12 +5372,12 @@ export class MetisWorkService {
         subtaskDone = work.acceptance.filter((item) => doneMap[item] === true).length
       }
 
-      const primaryLive = boundSessionIds.length > 0 ? sessionById.get(boundSessionIds[0]!) : undefined
+      const primaryLive = primarySid ? sessionById.get(primarySid) : undefined
       const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primaryLive)
       const workspaces = deriveWorkspacesListForWork(work, mount, primaryLive)
 
       nodeByWorkId.set(work.id, {
-        work: this.enrichWorkRecord(kernel, work, sessionById),
+        work: this.enrichWorkRecord(kernel, work, sessionById, allSessionsById),
         card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
         mount,
         workspaceLabel,
@@ -7634,7 +8050,7 @@ export function createWorkFetchHandler(
         if (!workId) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required query param: id')
         }
-        return jsonResponse(service.getItem(workId))
+        return jsonResponse(await service.getItemLive(workId))
       }
 
       // 5. POST /api/metis/work/item/update
@@ -7728,6 +8144,8 @@ export function createWorkFetchHandler(
           workspaces,
           actor: optStr(body.actor),
           override: parseGuardOverrideField(body.override),
+          frictionAck: parseFrictionAckField(body.frictionAck),
+          checkedItems: parseStringArrayField(body.checkedItems, 'checkedItems'),
         }
 
         return jsonResponse(await service.updateItem(updateReq))
@@ -7911,6 +8329,9 @@ export function createWorkFetchHandler(
           priorityScore,
           blockerWorkId: optStr(body.blockerWorkId) as WorkId | undefined,
           proposal,
+          criterion: optStr(body.criterion),
+          dispatchFollowup:
+            typeof body.dispatchFollowup === 'boolean' ? body.dispatchFollowup : undefined,
         }
 
         const isOwnerAuthenticated = request.headers.get('x-metis-internal-capability') === null

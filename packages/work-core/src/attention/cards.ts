@@ -1,5 +1,6 @@
 import type { WorkRepo } from '../ledger/repo.ts'
 import {
+  type Artifact,
   type ArtifactId,
   type AttentionLevel,
   type CardId,
@@ -14,6 +15,8 @@ import {
   type Run,
   type RunId,
   type Work,
+  type WorkAcceptanceCheckDto,
+  type WorkAcceptanceCheckVerdict,
   type WorkId,
   type WorkLiveExecution,
   type WorkLiveExecutionState,
@@ -30,6 +33,237 @@ const WORK_STATUS_BADGE_LABELS: Readonly<Record<WorkStatus, string>> = {
   done: '已完成',
   superseded: '已替代',
   composted: '已归档',
+}
+
+const AUTOMATED_VERIFIABLE_SIGNAL_RE =
+  /(?:\b(?:ci|test(?:s|ing)?|unit(?:\s*test(?:s)?)?|typecheck|lint|build|verify(?::[a-z0-9_-]+)?|contract|playwright|tsc|eslint|vitest|review)\b|单测|测试|门禁|构建|类型检查|审查|复核|审计)/iu
+
+const REVIEW_SIGNAL_RE = /(?:\breview\b|审查|复核|审计)/iu
+
+const PASSING_REVIEW_VERDICTS = new Set(['pass', 'approved', 'ok'])
+const FAILING_PROOF_STATUSES = new Set(['failed', 'fail', 'error', 'skipped'])
+const PASSING_PROOF_STATUSES = new Set(['pass', 'passed'])
+const PROOF_TEXT_FAIL_RE =
+  /(?:\b(?:fail(?:ed|ure)?|error|skipped|0\s*\/\s*\d+|0\s+passed)\b|失败|报错|错误|未通过|0\s*\/\s*\d+\s*通过|0\s*通过)/iu
+const PROOF_TEXT_PASS_RE = /(?:\b(?:pass(?:ed)?|all\s+passed|green|ok)\b|通过)/iu
+
+const SUBJECTIVE_HUMAN_CONFIRM_RE =
+  /(?:手感|视觉|观感|审美|美观|排版|配色|呼吸感|清爽|实机|人工确认|人类确认|手动确认|目视|主观|交互体验|用户体验|深浅主题|暗色主题|亮色主题|窄窗实测|\b(?:ux|visual(?:ly)?|look\s+and\s+feel|aesthetic|subjective|manual\s+(?:check|verify|verification|review|confirm(?:ation)?)|human\s+(?:check|verify|verification|review|confirm(?:ation)?))\b)/iu
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseAcceptanceCheckVerdict(value: unknown): WorkAcceptanceCheckVerdict | null {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'verified') return 'verified'
+  if (normalized === 'attention') return 'attention'
+  if (normalized === 'pending' || normalized === 'unverified') return 'pending'
+  return null
+}
+
+function normalizeExplicitAcceptanceCheck(
+  text: string,
+  raw: unknown,
+): WorkAcceptanceCheckDto | null {
+  if (typeof raw === 'string') {
+    const verdict = parseAcceptanceCheckVerdict(raw)
+    return verdict ? { text, verdict } : null
+  }
+  if (!isPlainRecord(raw)) return null
+  const verdict = parseAcceptanceCheckVerdict(raw.verdict)
+  if (!verdict) return null
+  const evidence =
+    typeof raw.evidence === 'string' && raw.evidence.trim().length > 0
+      ? raw.evidence.trim()
+      : typeof raw.note === 'string' && raw.note.trim().length > 0
+        ? raw.note.trim()
+        : undefined
+  const rawArtId =
+    typeof raw.artifactId === 'string' && raw.artifactId.trim().startsWith('art_')
+      ? (raw.artifactId.trim() as ArtifactId)
+      : typeof raw.evidenceRef === 'string' && raw.evidenceRef.trim().startsWith('art_')
+        ? (raw.evidenceRef.trim() as ArtifactId)
+        : undefined
+  const verifiedBy =
+    typeof raw.verifiedBy === 'string' && raw.verifiedBy.trim().length > 0
+      ? raw.verifiedBy.trim()
+      : undefined
+  return {
+    text,
+    verdict,
+    ...(evidence !== undefined ? { evidence } : {}),
+    ...(rawArtId !== undefined ? { artifactId: rawArtId } : {}),
+    ...(verifiedBy !== undefined ? { verifiedBy } : {}),
+  }
+}
+
+function parseExplicitAcceptanceChecksMap(
+  raw: unknown,
+): ReadonlyMap<string, WorkAcceptanceCheckDto> {
+  const map = new Map<string, WorkAcceptanceCheckDto>()
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!isPlainRecord(item)) continue
+      const text = typeof item.text === 'string' ? item.text.trim() : ''
+      if (!text) continue
+      const normalized = normalizeExplicitAcceptanceCheck(text, item)
+      if (normalized) {
+        map.set(text, normalized)
+      }
+    }
+    return map
+  }
+  if (isPlainRecord(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      const text = key.trim()
+      if (!text) continue
+      const normalized = normalizeExplicitAcceptanceCheck(text, val)
+      if (normalized) {
+        map.set(text, normalized)
+      }
+    }
+  }
+  return map
+}
+
+function findLatestFreshArtifactByKind(
+  artifacts: readonly Artifact[],
+  kind: Artifact['kind'],
+): Artifact | null {
+  let latest: Artifact | null = null
+  for (const art of artifacts) {
+    if (art.kind !== kind || art.freshness !== 'fresh') continue
+    if (!latest) {
+      latest = art
+      continue
+    }
+    if (art.createdAt.localeCompare(latest.createdAt) > 0) {
+      latest = art
+    }
+  }
+  return latest
+}
+
+function isFreshPassingProofArtifact(art: Artifact): boolean {
+  if (art.kind !== 'proof' || art.freshness !== 'fresh') return false
+
+  if (art.l2Detail.passed === false) return false
+  const rawStatus =
+    typeof art.l2Detail.status === 'string' ? art.l2Detail.status.trim().toLowerCase() : ''
+  if (rawStatus.length > 0 && FAILING_PROOF_STATUSES.has(rawStatus)) return false
+  if (typeof art.l2Detail.failedCount === 'number' && art.l2Detail.failedCount > 0) return false
+  if (typeof art.l2Detail.passedCount === 'number' && art.l2Detail.passedCount <= 0) return false
+  if (Array.isArray(art.l2Detail.testProofs)) {
+    const hasFailedEntry = art.l2Detail.testProofs.some((entry) => {
+      if (!isPlainRecord(entry)) return false
+      const entryStatus =
+        typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : ''
+      return FAILING_PROOF_STATUSES.has(entryStatus)
+    })
+    if (hasFailedEntry) return false
+  }
+
+  if (art.l2Detail.passed === true) return true
+  if (PASSING_PROOF_STATUSES.has(rawStatus)) return true
+  if (typeof art.l2Detail.passedCount === 'number' && art.l2Detail.passedCount > 0) return true
+
+  const hasExplicitStatusOrPassedFlag =
+    art.l2Detail.passed !== undefined ||
+    rawStatus.length > 0 ||
+    typeof art.l2Detail.passedCount === 'number' ||
+    typeof art.l2Detail.failedCount === 'number'
+  if (hasExplicitStatusOrPassedFlag) return false
+
+  const summaryText = `${art.title} ${art.l1Summary}`.trim()
+  if (summaryText.length === 0 || PROOF_TEXT_FAIL_RE.test(summaryText)) return false
+  return PROOF_TEXT_PASS_RE.test(summaryText)
+}
+
+function isFreshPassingReviewArtifact(art: Artifact): boolean {
+  if (art.kind !== 'review' || art.freshness !== 'fresh') return false
+  const rawStatus =
+    typeof art.l2Detail.status === 'string' ? art.l2Detail.status.trim().toLowerCase() : ''
+  if (rawStatus.length > 0 && FAILING_PROOF_STATUSES.has(rawStatus)) return false
+  const rawVerdict =
+    typeof art.l2Detail.verdict === 'string' ? art.l2Detail.verdict.trim().toLowerCase() : ''
+  return PASSING_REVIEW_VERDICTS.has(rawVerdict)
+}
+
+/**
+ * Derive honest, machine-backed acceptance checks for a Work without fabricating
+ * verdicts or forcing manual checkboxing.
+ */
+export function deriveWorkAcceptanceChecks(
+  work: Work,
+  artifacts: readonly Artifact[] = [],
+): WorkAcceptanceCheckDto[] {
+  const explicitMap = parseExplicitAcceptanceChecksMap(work.traits.acceptanceChecks)
+  const legacyDoneMap = isPlainRecord(work.traits.acceptanceDone) ? work.traits.acceptanceDone : {}
+  const latestFreshProof = findLatestFreshArtifactByKind(artifacts, 'proof')
+  const freshProof =
+    latestFreshProof && isFreshPassingProofArtifact(latestFreshProof) ? latestFreshProof : null
+  const latestFreshReview = findLatestFreshArtifactByKind(artifacts, 'review')
+  const freshReview =
+    latestFreshReview && isFreshPassingReviewArtifact(latestFreshReview) ? latestFreshReview : null
+
+  if (work.acceptance.length === 0) {
+    return [...explicitMap.values()]
+  }
+
+  return work.acceptance.map((criterion): WorkAcceptanceCheckDto => {
+    const trimmed = criterion.trim()
+    const explicit = explicitMap.get(criterion) ?? explicitMap.get(trimmed)
+    if (explicit) {
+      return explicit.text === criterion ? explicit : { ...explicit, text: criterion }
+    }
+
+    if (legacyDoneMap[criterion] === true || legacyDoneMap[trimmed] === true) {
+      return {
+        text: criterion,
+        verdict: 'verified',
+        evidence: '已确认',
+        verifiedBy: 'human',
+      }
+    }
+
+    if (work.status === 'done') {
+      return {
+        text: criterion,
+        verdict: 'verified',
+        evidence: '已随事项验收通过',
+      }
+    }
+
+    if (work.status === 'review') {
+      const matchesVerifiableSignal = AUTOMATED_VERIFIABLE_SIGNAL_RE.test(criterion)
+      const asksSubjectiveHumanConfirm = SUBJECTIVE_HUMAN_CONFIRM_RE.test(criterion)
+      if (matchesVerifiableSignal && !asksSubjectiveHumanConfirm) {
+        const prefersReview = REVIEW_SIGNAL_RE.test(criterion)
+        const chosen = prefersReview ? freshReview : freshProof
+        if (chosen !== null) {
+          return {
+            text: criterion,
+            verdict: 'verified',
+            evidence: chosen.title,
+            artifactId: chosen.id,
+            verifiedBy: chosen.originRoleId ?? (chosen.kind === 'review' ? 'reviewer' : 'ci'),
+          }
+        }
+      }
+      return {
+        text: criterion,
+        verdict: 'attention',
+        evidence: '待人类确认',
+      }
+    }
+
+    return {
+      text: criterion,
+      verdict: 'pending',
+    }
+  })
 }
 
 export interface DeriveWorkLiveExecutionInput {
@@ -199,6 +433,7 @@ export interface BuildGlassBoxCardInput {
   readonly semanticDiffChunks?: GlassBoxCard['l2']['semanticDiffChunks']
   readonly testProofs?: GlassBoxCard['l2']['testProofs']
   readonly seamfulBlindspots?: readonly string[]
+  readonly acceptanceChecks?: readonly WorkAcceptanceCheckDto[]
   readonly artifactRefs?: GlassBoxCard['l3']['artifactRefs']
   readonly runIds?: readonly RunId[]
   readonly eventSeqRange?: readonly [number, number]
@@ -271,6 +506,9 @@ export function buildGlassBoxCard(input: BuildGlassBoxCardInput): GlassBoxCard {
       semanticDiffChunks: input.semanticDiffChunks ?? [],
       testProofs: input.testProofs ?? [],
       seamfulBlindspots: input.seamfulBlindspots ?? [],
+      ...(input.acceptanceChecks !== undefined
+        ? { acceptanceChecks: input.acceptanceChecks }
+        : {}),
     },
     l3: {
       artifactRefs: input.artifactRefs ?? [],
@@ -330,6 +568,7 @@ export function buildCardForWork(
   const decisionArt = artifacts.find((a) => a.kind === 'decision')
   const proofArts = artifacts.filter((a) => a.kind === 'proof')
   const staleArts = artifacts.filter((a) => a.freshness === 'stale')
+  const acceptanceChecks = deriveWorkAcceptanceChecks(work, artifacts)
 
   const blindspots: string[] = []
   const shouldCheckDeliveryBlindspots = work.status === 'review' || work.status === 'blocked'
@@ -372,6 +611,7 @@ export function buildCardForWork(
       artifactId: p.id as ArtifactId,
     })),
     seamfulBlindspots: blindspots,
+    acceptanceChecks,
     artifactRefs: artifacts.map((a) => ({
       artifactId: a.id,
       kind: a.kind,

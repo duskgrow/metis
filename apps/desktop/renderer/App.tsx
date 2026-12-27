@@ -7,7 +7,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Check, Folder, X } from "lucide-react";
+import { AlertTriangle, Check, Folder, Maximize2, Minimize2, X } from "lucide-react";
 import {
   createDefaultGraphViewportMemory,
   popWorkbenchNavStop,
@@ -48,8 +48,13 @@ import type {
   ThemeMode,
   RendererBridge,
   ThemePreference,
+  WorkActionRequest,
+  WorkActionResponse,
+  WorkConflictResolution,
+  WorkGlassBoxCardDto,
   WorkId,
   WorkRecordDto,
+  WorkStatus,
 } from "./bridge/types";
 import type { DiffCommentPayload } from "./bridge/types-session";
 import { ArchiveView } from "./components/ArchiveView";
@@ -129,6 +134,13 @@ import {
 import { TerminalDock } from "./components/TerminalDock";
 import { TopBar } from "./components/TopBar";
 import {
+  WorkFrictionConfirm,
+  type WorkFrictionConfirmResult,
+  type WorkFrictionPayload,
+} from "./components/WorkFrictionConfirm";
+import { WorkStageDrawer } from "./components/WorkGlassCard";
+import { WORK_STATUS_LABEL } from "./components/work-view-utils";
+import {
   createQueuedCaptureUndoController,
   UndoToast,
   type GenericUndoToastItem,
@@ -149,7 +161,11 @@ import {
   extractWorkWorkspaces,
   isCapabilityPackInstalled,
 } from "./components/bridge-view-utils";
-import { KeyboardProvider, useKeyboard } from "./keyboard/context";
+import {
+  KeyboardProvider,
+  useKeyboard,
+  useRegisterNodePeek,
+} from "./keyboard/context";
 import {
   formatBinding,
   getCommandPrimaryBinding,
@@ -380,6 +396,21 @@ function DesktopWorkspace({
       : "sessions";
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [threadWorkDockOpen, setThreadWorkDockOpen] = useState(false);
+  const [threadWorkDockWide, setThreadWorkDockWide] = useState(false);
+  const [threadWorkDockRefreshSeq, setThreadWorkDockRefreshSeq] = useState(0);
+  const [threadFrictionRequest, setThreadFrictionRequest] = useState<{
+    readonly hostId: string;
+    readonly payload: WorkFrictionPayload;
+  } | null>(null);
+  const [threadFrictionBusy, setThreadFrictionBusy] = useState(false);
+  const [threadFrictionError, setThreadFrictionError] = useState<string | null>(
+    null,
+  );
+  const diffOpenRef = useRef(diffOpen);
+  diffOpenRef.current = diffOpen;
+  const threadWorkDockOpenRef = useRef(threadWorkDockOpen);
+  threadWorkDockOpenRef.current = threadWorkDockOpen;
   const [inspectorMounted, setInspectorMounted] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("diff");
   const [inspectorFull, setInspectorFull] = useState(false);
@@ -1162,17 +1193,58 @@ function DesktopWorkspace({
 
   const setDiffOpenScoped = useCallback(
     (next: boolean | ((v: boolean) => boolean)) => {
-      setDiffOpen((prev) => {
-        const resolved = typeof next === "function" ? next(prev) : next;
-        if (!resolved) {
-          setInspectorFull(false);
-          setInspectorOverride(null);
-        }
-        return resolved;
-      });
+      const resolved =
+        typeof next === "function" ? next(diffOpenRef.current) : next;
+      diffOpenRef.current = resolved;
+      setDiffOpen(resolved);
+      if (resolved) {
+        threadWorkDockOpenRef.current = false;
+        setThreadWorkDockOpen(false);
+        setThreadWorkDockWide(false);
+      } else {
+        setInspectorFull(false);
+        setInspectorOverride(null);
+      }
     },
     [],
   );
+
+  const openThreadWorkDock = useCallback(() => {
+    diffOpenRef.current = false;
+    setDiffOpen(false);
+    setInspectorFull(false);
+    setInspectorOverride(null);
+    threadWorkDockOpenRef.current = true;
+    setThreadWorkDockOpen(true);
+  }, []);
+
+  const closeThreadWorkDock = useCallback(() => {
+    threadWorkDockOpenRef.current = false;
+    setThreadWorkDockOpen(false);
+    setThreadWorkDockWide(false);
+  }, []);
+
+  const toggleThreadWorkDock = useCallback(() => {
+    const next = !threadWorkDockOpenRef.current;
+    threadWorkDockOpenRef.current = next;
+    setThreadWorkDockOpen(next);
+    if (next) {
+      diffOpenRef.current = false;
+      setDiffOpen(false);
+      setInspectorFull(false);
+      setInspectorOverride(null);
+    } else {
+      setThreadWorkDockWide(false);
+    }
+  }, []);
+
+  const switchThreadDockToInspector = useCallback(() => {
+    threadWorkDockOpenRef.current = false;
+    setThreadWorkDockOpen(false);
+    setThreadWorkDockWide(false);
+    setInspectorTab(codeWorkspaceEnabled ? "diff" : "artifacts");
+    setDiffOpenScoped(true);
+  }, [codeWorkspaceEnabled, setDiffOpenScoped]);
 
   const effectiveOverviewHostId =
     hostScope !== "all" && snapshot.hosts.some((h) => h.id === hostScope)
@@ -2708,8 +2780,227 @@ function DesktopWorkspace({
     [bridge, focusComposer, pushCurrentNavStop, selectPrimaryTab],
   );
 
+  const showThreadWorkDock =
+    canvasMode === "session" &&
+    Boolean(activeSessionLinkedWork) &&
+    threadWorkDockOpen;
+
+  useEffect(() => {
+    if (canvasMode !== "session" || !activeSessionLinkedWork) {
+      if (threadWorkDockOpen) setThreadWorkDockOpen(false);
+      if (threadWorkDockWide) setThreadWorkDockWide(false);
+    }
+  }, [
+    activeSessionLinkedWork,
+    canvasMode,
+    threadWorkDockOpen,
+    threadWorkDockWide,
+  ]);
+
+  // Register thread Work right-dock at Layer 5 of KeyboardProvider's 9-layer Esc priority stack
+  // so modals (Layer 2), QuickSummon (Layer 3), and chords (Layer 4) dismiss first without
+  // simultaneously closing two layers on a single Esc.
+  useRegisterNodePeek(showThreadWorkDock, closeThreadWorkDock);
+
+  const threadLinkedWorkHostId = activeSession?.hostId ?? activeNodeId;
+  const threadLinkedWorkHostState = threadLinkedWorkHostId
+    ? snapshot.workByNode?.[threadLinkedWorkHostId]
+    : undefined;
+  const threadLinkedWorkCard = useMemo<WorkGlassBoxCardDto | null>(() => {
+    if (!activeSessionLinkedWork) return null;
+    const existing =
+      threadLinkedWorkHostState?.cardsByWorkId?.[activeSessionLinkedWork.id];
+    if (existing) return existing;
+    return {
+      cardId: `crd_thread_${activeSessionLinkedWork.id}`,
+      workId: activeSessionLinkedWork.id,
+      kind: activeSessionLinkedWork.status === "review" ? "review" : "decision",
+      attentionLevel: "L1",
+      createdAt: activeSessionLinkedWork.updatedAt,
+      l1: {
+        badge: WORK_STATUS_LABEL[activeSessionLinkedWork.status],
+        title: activeSessionLinkedWork.title,
+        deltaLine: activeSessionLinkedWork.summary || "",
+        risk: "low",
+        reversible: true,
+        intentionalFriction: false,
+        confidence: 1,
+        actions: [],
+      },
+      l2: {
+        rationale:
+          activeSessionLinkedWork.livingSpec ||
+          activeSessionLinkedWork.summary ||
+          "",
+        rejectedOptions: [],
+        semanticDiffChunks: [],
+        testProofs: [],
+        seamfulBlindspots: [],
+      },
+      l3: {
+        artifactRefs: [],
+        runIds: [],
+        eventSeqRange: [0, 0],
+      },
+    };
+  }, [activeSessionLinkedWork, threadLinkedWorkHostState?.cardsByWorkId]);
+
+  const threadLinkedWorkBoundSessions = useMemo(() => {
+    if (!activeSessionLinkedWork || !threadLinkedWorkHostId) return [];
+    const bindings = threadLinkedWorkHostState?.bridge?.sessionBindings ?? {};
+    return snapshot.sessions.filter(
+      (s) =>
+        !s.archived &&
+        s.hostId === threadLinkedWorkHostId &&
+        (bindings[s.id] === activeSessionLinkedWork.id ||
+          s.pendingWorkId === activeSessionLinkedWork.id),
+    );
+  }, [
+    activeSessionLinkedWork,
+    snapshot.sessions,
+    threadLinkedWorkHostId,
+    threadLinkedWorkHostState?.bridge?.sessionBindings,
+  ]);
+
+  const threadLinkedWorkHostSessions = useMemo(
+    () =>
+      threadLinkedWorkHostId
+        ? snapshot.sessions.filter((s) => s.hostId === threadLinkedWorkHostId)
+        : [],
+    [snapshot.sessions, threadLinkedWorkHostId],
+  );
+
+  const handleRequestThreadWorkFriction = useCallback(
+    (
+      action: "approve" | "compost" | "supersede" | "resolve_conflict",
+      work: WorkRecordDto,
+      card?: WorkGlassBoxCardDto | null,
+      opts?: {
+        readonly resolution?: WorkConflictResolution;
+        readonly explicitChecklist?: readonly string[];
+        readonly reason?: string;
+        readonly hostId?: string;
+        readonly toStatus?: WorkStatus;
+      },
+    ) => {
+      const targetHostId = opts?.hostId ?? threadLinkedWorkHostId;
+      if (!targetHostId) return;
+      const hostWorks = snapshot.workByNode?.[targetHostId]?.works ?? [work];
+      setThreadFrictionError(null);
+      setThreadFrictionRequest({
+        hostId: targetHostId,
+        payload: {
+          action,
+          work,
+          ...(card ? { card } : {}),
+          ...(opts?.toStatus ? { toStatus: opts.toStatus } : {}),
+          ...(opts?.resolution ? { resolution: opts.resolution } : {}),
+          ...(opts?.explicitChecklist
+            ? { explicitChecklist: opts.explicitChecklist }
+            : {}),
+          ...(opts?.reason ? { reason: opts.reason } : {}),
+          candidateTargets: hostWorks.filter(
+            (w) =>
+              w.id !== work.id &&
+              w.status !== "composted" &&
+              w.status !== "superseded",
+          ),
+        },
+      });
+    },
+    [snapshot.workByNode, threadLinkedWorkHostId],
+  );
+
+  const handleConfirmThreadWorkFriction = useCallback(
+    async (result: WorkFrictionConfirmResult) => {
+      if (!threadFrictionRequest || !bridge.performWorkAction) return;
+      const { hostId, payload } = threadFrictionRequest;
+      setThreadFrictionBusy(true);
+      setThreadFrictionError(null);
+      try {
+        const res = await bridge.performWorkAction(hostId, {
+          workId: payload.work.id,
+          action: payload.action,
+          ...(payload.toStatus ? { toStatus: payload.toStatus } : {}),
+          checkedItems: result.checkedItems,
+          frictionAck: {
+            confirmed: true,
+            checkedItems: result.checkedItems,
+            ...(result.reason ? { reason: result.reason } : {}),
+          },
+          ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.cascade ? { cascade: true } : {}),
+          ...(result.targetWorkId ? { targetWorkId: result.targetWorkId } : {}),
+          ...(result.resolution ? { resolution: result.resolution } : {}),
+        });
+        if (!res.ok) {
+          setThreadFrictionError(res.error ?? "执行确认操作失败");
+          return;
+        }
+        setThreadFrictionRequest(null);
+        await Promise.allSettled([
+          bridge.loadWorkDigest?.(hostId),
+          bridge.loadWorkBridge?.(hostId),
+        ]);
+        setThreadWorkDockRefreshSeq((n) => n + 1);
+        setWorkExternalRefreshNonce((n) => n + 1);
+      } finally {
+        setThreadFrictionBusy(false);
+      }
+    },
+    [bridge, threadFrictionRequest],
+  );
+
+  const handleThreadDockWorkAction = useCallback(
+    async (req: WorkActionRequest): Promise<WorkActionResponse | boolean> => {
+      if (!threadLinkedWorkHostId || !bridge.performWorkAction) return false;
+      const res = await bridge.performWorkAction(threadLinkedWorkHostId, req);
+      if (!res.ok) {
+        if (
+          res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
+          activeSessionLinkedWork &&
+          (req.action === "approve" ||
+            req.action === "compost" ||
+            req.action === "supersede" ||
+            req.action === "resolve_conflict")
+        ) {
+          handleRequestThreadWorkFriction(
+            req.action,
+            activeSessionLinkedWork,
+            threadLinkedWorkCard,
+            {
+              ...(req.resolution ? { resolution: req.resolution } : {}),
+              ...(req.toStatus ? { toStatus: req.toStatus } : {}),
+              ...(res.requiredChecklist
+                ? { explicitChecklist: res.requiredChecklist }
+                : {}),
+              ...(req.reason ? { reason: req.reason } : {}),
+              hostId: threadLinkedWorkHostId,
+            },
+          );
+        }
+        return false;
+      }
+      await Promise.allSettled([
+        bridge.loadWorkDigest?.(threadLinkedWorkHostId),
+        bridge.loadWorkBridge?.(threadLinkedWorkHostId),
+      ]);
+      setThreadWorkDockRefreshSeq((n) => n + 1);
+      setWorkExternalRefreshNonce((n) => n + 1);
+      return res.result ?? true;
+    },
+    [
+      activeSessionLinkedWork,
+      bridge,
+      handleRequestThreadWorkFriction,
+      threadLinkedWorkCard,
+      threadLinkedWorkHostId,
+    ],
+  );
+
   const inspectorVisible =
     diffOpen &&
+    !showThreadWorkDock &&
     (canvasMode === "session"
       ? Boolean(activeInspectorCwd) || inspectorTab === "artifacts"
       : codeWorkspaceEnabled && Boolean(activeInspectorCwd));
@@ -2996,6 +3287,14 @@ function DesktopWorkspace({
                     openSettings("models", provider)
                   }
                   isRegionActive={kb.activeRegion === "stream"}
+                  workDockOpen={showThreadWorkDock}
+                  onOpenWorkDock={openThreadWorkDock}
+                  onToggleWorkDock={toggleThreadWorkDock}
+                  onWorkActionCompleted={() => {
+                    setThreadWorkDockRefreshSeq((n) => n + 1);
+                    setWorkExternalRefreshNonce((n) => n + 1);
+                  }}
+                  onRequestWorkFriction={handleRequestThreadWorkFriction}
                   onOpenBridge={handleBackToOverview}
                   onOpenWorkHome={handleBackToWorkHome}
                   onFocusProjectInGraph={(projectKey) =>
@@ -3005,9 +3304,199 @@ function DesktopWorkspace({
                 />
               )}
             </div>
+            {showThreadWorkDock &&
+              activeSessionLinkedWork &&
+              threadLinkedWorkCard && (
+                <aside
+                  className={`thread-right-dock${
+                    threadWorkDockWide ? " is-wide" : ""
+                  }`}
+                  data-testid="thread-work-dock"
+                  aria-label="当前对话关联事项面板"
+                >
+                  <div
+                    className="wk-dock-tabs-bar"
+                    role="tablist"
+                    aria-label="右侧停靠栏视图"
+                    data-testid="right-dock-tabs-bar"
+                  >
+                    <div className="wk-dock-tabs">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={true}
+                        className="wk-dock-tab is-active"
+                        data-testid="right-dock-tab-work"
+                      >
+                        <span
+                          className={`wk-st-dot st-${activeSessionLinkedWork.status}`}
+                          aria-hidden="true"
+                        />
+                        <span>事项</span>
+                      </button>
+                      {(codeWorkspaceEnabled && Boolean(activeInspectorCwd)) ||
+                      (activeSession?.artifacts?.length ?? 0) > 0 ? (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={false}
+                          className="wk-dock-tab"
+                          onClick={switchThreadDockToInspector}
+                          data-testid="right-dock-tab-inspector"
+                        >
+                          <span>文件与改动</span>
+                        </button>
+                      ) : null}
+                    </div>
+                    <div className="wk-dock-actions">
+                      <button
+                        type="button"
+                        className={`icon-btn icon-btn-sm${
+                          threadWorkDockWide ? " active" : ""
+                        }`}
+                        onClick={() => setThreadWorkDockWide((v) => !v)}
+                        aria-label={
+                          threadWorkDockWide ? "恢复标准宽度" : "展宽右侧栏"
+                        }
+                        title={
+                          threadWorkDockWide ? "恢复标准宽度" : "展宽右侧栏"
+                        }
+                        data-testid="right-dock-widen"
+                      >
+                        {threadWorkDockWide ? (
+                          <Minimize2 size={12} />
+                        ) : (
+                          <Maximize2 size={12} />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-sm"
+                        onClick={closeThreadWorkDock}
+                        aria-label="关闭事项侧栏"
+                        title="关闭 (Esc)"
+                        data-testid="right-dock-close"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  </div>
+                  <WorkStageDrawer
+                    nodeId={threadLinkedWorkHostId}
+                    work={activeSessionLinkedWork}
+                    card={threadLinkedWorkCard}
+                    allWorks={
+                      threadLinkedWorkHostState?.works ?? [
+                        activeSessionLinkedWork,
+                      ]
+                    }
+                    edges={threadLinkedWorkHostState?.graph?.edges}
+                    hostWorkspaces={
+                      snapshot.hosts.find((h) => h.id === threadLinkedWorkHostId)
+                        ?.workspaceEntries ?? []
+                    }
+                    activeSession={activeSession}
+                    boundSessions={threadLinkedWorkBoundSessions}
+                    allSessions={threadLinkedWorkHostSessions}
+                    effectiveCwd={activeInspectorCwd}
+                    codeWorkspaceEnabled={codeWorkspaceEnabled}
+                    inThread={true}
+                    refreshSeq={threadWorkDockRefreshSeq}
+                    onClose={closeThreadWorkDock}
+                    onOpenHome={(wid) =>
+                      handleSelectWorkId(wid, threadLinkedWorkHostId)
+                    }
+                    onSelectWork={(wid) =>
+                      handleSelectWorkId(wid, threadLinkedWorkHostId)
+                    }
+                    onSelectSession={(sid, hid) =>
+                      selectSession(sid, hid || threadLinkedWorkHostId)
+                    }
+                    onOpenWorkInspector={() => switchThreadDockToInspector()}
+                    onQuickAction={handleThreadDockWorkAction}
+                    onUpdateWork={async (patch) => {
+                      if (!bridge.updateWork || !threadLinkedWorkHostId) return;
+                      await bridge.updateWork(threadLinkedWorkHostId, patch);
+                      await bridge.loadWorkDigest?.(threadLinkedWorkHostId);
+                      setThreadWorkDockRefreshSeq((n) => n + 1);
+                    }}
+                    onRequestFriction={(action, work, card, opts) => {
+                      handleRequestThreadWorkFriction(action, work, card, {
+                        ...opts,
+                        hostId: threadLinkedWorkHostId,
+                      });
+                    }}
+                    onMountWorkspace={async (workId, op, opts) => {
+                      if (!bridge.mountWorkWorkspace || !threadLinkedWorkHostId) {
+                        return;
+                      }
+                      await bridge.mountWorkWorkspace(threadLinkedWorkHostId, {
+                        workId,
+                        op,
+                        ...(opts?.driver ? { driver: opts.driver } : {}),
+                        ...(opts?.rootPath ? { rootPath: opts.rootPath } : {}),
+                      });
+                      await bridge.loadWorkDigest?.(threadLinkedWorkHostId);
+                      setThreadWorkDockRefreshSeq((n) => n + 1);
+                    }}
+                    onInheritHeritage={async (sourceWorkId, targetWorkId) => {
+                      if (!bridge.performWorkAction || !threadLinkedWorkHostId) {
+                        return;
+                      }
+                      if (targetWorkId === "__new__" && bridge.createWork) {
+                        const created = await bridge.createWork(
+                          threadLinkedWorkHostId,
+                          {
+                            title: `延续：${activeSessionLinkedWork.title}`,
+                            projectKey: activeSessionLinkedWork.projectKey,
+                            skipDedup: true,
+                          },
+                        );
+                        if (created.ok && created.result?.work) {
+                          await bridge.performWorkAction(
+                            threadLinkedWorkHostId,
+                            {
+                              workId: created.result.work.id,
+                              action: "inherit",
+                              sourceWorkId,
+                            },
+                          );
+                          handleSelectWorkId(
+                            created.result.work.id,
+                            threadLinkedWorkHostId,
+                          );
+                        }
+                      } else if (targetWorkId !== "__new__") {
+                        await bridge.performWorkAction(threadLinkedWorkHostId, {
+                          workId: targetWorkId,
+                          action: "inherit",
+                          sourceWorkId,
+                        });
+                      }
+                      await bridge.loadWorkDigest?.(threadLinkedWorkHostId);
+                    }}
+                    onOpenAsk={(work, quote) =>
+                      handleAskMetisFromWork({
+                        work,
+                        quote,
+                        hostId: threadLinkedWorkHostId,
+                      })
+                    }
+                    onOpenFile={handleOpenReferencedFile}
+                  />
+                </aside>
+              )}
             {(inspectorMounted || diffOpen) && (
               <InspectorPane
                 visible={inspectorVisible}
+                workDock={
+                  canvasMode === "session" && activeSessionLinkedWork
+                    ? {
+                        status: activeSessionLinkedWork.status,
+                        onSwitchToWork: openThreadWorkDock,
+                      }
+                    : undefined
+                }
                 nodeId={activeInspectorNodeId}
                 workspaceId={activeInspectorWorkspaceId}
                 sessionId={activeInspectorSessionId}
@@ -3387,6 +3876,18 @@ function DesktopWorkspace({
                 }
               : undefined
           }
+        />
+      )}
+      {threadFrictionRequest && (
+        <WorkFrictionConfirm
+          key={`${threadFrictionRequest.hostId}:${threadFrictionRequest.payload.work.id}:${threadFrictionRequest.payload.action}:${threadFrictionRequest.payload.resolution ?? ""}`}
+          request={threadFrictionRequest.payload}
+          busy={threadFrictionBusy}
+          error={threadFrictionError}
+          onCancel={() => {
+            if (!threadFrictionBusy) setThreadFrictionRequest(null);
+          }}
+          onConfirm={(res) => void handleConfirmThreadWorkFriction(res)}
         />
       )}
       {worktreeNotice &&

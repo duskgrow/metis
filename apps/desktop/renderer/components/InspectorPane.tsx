@@ -26,6 +26,7 @@ import type {
   DesktopSnapshot,
   InlineDiffComment,
   TurnChangeAnnouncement,
+  WorkStatus,
 } from "../bridge/types";
 import { ArtifactsPane } from "./ArtifactsPane";
 import type { FocusedArtifactTarget } from "./artifacts-utils";
@@ -244,6 +245,10 @@ interface InspectorPaneProps {
   ) => void;
   onFileSelfEdited?: (event: FileSelfEditedEvent) => void;
   codeWorkspaceEnabled?: boolean;
+  workDock?: {
+    readonly status: WorkStatus;
+    readonly onSwitchToWork: () => void;
+  };
   onClose: () => void;
 }
 
@@ -327,6 +332,7 @@ export function InspectorPane({
   onOpenFile,
   onFileSelfEdited,
   codeWorkspaceEnabled = true,
+  workDock,
   onClose,
 }: InspectorPaneProps) {
   const { snapshot } = useMetisBridge();
@@ -648,7 +654,9 @@ export function InspectorPane({
       )}
 
       <aside
-        className={`inspector-pane ${effectiveFullWidth ? "full-width" : ""}`}
+        className={`inspector-pane ${effectiveFullWidth ? "full-width" : ""}${
+          workDock ? " has-work-dock-tabs" : ""
+        }`}
         style={asideStyle}
         aria-hidden={!visible || undefined}
         data-testid="inspector-pane"
@@ -657,6 +665,63 @@ export function InspectorPane({
         onKeyDown={handleAsideKeyDown}
         aria-label="右侧审阅面板"
       >
+        {workDock && (
+          <div
+            className="wk-dock-tabs-bar"
+            role="tablist"
+            aria-label="右侧停靠栏视图"
+            data-testid="right-dock-tabs-bar"
+          >
+            <div className="wk-dock-tabs">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={false}
+                className="wk-dock-tab"
+                onClick={workDock.onSwitchToWork}
+                data-testid="right-dock-tab-work"
+              >
+                <span
+                  className={`wk-st-dot st-${workDock.status}`}
+                  aria-hidden="true"
+                />
+                <span>事项</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={true}
+                className="wk-dock-tab is-active"
+                data-testid="right-dock-tab-inspector"
+              >
+                <span>文件与改动</span>
+              </button>
+            </div>
+            <div className="wk-dock-actions">
+              <button
+                type="button"
+                className={`inspector-fullwidth-btn ${fullWidth ? "active" : ""}`}
+                onClick={onToggleFullWidth}
+                aria-label={fullWidth ? "退出全宽审阅" : "进入全宽审阅"}
+                title={fullWidth ? "恢复分栏视图" : "展开为全宽审阅视图"}
+                data-testid="inspector-fullwidth-toggle"
+              >
+                {fullWidth ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                <span>{fullWidth ? "退出全宽" : "全宽"}</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                onClick={onClose}
+                aria-label="关闭审阅面板"
+                title="关闭审阅面板 (Esc)"
+                data-testid="right-dock-close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
         <header className="inspector-header">
           <div className="inspector-header-left">
             <div
@@ -746,28 +811,30 @@ export function InspectorPane({
             )}
           </div>
 
-          <div className="inspector-actions">
-            <button
-              type="button"
-              className={`inspector-fullwidth-btn ${fullWidth ? "active" : ""}`}
-              onClick={onToggleFullWidth}
-              aria-label={fullWidth ? "退出全宽审阅" : "进入全宽审阅"}
-              title={fullWidth ? "恢复分栏视图" : "展开为全宽审阅视图"}
-              data-testid="inspector-fullwidth-toggle"
-            >
-              {fullWidth ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-              <span>{fullWidth ? "退出全宽" : "全宽"}</span>
-            </button>
-            <button
-              type="button"
-              className="icon-btn icon-btn-sm"
-              onClick={onClose}
-              aria-label="关闭审阅面板"
-              title="关闭审阅面板"
-            >
-              <X size={14} />
-            </button>
-          </div>
+          {!workDock && (
+            <div className="inspector-actions">
+              <button
+                type="button"
+                className={`inspector-fullwidth-btn ${fullWidth ? "active" : ""}`}
+                onClick={onToggleFullWidth}
+                aria-label={fullWidth ? "退出全宽审阅" : "进入全宽审阅"}
+                title={fullWidth ? "恢复分栏视图" : "展开为全宽审阅视图"}
+                data-testid="inspector-fullwidth-toggle"
+              >
+                {fullWidth ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                <span>{fullWidth ? "退出全宽" : "全宽"}</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                onClick={onClose}
+                aria-label="关闭审阅面板"
+                title="关闭审阅面板"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
         </header>
 
         <div className="inspector-body">

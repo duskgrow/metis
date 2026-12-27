@@ -7,6 +7,7 @@ import type {
   RendererBridge,
   SidecarMessageDto,
   SidecarThreadDto,
+  WorkAcceptanceCheckDto,
   WorkActionRequest,
   WorkActionResponse,
   WorkArtifactDto,
@@ -232,6 +233,21 @@ function deriveMockLiveExecution(
       updatedAt: latestRun.endedAt ?? latestRun.startedAt,
     };
   }
+  if (work.status === "shaping" && work.traits.discussing === true) {
+    return {
+      state: "discussing",
+      runId: latestRun?.id ?? null,
+      sessionId: latestRun?.executorId ?? null,
+      roleId: "orchestrator",
+      stage: "shaping",
+      stopReason: null,
+      summary:
+        typeof work.traits.redirectNote === "string" && work.traits.redirectNote
+          ? work.traits.redirectNote
+          : "正在与主对话重新对齐方案说明",
+      updatedAt: work.updatedAt,
+    };
+  }
   return {
     state: "idle",
     runId: latestRun?.id ?? null,
@@ -426,6 +442,78 @@ function computeCounts(works: readonly WorkRecordDto[]): Record<WorkStatus, numb
   return counts;
 }
 
+function buildMockAcceptanceChecks(
+  work: WorkRecordDto,
+  workArtifacts: readonly WorkArtifactDto[],
+): readonly WorkAcceptanceCheckDto[] {
+  if (work.id === "wrk_review_ipc" && work.acceptance.length >= 3) {
+    return [
+      {
+        text: work.acceptance[0]!,
+        verdict: "verified",
+        evidence: "work-dispatch 回归与独立审查通过",
+        artifactId: "art_review_audit",
+        verifiedBy: "reviewer",
+      },
+      {
+        text: work.acceptance[1]!,
+        verdict: work.status === "done" ? "verified" : "attention",
+        evidence:
+          work.status === "done"
+            ? "已由人类实机确认通过"
+            : "需你实机确认深浅双主题截图",
+        artifactId: "art_ui_preview_png",
+      },
+      {
+        text: work.acceptance[2]!,
+        verdict: "verified",
+        evidence: "verify:ui 与静态契约门禁通过",
+        artifactId: "art_ui_proof",
+        verifiedBy: "ci",
+      },
+      ...work.acceptance.slice(3).map((text) => ({
+        text,
+        verdict: (work.status === "done" ? "verified" : "pending") as
+          | "verified"
+          | "pending",
+      })),
+    ];
+  }
+  const doneMap =
+    work.traits.acceptanceDone && typeof work.traits.acceptanceDone === "object"
+      ? (work.traits.acceptanceDone as Readonly<Record<string, unknown>>)
+      : {};
+  const firstProof = workArtifacts.find(
+    (a) => a.kind === "proof" || a.kind === "review",
+  );
+  return work.acceptance.map((text, idx) => {
+    if (work.status === "done" || doneMap[text] === true) {
+      return {
+        text,
+        verdict: "verified" as const,
+        evidence: work.status === "done" ? "已完成归档核验" : "已通过自动化验证",
+        ...(firstProof ? { artifactId: firstProof.id } : {}),
+      };
+    }
+    if (work.status === "review") {
+      return idx === 0
+        ? {
+            text,
+            verdict: "attention" as const,
+            evidence: "待你最终确认",
+            ...(firstProof ? { artifactId: firstProof.id } : {}),
+          }
+        : {
+            text,
+            verdict: "verified" as const,
+            evidence: "已通过自动验证",
+            ...(firstProof ? { artifactId: firstProof.id } : {}),
+          };
+    }
+    return { text, verdict: "pending" as const };
+  });
+}
+
 function buildCardForWork(
   work: WorkRecordDto,
   dataset: MockWorkDataset,
@@ -522,6 +610,7 @@ function buildCardForWork(
           "尚未在弱网高延迟（>600ms RTT）下实测连续并发续期竞态",
           "旧版 v0.1 移动客户端未做灰度升级提示",
         ],
+        acceptanceChecks: buildMockAcceptanceChecks(work, workArtifacts),
       },
       l3: {
         artifactRefs: buildArtifactRefs(workArtifacts),
@@ -614,6 +703,7 @@ function buildCardForWork(
         seamfulBlindspots: [
           "多节点同时切换时，未自动预拉取非激活节点的图谱 DAG（按需拉取以节省带宽）",
         ],
+        acceptanceChecks: buildMockAcceptanceChecks(work, workArtifacts),
       },
       l3: {
         artifactRefs: buildArtifactRefs(workArtifacts),
@@ -667,6 +757,7 @@ function buildCardForWork(
         work.traits.stale === true
           ? ["检测到上游依赖或文件发生变更，建议重新核对方案说明"]
           : [],
+      acceptanceChecks: buildMockAcceptanceChecks(work, workArtifacts),
     },
     l3: {
       artifactRefs: buildArtifactRefs(workArtifacts),
@@ -1968,6 +2059,42 @@ function createRichMockDataset(): MockWorkDataset {
 
   const artifacts: WorkArtifactDto[] = [
     {
+      id: "art_shaping_wireframe",
+      workId: "wrk_review_ipc",
+      runId: null,
+      kind: "media",
+      title: "立项期三视图信息架构线框图.png",
+      contentHash: "a1041a9e7c210884dd3129fe8012bb11",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "立项阶段手绘线框草图：明确左宏观、右单停靠栏与顶部 35px 心流条",
+      l2Detail: { width: 1, height: 1, format: "png" },
+      stage: "shaping",
+      originRoleId: "planner",
+      mimeType: "image/png",
+      byteLength: 68,
+      encoding: "base64",
+      sourceRef: "design/work-os-v2-1-wireframe.png",
+      createdAt: "2026-12-20T09:25:00.000Z",
+    },
+    {
+      id: "art_shaping_design_spec",
+      workId: "wrk_review_ipc",
+      runId: null,
+      kind: "spec",
+      title: "立项方案说明：老节点 404 静默降级策略",
+      contentHash: "b2041a9e7c210884dd3129fe8012bb22",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "收敛老节点 HTTP 404 判定边界与桌面端零假数据原则",
+      l2Detail: { section: "shaping" },
+      stage: "shaping",
+      originRoleId: "orchestrator",
+      mimeType: "text/markdown",
+      encoding: "utf8",
+      createdAt: "2026-12-20T09:15:00.000Z",
+    },
+    {
       id: "art_ipc_spec",
       workId: "wrk_review_ipc",
       runId: "run_work_01",
@@ -1983,6 +2110,25 @@ function createRichMockDataset(): MockWorkDataset {
       mimeType: "text/markdown",
       encoding: "utf8",
       createdAt: "2026-12-21T11:00:00.000Z",
+    },
+    {
+      id: "art_active_runtime_png",
+      workId: "wrk_review_ipc",
+      runId: "run_work_01",
+      kind: "media",
+      title: "执行期渲染自检截图.png",
+      contentHash: "c3041a9e7c210884dd3129fe8012bb33",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "执行阶段捕获的暗浅双主题联调截图（PNG）",
+      l2Detail: { width: 1, height: 1, format: "png" },
+      stage: "active",
+      originRoleId: "worker",
+      mimeType: "image/png",
+      byteLength: 68,
+      encoding: "base64",
+      sourceRef: "verify-ui/active-selfcheck.png",
+      createdAt: "2026-12-21T11:08:00.000Z",
     },
     {
       id: "art_ui_proof",
@@ -2074,6 +2220,14 @@ function createRichMockDataset(): MockWorkDataset {
   ];
 
   const artifactContents: Record<string, string> = {
+    art_shaping_wireframe: mockPreviewPngBase64,
+    art_shaping_design_spec: [
+      "# 立项方案：老节点 404 静默降级策略",
+      "",
+      "- 仅在明确 `HTTP 404` 且无业务错误码时提示升级引导。",
+      "- 任何 live 运行态严禁注入演示数据。",
+    ].join("\n"),
+    art_active_runtime_png: mockPreviewPngBase64,
     art_ipc_spec: [
       "# Work IPC & 老节点 404 降级契约",
       "",
@@ -3150,6 +3304,7 @@ export function createMockWorkActions(
         linkedCwd: mount?.rootPath ?? null,
         leases,
         workspaceCapabilities,
+        acceptanceChecks: buildMockAcceptanceChecks(work, artifacts),
       };
       return { ok: true, detail };
     },
@@ -3454,13 +3609,54 @@ export function createMockWorkActions(
         }
       };
 
+      let deliveredToSessionId: string | null | undefined;
       if (req.action === "approve") {
         const nextStatus: WorkStatus =
           req.toStatus ??
           (cur.status === "review" ? "done" : cur.status === "shaping" || cur.status === "blocked" ? "ready" : cur.status);
-        updated = { ...updated, status: nextStatus };
+        const nextTraits: Record<string, unknown> = { ...updated.traits };
+        if (nextTraits.discussing === true && nextStatus !== "shaping") {
+          nextTraits.discussing = false;
+        }
+        updated = { ...updated, status: nextStatus, traits: nextTraits };
       } else if (req.action === "redirect") {
-        updated = { ...updated, status: req.toStatus ?? "ready" };
+        const targetStatus: WorkStatus =
+          req.toStatus ?? (cur.status === "review" ? "active" : "ready");
+        const nextTraits: Record<string, unknown> = { ...updated.traits };
+        if (req.note?.trim()) {
+          nextTraits.redirectNote = req.note.trim();
+        }
+        if (req.criterion?.trim()) {
+          nextTraits.redirectCriterion = req.criterion.trim();
+        } else {
+          nextTraits.redirectCriterion = null;
+        }
+        if (targetStatus === "shaping") {
+          nextTraits.discussing = true;
+        } else if (targetStatus === "active" || nextTraits.discussing === true) {
+          nextTraits.discussing = false;
+        }
+        updated = { ...updated, status: targetStatus, traits: nextTraits };
+        const shouldDispatch =
+          req.dispatchFollowup !== undefined
+            ? req.dispatchFollowup
+            : Boolean(req.note?.trim() || req.criterion?.trim());
+        if (shouldDispatch) {
+          const sessionById = new Map(state.sessions.map((s) => [s.id, s]));
+          const boundTopLevel = Object.entries(ds.sessionBindings)
+            .filter(([, wid]) => wid === cur.id)
+            .map(([sid]) => {
+              const s = sessionById.get(sid);
+              if (s?.origin === "subagent" || s?.origin === "sidecar") {
+                return s.parentSessionId ?? null;
+              }
+              return sid;
+            })
+            .find((sid): sid is string => Boolean(sid));
+          deliveredToSessionId = boundTopLevel ?? null;
+        } else {
+          deliveredToSessionId = null;
+        }
       } else if (req.action === "defer") {
         updated = { ...updated, status: "shaping" };
       } else if (req.action === "reopen" || req.action === "reawaken") {
@@ -3679,7 +3875,12 @@ export function createMockWorkActions(
         runId: null,
         actor: "human",
         type: "signal.human_action",
-        payload: { action: req.action, status: updated.status, reason: req.reason ?? req.note ?? "" },
+        payload: {
+          action: req.action,
+          status: updated.status,
+          reason: req.reason ?? req.note ?? "",
+          ...(req.criterion ? { criterion: req.criterion } : {}),
+        },
       });
       pushMockStreamEvent(ds, "work_upserted", {
         workId: updated.id,
@@ -3695,6 +3896,7 @@ export function createMockWorkActions(
         unlockedWorks,
         eventSeq,
         ...(addedArtifact ? { artifact: addedArtifact } : {}),
+        ...(deliveredToSessionId !== undefined ? { deliveredToSessionId } : {}),
       };
       return { ok: true, result: response };
     },

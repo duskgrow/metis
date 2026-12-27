@@ -2238,7 +2238,7 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       root.render(renderLedger(selectedWorkId));
     });
 
-    // 1) Click review row -> inline PendingEnvelopeCard -> INTENTIONAL_FRICTION_REQUIRED fallback opens modal
+    // 1) Click review row -> flat WorkInlineDecisionStrip (NO nested PendingEnvelopeCard!) -> INTENTIONAL_FRICTION_REQUIRED fallback opens modal
     const reviewRow = container.querySelector(
       '[data-testid="ledger-list-row-wrk_review_ipc"] .ledger-row-main',
     )!;
@@ -2246,12 +2246,17 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
     await act(async () => {
       reviewRow.click();
     });
-    const reviewCardEl = container.querySelector(
-      '[data-pending-id="pending_review_wrk_review_ipc"]',
+    assert.equal(
+      container.querySelector('[data-pending-id="pending_review_wrk_review_ipc"]'),
+      null,
+      "WorkStageDrawer must NOT nest box-in-box PendingEnvelopeCard",
+    );
+    const reviewDecisionStrip = container.querySelector(
+      '[data-testid="work-inline-decision-review"]',
     )!;
-    assert.ok(reviewCardEl, "expected pending review card in WorkStageDrawer");
-    const reviewApproveBtn = reviewCardEl.querySelector(
-      '[data-testid="bridge-action-approve"]',
+    assert.ok(reviewDecisionStrip, "expected flat inline review decision strip in WorkStageDrawer");
+    const reviewApproveBtn = reviewDecisionStrip.querySelector(
+      '[data-testid="work-decision-approve"]',
     )!;
     await act(async () => {
       reviewApproveBtn.click();
@@ -2281,10 +2286,13 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       openHomeBtn.click();
     });
     assert.ok(container.querySelector('[data-testid="work-item-home-view"]'));
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-more-btn"]')!.click();
+    });
     const supersedeBtn = container
       .querySelectorAll("button")
       .find((b) => b.textContent.includes("替换为新方案"))!;
-    assert.ok(supersedeBtn, "expected '替换为新方案' button in WorkItemHomeView");
+    assert.ok(supersedeBtn, "expected '替换为新方案' button in WorkItemHomeView ··· menu");
     await act(async () => {
       supersedeBtn.click();
     });
@@ -2662,14 +2670,14 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
       conflictRow.click();
     });
 
-    const conflictCardPending = container.querySelector(
-      '[data-pending-id="pending_conflict_wrk_conflict_auth"]',
+    const conflictStrip = container.querySelector(
+      '[data-testid="work-conflict-strip-wrk_conflict_auth"]',
     )!;
-    assert.ok(conflictCardPending, "expected conflict pending envelope card");
-    const primaryBtn = conflictCardPending.querySelector(
-      '[data-testid="bridge-action-resolve_keep_new"]',
+    assert.ok(conflictStrip, "expected flat inline conflict decision strip");
+    const primaryBtn = Array.from(conflictStrip.querySelectorAll("button")).find(
+      (b) => b.textContent.includes("留新"),
     )!;
-    assert.ok(primaryBtn, "expected primary CTA on conflict pending envelope");
+    assert.ok(primaryBtn, "expected supersede_peer CTA on flat conflict strip");
     await act(async () => {
       primaryBtn.click();
     });
@@ -2830,19 +2838,26 @@ test("P1-NEW-1: WorkGlassCard conflict card hides direct status-jump buttons, an
     await act(async () => {
       conflictRow.click();
     });
-    const keepOldBtn = container.querySelector(
-      '[data-pending-id="pending_conflict_wrk_conflict_auth"] [data-testid="bridge-action-resolve_keep_old"]',
+    const conflictStrip = container.querySelector(
+      '[data-testid="work-conflict-strip-wrk_conflict_auth"]',
+    )!;
+    assert.ok(conflictStrip, "expected flat inline conflict decision strip");
+    const keepOldBtn = Array.from(conflictStrip.querySelectorAll("button")).find(
+      (b) => b.textContent.includes("留旧"),
     )!;
     await act(async () => {
       keepOldBtn.click();
     });
     const escalatedModal = container.querySelector('[data-testid="work-friction-confirm"]');
-    assert.ok(escalatedModal, "expected escalated resolve_conflict modal");
+    assert.ok(escalatedModal, "expected resolve_conflict friction modal");
     assert.ok(escalatedModal!.textContent.includes("解决分歧"));
-    assert.ok(escalatedModal!.textContent.includes("已核验冲突处理影响范围"));
-    await act(async () => {
-      escalatedModal!.querySelector('input[type="checkbox"]')!.click();
-    });
+    const modalChecks = escalatedModal!.querySelectorAll('input[type="checkbox"]');
+    assert.ok(modalChecks.length >= 1, "expected at least one confirmation checkbox");
+    for (const box of modalChecks) {
+      await act(async () => {
+        box.click();
+      });
+    }
     await act(async () => {
       escalatedModal!.querySelector('[data-testid="work-friction-submit"]')!.click();
     });
@@ -3064,7 +3079,7 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
     assert.ok(container.querySelector('[data-testid="work-ledger-view"]'));
     assertZeroBannedJargon(container.textContent, "WorkLedgerView DOM");
 
-    // 2. Click review row -> open unified Right Micro Stage Drawer -> expand rationale in PendingEnvelopeCard & approve
+    // 2. Click review row -> open unified Right Micro Stage Drawer (de-nested flat WorkInlineDecisionStrip) -> expand spec & approve
     const reviewRow = container.querySelector(
       '[data-testid="ledger-list-row-wrk_review_ipc"] .ledger-row-main',
     )!;
@@ -3072,30 +3087,35 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
     await act(async () => {
       reviewRow.click();
     });
-    const reviewCard = container.querySelector(
-      '[data-pending-id="pending_review_wrk_review_ipc"]',
+    assert.equal(
+      container.querySelector('[data-pending-id="pending_review_wrk_review_ipc"]'),
+      null,
+      "WorkStageDrawer must not nest PendingEnvelopeCard inside drawer",
+    );
+    const reviewStrip = container.querySelector(
+      '[data-testid="work-inline-decision-review"]',
     )!;
-    assert.ok(reviewCard, "expected pending review card");
-    const toggleBtn = reviewCard.querySelector('[data-testid="bridge-rationale-toggle"]')!;
+    assert.ok(reviewStrip, "expected flat inline review decision strip");
+    const specToggleBtn = container.querySelector('[data-testid="work-spec-toggle-btn"]')!;
     await act(async () => {
-      toggleBtn.click();
+      specToggleBtn.click();
     });
-    assert.ok(reviewCard.querySelector('[data-testid="bridge-rationale-body"]'));
+    assert.ok(container.querySelector('[data-testid="work-spec-expanded"]'));
     assertZeroBannedJargon(
-      reviewCard.querySelector('[data-testid="bridge-rationale-body"]')!.textContent,
-      "PendingEnvelopeCard rationale",
+      container.querySelector('[data-testid="work-spec-expanded"]')!.textContent,
+      "WorkSpecSection expanded rationale",
     );
 
     await act(async () => {
-      reviewCard.querySelector('[data-testid="bridge-action-approve"]')!.click();
+      reviewStrip.querySelector('[data-testid="work-decision-approve"]')!.click();
     });
     await act(async () => {
       root.render(renderWithSnap(currentSnap));
     });
     assert.equal(
-      container.querySelector('[data-pending-id="pending_review_wrk_review_ipc"]'),
+      container.querySelector('[data-testid="work-inline-decision-review"]'),
       null,
-      "approved work_review pending item must disappear from Control Room",
+      "approved review strip must disappear once work is done",
     );
 
     // 3. WorkGraphView tab & ask Metis hook (replacing embedded CoPilotDock)

@@ -56,6 +56,36 @@ export const TERMINAL_WORK_STATUSES: readonly WorkStatus[] = [
   'composted',
 ]
 
+export const MAINLINE_WORK_STATUSES = [
+  'shaping',
+  'ready',
+  'active',
+  'review',
+  'done',
+] as const
+export type MainlineWorkStatus = (typeof MAINLINE_WORK_STATUSES)[number]
+
+export function isMainlineWorkStatus(value: unknown): value is MainlineWorkStatus {
+  return (
+    value === 'shaping' ||
+    value === 'ready' ||
+    value === 'active' ||
+    value === 'review' ||
+    value === 'done'
+  )
+}
+
+export const WORK_ACCEPTANCE_CHECK_VERDICTS = ['verified', 'attention', 'pending'] as const
+export type WorkAcceptanceCheckVerdict = (typeof WORK_ACCEPTANCE_CHECK_VERDICTS)[number]
+
+export interface WorkAcceptanceCheckDto {
+  readonly text: string
+  readonly verdict: WorkAcceptanceCheckVerdict
+  readonly evidence?: string
+  readonly artifactId?: ArtifactId
+  readonly verifiedBy?: string
+}
+
 export const WORK_CADENCES = ['once', 'recurring', 'decaying'] as const
 export type WorkCadence = (typeof WORK_CADENCES)[number]
 
@@ -536,6 +566,7 @@ export interface GlassBoxCard {
       readonly artifactId?: ArtifactId
     }>
     readonly seamfulBlindspots: readonly string[]
+    readonly acceptanceChecks?: readonly WorkAcceptanceCheckDto[]
   }
   readonly l3: {
     readonly artifactRefs: ReadonlyArray<{

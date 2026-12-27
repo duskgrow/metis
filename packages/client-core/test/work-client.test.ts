@@ -1040,4 +1040,98 @@ describe('createMetisWorkClient round-trips & error handling', () => {
       },
     )
   })
+
+  it('forwards v2.1 redirect criterion & dispatchFollowup fields and preserves delivery metadata', async () => {
+    const { transport, calls } = makeMockTransport(() => ({
+      ok: true,
+      action: 'redirect',
+      work: {
+        id: 'wrk_1',
+        title: 'Demo',
+        summary: '',
+        livingSpec: '',
+        status: 'shaping',
+        cadence: 'once',
+        cadenceState: {},
+        autonomy: 'auto',
+        prototypeMode: false,
+        workspaceMountId: null,
+        projectKey: 'metis',
+        acceptance: ['窄窗无重叠'],
+        anchors: [],
+        traits: { discussing: true, redirectNote: '重议布局', redirectCriterion: '窄窗无重叠' },
+        priorityScore: 0,
+        ttlAt: null,
+        revision: 3,
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:01:00.000Z',
+      },
+      card: {
+        cardId: 'crd_1',
+        workId: 'wrk_1',
+        kind: 'decision',
+        attentionLevel: 'L2',
+        createdAt: '2026-12-27T00:01:00.000Z',
+        l1: {
+          badge: 'metis · 待澄清',
+          title: 'Demo',
+          deltaLine: 'Demo',
+          risk: 'medium',
+          reversible: true,
+          intentionalFriction: false,
+          confidence: 0.7,
+          actions: [],
+        },
+        l2: {
+          rationale: '',
+          rejectedOptions: [],
+          semanticDiffChunks: [],
+          testProofs: [],
+          seamfulBlindspots: [],
+          acceptanceChecks: [{ text: '窄窗无重叠', verdict: 'pending' }],
+        },
+        l3: {
+          artifactRefs: [],
+          runIds: [],
+          eventSeqRange: [0, 0],
+        },
+      },
+      unlockedWorks: [],
+      eventSeq: 9,
+      deliveredToSessionId: 'sess_orch_1',
+      followupError: null,
+    }))
+    const client = createMetisWorkClient(transport)
+
+    const res = await client.performAction({
+      workId: 'wrk_1',
+      action: 'redirect',
+      toStatus: 'shaping',
+      note: '重议布局',
+      criterion: '  窄窗无重叠  ',
+      dispatchFollowup: true,
+    })
+    assert.equal(res.deliveredToSessionId, 'sess_orch_1')
+    assert.equal(res.followupError, null)
+    assert.equal(res.card.l2.acceptanceChecks?.[0]?.verdict, 'pending')
+
+    assert.equal(calls.length, 1)
+    const sent = JSON.parse(String(calls[0]?.init?.body ?? '{}')) as Record<string, unknown>
+    assert.equal(sent.action, 'redirect')
+    assert.equal(sent.toStatus, 'shaping')
+    assert.equal(sent.criterion, '窄窗无重叠')
+    assert.equal(sent.dispatchFollowup, true)
+
+    await client.performAction({
+      workId: 'wrk_1',
+      action: 'redirect',
+      toStatus: 'active',
+      note: '微调样式',
+      criterion: '   ',
+      dispatchFollowup: false,
+    })
+    const sent2 = JSON.parse(String(calls[1]?.init?.body ?? '{}')) as Record<string, unknown>
+    assert.equal('criterion' in sent2, false)
+    assert.equal(sent2.dispatchFollowup, false)
+  })
 })

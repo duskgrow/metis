@@ -48,6 +48,7 @@ import {
   type UpdateRunRecordInput,
   type UpdateWorkRecordInput,
   type UpsertSubscriptionInput,
+  resolveMainlineStageForWork,
   WorkRepo,
 } from './ledger/repo.ts'
 import {
@@ -125,9 +126,11 @@ import {
   type IdGen,
   type IntakeClassifier,
   isActiveWorkStatus,
+  isMainlineWorkStatus,
   isTerminalWorkStatus,
   type LeaseId,
   type ListSidecarThreadsFilter,
+  type MainlineWorkStatus,
   type MountId,
   type OutboxItem,
   type OutboxStatus,
@@ -648,6 +651,7 @@ export class WorkKernel {
       })
 
       // Keep Ready Frontier coherent: a non-terminal blocker moves a 'ready' target to 'blocked'
+      // (repo.updateWork centrally stamps `traits.blockedFromStage = 'ready'`)
       if (input.kind === 'blocks' && !isTerminalWorkStatus(fromWork.status) && toWork.status === 'ready') {
         this.repo.updateWork(toWork.id, { status: 'blocked' })
       }
@@ -755,10 +759,22 @@ export class WorkKernel {
     return this.repo.listRuns(filter)
   }
 
+  resolveWorkMainlineStage(work: Work): MainlineWorkStatus {
+    return resolveMainlineStageForWork(this.repo, work)
+  }
+
   recordArtifact(input: CreateArtifactRecordInput & { readonly actor?: string }): Artifact {
     const actor = input.actor ?? 'human'
     return this.store.transaction(() => {
-      const artifact = this.repo.createArtifact(input)
+      const work = this.repo.requireWork(input.workId)
+      const resolvedStage: MainlineWorkStatus =
+        input.stage !== undefined && input.stage !== null && isMainlineWorkStatus(input.stage)
+          ? input.stage
+          : resolveMainlineStageForWork(this.repo, work)
+      const artifact = this.repo.createArtifact({
+        ...input,
+        stage: resolvedStage,
+      })
       this.repo.appendEvent({
         workId: artifact.workId,
         runId: artifact.runId,
@@ -767,6 +783,7 @@ export class WorkKernel {
         payload: {
           artifactId: artifact.id,
           kind: artifact.kind,
+          stage: artifact.stage,
           title: artifact.title,
           contentHash: artifact.contentHash,
         },

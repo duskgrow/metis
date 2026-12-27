@@ -293,10 +293,10 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
   assert.ok(stageDrawerHtml.includes('data-testid="work-stage-drawer"'));
   assert.ok(stageDrawerHtml.includes('data-work-status="review"'));
   assert.ok(stageDrawerHtml.includes('data-work-glyph="eye"'));
-  assert.ok(stageDrawerHtml.includes('data-testid="work-stage-stepper"'));
+  assert.ok(stageDrawerHtml.includes('data-testid="work-stage-bar-drawer"'));
   assert.equal(stageDrawerHtml.includes("work-status-dot"), false);
 
-  // Shaping WorkStageDrawer shows exact 5 mainline pills and truthful footer actions
+  // Shaping WorkStageDrawer shows exact 5 mainline indicator nodes and truthful footer actions
   const shapingDrawerHtml = renderToStaticMarkup(
     React.createElement(
       MetisBridgeContext.Provider,
@@ -316,8 +316,8 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
     ),
   );
   assert.ok(shapingDrawerHtml.includes(">整理就绪<"));
-  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-pill-shaping"'));
-  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-pill-done"'));
+  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-shaping"'));
+  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-done"'));
   assert.equal(shapingDrawerHtml.includes(">待审<"), false);
 
   const graph: WorkGraphResponse = {

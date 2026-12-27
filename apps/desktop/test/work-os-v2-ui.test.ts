@@ -10,7 +10,11 @@ import { createRoot } from "react-dom/client";
 import type {
   DesktopSnapshot,
   RendererBridge,
+  SessionItem,
+  WorkAcceptanceCheckDto,
   WorkActionRequest,
+  WorkArtifactDto,
+  WorkArtifactId,
   WorkAutopilotStatusDto,
   WorkDetailResponse,
   WorkDispatchRequest,
@@ -23,6 +27,7 @@ import type {
   WorkTriageRequest,
   WorkUpdateRequest,
 } from "../renderer/bridge/types.ts";
+import type { MetisNodeHandle } from "@metis/dsh-adapter";
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -30,6 +35,15 @@ import type {
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (
+      specifier === "@xterm/xterm" ||
+      specifier.startsWith("@xterm/addon-")
+    ) {
+      return {
+        url: "data:text/javascript,export class Terminal {}; export class FitAddon {}; export class SearchAddon {}; export class Unicode11Addon {}; export class WebLinksAddon {}; export class WebglAddon {};",
+        shortCircuit: true,
+      };
+    }
     if (
       (specifier.startsWith("./") || specifier.startsWith("../")) &&
       !/\.[a-z0-9]+$/i.test(specifier)
@@ -89,6 +103,17 @@ const { WorkItemHomeView } = await import(
   "../renderer/components/WorkItemHomeView.tsx"
 );
 const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
+const { App } = await import("../renderer/App.tsx");
+const {
+  UNLABELED_ARTIFACT_STAGE,
+  formatArtifactStageGroupLabel,
+  getStageSectionOrder,
+  normalizeArtifactsWithoutGuessing,
+  requiresApproveFriction,
+  resolveEffectiveMainlineStage,
+  resolvePrimaryTopLevelSession,
+} = await import("../renderer/components/WorkSharedSections.tsx");
+const { dispatchNodeRpc } = await import("../dist/node-rpc-dispatch.js");
 
 // Minimal DOM harness matching existing desktop component tests
 function installMiniDom() {
@@ -154,6 +179,9 @@ function installMiniDom() {
       this.nodeType = nodeType;
       this.nodeName = nodeName;
       this.ownerDocument = ownerDocument;
+    }
+    [Symbol.for("nodejs.util.inspect.custom")](): string {
+      return `[MiniNode ${this.nodeName}]`;
     }
     get parentElement(): MiniElement | null {
       return this.parentNode instanceof MiniElement ? this.parentNode : null;
@@ -244,6 +272,12 @@ function installMiniDom() {
     private _checked = false;
     disabled = false;
     tabIndex = 0;
+
+    override [Symbol.for("nodejs.util.inspect.custom")](): string {
+      const tid = this.attributes.get("data-testid");
+      const cls = this.attributes.get("class");
+      return `<${this.tagName.toLowerCase()}${tid ? ` data-testid="${tid}"` : ""}${cls ? ` class="${cls}"` : ""}>`;
+    }
 
     constructor(
       tagName: string,
@@ -571,7 +605,11 @@ function installMiniDom() {
     readonly body: MiniElement;
     activeElement: MiniElement | null = null;
     defaultView: MiniWindow | null = null;
+    visibilityState = "visible";
     listeners = new Map<string, Array<(e: unknown) => void>>();
+    hasFocus() {
+      return true;
+    }
     constructor() {
       super(9, null, "#document");
       this.documentElement = new MiniElement("html", this);
@@ -709,6 +747,12 @@ function installMiniDom() {
     }
     clearTimeout(id: ReturnType<typeof setTimeout>) {
       globalThis.clearTimeout(id);
+    }
+    setInterval(cb: () => void, ms: number) {
+      return globalThis.setInterval(cb, ms);
+    }
+    clearInterval(id: ReturnType<typeof setInterval>) {
+      globalThis.clearInterval(id);
     }
     getSelection() {
       return null;
@@ -1003,12 +1047,11 @@ test("M4-UI WorkStageDrawer: 5-step stepper filtering, override_block with prove
       await Promise.resolve();
     });
 
-    // Exact 5 mainline pills
+    // Exact 5 calm mainline indicator nodes (NOT hidden filter buttons)
     for (const st of ["shaping", "ready", "active", "review", "done"]) {
-      assert.ok(
-        container.querySelector(`[data-testid="work-stage-pill-${st}"]`),
-        `expected stage pill ${st}`,
-      );
+      const node = container.querySelector(`[data-testid="work-stage-node-${st}"]`);
+      assert.ok(node, `expected stage node ${st}`);
+      assert.equal(node!.tagName, "SPAN", "stage rail nodes must be calm indicators, not hidden filter buttons");
     }
 
     // Blocked banner shows provenance ('同仓文件串行') and 1-click override_block
@@ -1035,22 +1078,29 @@ test("M4-UI WorkStageDrawer: 5-step stepper filtering, override_block with prove
     assert.equal(actions[1]?.action, "materialize_split");
     assert.equal(actions[1]?.proposal?.children.length, 2);
 
-    // Honest tri-state acceptance checklist: item A is [x] done, item B is [~] blocked
-    const checkButtons = container.querySelectorAll(".work-stage-check-btn");
-    assert.equal(checkButtons[0]?.getAttribute("data-check-state"), "done");
-    assert.ok(checkButtons[0]?.textContent.includes("[x]"));
-    assert.equal(checkButtons[1]?.getAttribute("data-check-state"), "blocked");
-    assert.ok(checkButtons[1]?.textContent.includes("[~]"));
-
-    // Click '验收' stage pill -> filters artifact list strictly to mediaArt (hiding shapingArt)
-    await act(async () => {
-      container.querySelector('[data-testid="work-stage-pill-review"]')!.click();
-    });
+    // Read-only acceptance contract board (NO forced checkboxes!)
+    const acceptanceSection = container.querySelector(
+      '[data-testid="work-stage-acceptance"]',
+    )!;
+    assert.ok(acceptanceSection, "expected read-only acceptance contract section");
     assert.equal(
-      container.querySelector('[data-testid="work-stage-artifact-art_spec_1"]'),
-      null,
-      "filtering to review stage must hide shaping artifact",
+      acceptanceSection.querySelectorAll('input[type="checkbox"]').length,
+      0,
+      "acceptance section must have ZERO checkboxes",
     );
+    assert.ok(acceptanceSection.textContent.includes("检查项 B"));
+    assert.ok(acceptanceSection.textContent.includes("1/2 已自证"));
+
+    // In-place stage accordion: expand 'review' group strictly by artifact.stage, keeping 'shaping' separate
+    const reviewGroupToggle = container.querySelector(
+      '[data-testid="work-artifact-stage-toggle-review"]',
+    )!;
+    assert.ok(reviewGroupToggle, "expected review stage accordion group");
+    if (reviewGroupToggle.getAttribute("aria-expanded") !== "true") {
+      await act(async () => {
+        reviewGroupToggle.click();
+      });
+    }
     const mediaHead = container.querySelector(
       '[data-testid="work-stage-artifact-art_media_1"] .work-stage-artifact-head',
     )!;
@@ -1534,15 +1584,30 @@ test("M4-UI WorkItemHomeView & Sidebar: dispatch button, leases, runs timeline, 
     assert.equal(dispatches.length, 1);
     assert.equal(dispatches[0]?.workId, mainWork.id);
 
-    // 3. Inline child work status toggle calls bridge.updateWork
-    await act(async () => {
-      container
-        .querySelector('[data-testid="work-home-child-toggle-wrk_child_1"]')!
-        .click();
-      await Promise.resolve();
-    });
-    assert.equal(updates[0]?.workId, childWork.id);
-    assert.equal(updates[0]?.status, "done");
+    // 3. Subitems section separates real child works from acceptance with ZERO manual checkboxes
+    const subitemsSection = container.querySelector(
+      '[data-testid="work-subitems-section"]',
+    )!;
+    assert.ok(subitemsSection, "expected shared WorkSubitemsSection");
+    assert.equal(
+      subitemsSection.querySelectorAll('input[type="checkbox"]').length,
+      0,
+      "subitems must NOT expose manual checkboxes toggling child work status",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="work-subitem-row-wrk_child_1"]'),
+      "expected clickable child work navigation row",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="work-home-status-select"]'),
+      null,
+      "legacy top status <select> must be replaced by shared WorkStageBar",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="work-stage-bar-page"]'),
+      "expected shared WorkStageBar on full home page",
+    );
+    assert.equal(updates.length, 0);
 
     // 4. Mount dir detects git driver from hostWorkspaces (NOT hardcoded folder)
     await act(async () => {
@@ -2436,6 +2501,2070 @@ test("P1-4, P1-7, P2-10, P2-11: Truncated/unsupported media never dumps base64, 
     assert.ok(runRow.textContent.includes("已完成"));
     assert.ok(runRow.textContent.includes("关联执行会话"));
     assert.equal(runRow.textContent.includes("ses_exec_99"), false);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Work OS v2.1 Flow & UX Unification Tests
+// ---------------------------------------------------------------------------
+
+function makeV21Session(overrides: Partial<SessionItem> & { id: string }): SessionItem {
+  return {
+    hostId: "local",
+    hostName: "Local",
+    project: "metis",
+    cwd: "/repo/metis",
+    title: overrides.id,
+    status: "idle",
+    model: "gpt-5",
+    updatedLabel: "刚刚",
+    messages: [],
+    ...overrides,
+  };
+}
+
+test("v2.1 IPC: node-rpc-dispatch forwards criterion and dispatchFollowup on work:action", async () => {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const fakeHandle: MetisNodeHandle = {
+    nodeId: "local",
+    fetchJson: async (path, init) => {
+      if (path === "/api/metis/work/action" && typeof init?.body === "string") {
+        const body = JSON.parse(init.body) as Record<string, unknown>;
+        capturedBodies.push(body);
+        const work = makeWork({ status: "shaping" });
+        return {
+          ok: true,
+          action: "redirect",
+          work,
+          card: makeCard(work),
+          unlockedWorks: [],
+          eventSeq: 42,
+          deliveredToSessionId: "ses_main_01",
+        };
+      }
+      throw new Error(`unexpected path: ${path}`);
+    },
+    invoke: async () => ({}),
+    openStream: () => ({ dispose: () => {} }) as never,
+  } as unknown as MetisNodeHandle;
+
+  const res = await dispatchNodeRpc(
+    {
+      handle: fakeHandle,
+      streams: {} as never,
+      waterfalls: {} as never,
+      nextId: () => "req_v21_1",
+    },
+    "work:action",
+    {
+      workId: "wrk_test_1",
+      action: "redirect",
+      toStatus: "shaping",
+      note: "信息层级需要重议",
+      criterion: "深浅双主题零横向溢出",
+      dispatchFollowup: true,
+    },
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(capturedBodies.length, 1);
+  assert.equal(capturedBodies[0]?.toStatus, "shaping");
+  assert.equal(capturedBodies[0]?.criterion, "深浅双主题零横向溢出");
+  assert.equal(capturedBodies[0]?.dispatchFollowup, true);
+  assert.equal(
+    (res as { ok: true; data: { deliveredToSessionId?: string } }).data
+      .deliveredToSessionId,
+    "ses_main_01",
+  );
+});
+
+test("v2.1 Pure Helpers: stage priority ordering, strict non-guessing artifact grouping, and top-level session resolution", () => {
+  assert.deepEqual(getStageSectionOrder("review"), [
+    "acceptance",
+    "artifacts",
+    "subitems",
+    "spec",
+  ]);
+  assert.deepEqual(getStageSectionOrder("shaping"), [
+    "spec",
+    "artifacts",
+    "acceptance",
+    "subitems",
+  ]);
+  assert.deepEqual(getStageSectionOrder("active"), [
+    "subitems",
+    "artifacts",
+    "acceptance",
+    "spec",
+  ]);
+  assert.deepEqual(getStageSectionOrder("blocked"), [
+    "subitems",
+    "artifacts",
+    "acceptance",
+    "spec",
+  ]);
+  assert.deepEqual(getStageSectionOrder("done"), [
+    "artifacts",
+    "acceptance",
+    "subitems",
+    "spec",
+  ]);
+
+  // Artifacts with null stage MUST stay UNLABELED — NEVER guessed from kind/role!
+  const artifacts: WorkArtifactDto[] = [
+    {
+      id: "art_legacy_spec" as WorkArtifactId,
+      workId: "wrk_v21_main" as WorkId,
+      runId: null,
+      kind: "spec",
+      title: "旧版未标注阶段文档",
+      contentHash: "h1",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "legacy",
+      l2Detail: {},
+      stage: null,
+      originRoleId: "reviewer",
+      createdAt: "2026-12-26T00:00:00.000Z",
+    },
+    {
+      id: "art_shaping_img" as WorkArtifactId,
+      workId: "wrk_v21_main" as WorkId,
+      runId: null,
+      kind: "media",
+      title: "立项草图.png",
+      contentHash: "h2",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "wireframe",
+      l2Detail: {},
+      stage: "shaping",
+      originRoleId: "planner",
+      mimeType: "image/png",
+      createdAt: "2026-12-26T00:10:00.000Z",
+    },
+    {
+      id: "art_review_img" as WorkArtifactId,
+      workId: "wrk_v21_main" as WorkId,
+      runId: null,
+      kind: "media",
+      title: "验收截图.png",
+      contentHash: "h3",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "review shot",
+      l2Detail: {},
+      stage: "review",
+      originRoleId: "worker",
+      mimeType: "image/png",
+      createdAt: "2026-12-26T00:20:00.000Z",
+    },
+  ];
+  const normalized = normalizeArtifactsWithoutGuessing(artifacts);
+  assert.equal(normalized[0]?.stageKey, UNLABELED_ARTIFACT_STAGE);
+  assert.equal(
+    formatArtifactStageGroupLabel(normalized[0]!.stageKey),
+    "未标注阶段",
+  );
+  assert.equal(normalized[1]?.stageKey, "shaping");
+  assert.equal(normalized[2]?.stageKey, "review");
+
+  // resolvePrimaryTopLevelSession strictly excludes subagent/sidecar and walks parentSessionId upward
+  const mainSession = makeV21Session({
+    id: "ses_main",
+    title: "主控对话",
+    roleId: "orchestrator",
+    origin: "desktop",
+  });
+  const workerSub = makeV21Session({
+    id: "ses_sub_worker",
+    title: "执行子代理",
+    origin: "subagent",
+    parentSessionId: "ses_main",
+    status: "running",
+  });
+  const nestedSub = makeV21Session({
+    id: "ses_sub_nested",
+    title: "嵌套子代理",
+    origin: "subagent",
+    parentSessionId: "ses_sub_worker",
+    status: "running",
+  });
+  const sidecarSession = makeV21Session({
+    id: "ses_sidecar",
+    title: "便签问答",
+    origin: "sidecar",
+  });
+
+  const resolvedFromSub = resolvePrimaryTopLevelSession({
+    activeSession: nestedSub,
+    boundSessions: [sidecarSession, nestedSub],
+    allSessions: [mainSession, workerSub, nestedSub, sidecarSession],
+    preferredSessionId: "ses_sub_worker",
+  });
+  assert.equal(
+    resolvedFromSub?.id,
+    "ses_main",
+    "must walk parentSessionId upward and NEVER return subagent or sidecar",
+  );
+
+  const orphanSub = makeV21Session({
+    id: "ses_orphan_sub",
+    origin: "subagent",
+    parentSessionId: "ses_missing",
+  });
+  assert.equal(
+    resolvePrimaryTopLevelSession({
+      activeSession: orphanSub,
+      boundSessions: [orphanSub, sidecarSession],
+      allSessions: [orphanSub, sidecarSession],
+    }),
+    null,
+  );
+});
+
+test("v2.1 WorkStageDrawer: de-nested review flow, priority order, evidence jump, 2-way WorkSendBackModal, auto-collapsed subitems, and top-level session routing", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    const baseBridge = createMockBridge("normal");
+    await baseBridge.loadWorkDigest?.("local");
+    const snap = await baseBridge.getSnapshot();
+
+    const reviewWork = makeWork({
+      id: "wrk_v21_review" as WorkId,
+      status: "review",
+      acceptance: ["人工确认深浅主题截图", "自动化契约测试通过"],
+    });
+    const childDone = makeWork({
+      id: "wrk_v21_child_done" as WorkId,
+      title: "子卡：协议层升级",
+      status: "done",
+    });
+    const checks: WorkAcceptanceCheckDto[] = [
+      {
+        text: "自动化契约测试通过",
+        verdict: "verified",
+        evidence: "CI 9/9 通过",
+        artifactId: "art_review_proof" as WorkArtifactId,
+      },
+      {
+        text: "人工确认深浅主题截图",
+        verdict: "attention",
+        evidence: "查看立项期方案文档",
+        artifactId: "art_shaping_spec" as WorkArtifactId,
+      },
+    ];
+    const detailArtifacts: WorkArtifactDto[] = [
+      {
+        id: "art_review_proof" as WorkArtifactId,
+        workId: reviewWork.id,
+        runId: null,
+        kind: "proof",
+        title: "CI 全量证明",
+        contentHash: "h_proof",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "9/9 PASS",
+        l2Detail: {},
+        stage: "review",
+        originRoleId: "reviewer",
+        createdAt: "2026-12-26T02:00:00.000Z",
+      },
+      {
+        id: "art_shaping_spec" as WorkArtifactId,
+        workId: reviewWork.id,
+        runId: null,
+        kind: "spec",
+        title: "立项期方案文档",
+        contentHash: "h_shaping",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "shaping summary",
+        l2Detail: {},
+        stage: "shaping",
+        originRoleId: "planner",
+        createdAt: "2026-12-26T00:30:00.000Z",
+      },
+      {
+        id: "art_unlabeled" as WorkArtifactId,
+        workId: reviewWork.id,
+        runId: null,
+        kind: "note",
+        title: "历史无阶段笔记",
+        contentHash: "h_unlabeled",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "unlabeled summary",
+        l2Detail: {},
+        stage: null,
+        createdAt: "2026-12-25T10:00:00.000Z",
+      },
+    ];
+
+    const detail: WorkDetailResponse = {
+      ok: true,
+      work: reviewWork,
+      card: {
+        ...makeCard(reviewWork),
+        l2: { ...makeCard(reviewWork).l2, acceptanceChecks: checks },
+      },
+      children: [childDone],
+      parents: [],
+      parentProgress: {
+        parentId: reviewWork.id,
+        total: 1,
+        done: 1,
+        active: 0,
+        review: 0,
+        ready: 0,
+        blocked: 0,
+        shaping: 0,
+        superseded: 0,
+        composted: 0,
+        completionRatio: 1,
+        allChildrenTerminal: true,
+      },
+      edges: [],
+      artifacts: detailArtifacts,
+      runs: [],
+      events: [],
+      heritagePreview: {
+        sourceWorkId: reviewWork.id,
+        sourceTitle: reviewWork.title,
+        sourceStatus: reviewWork.status,
+        sourceProjectKey: "metis",
+        extractedAt: "2026-12-26T02:00:00.000Z",
+        livingSpec: reviewWork.livingSpec,
+        acceptance: reviewWork.acceptance,
+        items: [],
+      },
+      mount: null,
+      linkedCwd: null,
+      acceptanceChecks: checks,
+    };
+
+    const actions: WorkActionRequest[] = [];
+    const openedSessions: string[] = [];
+    const mainSession = makeV21Session({
+      id: "ses_top_orch",
+      title: "主控编排会话",
+      roleId: "orchestrator",
+    });
+    const subSession = makeV21Session({
+      id: "ses_child_worker",
+      title: "worker 子代理",
+      origin: "subagent",
+      parentSessionId: "ses_top_orch",
+      status: "running",
+    });
+
+    const testBridge: RendererBridge = {
+      ...baseBridge,
+      getWorkDetail: async () => ({ ok: true, detail }),
+      readWorkArtifact: async (_nodeId, query) => ({
+        ok: true,
+        data: {
+          ok: true,
+          layer: "l3",
+          artifact: detailArtifacts.find((a) => a.id === query.artifactId)!,
+          cas: {
+            content: "SHAPING_ARTIFACT_BODY_CONTENT",
+            truncated: false,
+            totalBytes: 29,
+            contentHash: "h_shaping",
+          },
+        },
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkStageDrawer, {
+            nodeId: "local",
+            work: reviewWork,
+            card: detail.card,
+            allWorks: [reviewWork, childDone],
+            hostWorkspaces: [],
+            activeSession: subSession,
+            boundSessions: [subSession],
+            allSessions: [mainSession, subSession],
+            onSelectSession: (sid) => openedSessions.push(sid),
+            onQuickAction: async (req) => {
+              actions.push(req);
+              return {
+                ok: true,
+                action: req.action,
+                work: makeWork({ ...reviewWork, status: req.toStatus ?? "shaping" }),
+                card: detail.card,
+                unlockedWorks: [],
+                eventSeq: 10,
+                deliveredToSessionId: "ses_top_orch",
+              };
+            },
+            onRequestFriction: () => {},
+            onMountWorkspace: async () => {},
+            onInheritHeritage: async () => {},
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Priority order in review: acceptance -> artifacts -> subitems -> spec
+    const sections = container
+      .querySelectorAll("section.wk-section")
+      .map((el) => el.getAttribute("data-testid"));
+    assert.deepEqual(sections.slice(0, 4), [
+      "work-stage-acceptance",
+      "work-stage-artifacts",
+      "work-subitems-section",
+      "work-home-spec-section",
+    ]);
+
+    // 2. Acceptance: attention item on top, verified collapsed into 1 summary row, ZERO checkboxes
+    const accRows = container.querySelectorAll('[data-testid="work-acceptance-row"]');
+    assert.equal(accRows.length, 1);
+    assert.equal(accRows[0]?.getAttribute("data-verdict"), "attention");
+    assert.ok(container.querySelector('[data-testid="work-acc-expand-verified"]'));
+    assert.equal(
+      container.querySelectorAll('[data-testid="work-stage-acceptance"] input[type="checkbox"]').length,
+      0,
+    );
+
+    // 3. Artifacts: review open, shaping & unlabeled collapsed 1-row
+    assert.equal(
+      container
+        .querySelector('[data-testid="work-artifact-stage-toggle-review"]')
+        ?.getAttribute("aria-expanded"),
+      "true",
+    );
+    assert.equal(
+      container
+        .querySelector('[data-testid="work-artifact-stage-toggle-shaping"]')
+        ?.getAttribute("aria-expanded"),
+      "false",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-artifact-stage-group-__unlabeled__"]')
+        ?.textContent.includes("未标注阶段"),
+    );
+
+    // 4. Clicking acceptance evidence link jumps to & expands shaping stage & artifact in-place
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-acc-evidence-art_shaping_spec"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(
+      container
+        .querySelector('[data-testid="work-artifact-stage-toggle-shaping"]')
+        ?.getAttribute("aria-expanded"),
+      "true",
+    );
+    assert.ok(container.textContent.includes("SHAPING_ARTIFACT_BODY_CONTENT"));
+
+    // 5. Subitems auto-collapsed when all done, ZERO checkboxes
+    assert.ok(container.querySelector('[data-testid="work-subitems-expand-btn"]'));
+    assert.equal(
+      container.querySelectorAll('[data-testid="work-subitems-section"] input[type="checkbox"]').length,
+      0,
+    );
+
+    // 6. Click "指出问题 →" -> opens shared WorkSendBackModal -> choose "重议方案 → 立项" -> confirm
+    await act(async () => {
+      container.querySelector('[data-testid="work-acc-flag-btn"]')!.click();
+    });
+    const modal = win.document.body.querySelector('[data-testid="work-sendback-modal"]');
+    assert.ok(modal, "expected unified WorkSendBackModal portal");
+    assert.ok(
+      modal!
+        .querySelector('[data-testid="work-sendback-criterion-banner"]')
+        ?.textContent.includes("人工确认深浅主题截图"),
+    );
+    await act(async () => {
+      modal!.querySelector('[data-testid="work-sendback-mode-shaping"]')!.click();
+    });
+    await act(async () => {
+      modal!.querySelector('[data-testid="work-sendback-confirm"]')!.click();
+      await Promise.resolve();
+    });
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]?.action, "redirect");
+    assert.equal(actions[0]?.toStatus, "shaping");
+    assert.equal(actions[0]?.criterion, "人工确认深浅主题截图");
+    assert.equal(actions[0]?.dispatchFollowup, true);
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-drawer-feedback-notice"]')
+        ?.textContent.includes("已退回「立项」并自动送入主对话"),
+    );
+
+    // 7. Clicking "进入主对话 →" routes strictly to top-level ses_top_orch (NOT subSession!)
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-stage-enter-main-session"]')!
+        .click();
+    });
+    assert.deepEqual(openedSessions, ["ses_top_orch"]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("v2.1 Full App Conversation In-Flow: 35px WorkStageBar + Single Exclusive Right-Dock ([事项] | [文件与改动]) + Layered Esc", async () => {
+  const { win, MiniEvent, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    const bridge = createMockBridge("normal");
+    await bridge.loadWorkDigest?.("local");
+    await bridge.loadWorkBridge?.("local");
+    await bridge.selectSession("s-1", { hostId: "local" });
+
+    let snap: DesktopSnapshot = await bridge.getSnapshot();
+    const renderApp = () =>
+      React.createElement(
+        MetisBridgeContext.Provider,
+        { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+        React.createElement(App, null),
+      );
+
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Click wrk_bridge_desktop in WorkLedgerView -> click 进入主对话 → on WorkStageDrawer to enter ConversationPane!
+    const bridgeRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_bridge_desktop"] .ledger-row-main',
+    );
+    assert.ok(bridgeRow, "expected wrk_bridge_desktop row in WorkLedgerView");
+    await act(async () => {
+      bridgeRow!.click();
+      await Promise.resolve();
+    });
+    const enterMainBtn = container.querySelector(
+      '[data-testid="work-stage-enter-main-session"]',
+    );
+    assert.ok(enterMainBtn, "expected 进入主对话 → button in WorkStageDrawer");
+    await act(async () => {
+      enterMainBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    snap = await bridge.getSnapshot();
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+    });
+
+    // 1. Thread WorkStageBar renders directly below ThreadHeader with signal chip
+    assert.ok(container.querySelector('[data-testid="work-stage-bar-thread"]'));
+    const signalChip = container.querySelector(
+      '[data-testid="thread-work-signal-chip"]',
+    )!;
+    assert.ok(signalChip);
+
+    // 2. Click signal chip -> opens single right-dock on [事项] tab; InspectorPane MUST NOT be visible!
+    await act(async () => {
+      signalChip.click();
+      await Promise.resolve();
+    });
+    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+    const hiddenInspector = container.querySelector('[data-testid="inspector-pane"]');
+    assert.ok(
+      !hiddenInspector || hiddenInspector.getAttribute("aria-hidden") === "true",
+      "InspectorPane must NEVER render side-by-side with thread WorkStageDrawer",
+    );
+
+    // 3. Switch to [文件与改动] tab inside right-dock -> InspectorPane visible, thread-work-dock unmounted!
+    await act(async () => {
+      container.querySelector('[data-testid="right-dock-tab-inspector"]')!.click();
+      await Promise.resolve();
+    });
+    assert.equal(container.querySelector('[data-testid="thread-work-dock"]'), null);
+    const activeInspector = container.querySelector('[data-testid="inspector-pane"]');
+    assert.ok(
+      activeInspector && activeInspector.getAttribute("aria-hidden") !== "true",
+    );
+
+    // 4. Switch back to [事项] tab from InspectorPane's dock tab bar
+    await act(async () => {
+      activeInspector!
+        .querySelector('[data-testid="right-dock-tab-work"]')!
+        .click();
+      await Promise.resolve();
+    });
+    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+
+    // 5. Layered Esc closes thread-work-dock cleanly while staying in ConversationPane
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
+      await Promise.resolve();
+    });
+    assert.equal(container.querySelector('[data-testid="thread-work-dock"]'), null);
+    assert.ok(container.querySelector('[data-testid="work-stage-bar-thread"]'));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("v2.1 WorkItemHomeView: unified 2-column layout, WorkStageBar replacing <select>, manual status override in ··· menu, and primary session vs collapsible subagents", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    const baseBridge = createMockBridge("normal");
+    await baseBridge.loadWorkDigest?.("local");
+    await baseBridge.loadWorkBridge?.("local");
+    const snap = await baseBridge.getSnapshot();
+    const reviewWork = snap.workByNode!.local!.works!.find(
+      (w) => w.id === "wrk_review_ipc",
+    )!;
+    assert.ok(reviewWork);
+
+    const statusUpdates: Array<{ workId: WorkId; status?: string }> = [];
+    const testBridge: RendererBridge = {
+      ...baseBridge,
+      updateWork: async (nid, req) => {
+        statusUpdates.push({ workId: req.workId!, status: req.status });
+        return baseBridge.updateWork!(nid, req);
+      },
+    };
+
+    const mainSession = makeV21Session({
+      id: "ses_orch_home",
+      title: "Work OS 主控会话",
+      roleId: "orchestrator",
+    });
+    const subSession = makeV21Session({
+      id: "ses_sub_reviewer",
+      title: "reviewer 审查子代理",
+      origin: "subagent",
+      parentSessionId: "ses_orch_home",
+      subagentLabel: "reviewer · 对抗审查",
+    });
+    const bridgeData = {
+      ...snap.workByNode!.local!.bridge!,
+      sessionBindings: {
+        ...snap.workByNode!.local!.bridge!.sessionBindings,
+        ses_orch_home: reviewWork.id,
+        ses_sub_reviewer: reviewWork.id,
+      },
+    };
+
+    const selectedSessions: string[] = [];
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: reviewWork.id,
+              bridgeData,
+              allWorks: snap.workByNode!.local!.works!,
+              sessions: [mainSession, subSession],
+              hostWorkspaces: snap.hosts[0]?.workspaceEntries ?? [],
+              installedPacks: bridgeData.installedPacks,
+              onBack: () => {},
+              onSelectWork: () => {},
+              onSelectSession: (sid) => selectedSessions.push(sid),
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(container.querySelector('[data-testid="work-home-status-select"]'), null);
+    assert.ok(container.querySelector('[data-testid="work-stage-bar-page"]'));
+    assert.ok(container.querySelector('[data-testid="work-home-main-col"]'));
+    assert.ok(container.querySelector('[data-testid="work-home-rail"]'));
+    assert.ok(container.textContent.includes("方案说明"));
+    assert.ok(container.textContent.includes("阶段产物"));
+    assert.ok(container.textContent.includes("验收标准"));
+    assert.ok(container.textContent.includes("主对话与子代理"));
+    assert.ok(container.textContent.includes("工作目录与执行租约"));
+    assert.ok(container.textContent.includes("流转记录"));
+
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-enter-main-session"]')!.click();
+    });
+    assert.deepEqual(selectedSessions, ["ses_orch_home"]);
+    assert.ok(container.querySelector('[data-testid="work-home-subagents-toggle"]'));
+
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-more-btn"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-status-opt-active"]')!.click();
+      await Promise.resolve();
+    });
+    assert.equal(statusUpdates[0]?.status, "active");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Desktop P0/P1/P2 Review-Fix Regression Tests (6 deterministic tests)
+// ---------------------------------------------------------------------------
+
+test("P0-1 regression: high-risk/irreversible WorkStageBar ✓ 确认通过 & manual → 已完成 enforce WorkFrictionConfirm across ConversationPane, thread Right-Dock, and WorkItemHomeView", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const highRiskReviewWork = makeWork({
+    id: "wrk_high_risk_rev" as WorkId,
+    title: "生产数据库不可逆迁移",
+    status: "review",
+    traits: { risk: "high", reversible: false, intentionalFriction: true },
+  });
+  const highRiskCard: WorkGlassBoxCardDto = {
+    ...makeCard(highRiskReviewWork),
+    l1: {
+      ...makeCard(highRiskReviewWork).l1,
+      risk: "high",
+      reversible: false,
+      intentionalFriction: true,
+    },
+  };
+  const highRiskActiveWork = makeWork({
+    id: "wrk_high_risk_act" as WorkId,
+    title: "生产密钥轮换不可逆操作",
+    status: "active",
+    traits: { risk: "critical", reversible: false },
+  });
+  const highRiskActiveCard: WorkGlassBoxCardDto = {
+    ...makeCard(highRiskActiveWork),
+    l1: {
+      ...makeCard(highRiskActiveWork).l1,
+      risk: "critical",
+      reversible: false,
+      intentionalFriction: true,
+    },
+  };
+
+  assert.equal(requiresApproveFriction(highRiskReviewWork, highRiskCard), true);
+  assert.equal(
+    requiresApproveFriction(highRiskActiveWork, null),
+    true,
+    "work.traits risk/reversible must gate approve even without a rich card",
+  );
+
+  try {
+    // Part 1 & 2: Full App (ConversationPane WorkStageBar + thread Right-Dock WorkStageDrawer)
+    const baseBridge = createMockBridge("normal");
+    await baseBridge.loadWorkDigest?.("local");
+    await baseBridge.loadWorkBridge?.("local");
+    await baseBridge.selectSession("s-1", { hostId: "local" });
+    const baseSnap = await baseBridge.getSnapshot();
+
+    const performedActions: WorkActionRequest[] = [];
+    const customBridgeData = {
+      ...baseSnap.workByNode!.local!.bridge!,
+      sessionBindings: {
+        ...baseSnap.workByNode!.local!.bridge!.sessionBindings,
+        "s-1": highRiskReviewWork.id,
+      },
+    };
+    let activeHighRiskCard: WorkGlassBoxCardDto = highRiskCard;
+    const makeAppSnap = (): DesktopSnapshot => ({
+      ...baseSnap,
+      activeSessionId: "s-1",
+      sessions: baseSnap.sessions.map((s) =>
+        s.id === "s-1" ? { ...s, pendingWorkId: highRiskReviewWork.id } : s,
+      ),
+      workByNode: {
+        ...baseSnap.workByNode,
+        local: {
+          ...baseSnap.workByNode!.local!,
+          works: [
+            highRiskReviewWork,
+            highRiskActiveWork,
+            ...(baseSnap.workByNode!.local!.works ?? []),
+          ],
+          cardsByWorkId: {
+            ...baseSnap.workByNode!.local!.cardsByWorkId,
+            [highRiskReviewWork.id]: activeHighRiskCard,
+            [highRiskActiveWork.id]: highRiskActiveCard,
+          },
+          bridge: customBridgeData,
+        },
+      },
+    });
+    const customSnap: DesktopSnapshot = makeAppSnap();
+
+    const appBridge: RendererBridge = {
+      ...baseBridge,
+      getSnapshot: async () => makeAppSnap(),
+      getWorkDetail: async (_nid, wid) => {
+        const w =
+          wid === highRiskActiveWork.id ? highRiskActiveWork : highRiskReviewWork;
+        const c =
+          wid === highRiskActiveWork.id ? highRiskActiveCard : activeHighRiskCard;
+        return {
+          ok: true,
+          detail: {
+            ok: true,
+            work: w,
+            card: c,
+            children: [],
+            parents: [],
+            parentProgress: {
+              parentId: w.id,
+              total: 0,
+              done: 0,
+              active: 0,
+              review: 0,
+              ready: 0,
+              blocked: 0,
+              shaping: 0,
+              superseded: 0,
+              composted: 0,
+              completionRatio: 0,
+              allChildrenTerminal: true,
+            },
+            edges: [],
+            artifacts: [],
+            runs: [],
+            events: [],
+            heritagePreview: {
+              sourceWorkId: w.id,
+              sourceTitle: w.title,
+              sourceStatus: w.status,
+              sourceProjectKey: w.projectKey,
+              extractedAt: w.updatedAt,
+              livingSpec: w.livingSpec,
+              acceptance: w.acceptance,
+              items: [],
+            },
+            mount: null,
+            linkedCwd: null,
+          },
+        };
+      },
+      performWorkAction: async (_nid, req) => {
+        performedActions.push(req);
+        return { ok: true };
+      },
+    };
+
+    const renderApp = () =>
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge: appBridge,
+            snapshot: makeAppSnap(),
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(App, null),
+      );
+
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Enter s-1 conversation from ledger row -> drawer -> 进入主对话 →
+    const targetRow = container.querySelector(
+      `[data-testid="ledger-list-row-${highRiskReviewWork.id}"] .ledger-row-main`,
+    );
+    assert.ok(targetRow, "expected high-risk review work row in ledger");
+    await act(async () => {
+      targetRow!.click();
+      await Promise.resolve();
+    });
+    const enterMainBtn = container.querySelector(
+      '[data-testid="work-stage-enter-main-session"]',
+    );
+    assert.ok(enterMainBtn, "expected 进入主对话 → button in drawer");
+    await act(async () => {
+      enterMainBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // (1) ConversationPane WorkStageBar ✓ 确认通过 MUST open WorkFrictionConfirm instead of direct approve
+    const threadApproveBtn = container.querySelector(
+      '[data-testid="work-stage-bar-approve-thread"]',
+    );
+    assert.ok(threadApproveBtn, "expected thread WorkStageBar approve button");
+    await act(async () => {
+      threadApproveBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      0,
+      "high-risk thread WorkStageBar approve must NOT bypass WorkFrictionConfirm",
+    );
+    const modal1 = container.querySelector('[data-testid="work-friction-confirm"]');
+    assert.ok(modal1, "expected WorkFrictionConfirm modal from ConversationPane");
+    const cbs1 = modal1!.querySelectorAll('input[type="checkbox"]');
+    assert.ok(cbs1.length > 0, "expected friction checklist items");
+    for (const cb of cbs1) {
+      await act(async () => {
+        cb.click();
+      });
+    }
+    await act(async () => {
+      modal1!.querySelector('[data-testid="work-friction-submit"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(performedActions.length, 1);
+    assert.equal(performedActions[0]?.action, "approve");
+    assert.equal(performedActions[0]?.frictionAck?.confirmed, true);
+    assert.ok((performedActions[0]?.checkedItems?.length ?? 0) > 0);
+
+    // (2) Open thread Right-Dock on a conflict card -> clicking 留旧（放弃当前）MUST open
+    // WorkFrictionConfirm directly in App (preserving resolution="compost_self" without navigating away)
+    activeHighRiskCard = {
+      ...highRiskCard,
+      kind: "conflict",
+      l1: {
+        ...highRiskCard.l1,
+        badge: "方案分歧",
+        deltaLine: "与现有部署方案存在分歧，请裁决保留方向",
+      },
+    };
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="thread-work-signal-chip"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const threadDock = container.querySelector('[data-testid="thread-work-dock"]');
+    assert.ok(threadDock, "expected thread-work-dock open");
+    const conflictStrip = threadDock!.querySelector(
+      `[data-testid="work-conflict-strip-${highRiskReviewWork.id}"]`,
+    );
+    assert.ok(conflictStrip, "expected inline conflict strip inside thread-work-dock");
+    const keepOldBtn = [...conflictStrip!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("留旧"),
+    );
+    assert.ok(keepOldBtn, "expected 留旧（放弃当前） button in thread right-dock");
+    await act(async () => {
+      keepOldBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      1,
+      "thread right-dock conflict action must NOT bypass WorkFrictionConfirm",
+    );
+    const modal2 = container.querySelector('[data-testid="work-friction-confirm"]');
+    assert.ok(modal2, "expected WorkFrictionConfirm modal directly in conversation canvas");
+    assert.ok(
+      container.querySelector('[data-testid="work-stage-bar-thread"]'),
+      "must remain in conversation canvas rather than silently navigating to WorkItemHomeView",
+    );
+    for (const cb of modal2!.querySelectorAll('input[type="checkbox"]')) {
+      await act(async () => {
+        cb.click();
+      });
+    }
+    await act(async () => {
+      modal2!.querySelector('[data-testid="work-friction-submit"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(performedActions.length, 2);
+    assert.equal(performedActions[1]?.action, "resolve_conflict");
+    assert.equal(performedActions[1]?.resolution, "compost_self");
+    assert.equal(performedActions[1]?.frictionAck?.confirmed, true);
+
+    // (3) WorkItemHomeView (inside WorkLedgerView): WorkStageBar ✓ 确认通过 + ··· → 手动调整状态 → 已完成
+    const updateCalls: WorkUpdateRequest[] = [];
+    const homeBridge: RendererBridge = {
+      ...appBridge,
+      updateWork: async (_nid, req) => {
+        updateCalls.push(req);
+        return { ok: true, work: highRiskActiveWork };
+      },
+    };
+    const renderHomeInLedger = (selectedWorkId: WorkId) =>
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: homeBridge,
+              snapshot: customSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(WorkLedgerView, {
+            snapshot: customSnap,
+            selectedWorkId,
+            onSelectWorkId: () => {},
+            onSelectSession: () => {},
+          }),
+        ),
+      );
+
+    await act(async () => {
+      root.render(renderHomeInLedger(highRiskReviewWork.id));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-stage-bar-approve-page"]')!
+        .click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      2,
+      "WorkItemHomeView WorkStageBar approve must NOT bypass WorkFrictionConfirm",
+    );
+    const modal3 = container.querySelector('[data-testid="work-friction-confirm"]');
+    assert.ok(modal3, "expected WorkFrictionConfirm on WorkItemHomeView approve");
+    await act(async () => {
+      modal3!.querySelector('[data-testid="work-friction-cancel"]')!.click();
+    });
+
+    // Switch to active high-risk work -> ··· → 手动调整状态 → 已完成 must open WorkFrictionConfirm (NOT updateWork)
+    await act(async () => {
+      root.render(renderHomeInLedger(highRiskActiveWork.id));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-more-btn"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-status-opt-done"]')!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      updateCalls.length,
+      0,
+      "manual status → done on high-risk work must NOT call raw updateWork",
+    );
+    const modal4 = container.querySelector('[data-testid="work-friction-confirm"]');
+    assert.ok(
+      modal4,
+      "manual ··· → 手动调整状态 → 已完成 on high-risk work must open WorkFrictionConfirm",
+    );
+    for (const cb of modal4!.querySelectorAll('input[type="checkbox"]')) {
+      await act(async () => {
+        cb.click();
+      });
+    }
+    await act(async () => {
+      modal4!.querySelector('[data-testid="work-friction-submit"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(performedActions.length, 3);
+    assert.equal(performedActions[2]?.workId, highRiskActiveWork.id);
+    assert.equal(performedActions[2]?.action, "approve");
+    assert.equal(performedActions[2]?.toStatus, "done");
+    assert.equal(performedActions[2]?.frictionAck?.confirmed, true);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P0-3 & P2 regression: WorkItemHomeView conflict compost_self and keep_both preserve exact resolution through WorkFrictionConfirm and refresh WorkItemHomeView", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const conflictWork = makeWork({
+    id: "wrk_conflict_prop" as WorkId,
+    title: "方案冲突：认证路由",
+    status: "blocked",
+  });
+  const conflictCard: WorkGlassBoxCardDto = {
+    ...makeCard(conflictWork),
+    kind: "conflict",
+    l1: {
+      ...makeCard(conflictWork).l1,
+      risk: "high",
+      reversible: false,
+      intentionalFriction: true,
+    },
+  };
+
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = buildFixtureSnapshot("normal");
+  const snap: DesktopSnapshot = {
+    ...baseSnap,
+    workByNode: {
+      ...baseSnap.workByNode,
+      local: {
+        ...baseSnap.workByNode!.local!,
+        works: [conflictWork, ...(baseSnap.workByNode!.local!.works ?? [])],
+        cardsByWorkId: {
+          ...baseSnap.workByNode!.local!.cardsByWorkId,
+          [conflictWork.id]: conflictCard,
+        },
+      },
+    },
+  };
+
+  let detailLoadCount = 0;
+  const actions: WorkActionRequest[] = [];
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkDetail: async () => {
+      detailLoadCount += 1;
+      return {
+        ok: true,
+        detail: {
+          ok: true,
+          work: conflictWork,
+          card: conflictCard,
+          children: [],
+          parents: [],
+          parentProgress: {
+            parentId: conflictWork.id,
+            total: 0,
+            done: 0,
+            active: 0,
+            review: 0,
+            ready: 0,
+            blocked: 0,
+            shaping: 0,
+            superseded: 0,
+            composted: 0,
+            completionRatio: 0,
+            allChildrenTerminal: true,
+          },
+          edges: [],
+          artifacts: [],
+          runs: [],
+          events: [],
+          heritagePreview: {
+            sourceWorkId: conflictWork.id,
+            sourceTitle: conflictWork.title,
+            sourceStatus: conflictWork.status,
+            sourceProjectKey: conflictWork.projectKey,
+            extractedAt: conflictWork.updatedAt,
+            livingSpec: conflictWork.livingSpec,
+            acceptance: conflictWork.acceptance,
+            items: [],
+          },
+          mount: null,
+          linkedCwd: null,
+        },
+      };
+    },
+    performWorkAction: async (_nid, req) => {
+      actions.push(req);
+      return { ok: true };
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkLedgerView, {
+              snapshot: snap,
+              selectedWorkId: conflictWork.id,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const initialLoads = detailLoadCount;
+    assert.ok(initialLoads >= 1);
+
+    const conflictStrip = container.querySelector(
+      `[data-testid="work-conflict-strip-${conflictWork.id}"]`,
+    );
+    assert.ok(conflictStrip, "expected conflict strip in WorkItemHomeView");
+
+    // 1. Click "留旧（放弃当前）" -> compost_self MUST NOT invert to supersede_peer
+    const compostSelfBtn = conflictStrip!
+      .querySelectorAll("button")
+      .find((b) => b.textContent.includes("留旧"));
+    assert.ok(compostSelfBtn, "expected 留旧（放弃当前） button");
+    await act(async () => {
+      compostSelfBtn!.click();
+    });
+    const modalCompost = container.querySelector(
+      '[data-testid="work-friction-confirm"]',
+    )!;
+    assert.ok(modalCompost, "expected WorkFrictionConfirm for compost_self");
+    for (const cb of modalCompost.querySelectorAll('input[type="checkbox"]')) {
+      await act(async () => {
+        cb.click();
+      });
+    }
+    await act(async () => {
+      modalCompost.querySelector('[data-testid="work-friction-submit"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]?.action, "resolve_conflict");
+    assert.equal(
+      actions[0]?.resolution,
+      "compost_self",
+      "compost_self must propagate intact without inverting to supersede_peer",
+    );
+    assert.ok(
+      detailLoadCount > initialLoads,
+      "confirming friction must increment homeRefreshSeq and reload WorkItemHomeView detail",
+    );
+
+    const afterCompostLoads = detailLoadCount;
+
+    // 2. Click "折中保留" -> keep_both MUST NOT invert to supersede_peer
+    const keepBothBtn = conflictStrip!
+      .querySelectorAll("button")
+      .find((b) => b.textContent.includes("折中保留"));
+    assert.ok(keepBothBtn, "expected 折中保留 button");
+    await act(async () => {
+      keepBothBtn!.click();
+    });
+    const modalKeepBoth = container.querySelector(
+      '[data-testid="work-friction-confirm"]',
+    )!;
+    assert.ok(modalKeepBoth, "expected WorkFrictionConfirm for keep_both");
+    for (const cb of modalKeepBoth.querySelectorAll('input[type="checkbox"]')) {
+      await act(async () => {
+        cb.click();
+      });
+    }
+    await act(async () => {
+      modalKeepBoth
+        .querySelector('[data-testid="work-friction-submit"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(actions.length, 2);
+    assert.equal(actions[1]?.action, "resolve_conflict");
+    assert.equal(
+      actions[1]?.resolution,
+      "keep_both",
+      "keep_both must propagate intact without inverting to supersede_peer",
+    );
+    assert.ok(
+      detailLoadCount > afterCompostLoads,
+      "confirming second friction must also refresh WorkItemHomeView detail",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-2 regression: clicking an acceptance evidence link and then expanding a second artifact keeps the second artifact open without snapping back", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const reviewWork = makeWork({
+    id: "wrk_evidence_nosnap" as WorkId,
+    status: "review",
+    acceptance: ["确认立项文档", "确认复核证据"],
+  });
+  const checks: WorkAcceptanceCheckDto[] = [
+    {
+      text: "确认立项文档",
+      verdict: "attention",
+      evidence: "查看立项期文档",
+      artifactId: "art_first_shaping" as WorkArtifactId,
+    },
+  ];
+  const artifacts: WorkArtifactDto[] = [
+    {
+      id: "art_second_review" as WorkArtifactId,
+      workId: reviewWork.id,
+      runId: null,
+      kind: "proof",
+      title: "验收期测试报告",
+      contentHash: "h_sec",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "second summary",
+      l2Detail: {},
+      stage: "review",
+      originRoleId: "reviewer",
+      createdAt: "2026-12-26T03:00:00.000Z",
+    },
+    {
+      id: "art_first_shaping" as WorkArtifactId,
+      workId: reviewWork.id,
+      runId: null,
+      kind: "spec",
+      title: "立项期方案文档",
+      contentHash: "h_fst",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "first summary",
+      l2Detail: {},
+      stage: "shaping",
+      originRoleId: "planner",
+      createdAt: "2026-12-26T01:00:00.000Z",
+    },
+  ];
+
+  const baseBridge = createMockBridge("normal");
+  const snap = buildFixtureSnapshot("normal");
+  const card: WorkGlassBoxCardDto = {
+    ...makeCard(reviewWork),
+    l2: { ...makeCard(reviewWork).l2, acceptanceChecks: checks },
+  };
+  const detail: WorkDetailResponse = {
+    ok: true,
+    work: reviewWork,
+    card,
+    children: [],
+    parents: [],
+    parentProgress: {
+      parentId: reviewWork.id,
+      total: 0,
+      done: 0,
+      active: 0,
+      review: 0,
+      ready: 0,
+      blocked: 0,
+      shaping: 0,
+      superseded: 0,
+      composted: 0,
+      completionRatio: 0,
+      allChildrenTerminal: true,
+    },
+    edges: [],
+    artifacts,
+    runs: [],
+    events: [],
+    heritagePreview: {
+      sourceWorkId: reviewWork.id,
+      sourceTitle: reviewWork.title,
+      sourceStatus: reviewWork.status,
+      sourceProjectKey: reviewWork.projectKey,
+      extractedAt: reviewWork.updatedAt,
+      livingSpec: reviewWork.livingSpec,
+      acceptance: reviewWork.acceptance,
+      items: [],
+    },
+    mount: null,
+    linkedCwd: null,
+    acceptanceChecks: checks,
+  };
+
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkDetail: async () => ({ ok: true, detail }),
+    readWorkArtifact: async (_nid, q) => ({
+      ok: true,
+      data: {
+        ok: true,
+        layer: "l3",
+        artifact: artifacts.find((a) => a.id === q.artifactId)!,
+        cas: {
+          content:
+            q.artifactId === "art_first_shaping"
+              ? "BODY_FIRST_SHAPING_SPEC"
+              : "BODY_SECOND_REVIEW_PROOF",
+          truncated: false,
+          totalBytes: 32,
+          contentHash:
+            q.artifactId === "art_first_shaping" ? "h_fst" : "h_sec",
+        },
+      },
+    }),
+  };
+
+  const renderDrawer = (revision: number) =>
+    React.createElement(
+      MetisBridgeContext.Provider,
+      {
+        value: {
+          bridge: testBridge,
+          snapshot: snap,
+          theme: "dark",
+          setTheme: () => {},
+        },
+      },
+      React.createElement(WorkStageDrawer, {
+        nodeId: "local",
+        work: { ...reviewWork, revision },
+        card,
+        allWorks: [reviewWork],
+        hostWorkspaces: [],
+        onQuickAction: async () => {},
+        onRequestFriction: () => {},
+        onMountWorkspace: async () => {},
+        onInheritHeritage: async () => {},
+      }),
+    );
+
+  try {
+    await act(async () => {
+      root.render(renderDrawer(1));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Click evidence link for art_first_shaping
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-acc-evidence-art_first_shaping"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(container.textContent.includes("BODY_FIRST_SHAPING_SPEC"));
+    assert.equal(
+      container
+        .querySelector(
+          '[data-testid="work-stage-artifact-art_first_shaping"] .work-stage-artifact-head',
+        )
+        ?.getAttribute("aria-expanded"),
+      "true",
+    );
+
+    // 2. Now click the second artifact (art_second_review) -> must expand & stay open (NO snap-back!)
+    await act(async () => {
+      container
+        .querySelector(
+          '[data-testid="work-stage-artifact-art_second_review"] .work-stage-artifact-head',
+        )!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(
+      container
+        .querySelector(
+          '[data-testid="work-stage-artifact-art_second_review"] .work-stage-artifact-head',
+        )
+        ?.getAttribute("aria-expanded"),
+      "true",
+      "second artifact must remain expanded after artifactReadMap updates",
+    );
+    assert.equal(
+      container
+        .querySelector(
+          '[data-testid="work-stage-artifact-art_first_shaping"] .work-stage-artifact-head',
+        )
+        ?.getAttribute("aria-expanded"),
+      "false",
+      "first evidence artifact must NOT snap back open",
+    );
+    assert.ok(container.textContent.includes("BODY_SECOND_REVIEW_PROOF"));
+
+    // 3. Re-render parent (simulating prop update) -> second artifact still stays open
+    await act(async () => {
+      root.render(renderDrawer(1));
+      await Promise.resolve();
+    });
+    assert.equal(
+      container
+        .querySelector(
+          '[data-testid="work-stage-artifact-art_second_review"] .work-stage-artifact-head',
+        )
+        ?.getAttribute("aria-expanded"),
+      "true",
+      "second artifact must stay expanded across subsequent re-renders",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal) are open dismisses ONLY the top-most layer", async () => {
+  const { win, MiniEvent, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const bridge = createMockBridge("normal");
+    await bridge.loadWorkDigest?.("local");
+    await bridge.loadWorkBridge?.("local");
+    await bridge.selectSession("s-1", { hostId: "local" });
+    let snap = await bridge.getSnapshot();
+
+    const renderApp = () =>
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge,
+            snapshot: snap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(App, null),
+      );
+
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Navigate into s-1 conversation (linked to wrk_bridge_desktop)
+    const bridgeRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_bridge_desktop"] .ledger-row-main',
+    );
+    assert.ok(bridgeRow);
+    await act(async () => {
+      bridgeRow!.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-stage-enter-main-session"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    snap = await bridge.getSnapshot();
+    await act(async () => {
+      root.render(renderApp());
+      await Promise.resolve();
+    });
+
+    // Open thread Work dock (Layer 5)
+    await act(async () => {
+      container.querySelector('[data-testid="thread-work-signal-chip"]')!.click();
+      await Promise.resolve();
+    });
+    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+
+    // Open QuickSummon (Layer 3) via TopBar Metis orb
+    await act(async () => {
+      container.querySelector('[data-testid="topbar-metis-orb"]')!.click();
+      await Promise.resolve();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="quick-summon-bar"]'),
+      "expected QuickSummon open on top of thread-work-dock",
+    );
+
+    // 1st Esc: MUST dismiss ONLY QuickSummon; thread-work-dock stays open!
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-bar"]'),
+      null,
+      "1st Esc must close QuickSummon",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="thread-work-dock"]'),
+      "1st Esc must NOT simultaneously close thread-work-dock",
+    );
+
+    // Open a modal (WorkSendBackModal via thread WorkStageBar sendback) on top of thread-work-dock
+    const sendBackTrigger = container.querySelector(
+      '[data-testid="work-stage-bar-sendback-trigger-thread"]',
+    );
+    if (sendBackTrigger) {
+      await act(async () => {
+        sendBackTrigger.click();
+      });
+      await act(async () => {
+        container.querySelector('[data-testid="work-sendback-opt-active"]')!.click();
+      });
+      assert.ok(
+        win.document.body.querySelector('[data-testid="work-sendback-modal"]'),
+        "expected WorkSendBackModal open on top of thread-work-dock",
+      );
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
+        await Promise.resolve();
+      });
+      assert.equal(
+        win.document.body.querySelector('[data-testid="work-sendback-modal"]'),
+        null,
+        "Esc on modal must dismiss only WorkSendBackModal",
+      );
+      assert.ok(
+        container.querySelector('[data-testid="thread-work-dock"]'),
+        "Esc on modal must leave thread-work-dock open",
+      );
+    }
+
+    // Final Esc: now dismisses thread-work-dock (Layer 5)
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="thread-work-dock"]'),
+      null,
+      "subsequent Esc must close thread-work-dock",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-3 regression: open .work-split-menu-pop blocks j/k/a/x keyboard shortcuts in WorkLedgerView", async () => {
+  const { win, MiniEvent, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const reviewWork1 = makeWork({
+    id: "wrk_split_guard_1" as WorkId,
+    title: "验收项 A（测试菜单拦截）",
+    status: "review",
+  });
+  const reviewWork2 = makeWork({
+    id: "wrk_split_guard_2" as WorkId,
+    title: "验收项 B（不应切换至此）",
+    status: "review",
+  });
+
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = buildFixtureSnapshot("normal");
+  const snap: DesktopSnapshot = {
+    ...baseSnap,
+    workByNode: {
+      ...baseSnap.workByNode,
+      local: {
+        ...baseSnap.workByNode!.local!,
+        works: [reviewWork1, reviewWork2],
+        cardsByWorkId: {
+          [reviewWork1.id]: makeCard(reviewWork1),
+          [reviewWork2.id]: makeCard(reviewWork2),
+        },
+        bridge: undefined,
+      },
+    },
+  };
+
+  const actions: WorkActionRequest[] = [];
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    loadWorkBridge: async () => ({
+      ok: true,
+      supported: false,
+    }),
+    getWorkStream: async () => ({ ok: true, supported: false }),
+    performWorkAction: async (_nid, req) => {
+      actions.push(req);
+      return { ok: true };
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkLedgerView, {
+              snapshot: snap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Press j to inspect first review work in WorkStageDrawer
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "j" }));
+    });
+    const drawerBefore = container.querySelector('[data-testid="work-stage-drawer"]');
+    assert.ok(drawerBefore);
+    assert.ok(drawerBefore!.textContent.includes(reviewWork1.title));
+
+    // Open the split send-back popover (.work-split-menu-pop)
+    const sendBackTrigger = container.querySelector(
+      '[data-testid="work-decision-sendback-trigger"]',
+    );
+    assert.ok(sendBackTrigger, "expected send-back split menu trigger in drawer");
+    await act(async () => {
+      sendBackTrigger!.click();
+    });
+    assert.ok(
+      container.querySelector(".work-split-menu-pop"),
+      "expected .work-split-menu-pop open in DOM",
+    );
+
+    // Move focus back to body so DOM overlay selector guard is directly exercised
+    win.document.body.focus();
+
+    // Dispatch j, k, x, a -> ALL must be blocked while .work-split-menu-pop is open
+    for (const key of ["j", "k", "x", "a"]) {
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key }));
+      });
+    }
+
+    assert.equal(
+      container.querySelector('[data-testid="ledger-bulk-bar"]'),
+      null,
+      "x must be blocked while .work-split-menu-pop is open",
+    );
+    assert.equal(
+      actions.length,
+      0,
+      "a must be blocked while .work-split-menu-pop is open",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-stage-drawer"]')
+        ?.textContent.includes(reviewWork1.title),
+      "j/k must NOT change inspected work while .work-split-menu-pop is open",
+    );
+    assert.ok(
+      container.querySelector(".work-split-menu-pop"),
+      ".work-split-menu-pop must still be open",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-1 & P1-5 regression: resolveEffectiveMainlineStage respects traits.blockedFromStage and WorkItemHomeView excludes archived/cross-host/subagent/sidecar sessions from topLevelBoundSessions", async () => {
+  // 1. Unit checks for resolveEffectiveMainlineStage with traits.blockedFromStage
+  assert.equal(
+    resolveEffectiveMainlineStage(
+      makeWork({
+        status: "blocked",
+        traits: { blockedFromStage: "review" },
+      }),
+      0,
+    ),
+    "review",
+  );
+  assert.equal(
+    resolveEffectiveMainlineStage(
+      makeWork({
+        status: "blocked",
+        traits: { blockedFromStage: "shaping" },
+      }),
+      3,
+    ),
+    "shaping",
+  );
+  assert.equal(
+    resolveEffectiveMainlineStage(
+      makeWork({
+        status: "blocked",
+        liveExecution: {
+          state: "waiting_human",
+          stage: "active",
+          runId: null,
+          sessionId: null,
+          roleId: null,
+          stopReason: null,
+          summary: null,
+          updatedAt: "2026-12-26T00:00:00.000Z",
+        },
+      }),
+      0,
+    ),
+    "active",
+  );
+  assert.equal(
+    resolveEffectiveMainlineStage(makeWork({ status: "blocked" }), 0),
+    "ready",
+  );
+  assert.equal(
+    resolveEffectiveMainlineStage(makeWork({ status: "blocked" }), 2),
+    "active",
+  );
+
+  // 2. Unit check: resolvePrimaryTopLevelSession NEVER falls back to archived sessions
+  const archivedOnly = makeV21Session({
+    id: "ses_archived_only",
+    hostId: "local",
+    archived: true,
+    title: "已归档旧对话",
+  });
+  assert.equal(
+    resolvePrimaryTopLevelSession({
+      activeSession: archivedOnly,
+      boundSessions: [archivedOnly],
+      allSessions: [archivedOnly],
+      preferredSessionId: archivedOnly.id,
+    }),
+    null,
+    "resolvePrimaryTopLevelSession must NEVER return an archived session",
+  );
+
+  // 3. Component test: WorkItemHomeView excludes archived, cross-host, subagent, and sidecar from topLevelBoundSessions
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const targetWork = makeWork({
+    id: "wrk_session_filter" as WorkId,
+    title: "跨主机与归档会话过滤验证",
+    status: "active",
+  });
+  const localActive = makeV21Session({
+    id: "ses_local_active",
+    hostId: "local",
+    title: "本机活跃主对话",
+    roleId: "orchestrator",
+    archived: false,
+  });
+  const localArchived = makeV21Session({
+    id: "ses_local_archived",
+    hostId: "local",
+    title: "本机已归档对话（不得出现）",
+    archived: true,
+    pendingWorkId: targetWork.id,
+  });
+  const remoteActive = makeV21Session({
+    id: "ses_remote_active",
+    hostId: "remote-gpu",
+    title: "跨主机远程对话（不得出现）",
+    archived: false,
+    pendingWorkId: targetWork.id,
+  });
+  const localSubagent = makeV21Session({
+    id: "ses_local_subagent",
+    hostId: "local",
+    title: "worker 子代理（归入子代理区）",
+    origin: "subagent",
+    parentSessionId: "ses_local_active",
+    subagentLabel: "worker · 独立执行",
+    pendingWorkId: targetWork.id,
+  });
+  const localSidecar = makeV21Session({
+    id: "ses_local_sidecar",
+    hostId: "local",
+    title: "边栏副驾驶（不得出现）",
+    origin: "sidecar",
+    pendingWorkId: targetWork.id,
+  });
+
+  const baseBridge = createMockBridge("normal");
+  const snap = buildFixtureSnapshot("normal");
+  const bridgeData = {
+    ...snap.workByNode!.local!.bridge!,
+    sessionBindings: {
+      ses_local_active: targetWork.id,
+      ses_local_archived: targetWork.id,
+      ses_remote_active: targetWork.id,
+      ses_local_subagent: targetWork.id,
+      ses_local_sidecar: targetWork.id,
+    },
+  };
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkDetail: async () => ({
+      ok: true,
+      detail: {
+        ok: true,
+        work: targetWork,
+        card: makeCard(targetWork),
+        children: [],
+        parents: [],
+        parentProgress: {
+          parentId: targetWork.id,
+          total: 0,
+          done: 0,
+          active: 0,
+          review: 0,
+          ready: 0,
+          blocked: 0,
+          shaping: 0,
+          superseded: 0,
+          composted: 0,
+          completionRatio: 0,
+          allChildrenTerminal: true,
+        },
+        edges: [],
+        artifacts: [],
+        runs: [],
+        events: [],
+        heritagePreview: {
+          sourceWorkId: targetWork.id,
+          sourceTitle: targetWork.title,
+          sourceStatus: targetWork.status,
+          sourceProjectKey: targetWork.projectKey,
+          extractedAt: targetWork.updatedAt,
+          livingSpec: targetWork.livingSpec,
+          acceptance: targetWork.acceptance,
+          items: [],
+        },
+        mount: null,
+        linkedCwd: null,
+      },
+    }),
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: targetWork.id,
+              bridgeData,
+              allWorks: [targetWork],
+              sessions: [
+                localActive,
+                localArchived,
+                remoteActive,
+                localSubagent,
+                localSidecar,
+              ],
+              hostWorkspaces: [],
+              installedPacks: [],
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const railText =
+      container.querySelector('[data-testid="work-home-rail"]')?.textContent ??
+      "";
+    assert.ok(
+      railText.includes("本机活跃主对话"),
+      "current-host active top-level session must appear in WorkItemHomeView rail",
+    );
+    assert.equal(
+      railText.includes("本机已归档对话（不得出现）"),
+      false,
+      "archived session must be excluded from topLevelBoundSessions",
+    );
+    assert.equal(
+      railText.includes("跨主机远程对话（不得出现）"),
+      false,
+      "cross-host session must be excluded from topLevelBoundSessions",
+    );
+    assert.equal(
+      railText.includes("边栏副驾驶（不得出现）"),
+      false,
+      "sidecar session must be excluded from topLevelBoundSessions",
+    );
+    assert.equal(
+      railText.includes("worker 子代理（归入子代理区）"),
+      false,
+      "subagent must NOT appear in topLevelBoundSessions list",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="work-home-subagents-toggle"]'),
+      "subagent should still be grouped under the collapsible subagents drawer",
+    );
   } finally {
     await act(async () => {
       root.unmount();
