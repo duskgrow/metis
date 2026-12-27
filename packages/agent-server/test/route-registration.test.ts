@@ -61,6 +61,10 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
       registered.get(ACP_ROUTES.sessionElicitation),
       ['POST'],
     )
+    assert.deepEqual(
+      registered.get(ACP_ROUTES.diagnostics),
+      ['GET'],
+    )
     for (const path of Object.values(METIS_RUNTIME_ROUTES)) {
       assert.ok(
         registered.has(path),
@@ -151,8 +155,9 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.autopilot), ['GET', 'POST'])
     assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
-    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite, work/sidecar, or Phase 2A/2B dirs
+    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite, acp-sessions/index.sqlite, work/sidecar, or Phase 2A/2B dirs
     assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+    assert.equal(existsSync(join(dir, 'acp-sessions', 'index.sqlite')), false)
     assert.equal(existsSync(join(dir, 'work', 'sidecar')), false)
     assert.equal(existsSync(join(dir, 'roles')), false)
     assert.equal(existsSync(join(dir, 'acp-overlay')), false)

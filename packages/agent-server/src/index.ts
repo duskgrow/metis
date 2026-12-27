@@ -347,6 +347,7 @@ import {
   type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
+  type AcpMemoryDiagnostics,
   type AcpPendingElicitationView,
   type AcpPendingPermissionView,
   type AcpQuestionRequestSessionEvent,
@@ -1280,6 +1281,7 @@ export {
   type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
+  type AcpMemoryDiagnostics,
   type AcpPendingElicitationView,
   type AcpPendingPermissionView,
   type AcpQuestionRequestSessionEvent,
@@ -2033,6 +2035,7 @@ export function apply(
     { path: ACP_ROUTES.sessionArchive, methods: ["POST"] },
     { path: ACP_ROUTES.sessionRestore, methods: ["POST"] },
     { path: ACP_ROUTES.sessionDelete, methods: ["POST"] },
+    { path: ACP_ROUTES.diagnostics, methods: ["GET"] },
   ];
 
   if (typeof ctx.connection?.fetch?.register === "function") {

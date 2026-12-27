@@ -1172,6 +1172,22 @@ export interface AcpEngineServiceLike {
     },
   ): Promise<HostSessionRewindResponse>
   getSessionEvents?(sessionId: string, sinceSeq?: number): AcpSessionEventsResultLike
+  getSessionEventsAsync?(
+    sessionId: string,
+    opts?: {
+      readonly sinceSeq?: number
+      readonly waitMs?: number
+      readonly includeMeta?: boolean
+      readonly metaVersion?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<
+    Omit<AcpSessionEventsResultLike, 'session'> & {
+      readonly session:
+        | AcpSessionViewLike
+        | Omit<AcpSessionViewLike, 'availableCommands' | 'configOptions'>
+    }
+  >
   hydrateSessionEvents?(sessionId: string, opts?: { readonly force?: boolean }): Promise<void>
   refreshAgySubagents?(opts?: { readonly force?: boolean }): Promise<void>
   refreshSessionArtifacts?(sessionId: string): Promise<{
@@ -6541,11 +6557,11 @@ export function createAcpEngineRuntime(
 
     async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
       await ensureLoaded()
-      if (typeof acpService.getSessionEvents !== 'function') {
+      if (
+        typeof acpService.getSessionEvents !== 'function' &&
+        typeof acpService.getSessionEventsAsync !== 'function'
+      ) {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 事件服务不可用')
-      }
-      if (typeof acpService.hydrateSessionEvents === 'function') {
-        await acpService.hydrateSessionEvents(query.sessionId).catch(() => {})
       }
 
       const sinceSeq =
@@ -6557,7 +6573,28 @@ export function createAcpEngineRuntime(
           ? Math.floor(query.limit)
           : undefined
 
-      const raw = acpService.getSessionEvents(query.sessionId, sinceSeq)
+      // P1-1: Use atomic pinned getSessionEventsAsync when available so hydration and event reading
+      // happen under one pin scope with zero unpinned eviction gap and zero sync readFileSync thrashing.
+      let raw: AcpSessionEventsResultLike
+      if (typeof acpService.getSessionEventsAsync === 'function') {
+        const asyncRes = await acpService.getSessionEventsAsync(query.sessionId, {
+          sinceSeq,
+          waitMs: 0,
+        })
+        raw = {
+          ...asyncRes,
+          session: {
+            availableCommands: [],
+            configOptions: [],
+            ...asyncRes.session,
+          },
+        }
+      } else {
+        if (typeof acpService.hydrateSessionEvents === 'function') {
+          await acpService.hydrateSessionEvents(query.sessionId).catch(() => {})
+        }
+        raw = acpService.getSessionEvents!(query.sessionId, sinceSeq)
+      }
       const hasPriorMessages =
         raw.hasPriorMessages !== undefined
           ? raw.hasPriorMessages
@@ -6918,8 +6955,18 @@ export function createAcpEngineRuntime(
       }
 
       let summaryText = ''
-      if (typeof acpService.getSessionEvents === 'function') {
-        const eventsRes = acpService.getSessionEvents(sessionId, beforeSeq)
+      if (
+        typeof acpService.getSessionEventsAsync === 'function' ||
+        typeof acpService.getSessionEvents === 'function'
+      ) {
+        const eventsRes =
+          typeof acpService.getSessionEventsAsync === 'function'
+            ? await acpService.getSessionEventsAsync(sessionId, {
+                sinceSeq: beforeSeq,
+                waitMs: 0,
+              })
+            : (await acpService.hydrateSessionEvents?.(sessionId),
+              acpService.getSessionEvents!(sessionId, beforeSeq))
         const chunks: string[] = []
         for (const env of eventsRes.events) {
           if (env.seq <= beforeSeq) continue

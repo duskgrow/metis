@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
+import { readFile, readdir, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
@@ -89,6 +89,24 @@ import {
   AuthTerminalManager,
   type AuthTerminalSpawnFn,
 } from './auth-terminal-manager.ts'
+import {
+  ACP_PERSISTED_SLIM_VERSION,
+  DEFAULT_MAX_TOOL_CALL_OUTPUT_BYTES,
+  capToolCallSnapshotOutput,
+  estimateEventEnvelopeBytes,
+  estimateEventsArrayBytes,
+  extractPlainTextOnlyToolContent,
+  resolveMaxToolOutputBytes,
+  slimSessionEvent,
+  slimSessionEventEnvelope,
+  slimToolCallSnapshot,
+} from './acp-event-slimmer.ts'
+import {
+  AcpSessionIndexStore,
+  type AcpSessionIndexRow,
+  type AcpSlimmingCandidate,
+  type PersistedAcpSessionMeta,
+} from './acp-session-index.ts'
 import {
   MAX_HOST_RUNTIME_BODY_BYTES,
   toAcpHostSessionSummary,
@@ -239,6 +257,7 @@ export const ACP_ROUTES = {
   sessionArchive: `${ACP_ROUTE_PREFIX}/sessions/archive`,
   sessionRestore: `${ACP_ROUTE_PREFIX}/sessions/restore`,
   sessionDelete: `${ACP_ROUTE_PREFIX}/sessions/delete`,
+  diagnostics: `${ACP_ROUTE_PREFIX}/diagnostics`,
 } as const
 
 export type AcpServiceErrorCode =
@@ -629,8 +648,49 @@ export interface PersistedAcpSessionFile {
   readonly historyRevision?: number
   /** Highest seq affected by coalescing/truncation; cursors below it require a full replay. */
   readonly compactedUpToSeq?: number
+  /** Slim persistence format version (`2` = deduplicated & bounded tool_call outputs + compact JSON). */
+  readonly slimVersion?: 2
+  /** Cached cold-session indicator for whether a user/delegated prompt has been recorded. */
+  readonly hasPriorUserMessage?: boolean
   readonly nextSeq: number
   readonly events: readonly AcpSessionEventEnvelope[]
+}
+
+export interface AcpMemoryDiagnostics {
+  readonly persistedLoaded: boolean
+  readonly startupLoadDurationMs: number
+  readonly startupTotalSessions: number
+  readonly startupIndexHits: number
+  readonly startupIndexedFromJson: number
+  readonly startupSkippedCorrupt: number
+  readonly totalTrackedSessions: number
+  readonly residentHotSessions: number
+  readonly pinnedHotSessions: number
+  readonly evictableHotSessions: number
+  readonly coldSessions: number
+  readonly estimatedHotEventsBytes: number
+  readonly budget: {
+    readonly maxHotSessionEventsBytes: number
+    readonly maxHotSessions: number
+    readonly hotIdleTtlMs: number
+    readonly maxToolOutputBytes: number
+  }
+  readonly counters: {
+    readonly lazyHydrations: number
+    readonly syncFallbackHydrations: number
+    readonly lruEvictions: number
+    readonly ttlEvictions: number
+    readonly evictedEventsBytesTotal: number
+    readonly backgroundSlimmedFiles: number
+    readonly backgroundSlimmedSavedBytes: number
+  }
+  readonly processMemory: {
+    readonly rssBytes: number
+    readonly heapUsedBytes: number
+    readonly heapTotalBytes: number
+    readonly externalBytes: number
+    readonly arrayBuffersBytes: number
+  }
 }
 
 export interface ExecCommandResult {
@@ -691,6 +751,24 @@ export interface MetisAcpServiceOptions {
   readonly getPreferredLoopbackOrigin?: () => string | undefined
   /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform
+  /** Total estimated hot event memory budget in bytes (default 128 MiB; env `METIS_ACP_HOT_EVENTS_MAX_BYTES`). */
+  readonly maxHotSessionEventsBytes?: number
+  /** Maximum number of evictable idle hot sessions kept resident (default 24; env `METIS_ACP_MAX_HOT_SESSIONS`). */
+  readonly maxHotSessions?: number
+  /** Idle TTL in ms after which evictable hot session events are reclaimed (default 30 min; env `METIS_ACP_HOT_IDLE_TTL_MS`). */
+  readonly hotIdleTtlMs?: number
+  /** Maximum byte budget per tool_call output before UTF-8 head/tail truncation (default 256 KiB; env `METIS_ACP_MAX_TOOL_OUTPUT_BYTES`). */
+  readonly maxToolOutputBytes?: number
+  /** Whether to run low-priority background slimming on legacy oversized cold session files (default true). */
+  readonly backgroundSlimmingEnabled?: boolean
+  /** Minimum file size in bytes for background slimming of legacy `slim_version < 2` files (default 256 KiB). */
+  readonly backgroundSlimmingMinBytes?: number
+  /** Initial delay in ms before starting background slimming after startup load (default 15_000). */
+  readonly backgroundSlimmingInitialDelayMs?: number
+  /** Interval in ms between individual background slimming steps (default 1_000). */
+  readonly backgroundSlimmingIntervalMs?: number
+  /** Optional injectable async session file reader for deterministic concurrency tests. */
+  readonly readSessionFile?: (filePath: string) => Promise<string>
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -847,6 +925,17 @@ interface TrackedSession {
   /** In-memory only: canonical built-in Metis MCP server names attached on the active launch/resume/fork. */
   attachedBuiltinMcpServers?: readonly string[]
   artifacts?: readonly MetisSessionArtifact[]
+  persistedFileName: string
+  eventsLoaded: boolean
+  hasPriorUserMessage: boolean
+  persistedEventCount: number
+  persistedCompactedUpToSeq: number
+  estimatedEventsBytes: number
+  lastEventsAccessMs: number
+  eventsPinCount: number
+  eventsDirty: boolean
+  eventsDirtyWhileCold: boolean
+  mutationEpoch: number
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
   compactedUpToSeq: number
@@ -880,6 +969,63 @@ interface DriverQuotaProbeOutcome {
 const IN_MEMORY_COMPACT_THRESHOLD = 4_000
 const MAX_BUFFERED_EVENTS_PER_SESSION = 20_000
 const SESSION_FLUSH_DEBOUNCE_MS = 150
+const DEFAULT_MAX_HOT_SESSION_EVENTS_BYTES = 128 * 1024 * 1024
+const DEFAULT_MAX_HOT_SESSIONS = 24
+const DEFAULT_HOT_IDLE_TTL_MS = 30 * 60 * 1000
+const DEFAULT_BACKGROUND_SLIMMING_MIN_BYTES = 256 * 1024
+const DEFAULT_BACKGROUND_SLIMMING_INITIAL_DELAY_MS = 15_000
+const DEFAULT_BACKGROUND_SLIMMING_INTERVAL_MS = 1_000
+const STARTUP_INDEX_STAT_CONCURRENCY = 16
+const STARTUP_INDEX_JSON_CONCURRENCY = 4
+const STARTUP_INDEX_UPSERT_BATCH_SIZE = 32
+const BACKGROUND_SLIMMING_CANDIDATE_LIMIT = 16
+const BACKGROUND_SLIMMING_MAX_RENAME_RETRIES = 2
+
+function resolveBudgetOption(
+  explicit: number | undefined,
+  envKey: string,
+  fallback: number,
+  minValue: number,
+  allowInfinity = false,
+): number {
+  if (explicit !== undefined) {
+    if (allowInfinity && explicit === Number.POSITIVE_INFINITY) {
+      return Number.POSITIVE_INFINITY
+    }
+    if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= minValue) {
+      return Math.floor(explicit)
+    }
+    console.warn(
+      `[metis-acp] invalid ${envKey} option (${String(explicit)}); falling back to ${fallback}`,
+    )
+    return fallback
+  }
+  const rawEnv = process.env[envKey]
+  if (rawEnv === undefined || rawEnv.trim().length === 0) {
+    return fallback
+  }
+  const parsed = Number(rawEnv.trim())
+  if (!Number.isFinite(parsed) || parsed < minValue) {
+    console.warn(
+      `[metis-acp] invalid ${envKey} (${JSON.stringify(rawEnv)}); falling back to ${fallback}`,
+    )
+    return fallback
+  }
+  return Math.floor(parsed)
+}
+
+function isPriorUserMessageEvent(env: AcpSessionEventEnvelope): boolean {
+  return (
+    (env.event.kind === 'message_chunk' && env.event.role === 'user') ||
+    (env.event.kind === 'session_message' && env.event.role === 'delegated_task')
+  )
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolveImmediate) => {
+    setImmediate(resolveImmediate)
+  })
+}
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
 const AUTO_QUOTA_COOLDOWN_MS = 5 * 60 * 1000
 const LOW_QUOTA_AUTO_COOLDOWN_MS = 60 * 1000
@@ -1095,6 +1241,24 @@ function mergeToolCallSnapshots(
   if (next.rawOutput !== undefined && next.viewPayload === undefined) {
     delete base.viewPayload
   }
+  const prevContentIsPlainText = extractPlainTextOnlyToolContent(prev.content) !== undefined
+  const dropPrevTextContent = next.rawOutput !== undefined && next.textContent === undefined
+  const dropPrevOutputTail =
+    (next.rawOutput !== undefined || next.textContent !== undefined) &&
+    next.outputTail === undefined
+  const dropPrevContent =
+    (next.rawOutput !== undefined || next.textContent !== undefined) &&
+    next.content === undefined &&
+    prevContentIsPlainText
+  if (dropPrevTextContent) {
+    delete base.textContent
+  }
+  if (dropPrevOutputTail) {
+    delete base.outputTail
+  }
+  if (dropPrevContent) {
+    delete base.content
+  }
   return {
     ...(base as unknown as AcpEnrichedToolCallSnapshot),
     toolCallId: next.toolCallId,
@@ -1114,7 +1278,7 @@ function mergeToolCallSnapshots(
         : {}),
     ...(next.content !== undefined
       ? { content: next.content }
-      : prev.content !== undefined
+      : !dropPrevContent && prev.content !== undefined
         ? { content: prev.content }
         : {}),
     ...(next.locations !== undefined
@@ -1129,7 +1293,7 @@ function mergeToolCallSnapshots(
     ...(mergedTerminalIds ? { terminalIds: mergedTerminalIds } : {}),
     ...(next.textContent !== undefined
       ? { textContent: next.textContent }
-      : prev.textContent !== undefined
+      : !dropPrevTextContent && prev.textContent !== undefined
         ? { textContent: prev.textContent }
         : {}),
     ...(mergedStreaming !== undefined ? { streaming: mergedStreaming } : {}),
@@ -1324,6 +1488,8 @@ function mergeUsageSnapshots(
  */
 export function coalesceSessionEvents(
   events: readonly AcpSessionEventEnvelope[],
+  maxToolOutputBytes = DEFAULT_MAX_TOOL_CALL_OUTPUT_BYTES,
+  opts?: { readonly deduplicate?: boolean },
 ): AcpSessionEventEnvelope[] {
   const out: AcpSessionEventEnvelope[] = []
   const lastToolCallIndexByKey = new Map<string, number>()
@@ -1442,7 +1608,13 @@ export function coalesceSessionEvents(
     out.push(env)
   }
 
-  return removedIndices.size > 0 ? out.filter((_, idx) => !removedIndices.has(idx)) : out
+  const compacted = removedIndices.size > 0 ? out.filter((_, idx) => !removedIndices.has(idx)) : out
+  const deduplicate = opts?.deduplicate ?? true
+  return compacted.map((env) =>
+    env.event.kind === 'tool_call'
+      ? slimSessionEventEnvelope(env, { maxOutputBytes: maxToolOutputBytes, deduplicate })
+      : env,
+  )
 }
 
 function findLastCursorId(events: readonly AcpSessionEventEnvelope[]): string | undefined {
@@ -2738,10 +2910,10 @@ function pickRejectPermissionOption(
   return reject?.optionId
 }
 
-function writeJsonFileAtomicSync(filePath: string, payload: unknown): void {
+function writeJsonFileCompactAtomicSync(filePath: string, payload: unknown): void {
   const dir = dirname(filePath)
   mkdirSync(dir, { recursive: true })
-  const serialized = JSON.stringify(payload, null, 2) + '\n'
+  const serialized = JSON.stringify(payload) + '\n'
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
   try {
     writeFileSync(tmpPath, serialized, 'utf8')
@@ -2972,8 +3144,15 @@ async function statAgyTranscriptFile(
   return undefined
 }
 
-function eventSignature(event: AcpSessionEvent): string {
-  return JSON.stringify(event)
+function eventSignature(
+  event: AcpSessionEvent,
+  maxToolOutputBytes = DEFAULT_MAX_TOOL_CALL_OUTPUT_BYTES,
+): string {
+  const normalized =
+    event.kind === 'tool_call'
+      ? slimSessionEvent(event, { maxOutputBytes: maxToolOutputBytes, deduplicate: true })
+      : event
+  return JSON.stringify(normalized)
 }
 
 function isTerminalToolCallStatus(status: string | undefined): boolean {
@@ -2984,6 +3163,7 @@ function diffHydratedTranscriptEvents(
   tracked: TrackedSession,
   state: AgyChildHydrationState | undefined,
   nextEntries: readonly AgySubagentTranscriptEntry[],
+  maxToolOutputBytes = DEFAULT_MAX_TOOL_CALL_OUTPUT_BYTES,
 ): {
   readonly toAppend: readonly AgySubagentTranscriptEntry[]
   readonly emittedCounts: Map<string, number>
@@ -2994,13 +3174,13 @@ function diffHydratedTranscriptEvents(
   for (const env of tracked.events) {
     if (env.event.kind === 'tool_call') {
       const toolCallId = env.event.tool.toolCallId
-      lastEmittedToolSig.set(toolCallId, eventSignature(env.event))
+      lastEmittedToolSig.set(toolCallId, eventSignature(env.event, maxToolOutputBytes))
       lastEmittedToolStatus.set(toolCallId, env.event.tool.status)
     }
   }
   if (!state && tracked.events.length > 0) {
     for (const env of tracked.events) {
-      const sig = eventSignature(env.event)
+      const sig = eventSignature(env.event, maxToolOutputBytes)
       emittedCounts.set(sig, (emittedCounts.get(sig) ?? 0) + 1)
     }
   }
@@ -3018,7 +3198,7 @@ function diffHydratedTranscriptEvents(
     const ev = entry.event
     if (ev.kind === 'tool_call') {
       const toolCallId = ev.tool.toolCallId
-      const sig = eventSignature(ev)
+      const sig = eventSignature(ev, maxToolOutputBytes)
       const prevStatus = lastEmittedToolStatus.get(toolCallId)
       if (lastToolIndex.get(toolCallId) !== i) {
         // Intermediate state for a tool whose final snapshot state is later in
@@ -3047,7 +3227,7 @@ function diffHydratedTranscriptEvents(
       continue
     }
     if (ev.kind === 'terminal_output') continue
-    const sig = eventSignature(ev)
+    const sig = eventSignature(ev, maxToolOutputBytes)
     const occ = (seenInSnapshot.get(sig) ?? 0) + 1
     seenInSnapshot.set(sig, occ)
     const alreadyEmitted = emittedCounts.get(sig) ?? 0
@@ -3088,12 +3268,41 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly metisConfigService?: MetisConfigService
   private readonly getPreferredLoopbackOrigin?: () => string | undefined
   private readonly platform: NodeJS.Platform
+  private readonly sessionIndex: AcpSessionIndexStore
+  private readonly maxHotSessionEventsBytes: number
+  private readonly maxHotSessions: number
+  private readonly hotIdleTtlMs: number
+  private readonly maxToolOutputBytes: number
+  private readonly backgroundSlimmingEnabled: boolean
+  private readonly backgroundSlimmingMinBytes: number
+  private readonly backgroundSlimmingInitialDelayMs: number
+  private readonly backgroundSlimmingIntervalMs: number
+  private readonly readSessionFile: (filePath: string) => Promise<string>
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<DriverQuotaProbeOutcome>>()
   private readonly lastQuotaProbeAt = new Map<string, number>()
   private quotaRevision = 0
   private readonly trackedSessions = new Map<string, TrackedSession>()
+  private readonly hotSessionLru = new Set<string>()
+  private readonly eventsLoadInFlight = new Map<string, Promise<TrackedSession | undefined>>()
+  private readonly agyParentNeedsCorrelation = new Set<string>()
+  private backgroundSlimmingTimer?: ReturnType<typeof setTimeout>
+  private backgroundSlimmingInFlight?: Promise<void>
+  private readonly backgroundSlimmingSkipIds = new Set<string>()
+  private readonly backgroundSlimmingRetryCounts = new Map<string, number>()
+  private startupLoadDurationMs = 0
+  private startupTotalSessions = 0
+  private startupIndexHits = 0
+  private startupIndexedFromJson = 0
+  private startupSkippedCorrupt = 0
+  private lazyHydrations = 0
+  private syncFallbackHydrations = 0
+  private lruEvictions = 0
+  private ttlEvictions = 0
+  private evictedEventsBytesTotal = 0
+  private backgroundSlimmedFiles = 0
+  private backgroundSlimmedSavedBytes = 0
   private readonly activeMcpTerminalCalls = new Map<string, ActiveMcpTerminalCallEntry[]>()
   private readonly pendingMcpTerminalChunks = new Map<
     string,
@@ -3162,6 +3371,50 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.metisConfigService = options.metisConfigService
     this.getPreferredLoopbackOrigin = options.getPreferredLoopbackOrigin
     this.platform = options.platform ?? process.platform
+    this.sessionIndex = new AcpSessionIndexStore(this.sessionsDir)
+    this.maxHotSessionEventsBytes = resolveBudgetOption(
+      options.maxHotSessionEventsBytes,
+      'METIS_ACP_HOT_EVENTS_MAX_BYTES',
+      DEFAULT_MAX_HOT_SESSION_EVENTS_BYTES,
+      1,
+      true,
+    )
+    this.maxHotSessions = resolveBudgetOption(
+      options.maxHotSessions,
+      'METIS_ACP_MAX_HOT_SESSIONS',
+      DEFAULT_MAX_HOT_SESSIONS,
+      0,
+      true,
+    )
+    this.hotIdleTtlMs = resolveBudgetOption(
+      options.hotIdleTtlMs,
+      'METIS_ACP_HOT_IDLE_TTL_MS',
+      DEFAULT_HOT_IDLE_TTL_MS,
+      0,
+      true,
+    )
+    this.maxToolOutputBytes = resolveMaxToolOutputBytes(options.maxToolOutputBytes)
+    this.backgroundSlimmingEnabled = options.backgroundSlimmingEnabled ?? true
+    this.backgroundSlimmingMinBytes =
+      typeof options.backgroundSlimmingMinBytes === 'number' &&
+      Number.isFinite(options.backgroundSlimmingMinBytes) &&
+      options.backgroundSlimmingMinBytes >= 0
+        ? Math.floor(options.backgroundSlimmingMinBytes)
+        : DEFAULT_BACKGROUND_SLIMMING_MIN_BYTES
+    this.backgroundSlimmingInitialDelayMs =
+      typeof options.backgroundSlimmingInitialDelayMs === 'number' &&
+      Number.isFinite(options.backgroundSlimmingInitialDelayMs) &&
+      options.backgroundSlimmingInitialDelayMs >= 0
+        ? Math.floor(options.backgroundSlimmingInitialDelayMs)
+        : DEFAULT_BACKGROUND_SLIMMING_INITIAL_DELAY_MS
+    this.backgroundSlimmingIntervalMs =
+      typeof options.backgroundSlimmingIntervalMs === 'number' &&
+      Number.isFinite(options.backgroundSlimmingIntervalMs) &&
+      options.backgroundSlimmingIntervalMs >= 0
+        ? Math.floor(options.backgroundSlimmingIntervalMs)
+        : DEFAULT_BACKGROUND_SLIMMING_INTERVAL_MS
+    this.readSessionFile =
+      options.readSessionFile ?? ((filePath: string) => readFile(filePath, 'utf8'))
     this.config = this.loadConfig()
     this.persistedLoadPromise = this.loadPersistedSessionsAsync()
     if (this.sessionPolicyRegistry && this.internalCapabilityBridge) {
@@ -5002,6 +5255,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     for (const tracked of this.trackedSessions.values()) {
       if (tracked.driverId !== driverId || tracked.archived || tracked.origin === 'subagent') continue
+      // Never wake or dirty cold/evicted sessions on background quota refreshes (even if an idle
+      // subprocess is still warm in supervisor); cold sessions receive live quota via engineCache.
+      if (!tracked.eventsLoaded) continue
       this.appendTrackedEvent(tracked, event, ts, false)
       this.scheduleSessionFlush(tracked.sessionId)
     }
@@ -5236,30 +5492,46 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     sessionId: string,
     opts?: { readonly force?: boolean },
   ): Promise<void> {
-    await this.ensurePersistedSessionsLoaded()
-    const tracked = this.trackedSessions.get(sessionId)
-    if (!tracked) return
-    if (this.usesAgyBrainSidecar(tracked)) {
-      await this.syncAgySubagentsForParent(tracked, { force: opts?.force }).catch(() => {})
-      return
-    }
-    if (tracked.origin === 'subagent' && tracked.subagentSource === 'agy-brain') {
-      const parent = tracked.parentSessionId
-        ? this.trackedSessions.get(tracked.parentSessionId)
-        : undefined
-      if (parent && (tracked.state === 'running' || opts?.force)) {
-        await this.syncAgySubagentsForParent(parent, { force: opts?.force }).catch(() => {})
+    await this.withPinnedSessionEvents(sessionId, async () => {
+      const tracked = this.trackedSessions.get(sessionId)
+      if (!tracked) return
+      if (this.usesAgyBrainSidecar(tracked)) {
+        const needsCorrelation = this.agyParentNeedsCorrelation.delete(sessionId)
+        await this.syncAgySubagentsForParent(tracked, {
+          force: opts?.force === true || needsCorrelation,
+        }).catch(() => {})
+        return
       }
-      const current = this.trackedSessions.get(sessionId)
-      if (current) {
-        const appended = await this.hydrateAgySubagentTranscript(current, {
-          force: opts?.force,
-        }).catch(() => 0)
-        if (appended > 0 && parent && current.state === 'running') {
-          await this.syncAgySubagentsForParent(parent, { force: true }).catch(() => {})
+      if (tracked.origin === 'subagent' && tracked.subagentSource === 'agy-brain') {
+        const parent = tracked.parentSessionId
+          ? this.trackedSessions.get(tracked.parentSessionId)
+          : undefined
+        if (parent && (tracked.state === 'running' || opts?.force)) {
+          await this.withPinnedSessionEvents(parent.sessionId, async () => {
+            const latestParent = this.trackedSessions.get(parent.sessionId)
+            if (!latestParent) return
+            const needsCorrelation = this.agyParentNeedsCorrelation.delete(parent.sessionId)
+            await this.syncAgySubagentsForParent(latestParent, {
+              force: opts?.force === true || needsCorrelation,
+            }).catch(() => {})
+          })
+        }
+        const current = this.trackedSessions.get(sessionId)
+        if (current) {
+          const appended = await this.hydrateAgySubagentTranscript(current, {
+            force: opts?.force,
+          }).catch(() => 0)
+          if (appended > 0 && parent && current.state === 'running') {
+            await this.withPinnedSessionEvents(parent.sessionId, async () => {
+              const latestParent = this.trackedSessions.get(parent.sessionId)
+              if (!latestParent) return
+              this.agyParentNeedsCorrelation.delete(parent.sessionId)
+              await this.syncAgySubagentsForParent(latestParent, { force: true }).catch(() => {})
+            })
+          }
         }
       }
-    }
+    })
   }
 
   async reapIdleSessions(): Promise<string[]> {
@@ -5274,6 +5546,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       this.flushSessionNow(tracked)
       this.eventBus.notify(key)
+    }
+    if (!this.disposed) {
+      this.sweepIdleHotSessions()
     }
     return reaped
   }
@@ -5608,6 +5883,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         availableCommands: created.availableCommands,
         plan: null,
         ...(created.tier ? { tier: created.tier } : {}),
+        persistedFileName: `${toSafeSessionKey(sessionKey)}.json`,
+        eventsLoaded: true,
+        hasPriorUserMessage: false,
+        persistedEventCount: 0,
+        persistedCompactedUpToSeq: 0,
+        estimatedEventsBytes: 0,
+        lastEventsAccessMs: session.lastActivityMs,
+        eventsPinCount: 0,
+        eventsDirty: true,
+        eventsDirtyWhileCold: false,
+        mutationEpoch: 0,
         events: [],
         nextSeq: 1,
         compactedUpToSeq: 0,
@@ -5621,6 +5907,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         latestTerminalOutputs: new Map(),
       }
       this.trackedSessions.set(sessionKey, tracked)
+      this.touchHotSessionLru(sessionKey)
       if ((canonicalRoleId || params.origin === 'sidecar') && this.sessionPolicyRegistry) {
         this.sessionPolicyRegistry.bindSessionRole(sessionKey, {
           ...(canonicalRoleId ? { roleId: canonicalRoleId } : {}),
@@ -5645,7 +5932,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (tracked.origin === 'subagent' && tracked.parentSessionId) {
         const parent = this.trackedSessions.get(tracked.parentSessionId)
         if (parent && this.upsertParentSubagentChild(parent, tracked)) {
-          this.scheduleSessionFlush(parent.sessionId)
+          this.flushSessionMetadataOnly(parent)
           this.eventBus.notify(parent.sessionId)
         }
       }
@@ -5657,6 +5944,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       await this.cleanupSessionCapabilities(sessionKey)
       this.trackedSessions.delete(sessionKey)
+      this.hotSessionLru.delete(sessionKey)
       try {
         this.sessionPolicyRegistry?.unbindSession(sessionKey)
       } catch {
@@ -5942,6 +6230,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
     }
+    if (!tracked.eventsLoaded) {
+      this.ensureSessionEventsLoadedSync(tracked)
+    } else {
+      tracked.lastEventsAccessMs = this.now()
+      this.touchHotSessionLru(sessionId)
+    }
     const lastSeq = tracked.nextSeq - 1
     const driver = this.getDriver(tracked.driverId)
     const engine = driver ? this.buildEngineSummary(driver) : undefined
@@ -5954,7 +6248,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       return {
         session: this.toSessionSummary(tracked),
         ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
-        events: coalesceSessionEvents(tracked.events),
+        events: coalesceSessionEvents(tracked.events, this.maxToolOutputBytes, {
+          deduplicate: false,
+        }),
         queuedMessages,
         resetRequired: true,
         ...(engine ? { engine } : {}),
@@ -5964,7 +6260,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const events =
       sinceSeq > 0
         ? tracked.events.filter((e) => e.seq > sinceSeq)
-        : coalesceSessionEvents(tracked.events)
+        : coalesceSessionEvents(tracked.events, this.maxToolOutputBytes, {
+            deduplicate: false,
+          })
     const hasPriorMessages =
       sinceSeq > 0 && tracked.origin === 'subagent'
         ? tracked.compactedUpToSeq > 0 ||
@@ -6003,6 +6301,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     } = {},
   ): Promise<{
     readonly session: AcpSessionSummary | Omit<AcpSessionSummary, 'availableCommands' | 'configOptions'>
+    readonly driverSessionId?: string
     readonly events: readonly AcpSessionEventEnvelope[]
     readonly queuedMessages?: readonly HostQueuedMessageItem[]
     readonly resetRequired?: boolean
@@ -6010,63 +6309,64 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly engine?: AcpEngineSummary
     readonly metaVersion: string
   }> {
-    await this.ensurePersistedSessionsLoaded()
-    await this.hydrateSessionEvents(sessionId)
+    return await this.withPinnedSessionEvents(sessionId, async () => {
+      await this.hydrateSessionEvents(sessionId)
 
-    const sinceSeq =
-      typeof opts.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) && opts.sinceSeq > 0
-        ? Math.floor(opts.sinceSeq)
-        : 0
-    const waitMs = clampSessionEventsWaitMs(opts.waitMs)
-    const clientMetaVersion = opts.metaVersion?.trim() || undefined
+      const sinceSeq =
+        typeof opts.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) && opts.sinceSeq > 0
+          ? Math.floor(opts.sinceSeq)
+          : 0
+      const waitMs = clampSessionEventsWaitMs(opts.waitMs)
+      const clientMetaVersion = opts.metaVersion?.trim() || undefined
 
-    let data = this.getSessionEvents(sessionId, sinceSeq)
-    const metaAlreadyChanged =
-      clientMetaVersion !== undefined && clientMetaVersion !== data.metaVersion
+      let data = this.getSessionEvents(sessionId, sinceSeq)
+      const metaAlreadyChanged =
+        clientMetaVersion !== undefined && clientMetaVersion !== data.metaVersion
 
-    if (
-      data.events.length === 0 &&
-      !data.resetRequired &&
-      !metaAlreadyChanged &&
-      waitMs > 0 &&
-      !opts.signal?.aborted
-    ) {
-      const waitResult = await this.eventBus.waitForChange(sessionId, {
-        waitMs,
-        signal: opts.signal,
-      })
-      if (waitResult === 'notified' && !opts.signal?.aborted) {
-        data = this.getSessionEvents(sessionId, sinceSeq)
+      if (
+        data.events.length === 0 &&
+        !data.resetRequired &&
+        !metaAlreadyChanged &&
+        waitMs > 0 &&
+        !opts.signal?.aborted
+      ) {
+        const waitResult = await this.eventBus.waitForChange(sessionId, {
+          waitMs,
+          signal: opts.signal,
+        })
+        if (waitResult === 'notified' && !opts.signal?.aborted) {
+          data = this.getSessionEvents(sessionId, sinceSeq)
+        }
       }
-    }
 
-    if (
-      opts.includeMeta === false &&
-      sinceSeq > 0 &&
-      !data.resetRequired &&
-      clientMetaVersion !== undefined &&
-      clientMetaVersion === data.metaVersion
-    ) {
-      const { availableCommands: _ac, configOptions: _co, ...compactSession } = data.session
-      return {
-        session: compactSession,
-        events: data.events,
-        queuedMessages: data.queuedMessages,
-        ...(data.hasPriorMessages !== undefined ? { hasPriorMessages: data.hasPriorMessages } : {}),
-        metaVersion: data.metaVersion,
+      if (
+        opts.includeMeta === false &&
+        sinceSeq > 0 &&
+        !data.resetRequired &&
+        clientMetaVersion !== undefined &&
+        clientMetaVersion === data.metaVersion
+      ) {
+        const { availableCommands: _ac, configOptions: _co, ...compactSession } = data.session
+        return {
+          session: compactSession,
+          ...(data.driverSessionId ? { driverSessionId: data.driverSessionId } : {}),
+          events: data.events,
+          queuedMessages: data.queuedMessages,
+          ...(data.hasPriorMessages !== undefined
+            ? { hasPriorMessages: data.hasPriorMessages }
+            : {}),
+          metaVersion: data.metaVersion,
+        }
       }
-    }
 
-    return data
+      return data
+    })
   }
 
   private hasPriorUserMessage(tracked: TrackedSession): boolean {
-    if (tracked.compactedUpToSeq > 0) return true
-    return tracked.events.some(
-      (entry) =>
-        (entry.event.kind === 'message_chunk' && entry.event.role === 'user') ||
-        (entry.event.kind === 'session_message' && entry.event.role === 'delegated_task'),
-    )
+    if (tracked.compactedUpToSeq > 0 || tracked.hasPriorUserMessage) return true
+    if (!tracked.eventsLoaded) return false
+    return tracked.events.some(isPriorUserMessageEvent)
   }
 
   private summarizePromptQueue(tracked: TrackedSession): HostQueuedMessageItem[] {
@@ -6485,219 +6785,234 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
     }
 
-    if (!this.supervisor.getSession(params.sessionId)) {
-      await this.ensureSessionLive(tracked)
-    }
-    if (!this.trackedSessions.has(params.sessionId) || tracked.archived) {
-      throw new AcpServiceError(
-        409,
-        'SESSION_ARCHIVED',
-        '该会话已归档或已关闭，无法发送消息',
-      )
-    }
-    if (params.signal?.aborted) {
-      throw new JsonRpcError(-32800, 'Prompt cancelled before dispatch')
-    }
+    // P0-6: Pin session events BEFORE ensureSessionLive & activePrompts so the
+    // session cannot be evicted in the async gap between hydration and turn start.
+    tracked.eventsPinCount += 1
+    try {
+      await this.ensureSessionEventsLoaded(params.sessionId)
+      if (!this.supervisor.getSession(params.sessionId)) {
+        await this.ensureSessionLive(tracked)
+      }
+      if (!this.trackedSessions.has(params.sessionId) || tracked.archived) {
+        throw new AcpServiceError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档或已关闭，无法发送消息',
+        )
+      }
+      if (params.signal?.aborted) {
+        throw new JsonRpcError(-32800, 'Prompt cancelled before dispatch')
+      }
 
-    const {
-      text: userText,
-      attachments: userAttachments,
-      contentParts: userContentParts,
-    } = extractUserPromptContent(
-      blocks,
-      (imgBlock) => this.persistImageAttachment(tracked.sessionId, imgBlock),
-      params.contentParts,
-    )
-    const shouldEmitContentParts =
-      (params.contentParts !== undefined && params.contentParts.length > 0) ||
-      userContentParts.some((part) => part.type !== 'text') ||
-      userContentParts.length > 1
-    const turnStartTs = this.now()
-    if (internalOpts?.promptOrigin === 'delegation_wakeup') {
-      this.appendTrackedEvent(
-        tracked,
-        {
-          kind: 'session_message',
-          sessionId: tracked.sessionId,
-          role: 'system',
-          messageId: params.idempotencyKey ?? `wakeup-${randomUUID()}`,
-          text: internalOpts.wakeupDisplayText ?? userText,
-          ...(internalOpts.wakeupSenderSessionId
-            ? { senderSessionId: internalOpts.wakeupSenderSessionId }
-            : {}),
-        },
-        turnStartTs,
+      const {
+        text: userText,
+        attachments: userAttachments,
+        contentParts: userContentParts,
+      } = extractUserPromptContent(
+        blocks,
+        (imgBlock) => this.persistImageAttachment(tracked.sessionId, imgBlock),
+        params.contentParts,
       )
-    } else {
-      if (internalOpts?.wirePrefixText?.trim()) {
+      const shouldEmitContentParts =
+        (params.contentParts !== undefined && params.contentParts.length > 0) ||
+        userContentParts.some((part) => part.type !== 'text') ||
+        userContentParts.length > 1
+      const turnStartTs = this.now()
+      if (internalOpts?.promptOrigin === 'delegation_wakeup') {
         this.appendTrackedEvent(
           tracked,
           {
             kind: 'session_message',
             sessionId: tracked.sessionId,
             role: 'system',
-            messageId: `piggyback-${randomUUID()}`,
-            text: internalOpts.wakeupDisplayText ?? internalOpts.wirePrefixText.trim(),
+            messageId: params.idempotencyKey ?? `wakeup-${randomUUID()}`,
+            text: internalOpts.wakeupDisplayText ?? userText,
             ...(internalOpts.wakeupSenderSessionId
               ? { senderSessionId: internalOpts.wakeupSenderSessionId }
               : {}),
           },
           turnStartTs,
         )
-      }
-      this.appendTrackedEvent(
-        tracked,
-        {
-          kind: 'message_chunk',
-          sessionId: tracked.sessionId,
-          role: 'user',
-          messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
-          text: userText,
-          ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
-          ...(shouldEmitContentParts && userContentParts.length > 0
-            ? { contentParts: userContentParts }
-            : {}),
-        },
-        turnStartTs,
-      )
-    }
-    const turnStartSeq = tracked.nextSeq
-    tracked.state = 'running'
-    this.appendTrackedEvent(
-      tracked,
-      {
-        kind: 'state_update',
-        sessionId: tracked.sessionId,
-        state: 'running',
-      },
-      turnStartTs,
-    )
-    this.flushSessionNow(tracked)
-
-    tracked.activePrompts += 1
-    let promptStopReason: string | undefined
-    let promptError: { readonly code: number; readonly message: string } | undefined
-    const onAbort = (): void => {
-      try {
-        this.cancelSession(params.sessionId)
-      } catch {
-        // Best-effort cancellation when caller signal aborts.
-      }
-    }
-    params.signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      const initialRolePreamble = tracked.pendingInitialRolePrompt
-      const wirePrefixParts: string[] = []
-      if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
-      const wirePrefixText = internalOpts?.wirePrefixText?.trim()
-      if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
-      let wireBlocks: readonly AcpPromptBlock[] = blocks
-      if (wirePrefixParts.length > 0) {
-        const combinedPrefix = wirePrefixParts.join('\n\n')
-        const firstBlock = blocks[0]
-        if (firstBlock && firstBlock.type === 'text') {
-          wireBlocks = [
-            { type: 'text', text: `${combinedPrefix}\n\n${firstBlock.text}` },
-            ...blocks.slice(1),
-          ]
-        } else {
-          wireBlocks = [{ type: 'text', text: combinedPrefix }, ...blocks]
-        }
-      }
-      const res = await this.supervisor.sendPrompt(
-        params.sessionId,
-        toWirePromptBlocks(wireBlocks),
-        {
-          idempotencyKey: params.idempotencyKey,
-          ...(tracked.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
-        },
-      )
-      if (initialRolePreamble) {
-        tracked.pendingInitialRolePrompt = undefined
-      }
-      promptStopReason = res.stopReason
-      tracked.lastTelemetry = res.telemetry
-      if (res.telemetry.usage) {
-        tracked.usage = mergeUsageSnapshots(tracked.usage, res.telemetry.usage)
-      }
-      tracked.lastActivityMs = this.now()
-      if (res.ineligible) {
-        const cache = this.ensureCache(tracked.driverId)
-        cache.status = 'ineligible'
-        cache.reason = res.ineligible.reason
-        cache.verificationUrl = res.ineligible.verificationUrl
-        this.quotaRevision += 1
       } else {
-        // Adaptive rate-limited (5m healthy / 60s low-quota / 15s post-reset) passive quota refresh after turns; zero idle polling.
-        void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
-      }
-      return {
-        turnId: res.turnId,
-        ...(res.stopReason ? { stopReason: res.stopReason } : {}),
-        telemetry: res.telemetry,
-        ...(res.ineligible ? { ineligible: res.ineligible } : {}),
-      }
-    } catch (err) {
-      promptStopReason =
-        err instanceof JsonRpcError && err.code === -32800 ? 'cancelled' : 'error'
-      promptError = {
-        code: err instanceof JsonRpcError ? err.code : -32603,
-        message: err instanceof Error ? err.message : String(err),
-      }
-      if (isQuotaOrAuthError(err)) {
-        void this.refreshQuota(tracked.driverId, {
-          mode: 'auto',
-          bypassAutoCooldown: true,
-        }).catch(() => {})
-      }
-      throw err
-    } finally {
-      params.signal?.removeEventListener('abort', onAbort)
-      tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
-      const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
-      if (tracked.activePrompts === 0 && !isAlive) {
-        this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_disconnected' })
-      }
-      if (this.trackedSessions.has(params.sessionId) && this.usesAgyArtifactSidecar(tracked)) {
-        await this.refreshSessionArtifacts(tracked.sessionId).catch(() => {})
-      }
-      if (
-        this.trackedSessions.has(params.sessionId) &&
-        tracked.activePrompts === 0 &&
-        tracked.pendingPermissions.size === 0 &&
-        tracked.pendingElicitations.size === 0 &&
-        (tracked.state === 'running' ||
-          ((tracked.state === 'requires_action' || tracked.state === 'waiting_elicitation') &&
-            !isAlive))
-      ) {
-        const alreadyEmittedIdle = tracked.events.some(
-          (e) => e.seq >= turnStartSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
-        )
-        tracked.state = 'idle'
-        if (!alreadyEmittedIdle) {
+        if (internalOpts?.wirePrefixText?.trim()) {
           this.appendTrackedEvent(
             tracked,
             {
-              kind: 'state_update',
+              kind: 'session_message',
               sessionId: tracked.sessionId,
-              state: 'idle',
-              ...(promptStopReason ? { stopReason: promptStopReason } : {}),
-              ...(promptError ? { error: promptError } : {}),
+              role: 'system',
+              messageId: `piggyback-${randomUUID()}`,
+              text: internalOpts.wakeupDisplayText ?? internalOpts.wirePrefixText.trim(),
+              ...(internalOpts.wakeupSenderSessionId
+                ? { senderSessionId: internalOpts.wakeupSenderSessionId }
+                : {}),
             },
-            this.now(),
+            turnStartTs,
           )
         }
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'message_chunk',
+            sessionId: tracked.sessionId,
+            role: 'user',
+            messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
+            text: userText,
+            ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+            ...(shouldEmitContentParts && userContentParts.length > 0
+              ? { contentParts: userContentParts }
+              : {}),
+          },
+          turnStartTs,
+        )
       }
-      if (this.trackedSessions.has(params.sessionId)) {
-        if (this.usesAgyBrainSidecar(tracked)) {
-          await this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
+      const turnStartSeq = tracked.nextSeq
+      tracked.state = 'running'
+      this.appendTrackedEvent(
+        tracked,
+        {
+          kind: 'state_update',
+          sessionId: tracked.sessionId,
+          state: 'running',
+        },
+        turnStartTs,
+      )
+      this.flushSessionNow(tracked)
+
+      tracked.activePrompts += 1
+      let promptStopReason: string | undefined
+      let promptError: { readonly code: number; readonly message: string } | undefined
+      const onAbort = (): void => {
+        try {
+          this.cancelSession(params.sessionId)
+        } catch {
+          // Best-effort cancellation when caller signal aborts.
         }
-        if (this.trackedSessions.has(params.sessionId)) {
-          this.flushSessionNow(tracked)
-          if (!tracked.promptDispatchInFlight) {
-            this.drainPromptQueueIfIdle(tracked)
+      }
+      params.signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        const initialRolePreamble = tracked.pendingInitialRolePrompt
+        const wirePrefixParts: string[] = []
+        if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
+        const wirePrefixText = internalOpts?.wirePrefixText?.trim()
+        if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
+        let wireBlocks: readonly AcpPromptBlock[] = blocks
+        if (wirePrefixParts.length > 0) {
+          const combinedPrefix = wirePrefixParts.join('\n\n')
+          const firstBlock = blocks[0]
+          if (firstBlock && firstBlock.type === 'text') {
+            wireBlocks = [
+              { type: 'text', text: `${combinedPrefix}\n\n${firstBlock.text}` },
+              ...blocks.slice(1),
+            ]
+          } else {
+            wireBlocks = [{ type: 'text', text: combinedPrefix }, ...blocks]
           }
         }
+        const res = await this.supervisor.sendPrompt(
+          params.sessionId,
+          toWirePromptBlocks(wireBlocks),
+          {
+            idempotencyKey: params.idempotencyKey,
+            ...(tracked.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
+          },
+        )
+        if (initialRolePreamble) {
+          tracked.pendingInitialRolePrompt = undefined
+        }
+        promptStopReason = res.stopReason
+        tracked.lastTelemetry = res.telemetry
+        if (res.telemetry.usage) {
+          tracked.usage = mergeUsageSnapshots(tracked.usage, res.telemetry.usage)
+        }
+        tracked.lastActivityMs = this.now()
+        if (res.ineligible) {
+          const cache = this.ensureCache(tracked.driverId)
+          cache.status = 'ineligible'
+          cache.reason = res.ineligible.reason
+          cache.verificationUrl = res.ineligible.verificationUrl
+          this.quotaRevision += 1
+        } else {
+          // Adaptive rate-limited (5m healthy / 60s low-quota / 15s post-reset) passive quota refresh after turns; zero idle polling.
+          void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
+        }
+        return {
+          turnId: res.turnId,
+          ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+          telemetry: res.telemetry,
+          ...(res.ineligible ? { ineligible: res.ineligible } : {}),
+        }
+      } catch (err) {
+        promptStopReason =
+          err instanceof JsonRpcError && err.code === -32800 ? 'cancelled' : 'error'
+        promptError = {
+          code: err instanceof JsonRpcError ? err.code : -32603,
+          message: err instanceof Error ? err.message : String(err),
+        }
+        if (isQuotaOrAuthError(err)) {
+          void this.refreshQuota(tracked.driverId, {
+            mode: 'auto',
+            bypassAutoCooldown: true,
+          }).catch(() => {})
+        }
+        throw err
+      } finally {
+        params.signal?.removeEventListener('abort', onAbort)
+        tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
+        const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
+        if (tracked.activePrompts === 0 && !isAlive) {
+          this.cancelPendingInteractions(tracked, {
+            emitEvents: true,
+            note: 'session_disconnected',
+          })
+        }
+        if (this.trackedSessions.has(params.sessionId) && this.usesAgyArtifactSidecar(tracked)) {
+          await this.refreshSessionArtifacts(tracked.sessionId).catch(() => {})
+        }
+        if (
+          this.trackedSessions.has(params.sessionId) &&
+          tracked.activePrompts === 0 &&
+          tracked.pendingPermissions.size === 0 &&
+          tracked.pendingElicitations.size === 0 &&
+          (tracked.state === 'running' ||
+            ((tracked.state === 'requires_action' || tracked.state === 'waiting_elicitation') &&
+              !isAlive))
+        ) {
+          const alreadyEmittedIdle = tracked.events.some(
+            (e) =>
+              e.seq >= turnStartSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
+          )
+          tracked.state = 'idle'
+          if (!alreadyEmittedIdle) {
+            this.appendTrackedEvent(
+              tracked,
+              {
+                kind: 'state_update',
+                sessionId: tracked.sessionId,
+                state: 'idle',
+                ...(promptStopReason ? { stopReason: promptStopReason } : {}),
+                ...(promptError ? { error: promptError } : {}),
+              },
+              this.now(),
+            )
+          }
+        }
+        if (this.trackedSessions.has(params.sessionId)) {
+          if (this.usesAgyBrainSidecar(tracked)) {
+            await this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
+          }
+          if (this.trackedSessions.has(params.sessionId)) {
+            this.flushSessionNow(tracked)
+            if (!tracked.promptDispatchInFlight) {
+              this.drainPromptQueueIfIdle(tracked)
+            }
+          }
+        }
+      }
+    } finally {
+      tracked.eventsPinCount = Math.max(0, tracked.eventsPinCount - 1)
+      if (tracked.eventsPinCount === 0 && !this.disposed) {
+        this.evictHotSessionsIfNeeded('lru', this.maxHotSessions > 0 ? params.sessionId : undefined)
       }
     }
   }
@@ -6754,7 +7069,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               option.id === modeOption.id ? { ...option, currentValue: baseline } : option,
             )
       this.syncDerivedConfigMeta(tracked)
-      this.flushSessionNow(tracked)
+      this.flushSessionMetadataOnly(tracked)
     } catch {
       // Best effort: Metis still owns any permission requests the engine emits.
     }
@@ -6855,7 +7170,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.lastActivityMs = this.now()
     this.internalCapabilityBridge?.clearApprovalTickets(sessionId)
     await this.ensureEnginePermissionBaseline(tracked)
-    this.flushSessionNow(tracked)
+    this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(sessionId)
     return this.toSessionSummary(tracked)
   }
@@ -6923,7 +7238,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     this.syncDerivedConfigMeta(tracked)
     tracked.lastActivityMs = this.now()
-    this.flushSessionNow(tracked)
+    this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(params.sessionId)
     return tracked.configOptions
   }
@@ -7161,15 +7476,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     for (const child of modifiedChildren) {
-      this.flushSessionNow(child)
+      this.flushSessionMetadataOnly(child)
       this.eventBus.notify(child.sessionId)
     }
     if (fromParent && movedCatalogEntries.size > 0) {
-      this.flushSessionNow(fromParent)
+      this.flushSessionMetadataOnly(fromParent)
       this.eventBus.notify(fromParentId)
     }
     if (toParent && movedChildIds.size > 0) {
-      this.flushSessionNow(toParent)
+      this.flushSessionMetadataOnly(toParent)
       this.eventBus.notify(toParentId)
     }
 
@@ -7227,7 +7542,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (entry.origin === 'subagent' && entry.subagentTiming?.active) {
         entry.subagentTiming = updateSubagentTiming(entry.subagentTiming, entry.state, archivedAtMs)
       }
-      this.flushSessionNow(entry)
+      this.flushSessionMetadataOnly(entry)
       this.eventBus.notify(id)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
@@ -7257,7 +7572,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.archived = false
     tracked.archivedAtMs = undefined
     tracked.state = tracked.origin === 'subagent' && tracked.state === 'error' ? 'error' : 'idle'
-    this.flushSessionNow(tracked)
+    this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(sessionId)
 
     for (const descId of descendantIds) {
@@ -7266,7 +7581,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       desc.archived = false
       desc.archivedAtMs = undefined
       desc.state = desc.state === 'error' ? 'error' : 'idle'
-      this.flushSessionNow(desc)
+      this.flushSessionMetadataOnly(desc)
       this.eventBus.notify(descId)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
@@ -7306,6 +7621,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.origin === 'subagent' ? tracked.parentSessionId : undefined
     for (const id of idsToDelete) {
       const item = this.trackedSessions.get(id)
+      const persistedFileName = item?.persistedFileName
       if (item) {
         this.cancelPendingInteractions(item, { emitEvents: false })
         if (item.driverId === 'agy' && item.driverSessionId) {
@@ -7324,6 +7640,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.sessionPolicyRegistry?.unbindSession(id)
       await this.cleanupSessionCapabilities(id)
       this.clearPendingFlush(id)
+      this.hotSessionLru.delete(id)
+      this.agyParentNeedsCorrelation.delete(id)
+      this.backgroundSlimmingSkipIds.delete(id)
+      this.backgroundSlimmingRetryCounts.delete(id)
       this.agyParentLastSyncAt.delete(id)
       this.agyParentSyncInFlight.delete(id)
       this.agyChildHydration.delete(id)
@@ -7335,7 +7655,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       } catch {
         // Idempotent delete: ignore already-dead subprocesses.
       }
-      await this.removePersistedSessionFile(id)
+      await this.removePersistedSessionFile(id, persistedFileName)
     }
 
     if (parentIdToUpdate) {
@@ -7343,7 +7663,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (parent?.subagentChildren) {
         const nextChildren = parent.subagentChildren.filter((c) => c.id !== sessionId)
         parent.subagentChildren = nextChildren.length > 0 ? nextChildren : undefined
-        this.flushSessionNow(parent)
+        this.flushSessionMetadataOnly(parent)
         this.eventBus.notify(parentIdToUpdate)
       }
     }
@@ -7385,7 +7705,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${tracked.driverId}`)
     }
 
-    await this.ensureSessionLive(tracked)
+    return await this.withPinnedSessionEvents(sessionId, async () => {
+      await this.ensureSessionLive(tracked)
 
     const newSessionId = `acp-${driver.id}-${randomUUID()}`
     const requestedCursorId = optStr(opts?.cursorId)
@@ -7570,7 +7891,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    const sourceEvents = coalesceSessionEvents(tracked.events)
+    const sourceEvents = coalesceSessionEvents(tracked.events, this.maxToolOutputBytes)
     let prefixEvents: AcpSessionEventEnvelope[]
     let forkedAtSeq: number | undefined
 
@@ -7669,6 +7990,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
       ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
       ...(forkedAtCursorId ? { latestCursorId: forkedAtCursorId } : {}),
+      persistedFileName: `${toSafeSessionKey(newSessionId)}.json`,
+      eventsLoaded: true,
+      hasPriorUserMessage: clonedEvents.some(isPriorUserMessageEvent),
+      persistedEventCount: 0,
+      persistedCompactedUpToSeq: 0,
+      estimatedEventsBytes: estimateEventsArrayBytes(clonedEvents),
+      lastEventsAccessMs: nowMs,
+      eventsPinCount: 0,
+      eventsDirty: true,
+      eventsDirtyWhileCold: false,
+      mutationEpoch: 0,
       events: clonedEvents,
       nextSeq: clonedEvents.length + 1,
       compactedUpToSeq: 0,
@@ -7687,6 +8019,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     try {
       this.trackedSessions.set(newSessionId, forkedTracked)
+      this.touchHotSessionLru(newSessionId)
       if (effectiveRoleId && this.sessionPolicyRegistry) {
         this.sessionPolicyRegistry.bindSessionRole(newSessionId, {
           roleId: effectiveRoleId,
@@ -7707,6 +8040,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         await this.cleanupSessionCapabilities(newSessionId)
       }
       this.trackedSessions.delete(newSessionId)
+      this.hotSessionLru.delete(newSessionId)
       this.sessionPolicyRegistry?.unbindSession(newSessionId)
       if (driver.supportsSharedProcess === true) {
         try {
@@ -7728,6 +8062,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
       ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
     }
+    })
   }
 
   async rewindSession(
@@ -7756,104 +8091,115 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       )
     }
 
-    await this.ensureSessionLive(tracked)
+    return await this.withPinnedSessionEvents(sessionId, async () => {
+      await this.ensureSessionLive(tracked)
 
-    const requestedCursorId = optStr(opts?.cursorId)
-    const requestedMessageId = optStr(opts?.messageId)
-    const result = await this.supervisor.rewindSession(sessionId, {
-      ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
-      ...(requestedMessageId ? { messageId: requestedMessageId } : {}),
-    })
+      const requestedCursorId = optStr(opts?.cursorId)
+      const requestedMessageId = optStr(opts?.messageId)
+      const result = await this.supervisor.rewindSession(sessionId, {
+        ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
+        ...(requestedMessageId ? { messageId: requestedMessageId } : {}),
+      })
 
-    if (!result.supported) {
-      return {
-        ok: false,
-        supported: false,
-        sessionId,
-        message: '当前引擎不支持会话回退',
+      if (!result.supported) {
+        return {
+          ok: false,
+          supported: false,
+          sessionId,
+          message: '当前引擎不支持会话回退',
+        }
       }
-    }
-    if (!result.ok) {
-      const unresolvedCursor = optStr(result.cursorId) ?? requestedCursorId
+      if (!result.ok) {
+        const unresolvedCursor = optStr(result.cursorId) ?? requestedCursorId
+        return {
+          ok: false,
+          supported: true,
+          sessionId,
+          ...(unresolvedCursor ? { cursorId: unresolvedCursor } : {}),
+          message: '会话回退未完成',
+        }
+      }
+
+      const preRewindNextSeq = tracked.nextSeq
+      const targetCursorId = optStr(result.cursorId) ?? requestedCursorId
+      let boundaryIdx = findRewindBoundaryIndex(tracked.events, targetCursorId, requestedMessageId)
+      if (boundaryIdx < 0 && requestedCursorId && requestedCursorId !== targetCursorId) {
+        boundaryIdx = findRewindBoundaryIndex(tracked.events, requestedCursorId, requestedMessageId)
+      }
+
+      let truncatedFromSeq: number | undefined
+      if (boundaryIdx >= 0 && boundaryIdx + 1 < tracked.events.length) {
+        const removed = tracked.events.splice(boundaryIdx + 1)
+        truncatedFromSeq = removed[0]?.seq
+      }
+
+      this.cancelPendingInteractions(tracked, { emitEvents: false })
+      tracked.plan = null
+      tracked.compactionSummaryBuffers.clear()
+      tracked.terminalToToolCallId.clear()
+      tracked.latestTerminalOutputs.clear()
+      tracked.state = 'idle'
+      tracked.lastActivityMs = this.now()
+      tracked.hasPriorUserMessage = tracked.events.some(isPriorUserMessageEvent)
+      tracked.estimatedEventsBytes = estimateEventsArrayBytes(tracked.events)
+      tracked.eventsDirty = true
+
+      const resolvedCursorId =
+        optStr(result.cursorId) ?? requestedCursorId ?? findLastCursorId(tracked.events)
+      tracked.latestCursorId = resolvedCursorId
+
+      if (result.configOptions && result.configOptions.length > 0) {
+        tracked.configOptions = result.configOptions
+        this.syncDerivedConfigMeta(tracked)
+      }
+
+      tracked.historyRevision += 1
+      if (truncatedFromSeq !== undefined) {
+        // Advance compactedUpToSeq to preRewindNextSeq and nextSeq past it so every
+        // client holding a pre-rewind sinceSeq (including truncatedFromSeq..preRewindLastSeq)
+        // fails closed with truncated: true and reloads cleanly without looping.
+        tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, preRewindNextSeq)
+        tracked.nextSeq = Math.max(tracked.nextSeq, preRewindNextSeq) + 1
+      }
+
+      this.flushSessionNow(tracked)
+      this.eventBus.notify(sessionId)
+
+      const rewindsFiles =
+        result.rewindsFiles !== undefined
+          ? result.rewindsFiles
+          : tracked.capabilities?.rewindsFiles
+      const normalizedConfigOptions =
+        result.configOptions && result.configOptions.length > 0
+          ? toHostSessionConfigOptions(result.configOptions)
+          : undefined
+      const summary = toAcpHostSessionSummary(this.toSessionSummary(tracked))
+
       return {
-        ok: false,
+        ok: true,
         supported: true,
         sessionId,
-        ...(unresolvedCursor ? { cursorId: unresolvedCursor } : {}),
-        message: '会话回退未完成',
+        ...(resolvedCursorId ? { cursorId: resolvedCursorId } : {}),
+        ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
+        ...(truncatedFromSeq !== undefined ? { truncatedFromSeq } : {}),
+        ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
+          ? { configOptions: normalizedConfigOptions }
+          : {}),
+        session: summary,
       }
-    }
-
-    const preRewindNextSeq = tracked.nextSeq
-    const targetCursorId = optStr(result.cursorId) ?? requestedCursorId
-    let boundaryIdx = findRewindBoundaryIndex(tracked.events, targetCursorId, requestedMessageId)
-    if (boundaryIdx < 0 && requestedCursorId && requestedCursorId !== targetCursorId) {
-      boundaryIdx = findRewindBoundaryIndex(tracked.events, requestedCursorId, requestedMessageId)
-    }
-
-    let truncatedFromSeq: number | undefined
-    if (boundaryIdx >= 0 && boundaryIdx + 1 < tracked.events.length) {
-      const removed = tracked.events.splice(boundaryIdx + 1)
-      truncatedFromSeq = removed[0]?.seq
-    }
-
-    this.cancelPendingInteractions(tracked, { emitEvents: false })
-    tracked.plan = null
-    tracked.compactionSummaryBuffers.clear()
-    tracked.terminalToToolCallId.clear()
-    tracked.latestTerminalOutputs.clear()
-    tracked.state = 'idle'
-    tracked.lastActivityMs = this.now()
-
-    const resolvedCursorId =
-      optStr(result.cursorId) ?? requestedCursorId ?? findLastCursorId(tracked.events)
-    tracked.latestCursorId = resolvedCursorId
-
-    if (result.configOptions && result.configOptions.length > 0) {
-      tracked.configOptions = result.configOptions
-      this.syncDerivedConfigMeta(tracked)
-    }
-
-    tracked.historyRevision += 1
-    if (truncatedFromSeq !== undefined) {
-      // Advance compactedUpToSeq to preRewindNextSeq and nextSeq past it so every
-      // client holding a pre-rewind sinceSeq (including truncatedFromSeq..preRewindLastSeq)
-      // fails closed with truncated: true and reloads cleanly without looping.
-      tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, preRewindNextSeq)
-      tracked.nextSeq = Math.max(tracked.nextSeq, preRewindNextSeq) + 1
-    }
-
-    this.flushSessionNow(tracked)
-    this.eventBus.notify(sessionId)
-
-    const rewindsFiles =
-      result.rewindsFiles !== undefined
-        ? result.rewindsFiles
-        : tracked.capabilities?.rewindsFiles
-    const normalizedConfigOptions =
-      result.configOptions && result.configOptions.length > 0
-        ? toHostSessionConfigOptions(result.configOptions)
-        : undefined
-    const summary = toAcpHostSessionSummary(this.toSessionSummary(tracked))
-
-    return {
-      ok: true,
-      supported: true,
-      sessionId,
-      ...(resolvedCursorId ? { cursorId: resolvedCursorId } : {}),
-      ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
-      ...(truncatedFromSeq !== undefined ? { truncatedFromSeq } : {}),
-      ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
-        ? { configOptions: normalizedConfigOptions }
-        : {}),
-      session: summary,
-    }
+    })
   }
 
   async dispose(): Promise<void> {
+    // Phase 1 (P0-7): 100% synchronous BEFORE first await so even non-awaited callers
+    // immediately stop timers, flush dirty sessions, and release SQLite file handles.
     this.disposed = true
     this.eventBus.dispose()
     if (this.idleTimer) clearInterval(this.idleTimer)
+    if (this.backgroundSlimmingTimer) {
+      clearTimeout(this.backgroundSlimmingTimer)
+      this.backgroundSlimmingTimer = undefined
+    }
     for (const timer of this.flushTimers.values()) {
       clearTimeout(timer)
     }
@@ -7869,6 +8215,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
     this.dirtySessions.clear()
+    this.sessionIndex.close()
+
+    // Phase 2: Wait for in-flight async file reads / temp file writes & cleanups to settle.
+    const inFlightTasks: Promise<unknown>[] = []
+    if (this.persistedLoadPromise) {
+      inFlightTasks.push(this.persistedLoadPromise)
+    }
+    for (const loadPromise of this.eventsLoadInFlight.values()) {
+      inFlightTasks.push(loadPromise)
+    }
+    if (this.backgroundSlimmingInFlight) {
+      inFlightTasks.push(this.backgroundSlimmingInFlight)
+    }
+    if (inFlightTasks.length > 0) {
+      await Promise.allSettled(inFlightTasks)
+    }
+    this.eventsLoadInFlight.clear()
+    this.backgroundSlimmingInFlight = undefined
+
     const trackedIds = [...this.trackedSessions.keys()]
     for (const tracked of this.trackedSessions.values()) {
       this.cancelPendingInteractions(tracked, { emitEvents: false })
@@ -7878,6 +8243,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.latestTerminalOutputs.clear()
     }
     this.trackedSessions.clear()
+    this.hotSessionLru.clear()
+    this.agyParentNeedsCorrelation.clear()
+    this.backgroundSlimmingSkipIds.clear()
+    this.backgroundSlimmingRetryCounts.clear()
     this.activeMcpTerminalCalls.clear()
     this.pendingMcpTerminalChunks.clear()
     this.detachedMcpTerminalTaskIds.clear()
@@ -8157,16 +8526,45 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (touchActivity) {
       tracked.lastActivityMs = ts
     }
-    tracked.events.push({ seq: tracked.nextSeq, timestamp: ts, event })
+    let normalizedEvent = event
+    if (event.kind === 'tool_call') {
+      const cappedTool = capToolCallSnapshotOutput(event.tool, this.maxToolOutputBytes)
+      if (cappedTool !== event.tool) {
+        normalizedEvent = {
+          ...event,
+          tool: cappedTool,
+        }
+      }
+    }
+    const envelope: AcpSessionEventEnvelope = {
+      seq: tracked.nextSeq,
+      timestamp: ts,
+      event: normalizedEvent,
+    }
+    tracked.events.push(envelope)
     tracked.nextSeq += 1
+    if (isPriorUserMessageEvent(envelope)) {
+      tracked.hasPriorUserMessage = true
+    }
+    tracked.eventsDirty = true
+    if (!tracked.eventsLoaded) {
+      tracked.eventsDirtyWhileCold = true
+    } else {
+      tracked.estimatedEventsBytes += estimateEventEnvelopeBytes(envelope)
+      tracked.lastEventsAccessMs = ts
+      this.touchHotSessionLru(tracked.sessionId)
+    }
     if (tracked.events.length > IN_MEMORY_COMPACT_THRESHOLD) {
-      const compacted = coalesceSessionEvents(tracked.events)
+      const compacted = coalesceSessionEvents(tracked.events, this.maxToolOutputBytes)
       if (compacted.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
         compacted.splice(0, compacted.length - MAX_BUFFERED_EVENTS_PER_SESSION)
       }
       tracked.events.splice(0, tracked.events.length, ...compacted)
       const tailSeq = tracked.events[tracked.events.length - 1]?.seq ?? 0
       tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, tailSeq)
+      if (tracked.eventsLoaded) {
+        tracked.estimatedEventsBytes = estimateEventsArrayBytes(tracked.events)
+      }
     }
     this.eventBus.notify(tracked.sessionId)
   }
@@ -8371,6 +8769,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(eventDescription ? { subagentName: eventDescription } : {}),
         subagentCanCancel: event.canCancel ?? false,
         subagentSource: event.source ?? 'protocol',
+        persistedFileName: `${toSafeSessionKey(childMetisId)}.json`,
+        eventsLoaded: true,
+        hasPriorUserMessage: false,
+        persistedEventCount: 0,
+        persistedCompactedUpToSeq: 0,
+        estimatedEventsBytes: 0,
+        lastEventsAccessMs: ts,
+        eventsPinCount: 0,
+        eventsDirty: true,
+        eventsDirtyWhileCold: false,
+        mutationEpoch: 0,
         events: [],
         nextSeq: 1,
         compactedUpToSeq: 0,
@@ -8387,6 +8796,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         stopReason: event.stopReason,
       })
       this.trackedSessions.set(childMetisId, child)
+      this.touchHotSessionLru(childMetisId)
     } else {
       child = existing
       child.origin = 'subagent'
@@ -8487,7 +8897,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const currentParent = this.trackedSessions.get(parent.sessionId)
       if (!currentParent) return
 
-      let parentNeedsFlush = false
+      let parentEventsChanged = false
+      let parentCatalogChanged = false
       for (const snap of snapshots) {
         const ts = this.now()
         const childMetisId = makeAcpSubagentSessionId('agy', snap.childDriverSessionId)
@@ -8599,6 +9010,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             subagentCanCancel: false,
             subagentSource: 'agy-brain',
             subagentTiming: nextTiming,
+            persistedFileName: `${toSafeSessionKey(childMetisId)}.json`,
+            eventsLoaded: true,
+            hasPriorUserMessage: false,
+            persistedEventCount: 0,
+            persistedCompactedUpToSeq: 0,
+            estimatedEventsBytes: 0,
+            lastEventsAccessMs: ts,
+            eventsPinCount: 0,
+            eventsDirty: true,
+            eventsDirtyWhileCold: false,
+            mutationEpoch: 0,
             events: [],
             nextSeq: 1,
             compactedUpToSeq: 0,
@@ -8615,6 +9037,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             child.state = 'idle'
           }
           this.trackedSessions.set(childMetisId, child)
+          this.touchHotSessionLru(childMetisId)
         } else {
           child = existing
           child.origin = 'subagent'
@@ -8679,9 +9102,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             },
             ts,
           )
-          parentNeedsFlush = true
+          parentEventsChanged = true
         } else if (catalogChanged) {
-          parentNeedsFlush = true
+          parentCatalogChanged = true
         }
 
         if (isNew || stateChanged || labelChanged || telemetryChanged) {
@@ -8692,12 +9115,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
 
-      if (this.correlateAgyDelegationTools(currentParent, snapshots, this.now())) {
-        parentNeedsFlush = true
+      if (!currentParent.eventsLoaded) {
+        if (snapshots.length > 0) {
+          this.agyParentNeedsCorrelation.add(currentParent.sessionId)
+        }
+      } else {
+        this.agyParentNeedsCorrelation.delete(currentParent.sessionId)
+        if (this.correlateAgyDelegationTools(currentParent, snapshots, this.now())) {
+          parentEventsChanged = true
+        }
       }
 
-      if (parentNeedsFlush && this.trackedSessions.has(currentParent.sessionId)) {
+      if (parentEventsChanged && this.trackedSessions.has(currentParent.sessionId)) {
         this.flushSessionNow(currentParent)
+      } else if (parentCatalogChanged && this.trackedSessions.has(currentParent.sessionId)) {
+        this.flushSessionMetadataOnly(currentParent)
       }
     })()
 
@@ -8725,7 +9157,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (!opts?.force) return prevAppended
     }
 
-    const run = (async (): Promise<number> => {
+    const run = this.withPinnedSessionEvents(tracked.sessionId, async (): Promise<number> => {
       const current = this.trackedSessions.get(tracked.sessionId)
       if (!current) return 0
       const brainDir = this.agyBrainDir ?? getDefaultAgyBrainDir()
@@ -8779,18 +9211,35 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       let runningTs: number | undefined
       const transcriptEntries: AgySubagentTranscriptEntry[] = rawTranscriptEntries.map((entry) => {
+        const normalizedEv =
+          entry.event.kind === 'tool_call'
+            ? {
+                ...entry.event,
+                tool: slimToolCallSnapshot(entry.event.tool as AcpEnrichedToolCallSnapshot, {
+                  maxOutputBytes: this.maxToolOutputBytes,
+                  deduplicate: true,
+                }),
+              }
+            : entry.event
         if (typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs)) {
           runningTs = entry.timestampMs
-          return entry
+          return normalizedEv === entry.event
+            ? entry
+            : { event: normalizedEv, timestampMs: entry.timestampMs }
         }
         const resolvedTs = runningTs ?? firstKnownTs
-        return resolvedTs !== undefined ? { event: entry.event, timestampMs: resolvedTs } : entry
+        return resolvedTs !== undefined
+          ? { event: normalizedEv, timestampMs: resolvedTs }
+          : normalizedEv === entry.event
+            ? entry
+            : { event: normalizedEv }
       })
 
       const { toAppend, emittedCounts } = diffHydratedTranscriptEvents(
         latestTracked,
         state,
         transcriptEntries,
+        this.maxToolOutputBytes,
       )
       const nowTs = this.now()
       const isSettledNow = latestTracked.state === 'idle' || latestTracked.state === 'error'
@@ -8869,7 +9318,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
       return toAppend.length
-    })()
+    })
 
     this.agyChildHydrateInFlight.set(tracked.sessionId, run)
     try {
@@ -9799,8 +10248,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const nextStreaming = isTerminalStatus ? false : event.exitStatus === undefined
     const nextTruncated = event.truncated ? true : prevTool.truncated
 
+    const prevOutputText =
+      prevTool.textContent ?? (typeof prevTool.rawOutput === 'string' ? prevTool.rawOutput : undefined)
     if (
-      prevTool.textContent === event.output &&
+      prevOutputText === event.output &&
       prevTool.streaming === nextStreaming &&
       prevTool.exitCode === nextExitCode &&
       prevTool.truncated === nextTruncated
@@ -10604,8 +11055,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return undefined
   }
 
-  private sessionFilePath(sessionId: string): string {
-    return join(this.sessionsDir, `${toSafeSessionKey(sessionId)}.json`)
+  private sessionFilePath(trackedOrSessionId: TrackedSession | string): string {
+    if (typeof trackedOrSessionId === 'string') {
+      const tracked = this.trackedSessions.get(trackedOrSessionId)
+      if (tracked) {
+        return join(this.sessionsDir, tracked.persistedFileName)
+      }
+      return join(this.sessionsDir, `${toSafeSessionKey(trackedOrSessionId)}.json`)
+    }
+    return join(this.sessionsDir, trackedOrSessionId.persistedFileName)
   }
 
   private attachmentsBaseDir(): string {
@@ -10663,76 +11121,79 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       throw new AcpServiceError(400, 'INVALID_REQUEST', 'invalid_attachment_id')
     }
 
-    let matchedMeta:
-      | Extract<AcpMessageAttachment, { readonly type: 'image' }>
-      | undefined
-    for (const env of tracked.events) {
-      const ev = env.event
-      if (
-        (ev.kind === 'message_chunk' || ev.kind === 'session_message') &&
-        Array.isArray(ev.attachments)
-      ) {
-        for (const att of ev.attachments) {
-          if (att.type === 'image' && att.attachmentId === attachmentId) {
-            matchedMeta = att
-            break
+    return await this.withPinnedSessionEvents(sessionId, async () => {
+      let matchedMeta:
+        | Extract<AcpMessageAttachment, { readonly type: 'image' }>
+        | undefined
+      for (const env of tracked.events) {
+        const ev = env.event
+        if (
+          (ev.kind === 'message_chunk' || ev.kind === 'session_message') &&
+          Array.isArray(ev.attachments)
+        ) {
+          for (const att of ev.attachments) {
+            if (att.type === 'image' && att.attachmentId === attachmentId) {
+              matchedMeta = att
+              break
+            }
           }
+          if (matchedMeta) break
         }
-        if (matchedMeta) break
       }
-    }
 
-    const dir = this.sessionAttachmentsDir(sessionId)
-    const preferredExt = matchedMeta?.mediaType
-      ? ACP_MIME_TO_EXT[matchedMeta.mediaType.trim().toLowerCase()]
-      : undefined
-    const candidateExts: string[] = []
-    if (preferredExt) candidateExts.push(preferredExt)
-    for (const ext of ACP_KNOWN_IMAGE_EXTS) {
-      if (!candidateExts.includes(ext)) candidateExts.push(ext)
-    }
+      const dir = this.sessionAttachmentsDir(sessionId)
+      const preferredExt = matchedMeta?.mediaType
+        ? ACP_MIME_TO_EXT[matchedMeta.mediaType.trim().toLowerCase()]
+        : undefined
+      const candidateExts: string[] = []
+      if (preferredExt) candidateExts.push(preferredExt)
+      for (const ext of ACP_KNOWN_IMAGE_EXTS) {
+        if (!candidateExts.includes(ext)) candidateExts.push(ext)
+      }
 
-    for (const ext of candidateExts) {
-      const filePath = resolve(dir, `${attachmentId}.${ext}`)
-      if (!filePath.startsWith(`${dir}${sep}`)) continue
-      try {
-        const buf = await readFile(filePath)
-        const mediaType = matchedMeta?.mediaType ?? ACP_EXT_TO_MIME[ext] ?? 'application/octet-stream'
+      for (const ext of candidateExts) {
+        const filePath = resolve(dir, `${attachmentId}.${ext}`)
+        if (!filePath.startsWith(`${dir}${sep}`)) continue
+        try {
+          const buf = await readFile(filePath)
+          const mediaType =
+            matchedMeta?.mediaType ?? ACP_EXT_TO_MIME[ext] ?? 'application/octet-stream'
+          return {
+            ok: true,
+            attachment: {
+              attachmentId,
+              mediaType,
+              bytes: buf.byteLength,
+              ...(matchedMeta?.name ? { name: matchedMeta.name } : {}),
+              ...(matchedMeta?.width !== undefined ? { width: matchedMeta.width } : {}),
+              ...(matchedMeta?.height !== undefined ? { height: matchedMeta.height } : {}),
+            },
+            data: buf.toString('base64'),
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+          throw err
+        }
+      }
+
+      if (matchedMeta?.data) {
+        const bytes = matchedMeta.bytes ?? decodedBase64Bytes(matchedMeta.data)
         return {
           ok: true,
           attachment: {
             attachmentId,
-            mediaType,
-            bytes: buf.byteLength,
-            ...(matchedMeta?.name ? { name: matchedMeta.name } : {}),
-            ...(matchedMeta?.width !== undefined ? { width: matchedMeta.width } : {}),
-            ...(matchedMeta?.height !== undefined ? { height: matchedMeta.height } : {}),
+            mediaType: matchedMeta.mediaType,
+            bytes,
+            ...(matchedMeta.name ? { name: matchedMeta.name } : {}),
+            ...(matchedMeta.width !== undefined ? { width: matchedMeta.width } : {}),
+            ...(matchedMeta.height !== undefined ? { height: matchedMeta.height } : {}),
           },
-          data: buf.toString('base64'),
+          data: matchedMeta.data,
         }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
-        throw err
       }
-    }
 
-    if (matchedMeta?.data) {
-      const bytes = matchedMeta.bytes ?? decodedBase64Bytes(matchedMeta.data)
-      return {
-        ok: true,
-        attachment: {
-          attachmentId,
-          mediaType: matchedMeta.mediaType,
-          bytes,
-          ...(matchedMeta.name ? { name: matchedMeta.name } : {}),
-          ...(matchedMeta.width !== undefined ? { width: matchedMeta.width } : {}),
-          ...(matchedMeta.height !== undefined ? { height: matchedMeta.height } : {}),
-        },
-        data: matchedMeta.data,
-      }
-    }
-
-    throw new AcpServiceError(404, 'ATTACHMENT_NOT_FOUND', 'attachment_not_found')
+      throw new AcpServiceError(404, 'ATTACHMENT_NOT_FOUND', 'attachment_not_found')
+    })
   }
 
   private async removeSessionAttachmentsDir(sessionId: string): Promise<void> {
@@ -10766,20 +11227,773 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
-  private toPersistedSessionFile(tracked: TrackedSession): PersistedAcpSessionFile {
-    const coalesced = coalesceSessionEvents(tracked.events)
-    const boundedEvents =
+  /**
+   * Read-only memory & cold/hot residency diagnostics snapshot for `GET /api/metis/acp/diagnostics`.
+   */
+  getMemoryDiagnostics(): AcpMemoryDiagnostics {
+    let residentHotSessions = 0
+    let pinnedHotSessions = 0
+    let evictableHotSessions = 0
+    let estimatedHotEventsBytes = 0
+
+    for (const tracked of this.trackedSessions.values()) {
+      if (!tracked.eventsLoaded) continue
+      residentHotSessions += 1
+      estimatedHotEventsBytes += tracked.estimatedEventsBytes
+      if (this.isSessionEvictable(tracked)) {
+        evictableHotSessions += 1
+      } else {
+        pinnedHotSessions += 1
+      }
+    }
+
+    const totalTrackedSessions = this.trackedSessions.size
+    const coldSessions = totalTrackedSessions - residentHotSessions
+    const mem = process.memoryUsage()
+
+    return {
+      persistedLoaded: this.persistedLoaded,
+      startupLoadDurationMs: this.startupLoadDurationMs,
+      startupTotalSessions: this.startupTotalSessions,
+      startupIndexHits: this.startupIndexHits,
+      startupIndexedFromJson: this.startupIndexedFromJson,
+      startupSkippedCorrupt: this.startupSkippedCorrupt,
+      totalTrackedSessions,
+      residentHotSessions,
+      pinnedHotSessions,
+      evictableHotSessions,
+      coldSessions,
+      estimatedHotEventsBytes,
+      budget: {
+        maxHotSessionEventsBytes: this.maxHotSessionEventsBytes,
+        maxHotSessions: this.maxHotSessions,
+        hotIdleTtlMs: this.hotIdleTtlMs,
+        maxToolOutputBytes: this.maxToolOutputBytes,
+      },
+      counters: {
+        lazyHydrations: this.lazyHydrations,
+        syncFallbackHydrations: this.syncFallbackHydrations,
+        lruEvictions: this.lruEvictions,
+        ttlEvictions: this.ttlEvictions,
+        evictedEventsBytesTotal: this.evictedEventsBytesTotal,
+        backgroundSlimmedFiles: this.backgroundSlimmedFiles,
+        backgroundSlimmedSavedBytes: this.backgroundSlimmedSavedBytes,
+      },
+      processMemory: {
+        rssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+        heapTotalBytes: mem.heapTotal,
+        externalBytes: mem.external,
+        arrayBuffersBytes: mem.arrayBuffers,
+      },
+    }
+  }
+
+  /**
+   * Reclaim in-memory event arrays for evictable hot sessions that have been
+   * idle past `hotIdleTtlMs`. Invoked unconditionally by `reapIdleSessions()`.
+   */
+  sweepIdleHotSessions(): number {
+    if (this.disposed || !Number.isFinite(this.hotIdleTtlMs)) {
+      return 0
+    }
+    const nowMs = this.now()
+    let evicted = 0
+    for (const sessionId of [...this.hotSessionLru]) {
+      const tracked = this.trackedSessions.get(sessionId)
+      if (!tracked || !tracked.eventsLoaded) {
+        this.hotSessionLru.delete(sessionId)
+        continue
+      }
+      if (!this.isSessionEvictable(tracked)) {
+        continue
+      }
+      if (nowMs - tracked.lastEventsAccessMs >= this.hotIdleTtlMs) {
+        this.evictHotSession(tracked, 'ttl')
+        evicted += 1
+      }
+    }
+    return evicted
+  }
+
+  /**
+   * Run one single-concurrency background slimming pass immediately (useful for
+   * deterministic testing or manual compaction triggers). Returns `true` if a
+   * cold session file was slimmed and committed.
+   */
+  async runBackgroundSlimmingOnce(): Promise<boolean> {
+    if (this.disposed || !this.backgroundSlimmingEnabled || this.sessionIndex.isBypassed()) {
+      return false
+    }
+    while (this.backgroundSlimmingInFlight) {
+      await this.backgroundSlimmingInFlight
+    }
+    if (this.disposed || this.hasAnyActiveTurn() || this.eventsLoadInFlight.size > 0) {
+      return false
+    }
+    let slimmed = false
+    const run = (async () => {
+      const candidates = this.listEligibleSlimmingCandidates()
+      for (const candidate of candidates) {
+        if (this.disposed) break
+        const ok = await this.slimOneColdSessionFile(candidate)
+        if (ok) {
+          slimmed = true
+          break
+        }
+      }
+    })()
+    this.backgroundSlimmingInFlight = run
+    try {
+      await run
+    } finally {
+      if (this.backgroundSlimmingInFlight === run) {
+        this.backgroundSlimmingInFlight = undefined
+      }
+    }
+    return slimmed
+  }
+
+  private touchHotSessionLru(sessionId: string): void {
+    this.hotSessionLru.delete(sessionId)
+    this.hotSessionLru.add(sessionId)
+  }
+
+  private async withPinnedSessionEvents<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      return await fn()
+    }
+    tracked.eventsPinCount += 1
+    try {
+      await this.ensureSessionEventsLoaded(sessionId)
+      return await fn()
+    } finally {
+      tracked.eventsPinCount = Math.max(0, tracked.eventsPinCount - 1)
+      if (tracked.eventsPinCount === 0 && !this.disposed) {
+        // Protect the just-accessed MRU session when maxHotSessions > 0 so repeated UI polls
+        // on an over-budget session do not thrash disk; other accesses and TTL sweeps still evict it.
+        this.evictHotSessionsIfNeeded('lru', this.maxHotSessions > 0 ? sessionId : undefined)
+      }
+    }
+  }
+
+  private async ensureSessionEventsLoaded(
+    sessionId: string,
+  ): Promise<TrackedSession | undefined> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return undefined
+    if (tracked.eventsLoaded) {
+      tracked.lastEventsAccessMs = this.now()
+      this.touchHotSessionLru(sessionId)
+      return tracked
+    }
+    const existingFlight = this.eventsLoadInFlight.get(sessionId)
+    if (existingFlight) {
+      return await existingFlight
+    }
+    const task = (async (): Promise<TrackedSession | undefined> => {
+      const filePath = this.sessionFilePath(tracked)
+      let rawContent: string | undefined
+      try {
+        rawContent = await this.readSessionFile(filePath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          // P0-1: Fail closed on non-ENOENT read errors; NEVER flip eventsLoaded=true with []
+          // and risk wiping disk history on the next flush.
+          console.warn(
+            `[metis-acp] failed to hydrate persisted events for ${sessionId}:`,
+            err,
+          )
+          throw err
+        }
+      }
+      if (this.disposed || this.trackedSessions.get(sessionId) !== tracked) {
+        return undefined
+      }
+      // P0-4: Short-circuit if a concurrent sync fallback already hydrated this session.
+      if (tracked.eventsLoaded) {
+        tracked.lastEventsAccessMs = this.now()
+        this.touchHotSessionLru(sessionId)
+        return tracked
+      }
+      this.applyHydratedDiskEvents(tracked, rawContent, 'async')
+      if (tracked.eventsDirty || this.dirtySessions.has(sessionId)) {
+        this.flushSessionNow(tracked)
+      } else {
+        this.evictHotSessionsIfNeeded('lru', sessionId)
+      }
+      return tracked
+    })()
+
+    this.eventsLoadInFlight.set(sessionId, task)
+    try {
+      return await task
+    } finally {
+      if (this.eventsLoadInFlight.get(sessionId) === task) {
+        this.eventsLoadInFlight.delete(sessionId)
+      }
+    }
+  }
+
+  private ensureSessionEventsLoadedSync(
+    tracked: TrackedSession,
+    opts?: { readonly flushIfDirty?: boolean; readonly evictAfter?: boolean },
+  ): void {
+    if (tracked.eventsLoaded) {
+      tracked.lastEventsAccessMs = this.now()
+      this.touchHotSessionLru(tracked.sessionId)
+      return
+    }
+    const filePath = this.sessionFilePath(tracked)
+    let rawContent: string | undefined
+    try {
+      rawContent = readFileSync(filePath, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // P0-1: Fail closed on non-ENOENT read errors so callers never overwrite disk history.
+        console.warn(
+          `[metis-acp] failed to sync-hydrate persisted events for ${tracked.sessionId}:`,
+          err,
+        )
+        throw err
+      }
+    }
+    this.applyHydratedDiskEvents(tracked, rawContent, 'sync')
+    if (
+      opts?.flushIfDirty !== false &&
+      (tracked.eventsDirty || this.dirtySessions.has(tracked.sessionId))
+    ) {
+      this.flushSessionNow(tracked)
+      return
+    }
+    if (opts?.evictAfter !== false && !this.disposed) {
+      this.evictHotSessionsIfNeeded('lru', tracked.sessionId)
+    }
+  }
+
+  private applyHydratedDiskEvents(
+    tracked: TrackedSession,
+    rawContent: string | undefined,
+    mode: 'async' | 'sync',
+  ): void {
+    let diskEvents: AcpSessionEventEnvelope[] = []
+    let diskMaxSeq = 0
+    let diskCompactedUpToSeq = 0
+    let diskNextSeq = 1
+    let diskLatestCursorId: string | undefined
+
+    if (rawContent !== undefined) {
+      let raw: unknown
+      try {
+        raw = JSON.parse(rawContent) as unknown
+      } catch (err) {
+        console.warn(
+          `[metis-acp] failed to parse persisted events for ${tracked.sessionId}:`,
+          err,
+        )
+        throw err
+      }
+      if (!isRec(raw)) {
+        const parseErr = new Error(
+          `Persisted session archive for ${tracked.sessionId} is not a JSON object`,
+        )
+        console.warn(`[metis-acp] ${parseErr.message}`)
+        throw parseErr
+      }
+      const extracted = this.extractDiskEventsFromRaw(raw)
+      diskEvents = extracted.events
+      diskMaxSeq = extracted.maxSeq
+      diskCompactedUpToSeq = extracted.compactedUpToSeq
+      diskNextSeq = extracted.nextSeq
+      diskLatestCursorId = optStr(raw.latestCursorId) ?? findLastCursorId(diskEvents)
+    }
+
+    // P0-4: Only merge cold-state pending deltas strictly newer than diskMaxSeq.
+    const pendingDeltas =
+      tracked.events.length > 0 ? tracked.events.filter((e) => e.seq > diskMaxSeq) : []
+    const combined =
+      pendingDeltas.length > 0 ? [...diskEvents, ...pendingDeltas] : diskEvents
+    const {
+      events: merged,
+      compactedUpToSeq,
+      hasPriorUserMessage,
+    } = this.coalesceAndBoundEvents(
+      combined,
+      Math.max(tracked.compactedUpToSeq, diskCompactedUpToSeq),
+    )
+    const mergedMaxSeq = merged[merged.length - 1]?.seq ?? 0
+
+    tracked.events.splice(0, tracked.events.length, ...merged)
+    tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, compactedUpToSeq)
+    tracked.nextSeq = Math.max(
+      tracked.nextSeq,
+      diskNextSeq,
+      diskMaxSeq + 1,
+      mergedMaxSeq + 1,
+      1,
+    )
+    if (!tracked.latestCursorId) {
+      tracked.latestCursorId = findLastCursorId(tracked.events) ?? diskLatestCursorId
+    }
+    if (hasPriorUserMessage) {
+      tracked.hasPriorUserMessage = true
+    }
+    tracked.eventsLoaded = true
+    tracked.eventsDirtyWhileCold = false
+    tracked.persistedEventCount = merged.length
+    tracked.persistedCompactedUpToSeq = Math.max(
+      tracked.persistedCompactedUpToSeq,
+      tracked.compactedUpToSeq,
+    )
+    tracked.estimatedEventsBytes = estimateEventsArrayBytes(tracked.events)
+    tracked.lastEventsAccessMs = this.now()
+    this.touchHotSessionLru(tracked.sessionId)
+    if (mode === 'async') {
+      this.lazyHydrations += 1
+    } else {
+      this.syncFallbackHydrations += 1
+    }
+  }
+
+  private isSessionEvictable(
+    tracked: TrackedSession,
+    protectSessionId?: string,
+  ): boolean {
+    if (tracked.sessionId === protectSessionId) return false
+    if (!tracked.eventsLoaded) return false
+    if (tracked.eventsPinCount > 0) return false
+    if (this.isTrackedSessionBusy(tracked)) return false
+    if (tracked.state === 'running') return false
+    if (tracked.promptQueue.length > 0) return false
+    if (
+      this.dirtySessions.has(tracked.sessionId) ||
+      this.flushTimers.has(tracked.sessionId) ||
+      tracked.eventsDirty ||
+      tracked.eventsDirtyWhileCold
+    ) {
+      return false
+    }
+    if (this.respawningSessions.has(tracked.sessionId)) return false
+    if (
+      this.agyParentSyncInFlight.has(tracked.sessionId) ||
+      this.agyChildHydrateInFlight.has(tracked.sessionId) ||
+      this.artifactRefreshQueue.has(tracked.sessionId)
+    ) {
+      return false
+    }
+    if ((this.activeMcpTerminalCalls.get(tracked.sessionId)?.length ?? 0) > 0) return false
+    for (const snap of tracked.latestTerminalOutputs.values()) {
+      if (snap.exitStatus === undefined) return false
+    }
+    if (tracked.compactionSummaryBuffers.size > 0) return false
+    if (!existsSync(this.sessionFilePath(tracked))) return false
+    return true
+  }
+
+  private evictHotSession(tracked: TrackedSession, reason: 'lru' | 'ttl'): void {
+    const freedBytes = tracked.estimatedEventsBytes
+    tracked.events.length = 0
+    tracked.eventsLoaded = false
+    tracked.estimatedEventsBytes = 0
+    if (tracked.persistedCompactedUpToSeq > tracked.compactedUpToSeq) {
+      tracked.compactedUpToSeq = tracked.persistedCompactedUpToSeq
+    }
+    this.hotSessionLru.delete(tracked.sessionId)
+    if (reason === 'lru') {
+      this.lruEvictions += 1
+    } else {
+      this.ttlEvictions += 1
+    }
+    this.evictedEventsBytesTotal += freedBytes
+    this.scheduleBackgroundSlimmingIfIdle()
+  }
+
+  private evictHotSessionsIfNeeded(
+    reason: 'lru' | 'ttl',
+    protectSessionId?: string,
+  ): void {
+    if (this.disposed) return
+    let totalHotBytes = 0
+    let evictableCount = 0
+    for (const id of [...this.hotSessionLru]) {
+      const tracked = this.trackedSessions.get(id)
+      if (!tracked || !tracked.eventsLoaded) {
+        this.hotSessionLru.delete(id)
+        continue
+      }
+      // Pinned sessions still count toward the global hot event byte watermark.
+      totalHotBytes += tracked.estimatedEventsBytes
+      if (this.isSessionEvictable(tracked)) {
+        evictableCount += 1
+      }
+    }
+
+    if (
+      totalHotBytes <= this.maxHotSessionEventsBytes &&
+      evictableCount <= this.maxHotSessions
+    ) {
+      return
+    }
+
+    for (const id of [...this.hotSessionLru]) {
+      if (
+        totalHotBytes <= this.maxHotSessionEventsBytes &&
+        evictableCount <= this.maxHotSessions
+      ) {
+        break
+      }
+      const tracked = this.trackedSessions.get(id)
+      if (!tracked || !this.isSessionEvictable(tracked, protectSessionId)) {
+        continue
+      }
+      const bytes = tracked.estimatedEventsBytes
+      this.evictHotSession(tracked, reason)
+      totalHotBytes -= bytes
+      evictableCount -= 1
+    }
+  }
+
+  private hasAnyActiveTurn(): boolean {
+    for (const tracked of this.trackedSessions.values()) {
+      if (
+        tracked.activePrompts > 0 ||
+        tracked.promptDispatchInFlight === true ||
+        tracked.state === 'running'
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private listEligibleSlimmingCandidates(limit = BACKGROUND_SLIMMING_CANDIDATE_LIMIT): ReadonlyArray<AcpSlimmingCandidate> {
+    if (this.disposed || this.sessionIndex.isBypassed()) {
+      return []
+    }
+    const exclude = new Set<string>(this.hotSessionLru)
+    for (const id of this.backgroundSlimmingSkipIds) exclude.add(id)
+    for (const id of this.dirtySessions) exclude.add(id)
+    for (const id of this.eventsLoadInFlight.keys()) exclude.add(id)
+    return this.sessionIndex.listSlimmingCandidates({
+      minBytes: this.backgroundSlimmingMinBytes,
+      limit,
+      excludeSessionIds: exclude,
+    })
+  }
+
+  private scheduleBackgroundSlimming(delayMs: number): void {
+    if (
+      this.disposed ||
+      !this.backgroundSlimmingEnabled ||
+      this.sessionIndex.isBypassed() ||
+      this.backgroundSlimmingTimer !== undefined
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      this.backgroundSlimmingTimer = undefined
+      void this.runBackgroundSlimmingTick()
+    }, delayMs)
+    timer.unref?.()
+    this.backgroundSlimmingTimer = timer
+  }
+
+  private scheduleBackgroundSlimmingIfIdle(): void {
+    if (
+      this.disposed ||
+      !this.persistedLoaded ||
+      !this.backgroundSlimmingEnabled ||
+      this.sessionIndex.isBypassed() ||
+      this.backgroundSlimmingTimer !== undefined ||
+      this.backgroundSlimmingInFlight !== undefined
+    ) {
+      return
+    }
+    const next = this.listEligibleSlimmingCandidates(1)
+    if (next.length > 0) {
+      this.scheduleBackgroundSlimming(this.backgroundSlimmingIntervalMs)
+    }
+  }
+
+  private async runBackgroundSlimmingTick(): Promise<void> {
+    if (
+      this.disposed ||
+      !this.backgroundSlimmingEnabled ||
+      this.sessionIndex.isBypassed() ||
+      this.backgroundSlimmingInFlight !== undefined
+    ) {
+      return
+    }
+    if (this.hasAnyActiveTurn() || this.eventsLoadInFlight.size > 0) {
+      this.scheduleBackgroundSlimming(this.backgroundSlimmingIntervalMs)
+      return
+    }
+    const candidates = this.listEligibleSlimmingCandidates()
+    if (candidates.length === 0) {
+      return
+    }
+
+    const run = (async () => {
+      for (const candidate of candidates) {
+        if (this.disposed || this.hasAnyActiveTurn() || this.eventsLoadInFlight.size > 0) {
+          break
+        }
+        const ok = await this.slimOneColdSessionFile(candidate)
+        if (ok) {
+          break
+        }
+      }
+    })()
+
+    this.backgroundSlimmingInFlight = run
+    try {
+      await run
+    } finally {
+      if (this.backgroundSlimmingInFlight === run) {
+        this.backgroundSlimmingInFlight = undefined
+      }
+      if (!this.disposed) {
+        const remaining = this.listEligibleSlimmingCandidates(1)
+        if (remaining.length > 0) {
+          this.scheduleBackgroundSlimming(this.backgroundSlimmingIntervalMs)
+        }
+      }
+    }
+  }
+
+  private async slimOneColdSessionFile(candidate: AcpSlimmingCandidate): Promise<boolean> {
+    if (this.disposed) return false
+    const tracked = this.trackedSessions.get(candidate.sessionId)
+    if (!tracked) {
+      if (!existsSync(join(this.sessionsDir, candidate.fileName))) {
+        this.sessionIndex.deleteBySessionId(candidate.sessionId)
+      } else {
+        this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+      }
+      return false
+    }
+    if (
+      tracked.eventsLoaded ||
+      tracked.eventsPinCount > 0 ||
+      this.eventsLoadInFlight.has(candidate.sessionId) ||
+      this.dirtySessions.has(candidate.sessionId) ||
+      tracked.eventsDirty ||
+      tracked.eventsDirtyWhileCold ||
+      this.isTrackedSessionBusy(tracked)
+    ) {
+      return false
+    }
+
+    const startEpoch = tracked.mutationEpoch
+    const filePath = this.sessionFilePath(tracked)
+    const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.slim.tmp`
+
+    try {
+      let rawContent: string
+      try {
+        rawContent = await this.readSessionFile(filePath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+        } else {
+          this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+          console.warn(
+            `[metis-acp] skipping background slim for unreadable session ${candidate.sessionId}:`,
+            err,
+          )
+        }
+        return false
+      }
+      if (this.disposed) return false
+
+      let raw: unknown
+      try {
+        raw = JSON.parse(rawContent) as unknown
+      } catch (err) {
+        this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+        console.warn(
+          `[metis-acp] skipping background slim for corrupt session ${candidate.sessionId}:`,
+          err,
+        )
+        return false
+      }
+      if (!isRec(raw)) {
+        this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+        return false
+      }
+
+      await yieldToEventLoop()
+      if (
+        this.disposed ||
+        this.trackedSessions.get(candidate.sessionId) !== tracked ||
+        tracked.mutationEpoch !== startEpoch ||
+        tracked.eventsLoaded ||
+        tracked.eventsPinCount > 0 ||
+        this.eventsLoadInFlight.has(candidate.sessionId) ||
+        this.dirtySessions.has(candidate.sessionId) ||
+        tracked.eventsDirty ||
+        tracked.eventsDirtyWhileCold ||
+        this.isTrackedSessionBusy(tracked)
+      ) {
+        return false
+      }
+
+      const extracted = this.extractDiskEventsFromRaw(raw)
+      const {
+        events: boundedEvents,
+        compactedUpToSeq,
+        hasPriorUserMessage,
+      } = this.coalesceAndBoundEvents(
+        extracted.events,
+        Math.max(tracked.compactedUpToSeq, extracted.compactedUpToSeq),
+      )
+      const effectiveCompacted = Math.max(tracked.compactedUpToSeq, compactedUpToSeq)
+      const effectiveHasPrior = tracked.hasPriorUserMessage || hasPriorUserMessage
+      const meta = this.toPersistedSessionMeta(tracked, {
+        compactedUpToSeq: effectiveCompacted,
+        slimVersion: ACP_PERSISTED_SLIM_VERSION,
+        hasPriorUserMessage: effectiveHasPrior,
+      })
+      const payload: PersistedAcpSessionFile = {
+        ...meta,
+        events: boundedEvents,
+      }
+      const serialized = JSON.stringify(payload) + '\n'
+
+      await writeFile(tmpPath, serialized, 'utf8')
+
+      // Zero-await atomic commit boundary: verify epoch & cold-clean invariants.
+      if (
+        this.disposed ||
+        this.trackedSessions.get(candidate.sessionId) !== tracked ||
+        tracked.mutationEpoch !== startEpoch ||
+        tracked.eventsLoaded ||
+        tracked.eventsPinCount > 0 ||
+        this.eventsLoadInFlight.has(candidate.sessionId) ||
+        this.dirtySessions.has(candidate.sessionId) ||
+        tracked.eventsDirty ||
+        tracked.eventsDirtyWhileCold ||
+        this.isTrackedSessionBusy(tracked)
+      ) {
+        return false
+      }
+
+      let oldSize = candidate.fileSizeBytes
+      try {
+        oldSize = Math.floor(statSync(filePath).size)
+      } catch {
+        // Fallback to indexed size.
+      }
+
+      try {
+        renameSync(tmpPath, filePath)
+      } catch (renameErr) {
+        // Never overwrite in place on EPERM/EBUSY; drop temp file and defer retry.
+        const retries = (this.backgroundSlimmingRetryCounts.get(candidate.sessionId) ?? 0) + 1
+        this.backgroundSlimmingRetryCounts.set(candidate.sessionId, retries)
+        if (retries >= BACKGROUND_SLIMMING_MAX_RENAME_RETRIES) {
+          this.backgroundSlimmingSkipIds.add(candidate.sessionId)
+        }
+        console.warn(
+          `[metis-acp] deferring background slim rename for ${candidate.sessionId} (attempt ${retries}):`,
+          renameErr,
+        )
+        return false
+      }
+
+      let newMtimeMs = Math.floor(this.now())
+      let newSize = Buffer.byteLength(serialized, 'utf8')
+      try {
+        const st = statSync(filePath)
+        newMtimeMs = Math.floor(st.mtimeMs)
+        newSize = Math.floor(st.size)
+      } catch {
+        // Best-effort stat after rename.
+      }
+
+      this.sessionIndex.upsertOne({
+        sessionId: tracked.sessionId,
+        fileName: tracked.persistedFileName,
+        fileMtimeMs: newMtimeMs,
+        fileSizeBytes: newSize,
+        slimVersion: ACP_PERSISTED_SLIM_VERSION,
+        metaDirty: false,
+        eventCount: boundedEvents.length,
+        updatedAtMs: this.now(),
+        metaJson: JSON.stringify(meta),
+      })
+
+      // P1-5: Sync derived sequence/count metadata back to cold TrackedSession.
+      tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, effectiveCompacted)
+      tracked.persistedCompactedUpToSeq = Math.max(
+        tracked.persistedCompactedUpToSeq,
+        tracked.compactedUpToSeq,
+      )
+      tracked.persistedEventCount = boundedEvents.length
+      if (effectiveHasPrior) {
+        tracked.hasPriorUserMessage = true
+      }
+      tracked.mutationEpoch += 1
+      this.backgroundSlimmingRetryCounts.delete(candidate.sessionId)
+      this.backgroundSlimmedFiles += 1
+      if (oldSize > newSize) {
+        this.backgroundSlimmedSavedBytes += oldSize - newSize
+      }
+      return true
+    } finally {
+      try {
+        if (existsSync(tmpPath)) {
+          unlinkSync(tmpPath)
+        }
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
+  }
+
+  private coalesceAndBoundEvents(
+    events: readonly AcpSessionEventEnvelope[],
+    initialCompactedUpToSeq = 0,
+  ): {
+    readonly events: AcpSessionEventEnvelope[]
+    readonly compactedUpToSeq: number
+    readonly hasPriorUserMessage: boolean
+  } {
+    const coalesced = coalesceSessionEvents(events, this.maxToolOutputBytes)
+    const bounded =
       coalesced.length > MAX_BUFFERED_EVENTS_PER_SESSION
         ? coalesced.slice(coalesced.length - MAX_BUFFERED_EVENTS_PER_SESSION)
         : coalesced
-    let compactedUpToSeq = tracked.compactedUpToSeq
-    for (let i = 0; i < boundedEvents.length; i += 1) {
-      const prevSeq = i === 0 ? 0 : (boundedEvents[i - 1]?.seq ?? 0)
-      const currentSeq = boundedEvents[i]?.seq ?? 0
+    let compactedUpToSeq = initialCompactedUpToSeq
+    for (let i = 0; i < bounded.length; i += 1) {
+      const prevSeq = i === 0 ? 0 : (bounded[i - 1]?.seq ?? 0)
+      const currentSeq = bounded[i]?.seq ?? 0
       if (currentSeq > prevSeq + 1) {
         compactedUpToSeq = Math.max(compactedUpToSeq, currentSeq)
       }
     }
+    const hasPriorUserMessage =
+      compactedUpToSeq > 0 || bounded.some(isPriorUserMessageEvent)
+    return { events: bounded, compactedUpToSeq, hasPriorUserMessage }
+  }
+
+  private toPersistedSessionMeta(
+    tracked: TrackedSession,
+    opts?: {
+      readonly compactedUpToSeq?: number
+      readonly slimVersion?: 2
+      readonly hasPriorUserMessage?: boolean
+    },
+  ): PersistedAcpSessionMeta {
+    const compactedUpToSeq = opts?.compactedUpToSeq ?? tracked.compactedUpToSeq
+    const hasPriorUserMessage =
+      opts?.hasPriorUserMessage ?? (compactedUpToSeq > 0 || tracked.hasPriorUserMessage)
     const subagentChildren = this.buildSubagentChildrenSummary(tracked)
     return {
       version: 1,
@@ -10842,7 +12056,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : {}),
       ...(tracked.historyRevision > 0 ? { historyRevision: tracked.historyRevision } : {}),
       ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
+      ...(opts?.slimVersion ? { slimVersion: opts.slimVersion } : {}),
+      ...(hasPriorUserMessage ? { hasPriorUserMessage: true } : {}),
       nextSeq: tracked.nextSeq,
+    }
+  }
+
+  private toPersistedSessionFile(tracked: TrackedSession): PersistedAcpSessionFile {
+    const {
+      events: boundedEvents,
+      compactedUpToSeq,
+      hasPriorUserMessage,
+    } = this.coalesceAndBoundEvents(tracked.events, tracked.compactedUpToSeq)
+    const meta = this.toPersistedSessionMeta(tracked, {
+      compactedUpToSeq,
+      slimVersion: ACP_PERSISTED_SLIM_VERSION,
+      hasPriorUserMessage: tracked.hasPriorUserMessage || hasPriorUserMessage,
+    })
+    return {
+      ...meta,
       events: boundedEvents,
     }
   }
@@ -10873,18 +12105,121 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.flushTimers.set(sessionId, timer)
   }
 
-  private flushSessionNow(tracked: TrackedSession): void {
-    this.clearPendingFlush(tracked.sessionId)
-    writeJsonFileAtomicSync(
-      this.sessionFilePath(tracked.sessionId),
-      this.toPersistedSessionFile(tracked),
-    )
+  private flushSessionMetadataOnly(tracked: TrackedSession): void {
+    // P0-2: Never re-open SQLite or write post-dispose after sessionIndex.close() has run.
+    if (this.sessionIndex.isClosed()) {
+      return
+    }
+    if (tracked.eventsLoaded || tracked.eventsDirtyWhileCold || tracked.eventsDirty) {
+      this.flushSessionNow(tracked)
+      return
+    }
+    const meta = this.toPersistedSessionMeta(tracked)
+    const updated = this.sessionIndex.updateMetadataOnly({
+      sessionId: tracked.sessionId,
+      metaJson: JSON.stringify(meta),
+      updatedAtMs: this.now(),
+    })
+    if (updated) {
+      this.clearPendingFlush(tracked.sessionId)
+      tracked.mutationEpoch += 1
+      this.scheduleBackgroundSlimmingIfIdle()
+      return
+    }
+    // P0-5: Missing SQLite index row or read-only future-schema bypass.
+    // Non-reentrantly hydrate disk events first, then persist full JSON atomically.
+    this.ensureSessionEventsLoadedSync(tracked, {
+      flushIfDirty: false,
+      evictAfter: false,
+    })
+    this.flushSessionNow(tracked)
   }
 
-  private async removePersistedSessionFile(sessionId: string): Promise<void> {
-    this.clearPendingFlush(sessionId)
+  private flushSessionNow(tracked: TrackedSession): void {
+    // P0-2: Guard post-close async completions (dispose Phase 1 flushes BEFORE closing sessionIndex).
+    if (this.sessionIndex.isClosed()) {
+      return
+    }
+    // Hard invariant: never write an empty events array over a clean cold session file.
+    if (!tracked.eventsLoaded && !tracked.eventsDirtyWhileCold) {
+      this.flushSessionMetadataOnly(tracked)
+      return
+    }
+    if (!tracked.eventsLoaded && tracked.eventsDirtyWhileCold) {
+      this.ensureSessionEventsLoadedSync(tracked, {
+        flushIfDirty: false,
+        evictAfter: false,
+      })
+    }
+    const existingTimer = this.flushTimers.get(tracked.sessionId)
+    if (existingTimer) {
+      clearTimeout(existingTimer)
+      this.flushTimers.delete(tracked.sessionId)
+    }
+
+    const filePath = this.sessionFilePath(tracked)
+    const payload = this.toPersistedSessionFile(tracked)
     try {
-      await unlink(this.sessionFilePath(sessionId))
+      writeJsonFileCompactAtomicSync(filePath, payload)
+      let fileMtimeMs = Math.floor(this.now())
+      let fileSizeBytes = 0
+      try {
+        const st = statSync(filePath)
+        fileMtimeMs = Math.floor(st.mtimeMs)
+        fileSizeBytes = Math.floor(st.size)
+      } catch {
+        // Best-effort stat after atomic write.
+      }
+      const { events: persistedEvents, ...persistedMeta } = payload
+      this.sessionIndex.upsertOne({
+        sessionId: tracked.sessionId,
+        fileName: tracked.persistedFileName,
+        fileMtimeMs,
+        fileSizeBytes,
+        slimVersion: ACP_PERSISTED_SLIM_VERSION,
+        metaDirty: false,
+        eventCount: persistedEvents.length,
+        updatedAtMs: this.now(),
+        metaJson: JSON.stringify(persistedMeta),
+      })
+      // Only clear dirty markers AFTER disk + index write succeed (prevents LRU data loss).
+      // NOTE: Do NOT advance in-memory `tracked.compactedUpToSeq` from the coalesced disk
+      // payload here — live `tracked.events` still holds un-coalesced seqs for incremental
+      // `sinceSeq` polling until actual in-memory compaction or cold re-hydration occurs.
+      this.dirtySessions.delete(tracked.sessionId)
+      tracked.eventsDirty = false
+      tracked.eventsDirtyWhileCold = false
+      tracked.persistedEventCount = persistedEvents.length
+      if (payload.compactedUpToSeq !== undefined) {
+        tracked.persistedCompactedUpToSeq = Math.max(
+          tracked.persistedCompactedUpToSeq,
+          payload.compactedUpToSeq,
+        )
+      }
+      tracked.mutationEpoch += 1
+    } catch (err) {
+      this.dirtySessions.add(tracked.sessionId)
+      throw err
+    }
+
+    if (!this.disposed) {
+      this.evictHotSessionsIfNeeded('lru', tracked.sessionId)
+    }
+  }
+
+  private async removePersistedSessionFile(
+    sessionId: string,
+    persistedFileName?: string,
+  ): Promise<void> {
+    this.clearPendingFlush(sessionId)
+    if (!this.sessionIndex.isClosed()) {
+      this.sessionIndex.deleteBySessionId(sessionId)
+    }
+    const targetPath = persistedFileName
+      ? join(this.sessionsDir, persistedFileName)
+      : this.sessionFilePath(sessionId)
+    try {
+      await unlink(targetPath)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         console.warn(`[metis-acp] failed to remove persisted session ${sessionId}:`, err)
@@ -10893,7 +12228,111 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.removeSessionAttachmentsDir(sessionId)
   }
 
+  private extractDiskEventsFromRaw(raw: Record<string, unknown>): {
+    readonly events: AcpSessionEventEnvelope[]
+    readonly maxSeq: number
+    readonly compactedUpToSeq: number
+    readonly nextSeq: number
+  } {
+    const rawEvents = Array.isArray(raw.events) ? raw.events : []
+    const events: AcpSessionEventEnvelope[] = []
+    let maxSeq = 0
+    for (const item of rawEvents) {
+      if (
+        isRec(item) &&
+        typeof item.seq === 'number' &&
+        Number.isFinite(item.seq) &&
+        typeof item.timestamp === 'number' &&
+        Number.isFinite(item.timestamp) &&
+        isRec(item.event) &&
+        typeof item.event.kind === 'string'
+      ) {
+        const envelope: AcpSessionEventEnvelope = {
+          seq: item.seq,
+          timestamp: item.timestamp,
+          event: item.event as unknown as AcpSessionEvent,
+        }
+        events.push(
+          envelope.event.kind === 'tool_call'
+            ? slimSessionEventEnvelope(envelope, {
+                maxOutputBytes: this.maxToolOutputBytes,
+                deduplicate: true,
+              })
+            : envelope,
+        )
+        if (item.seq > maxSeq) maxSeq = item.seq
+      }
+    }
+    const compactedUpToSeq =
+      typeof raw.compactedUpToSeq === 'number' && Number.isFinite(raw.compactedUpToSeq)
+        ? Math.max(0, raw.compactedUpToSeq)
+        : 0
+    const parsedNextSeq =
+      typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
+    const nextSeq = Math.max(parsedNextSeq, maxSeq + 1, 1)
+    return { events, maxSeq, compactedUpToSeq, nextSeq }
+  }
+
+  private scanRawDiskEventsSummary(raw: Record<string, unknown>): {
+    readonly eventCount: number
+    readonly maxSeq: number
+    readonly compactedUpToSeq: number
+    readonly lastCursorId?: string
+    readonly hasPriorUserMessage: boolean
+  } {
+    const rawEvents = Array.isArray(raw.events) ? raw.events : []
+    let eventCount = 0
+    let maxSeq = 0
+    let prevSeq = 0
+    let compactedUpToSeq =
+      typeof raw.compactedUpToSeq === 'number' && Number.isFinite(raw.compactedUpToSeq)
+        ? Math.max(0, raw.compactedUpToSeq)
+        : 0
+    let lastCursorId: string | undefined
+    let hasPriorUserMessage = raw.hasPriorUserMessage === true || compactedUpToSeq > 0
+
+    for (const item of rawEvents) {
+      if (
+        !isRec(item) ||
+        typeof item.seq !== 'number' ||
+        !Number.isFinite(item.seq) ||
+        typeof item.timestamp !== 'number' ||
+        !Number.isFinite(item.timestamp) ||
+        !isRec(item.event) ||
+        typeof item.event.kind !== 'string'
+      ) {
+        continue
+      }
+      eventCount += 1
+      if (item.seq > maxSeq) maxSeq = item.seq
+      if (item.seq > prevSeq + 1) {
+        compactedUpToSeq = Math.max(compactedUpToSeq, item.seq)
+      }
+      prevSeq = item.seq
+      if (item.event.kind === 'cursor_update') {
+        const id = optStr(item.event.cursorId)
+        if (id) lastCursorId = id
+      }
+      if (
+        !hasPriorUserMessage &&
+        ((item.event.kind === 'message_chunk' && item.event.role === 'user') ||
+          (item.event.kind === 'session_message' && item.event.role === 'delegated_task'))
+      ) {
+        hasPriorUserMessage = true
+      }
+    }
+
+    return {
+      eventCount,
+      maxSeq,
+      compactedUpToSeq,
+      ...(lastCursorId ? { lastCursorId } : {}),
+      hasPriorUserMessage,
+    }
+  }
+
   private async loadPersistedSessionsAsync(): Promise<void> {
+    const startPerfMs = performance.now()
     try {
       let entries: string[]
       try {
@@ -10908,33 +12347,147 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (this.disposed) return
 
       const jsonEntries = entries.filter((entry) => entry.endsWith('.json'))
-      const parsedSessions: Array<TrackedSession | undefined> = new Array(jsonEntries.length)
-      const concurrency = Math.min(24, Math.max(1, jsonEntries.length))
-      let cursor = 0
+      if (jsonEntries.length === 0 && !existsSync(this.sessionIndex.dbPath)) {
+        return
+      }
+
+      const existingRows = this.sessionIndex.loadAllRows()
+      if (this.disposed) return
+
+      const rowByFileName = new Map<string, AcpSessionIndexRow>()
+      const jsonSet = new Set<string>(jsonEntries)
+      const orphanFileNames: string[] = []
+      for (const row of existingRows) {
+        rowByFileName.set(row.fileName, row)
+        // P1-4: Double-check against concurrent createSession before pruning orphan index rows.
+        if (
+          !jsonSet.has(row.fileName) &&
+          !this.trackedSessions.has(row.sessionId) &&
+          !existsSync(join(this.sessionsDir, row.fileName))
+        ) {
+          orphanFileNames.push(row.fileName)
+        }
+      }
+      if (orphanFileNames.length > 0 && !this.disposed) {
+        this.sessionIndex.deleteByFileNames(orphanFileNames)
+      }
+
+      interface StartupIndexMiss {
+        readonly index: number
+        readonly entry: string
+        readonly fullPath: string
+        readonly fileMtimeMs: number
+        readonly fileSizeBytes: number
+      }
+
+      const loadedSessions: Array<TrackedSession | undefined> = new Array(jsonEntries.length)
+      const misses: StartupIndexMiss[] = []
+      const statConcurrency = Math.min(
+        STARTUP_INDEX_STAT_CONCURRENCY,
+        Math.max(1, jsonEntries.length),
+      )
+      let statCursor = 0
       await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (cursor < jsonEntries.length && !this.disposed) {
-            const index = cursor
-            cursor += 1
+        Array.from({ length: statConcurrency }, async () => {
+          while (statCursor < jsonEntries.length && !this.disposed) {
+            const index = statCursor
+            statCursor += 1
             const entry = jsonEntries[index]!
             const fullPath = join(this.sessionsDir, entry)
+            let fileMtimeMs: number
+            let fileSizeBytes: number
             try {
-              const content = await readFile(fullPath, 'utf8')
-              const raw = JSON.parse(content) as unknown
-              parsedSessions[index] = this.parsePersistedSession(entry, raw)
+              const st = await stat(fullPath)
+              fileMtimeMs = Math.floor(st.mtimeMs)
+              fileSizeBytes = Math.floor(st.size)
             } catch (err) {
               if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-                console.warn(`[metis-acp] skipping corrupt persisted session file ${entry}:`, err)
+                console.warn(`[metis-acp] failed to stat persisted session ${entry}:`, err)
               }
-              parsedSessions[index] = undefined
+              continue
             }
+            if (this.disposed) return
+
+            const cachedRow = rowByFileName.get(entry)
+            if (
+              cachedRow &&
+              cachedRow.fileMtimeMs === fileMtimeMs &&
+              cachedRow.fileSizeBytes === fileSizeBytes
+            ) {
+              const hydratedCold = this.hydrateColdTrackedSessionFromRow(cachedRow)
+              if (hydratedCold) {
+                loadedSessions[index] = hydratedCold
+                this.startupIndexHits += 1
+                continue
+              }
+            }
+            misses.push({ index, entry, fullPath, fileMtimeMs, fileSizeBytes })
           }
         }),
       )
 
       if (this.disposed) return
 
-      for (const tracked of parsedSessions) {
+      if (misses.length > 0) {
+        const pendingUpserts: AcpSessionIndexRow[] = []
+        const flushPendingUpserts = (): void => {
+          if (pendingUpserts.length === 0 || this.disposed) return
+          const batch = pendingUpserts.splice(0, pendingUpserts.length)
+          this.sessionIndex.upsertBatch(batch)
+        }
+
+        const jsonConcurrency = Math.min(STARTUP_INDEX_JSON_CONCURRENCY, misses.length)
+        let missCursor = 0
+        await Promise.all(
+          Array.from({ length: jsonConcurrency }, async () => {
+            while (missCursor < misses.length && !this.disposed) {
+              const miss = misses[missCursor]!
+              missCursor += 1
+              try {
+                const content = await this.readSessionFile(miss.fullPath)
+                if (this.disposed) return
+                const raw = JSON.parse(content) as unknown
+                const parsed = this.parseColdPersistedSession(miss.entry, raw)
+                if (!parsed) {
+                  this.startupSkippedCorrupt += 1
+                  continue
+                }
+                loadedSessions[miss.index] = parsed.tracked
+                this.startupIndexedFromJson += 1
+                pendingUpserts.push({
+                  sessionId: parsed.tracked.sessionId,
+                  fileName: miss.entry,
+                  fileMtimeMs: miss.fileMtimeMs,
+                  fileSizeBytes: miss.fileSizeBytes,
+                  slimVersion: parsed.slimVersion,
+                  metaDirty: false,
+                  eventCount: parsed.tracked.persistedEventCount,
+                  updatedAtMs: this.now(),
+                  metaJson: JSON.stringify(parsed.meta),
+                })
+                if (pendingUpserts.length >= STARTUP_INDEX_UPSERT_BATCH_SIZE) {
+                  flushPendingUpserts()
+                }
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+                  this.startupSkippedCorrupt += 1
+                  console.warn(
+                    `[metis-acp] skipping corrupt persisted session file ${miss.entry}:`,
+                    err,
+                  )
+                }
+              }
+            }
+          }),
+        )
+
+        if (this.disposed) return
+        flushPendingUpserts()
+      }
+
+      if (this.disposed) return
+
+      for (const tracked of loadedSessions) {
         if (!tracked) continue
         // Never overwrite a session created concurrently in memory before warm-up finished.
         if (this.trackedSessions.has(tracked.sessionId)) continue
@@ -10958,20 +12511,95 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             child.archivedAtMs =
               parent.archivedAtMs ?? child.archivedAtMs ?? child.lastActivityMs
             child.state = child.state === 'error' ? 'error' : 'idle'
+            this.flushSessionMetadataOnly(child)
           }
           this.upsertParentSubagentChild(parent, child)
         }
       }
+
+      this.startupTotalSessions = this.trackedSessions.size
+      this.startupLoadDurationMs = Math.max(0, Math.round(performance.now() - startPerfMs))
+
+      if (jsonEntries.length > 0 && !this.disposed) {
+        console.log(
+          `[metis-acp] loaded ${this.startupTotalSessions} persisted sessions in ${this.startupLoadDurationMs}ms (indexHits=${this.startupIndexHits}, indexedFromJson=${this.startupIndexedFromJson}, skippedCorrupt=${this.startupSkippedCorrupt})`,
+        )
+        if (this.backgroundSlimmingEnabled && !this.sessionIndex.isBypassed()) {
+          this.scheduleBackgroundSlimming(this.backgroundSlimmingInitialDelayMs)
+        }
+      }
     } finally {
+      this.startupLoadDurationMs = Math.max(0, Math.round(performance.now() - startPerfMs))
       this.persistedLoaded = true
     }
   }
 
-  private parsePersistedSession(entry: string, raw: unknown): TrackedSession | undefined {
+  private hydrateColdTrackedSessionFromRow(
+    row: AcpSessionIndexRow,
+  ): TrackedSession | undefined {
+    let raw: unknown
+    try {
+      raw = JSON.parse(row.metaJson) as unknown
+    } catch {
+      return undefined
+    }
+    if (!isRec(raw)) return undefined
+    const compactedUpToSeq =
+      typeof raw.compactedUpToSeq === 'number' && Number.isFinite(raw.compactedUpToSeq)
+        ? Math.max(0, raw.compactedUpToSeq)
+        : 0
+    return this.buildTrackedSessionFromPersistedMeta(row.fileName, raw, {
+      persistedEventCount: row.eventCount,
+      compactedUpToSeq,
+      hasPriorUserMessage: raw.hasPriorUserMessage === true || compactedUpToSeq > 0,
+    })
+  }
+
+  private parseColdPersistedSession(
+    entry: string,
+    raw: unknown,
+  ):
+    | {
+        readonly tracked: TrackedSession
+        readonly meta: PersistedAcpSessionMeta
+        readonly slimVersion: number
+      }
+    | undefined {
     if (!isRec(raw)) {
       console.warn(`[metis-acp] skipping invalid persisted session file: ${entry}`)
       return undefined
     }
+    const summary = this.scanRawDiskEventsSummary(raw)
+    const tracked = this.buildTrackedSessionFromPersistedMeta(entry, raw, {
+      persistedEventCount: summary.eventCount,
+      derivedMaxSeq: summary.maxSeq,
+      compactedUpToSeq: summary.compactedUpToSeq,
+      derivedLatestCursorId: summary.lastCursorId,
+      hasPriorUserMessage: summary.hasPriorUserMessage,
+    })
+    if (!tracked) return undefined
+    const slimVersion = raw.slimVersion === ACP_PERSISTED_SLIM_VERSION ? ACP_PERSISTED_SLIM_VERSION : 1
+    const meta = this.toPersistedSessionMeta(tracked, {
+      compactedUpToSeq: tracked.compactedUpToSeq,
+      ...(slimVersion === ACP_PERSISTED_SLIM_VERSION
+        ? { slimVersion: ACP_PERSISTED_SLIM_VERSION }
+        : {}),
+      hasPriorUserMessage: tracked.hasPriorUserMessage,
+    })
+    return { tracked, meta, slimVersion }
+  }
+
+  private buildTrackedSessionFromPersistedMeta(
+    entry: string,
+    raw: Record<string, unknown>,
+    opts: {
+      readonly persistedEventCount: number
+      readonly derivedMaxSeq?: number
+      readonly compactedUpToSeq: number
+      readonly derivedLatestCursorId?: string
+      readonly hasPriorUserMessage: boolean
+    },
+  ): TrackedSession | undefined {
     const sessionId = optStr(raw.sessionId)
     const driverId = optStr(raw.driverId)
     const cwd = optStr(raw.cwd)
@@ -10987,47 +12615,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       typeof raw.lastActivityMs === 'number' && Number.isFinite(raw.lastActivityMs)
         ? raw.lastActivityMs
         : createdAtMs
-    const rawEvents = Array.isArray(raw.events) ? raw.events : []
-    const events: AcpSessionEventEnvelope[] = []
-    let maxSeq = 0
-    for (const item of rawEvents) {
-      if (
-        isRec(item) &&
-        typeof item.seq === 'number' &&
-        Number.isFinite(item.seq) &&
-        typeof item.timestamp === 'number' &&
-        Number.isFinite(item.timestamp) &&
-        isRec(item.event) &&
-        typeof item.event.kind === 'string'
-      ) {
-        events.push({
-          seq: item.seq,
-          timestamp: item.timestamp,
-          event: item.event as unknown as AcpSessionEvent,
-        })
-        if (item.seq > maxSeq) maxSeq = item.seq
-      }
-    }
-    const coalescedLoaded = coalesceSessionEvents(events)
-    if (coalescedLoaded.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
-      coalescedLoaded.splice(0, coalescedLoaded.length - MAX_BUFFERED_EVENTS_PER_SESSION)
-    }
-    events.splice(0, events.length, ...coalescedLoaded)
-    const persistedCompactedUpToSeq =
-      typeof raw.compactedUpToSeq === 'number' && Number.isFinite(raw.compactedUpToSeq)
-        ? Math.max(0, raw.compactedUpToSeq)
-        : 0
-    let loadedCompactedUpToSeq = persistedCompactedUpToSeq
-    for (let i = 0; i < events.length; i += 1) {
-      const prevSeq = i === 0 ? 0 : (events[i - 1]?.seq ?? 0)
-      const currentSeq = events[i]?.seq ?? 0
-      if (currentSeq > prevSeq + 1) {
-        loadedCompactedUpToSeq = Math.max(loadedCompactedUpToSeq, currentSeq)
-      }
-    }
     const parsedNextSeq =
       typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
-    const nextSeq = Math.max(parsedNextSeq, maxSeq + 1, 1)
+    const nextSeq = Math.max(parsedNextSeq, (opts.derivedMaxSeq ?? 0) + 1, 1)
     const configOptions = Array.isArray(raw.configOptions)
       ? (raw.configOptions as AcpConfigOption[])
       : []
@@ -11081,7 +12671,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ? Math.floor(raw.forkedAtSeq)
         : undefined
     const forkedAtCursorId = optStr(raw.forkedAtCursorId)
-    const latestCursorId = optStr(raw.latestCursorId) ?? findLastCursorId(events)
+    const latestCursorId = optStr(raw.latestCursorId) ?? opts.derivedLatestCursorId
     const additionalDirectories = Array.isArray(raw.additionalDirectories)
       ? normalizeAdditionalDirectories(
           raw.additionalDirectories.filter((d): d is string => typeof d === 'string'),
@@ -11155,9 +12745,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
       ...(mcpServerNames.length > 0 ? { mcpServerNames } : {}),
       ...(artifacts ? { artifacts } : {}),
-      events,
+      persistedFileName: entry,
+      eventsLoaded: false,
+      hasPriorUserMessage: opts.hasPriorUserMessage,
+      persistedEventCount: opts.persistedEventCount,
+      persistedCompactedUpToSeq: opts.compactedUpToSeq,
+      estimatedEventsBytes: 0,
+      lastEventsAccessMs: 0,
+      eventsPinCount: 0,
+      eventsDirty: false,
+      eventsDirtyWhileCold: false,
+      mutationEpoch: 0,
+      events: [],
       nextSeq,
-      compactedUpToSeq: loadedCompactedUpToSeq,
+      compactedUpToSeq: opts.compactedUpToSeq,
       historyRevision,
       activePrompts: 0,
       promptQueue: [],
@@ -11565,6 +13166,11 @@ export function createAcpFetchHandler(
           force: body.force === true,
         })
         return jsonResponse(result)
+      }
+
+      if (pathname === ACP_ROUTES.diagnostics && method === 'GET') {
+        await service.ensurePersistedSessionsLoaded()
+        return jsonResponse(service.getMemoryDiagnostics())
       }
 
       return jsonResponse({ error: 'not_found' }, 404)
