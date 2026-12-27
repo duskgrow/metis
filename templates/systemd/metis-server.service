@@ -32,6 +32,10 @@ EnvironmentFile=-%h/.config/metis/hub.env
 # Environment=METIS_NODE_NAME=metis-server
 # Environment=METIS_NODE_ID=
 # Environment=METIS_PUBLIC_URL=
+# Child agent/terminal commands share this unit's cgroup; do not tear down
+# metis-server when the kernel OOM-kills a child. Main-process OOM still
+# exits with SIGKILL and triggers Restart=on-failure.
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=5
 

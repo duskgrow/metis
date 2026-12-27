@@ -74,7 +74,7 @@ let
   # Token wiring: the app reads METIS_HUB_TOKEN from its environment, so
   # EnvironmentFile is the simplest robust approach (LoadCredential would need
   # a wrapper to export $CREDENTIALS_DIRECTORY/... into the environment).
-  mkService = exec: env: tokenFile: {
+  mkService = exec: env: tokenFile: extraServiceConfig: {
     wantedBy = [ "default.target" ];
     serviceConfig = {
       ExecStart = exec;
@@ -82,7 +82,8 @@ let
       Restart = "on-failure";
       RestartSec = 5;
     }
-    // optionalAttrs (tokenFile != null) { EnvironmentFile = tokenFile; };
+    // optionalAttrs (tokenFile != null) { EnvironmentFile = tokenFile; }
+    // extraServiceConfig;
   };
 in
 {
@@ -220,10 +221,15 @@ in
           "services.metis.server points at a hub (${cfg.server.hubUrl}) but has no METIS_HUB_TOKEN: registration succeeds only if that hub permits unauthenticated loopback nodes; a hub with a node secret will reject it. Set services.metis.hub.tokenFile (or services.metis.server.tokenFile).";
 
     systemd.user.services.metis-hub = mkIf cfg.hub.enable (
-      mkService "${cfg.package}/bin/metis hub" hubEnv cfg.hub.tokenFile
+      mkService "${cfg.package}/bin/metis hub" hubEnv cfg.hub.tokenFile { }
     );
     systemd.user.services.metis-server = mkIf cfg.server.enable (
-      mkService "${cfg.package}/bin/metis server" serverEnv serverTokenFile
+      mkService "${cfg.package}/bin/metis server" serverEnv serverTokenFile {
+        # Child agent/terminal commands share this unit's cgroup; do not tear down
+        # metis-server when the kernel OOM-kills a child. Main-process OOM still
+        # exits with SIGKILL and triggers Restart=on-failure.
+        OOMPolicy = "continue";
+      }
       // {
         path = [ pkgs.git ];
       }
