@@ -10,7 +10,14 @@ import {
   resolveUserShell,
   type ResolvedUserShell,
 } from '@metis/dsh-adapter'
+import type { MetisEnvSettings, MetisTerminalIsolationSettings } from '@metis/protocol'
 import { expandHostCwd } from './host-runtime-env.ts'
+import {
+  SystemdUserScopeIsolator,
+  type IsolatedTaskTerminationDiagnosis,
+  type ProcessTreeIsolator,
+  type ProcessTreeSpawnPlan,
+} from './process-tree-isolator.ts'
 import type { ProjectEnvResolution } from './project-env-resolver.ts'
 
 export const MAX_RING_BUFFER_BYTES = 256 * 1024 // 256 KiB
@@ -75,6 +82,8 @@ export interface MetisTerminalOutputChunkEvent {
   readonly exitCode: number | null
   readonly signal: string | null
   readonly envStale: boolean
+  readonly oomKilled?: boolean
+  readonly memoryMaxBytes?: number
 }
 
 export interface MetisRunCommandInput {
@@ -101,6 +110,8 @@ export interface MetisRunCommandResult {
   readonly nextOffset: number
   readonly envStale: boolean
   readonly warnings: readonly string[]
+  readonly oomKilled?: boolean
+  readonly memoryMaxBytes?: number
 }
 
 export interface MetisTaskOutputInput {
@@ -126,6 +137,8 @@ export interface MetisTaskOutputResult {
   readonly truncated: boolean
   readonly hasMore: boolean
   readonly envStale: boolean
+  readonly oomKilled?: boolean
+  readonly memoryMaxBytes?: number
 }
 
 export interface MetisTaskListInput {
@@ -146,6 +159,8 @@ export interface MetisTaskSummary {
   readonly totalBytes: number
   readonly background: boolean
   readonly envStale: boolean
+  readonly oomKilled?: boolean
+  readonly memoryMaxBytes?: number
 }
 
 export interface MetisTaskListResult {
@@ -172,6 +187,10 @@ export interface MetisTerminalServiceOptions {
   readonly metisHome?: string
   readonly tmpDir?: string
   readonly envResolver?: MetisTerminalEnvResolverLike
+  readonly envSettingsStore?: { getSettings(): MetisEnvSettings }
+  readonly isolator?: ProcessTreeIsolator
+  readonly spawnImpl?: typeof spawn
+  readonly resourceOverrides?: Partial<MetisTerminalIsolationSettings>
   readonly platform?: NodeJS.Platform
   readonly baseHostEnv?: NodeJS.ProcessEnv
   readonly now?: () => number
@@ -205,6 +224,7 @@ interface ManagedTask {
   readonly envGeneration: number
   readonly warnings: readonly string[]
   readonly logFilePath: string
+  readonly spawnPlan: ProcessTreeSpawnPlan
   readonly child: ChildProcess
   readonly pid: number | null
   readonly stdoutDecoder: StringDecoder
@@ -219,6 +239,10 @@ interface ManagedTask {
   endedAt: number | null
   killReason?: 'killed' | 'timed_out'
   killInitiated: boolean
+  finalizing: boolean
+  cleanedUp: boolean
+  oomKilled?: boolean
+  memoryMaxBytes?: number
   lastEnvStale: boolean
   pendingStreamChunk: string
   streamTimer?: ReturnType<typeof setTimeout>
@@ -319,6 +343,23 @@ function buildModelSafeEnv(
     }
   }
   return out
+}
+
+function taskEndsWithNewline(task: ManagedTask): boolean {
+  if (task.totalBytes === 0) return true
+  const lastChunk = task.ringChunks[task.ringChunks.length - 1]
+  if (!lastChunk || lastChunk.length === 0) return true
+  return lastChunk[lastChunk.length - 1] === 0x0a
+}
+
+function buildOomMetadataFields(
+  task: ManagedTask,
+): { readonly oomKilled?: boolean; readonly memoryMaxBytes?: number } {
+  if (!task.oomKilled) return {}
+  return {
+    oomKilled: true,
+    ...(task.memoryMaxBytes !== undefined ? { memoryMaxBytes: task.memoryMaxBytes } : {}),
+  }
 }
 
 function readRangeFromRing(
@@ -503,6 +544,8 @@ export class MetisTerminalService {
   private readonly maxRunningTasksPerSession: number
   private readonly onOutputChunk?: (event: MetisTerminalOutputChunkEvent) => void
   private readonly logger?: { warn?(message: string): void }
+  private readonly spawnImpl: typeof spawn
+  private readonly isolator: ProcessTreeIsolator
 
   private readonly tasks = new Map<string, ManagedTask>()
   private readonly sessionTaskOrder = new Map<string, string[]>()
@@ -541,6 +584,17 @@ export class MetisTerminalService {
     )
     this.onOutputChunk = options.onOutputChunk
     this.logger = options.logger
+    this.spawnImpl = options.spawnImpl ?? spawn
+    this.isolator =
+      options.isolator ??
+      new SystemdUserScopeIsolator({
+        platform: this.platform,
+        baseHostEnv: this.baseHostEnv,
+        ...(options.envSettingsStore ? { envSettingsStore: options.envSettingsStore } : {}),
+        ...(options.resourceOverrides ? { resourceOverrides: options.resourceOverrides } : {}),
+        ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
+        ...(this.logger ? { logger: this.logger } : {}),
+      })
   }
 
   private assertNotDisposed(): void {
@@ -625,6 +679,7 @@ export class MetisTerminalService {
         const evicted = this.tasks.get(evictedId)
         this.tasks.delete(evictedId)
         if (evicted) {
+          void this.isolator.cleanupTaskResources(evicted.spawnPlan).catch(() => {})
           void this.removeTaskLogFile(evicted)
         }
       }
@@ -812,6 +867,7 @@ export class MetisTerminalService {
       exitCode: task.exitCode,
       signal: task.signal,
       envStale: task.lastEnvStale,
+      ...buildOomMetadataFields(task),
     }
     try {
       this.onOutputChunk(event)
@@ -825,10 +881,10 @@ export class MetisTerminalService {
   }
 
   private scheduleStreamFlush(task: ManagedTask): void {
-    if (!this.onOutputChunk || task.streamTimer !== undefined) return
+    if (!this.onOutputChunk || task.streamTimer !== undefined || task.cleanedUp) return
     task.streamTimer = setTimeout(() => {
       task.streamTimer = undefined
-      if (task.status === 'running') {
+      if (task.status === 'running' && !task.finalizing && !task.cleanedUp) {
         this.emitStreamChunk(task, false)
       }
     }, this.streamThrottleMs)
@@ -853,64 +909,31 @@ export class MetisTerminalService {
   }
 
   private initiateProcessGroupKill(task: ManagedTask, reason: 'killed' | 'timed_out'): void {
-    if (task.status !== 'running') return
+    if (task.status !== 'running' || task.finalizing) return
     task.killReason ??= reason
     if (task.killInitiated) return
     task.killInitiated = true
 
-    const pid = task.pid
-    if (pid === null) {
-      try {
-        task.child.kill('SIGTERM')
-      } catch {
-        // Ignore already-exited child.
-      }
+    this.isolator.terminateTree({
+      plan: task.spawnPlan,
+      child: task.child,
+      pid: task.pid,
+      signal: 'SIGTERM',
+    })
+
+    if (this.platform === 'win32' || task.pid === null) {
       return
     }
-
-    if (this.platform === 'win32') {
-      try {
-        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        })
-        killer.on('error', () => {
-          try {
-            task.child.kill()
-          } catch {
-            // Ignore already-exited child.
-          }
-        })
-      } catch {
-        try {
-          task.child.kill()
-        } catch {
-          // Ignore already-exited child.
-        }
-      }
-      return
-    }
-
-    const sendPosixSignal = (sig: NodeJS.Signals): void => {
-      try {
-        process.kill(-pid, sig)
-        return
-      } catch {
-        // Process group may have already exited or not be a group leader; fallback to direct pid.
-      }
-      try {
-        process.kill(pid, sig)
-      } catch {
-        // Process already exited.
-      }
-    }
-
-    sendPosixSignal('SIGTERM')
 
     task.sigkillTimer = setTimeout(() => {
       task.sigkillTimer = undefined
-      if (task.status === 'running') {
-        sendPosixSignal('SIGKILL')
+      if (task.status === 'running' && !task.finalizing) {
+        this.isolator.terminateTree({
+          plan: task.spawnPlan,
+          child: task.child,
+          pid: task.pid,
+          signal: 'SIGKILL',
+        })
       }
     }, this.killGraceMs)
     task.sigkillTimer.unref?.()
@@ -1098,8 +1121,6 @@ export class MetisTerminalService {
         )
       }
 
-      this.evictCompletedTasksIfNeeded(sessionId)
-
       const childEnv = buildModelSafeEnv(resolvedEnv, resolvedShell, input.env)
       const effectiveCommand =
         resolvedShell.dialect === 'pwsh'
@@ -1109,12 +1130,34 @@ export class MetisTerminalService {
 
       const taskId = randomUUID()
       const logFilePath = this.resolveSafeLogPath(taskId)
-      const startedAt = this.now()
-
-      const child = spawn(resolvedShell.executable, argv, {
+      const spawnPlan = await this.isolator.prepareSpawn({
+        taskId,
+        executable: resolvedShell.executable,
+        argv,
         cwd,
-        env: childEnv,
-        detached: this.platform !== 'win32',
+        childEnv,
+      })
+
+      // Synchronous critical section: re-verify disposal/cleanup state, enforce
+      // per-session task bounds, spawn, register, and release pending slot without
+      // yielding to the event loop.
+      if (this.disposed) {
+        throw new MetisTerminalServiceError('DISPOSED', 'MetisTerminalService has been disposed')
+      }
+      if ((this.sessionCleanupGeneration.get(sessionId) ?? 0) !== cleanupGen) {
+        throw new MetisTerminalServiceError(
+          'DISPOSED',
+          `Session "${sessionId}" was cleaned up before command could start`,
+        )
+      }
+
+      this.evictCompletedTasksIfNeeded(sessionId)
+
+      const startedAt = this.now()
+      const child = this.spawnImpl(spawnPlan.executable, [...spawnPlan.argv], {
+        cwd: spawnPlan.cwd,
+        env: spawnPlan.env,
+        detached: spawnPlan.detached,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
@@ -1134,6 +1177,7 @@ export class MetisTerminalService {
         envGeneration,
         warnings,
         logFilePath,
+        spawnPlan,
         child,
         pid: child.pid ?? null,
         stdoutDecoder: new StringDecoder('utf8'),
@@ -1147,6 +1191,8 @@ export class MetisTerminalService {
         signal: null,
         endedAt: null,
         killInitiated: false,
+        finalizing: false,
+        cleanedUp: false,
         lastEnvStale: false,
         pendingStreamChunk: '',
         logCreated: false,
@@ -1170,8 +1216,13 @@ export class MetisTerminalService {
       order.push(taskId)
       releasePendingSlot()
 
-      const finalizeTask = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-        if (task.status !== 'running') return
+      const finalizeTask = async (
+        exitCode: number | null,
+        signal: NodeJS.Signals | null,
+      ): Promise<void> => {
+        if (task.finalizing || task.status !== 'running') return
+        task.finalizing = true
+        const killReasonAtExit = task.killReason
 
         if (task.timeoutTimer) {
           clearTimeout(task.timeoutTimer)
@@ -1191,14 +1242,51 @@ export class MetisTerminalService {
         if (trailingStdout) task.pendingStreamChunk += trailingStdout
         if (trailingStderr) task.pendingStreamChunk += trailingStderr
 
+        let diagnosis: IsolatedTaskTerminationDiagnosis = { oomKilled: false }
+        try {
+          diagnosis = await this.isolator.diagnoseAndCleanupExit({
+            plan: task.spawnPlan,
+            exitCode,
+            signal,
+            killedIntentionally: killReasonAtExit !== undefined,
+          })
+        } catch (err) {
+          this.logger?.warn?.(
+            `[metis-terminal-service] diagnoseAndCleanupExit failed for ${task.taskId}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          )
+          diagnosis = { oomKilled: false }
+        }
+
+        if (diagnosis.oomKilled) {
+          task.oomKilled = true
+          if (diagnosis.memoryMaxBytes !== undefined) {
+            task.memoryMaxBytes = diagnosis.memoryMaxBytes
+          }
+          if (diagnosis.diagnosticLine) {
+            const prefix = taskEndsWithNewline(task) ? '' : '\n'
+            const bannerText = `${prefix}${diagnosis.diagnosticLine}\n`
+            const bannerBytes = Buffer.from(bannerText, 'utf8')
+            this.appendRingBytes(task, bannerBytes)
+            this.enqueueLogAppend(task, bannerBytes)
+            task.pendingStreamChunk += bannerText
+            if (task.pendingStreamChunk.length > this.maxRingBufferBytes) {
+              task.pendingStreamChunk = task.pendingStreamChunk.slice(-this.maxRingBufferBytes)
+            }
+          }
+        }
+
         task.exitCode = exitCode
         task.signal = signal
         task.endedAt = this.now()
 
-        if (task.killReason === 'timed_out') {
+        if (killReasonAtExit === 'timed_out') {
           task.status = 'timed_out'
-        } else if (task.killReason === 'killed') {
+        } else if (killReasonAtExit === 'killed') {
           task.status = 'killed'
+        } else if (diagnosis.oomKilled) {
+          task.status = 'failed'
         } else if (exitCode === 0) {
           task.status = 'completed'
         } else {
@@ -1207,8 +1295,10 @@ export class MetisTerminalService {
 
         void this.closeTaskLogStream(task)
 
-        // Guaranteed final flush on close/exit.
-        this.emitStreamChunk(task, true)
+        // Guaranteed final flush on close/exit unless session cleanup already superseded it.
+        if (!task.cleanedUp) {
+          this.emitStreamChunk(task, true)
+        }
         this.notifyWaiters(task)
         task.resolveExit()
       }
@@ -1228,10 +1318,10 @@ export class MetisTerminalService {
           'utf8',
         )
         this.handleChildData(task, errBytes, task.stderrDecoder)
-        finalizeTask(null, null)
+        void finalizeTask(null, null)
       })
       child.on('close', (code, signal) => {
-        finalizeTask(code, signal)
+        void finalizeTask(code, signal)
       })
 
       // Timeout configuration: foreground commands always have a timeout;
@@ -1271,10 +1361,11 @@ export class MetisTerminalService {
 
     await this.waitForTaskExitOrTimeout(task, effectiveWaitMs)
 
-    // If the command timed out on the same tick that `effectiveWaitMs` elapsed,
-    // allow the SIGTERM/SIGKILL handler to observe child exit so `status: 'timed_out'` settles.
-    if (task.killInitiated && task.status === 'running') {
-      await this.waitForTaskExitOrTimeout(task, this.killGraceMs + 500)
+    // If the command timed out or entered async exit/OOM finalization right at the
+    // `effectiveWaitMs` boundary, wait for finalization to settle so the caller
+    // receives the terminal status and complete OOM banner instead of a stale `running`.
+    if ((task.killInitiated || task.finalizing) && task.status === 'running') {
+      await this.waitForTaskExitOrTimeout(task, Math.max(this.killGraceMs + 500, 2_000))
     }
 
     const envStale = await this.checkTaskEnvStale(task)
@@ -1303,6 +1394,7 @@ export class MetisTerminalService {
           nextOffset: effectiveEndOffset,
           envStale,
           warnings: task.warnings,
+          ...buildOomMetadataFields(task),
         }
       },
     })
@@ -1362,6 +1454,7 @@ export class MetisTerminalService {
             truncated: actualOffset > 0 || slice.shrunk,
             hasMore: task.status === 'running' || effectiveEndOffset < totalBytes,
             envStale,
+            ...buildOomMetadataFields(task),
           }
         },
       })
@@ -1395,6 +1488,7 @@ export class MetisTerminalService {
           truncated: hasUnread || slice.shrunk,
           hasMore: hasUnread || task.status === 'running',
           envStale,
+          ...buildOomMetadataFields(task),
         }
       },
     })
@@ -1435,6 +1529,7 @@ export class MetisTerminalService {
       totalBytes: task.totalBytes,
       background: task.background,
       envStale: envStaleFlags[idx] ?? false,
+      ...buildOomMetadataFields(task),
     }))
 
     return { tasks }
@@ -1448,7 +1543,7 @@ export class MetisTerminalService {
     if (input.action === 'kill') {
       if (task.status === 'running') {
         this.initiateProcessGroupKill(task, 'killed')
-        await this.waitForTaskExitOrTimeout(task, this.killGraceMs + 500)
+        await this.waitForTaskExitOrTimeout(task, Math.max(this.killGraceMs + 500, 2_000))
       }
       return {
         taskId: task.taskId,
@@ -1470,6 +1565,7 @@ export class MetisTerminalService {
       const stdin = task.child.stdin
       if (
         task.status !== 'running' ||
+        task.finalizing ||
         !stdin ||
         stdin.destroyed ||
         stdin.writableEnded ||
@@ -1572,6 +1668,7 @@ export class MetisTerminalService {
 
     await Promise.all(
       sessionTasks.map(async (task) => {
+        task.cleanedUp = true
         if (task.timeoutTimer) {
           clearTimeout(task.timeoutTimer)
           task.timeoutTimer = undefined
@@ -1586,12 +1683,19 @@ export class MetisTerminalService {
           waiter.resolve()
         }
         if (task.status === 'running') {
-          this.initiateProcessGroupKill(task, 'killed')
-          await this.waitForTaskExitOrTimeout(task, this.killGraceMs + 500)
+          if (!task.finalizing) {
+            this.initiateProcessGroupKill(task, 'killed')
+          }
+          await this.waitForTaskExitOrTimeout(task, Math.max(this.killGraceMs + 500, 2_000))
         }
         if (task.sigkillTimer) {
           clearTimeout(task.sigkillTimer)
           task.sigkillTimer = undefined
+        }
+        try {
+          await this.isolator.cleanupTaskResources(task.spawnPlan)
+        } catch {
+          // Best-effort scope/resource cleanup.
         }
         await this.removeTaskLogFile(task)
       }),
@@ -1606,5 +1710,6 @@ export class MetisTerminalService {
     ]
     await Promise.all(sessionIds.map((sessionId) => this.cleanupSession(sessionId)))
     this.tasks.clear()
+    await this.isolator.dispose()
   }
 }

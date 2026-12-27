@@ -36,12 +36,32 @@ export function parseMetisEnvShellSource(value: unknown): MetisEnvShellSource | 
 export type MetisShellSetting = 'auto' | string
 export type MetisDirenvMode = 'auto' | boolean
 
+export const METIS_TERMINAL_ISOLATION_MODES = ['auto', 'off'] as const
+export type MetisTerminalIsolationMode = (typeof METIS_TERMINAL_ISOLATION_MODES)[number]
+
+export const MIN_TERMINAL_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
+export const MIN_TERMINAL_TASKS_MAX = 16
+export const MAX_TERMINAL_TASKS_MAX = 1_048_576
+
+export interface MetisTerminalIsolationSettings {
+  readonly isolationMode?: MetisTerminalIsolationMode
+  readonly taskMemoryMaxBytes?: number
+  readonly taskMemoryHighBytes?: number
+  readonly taskMemorySwapMaxBytes?: number
+  readonly taskTasksMax?: number
+  readonly sliceMemoryMaxBytes?: number
+  readonly sliceMemoryHighBytes?: number
+  readonly sliceMemorySwapMaxBytes?: number
+  readonly sliceTasksMax?: number
+}
+
 export interface MetisEnvSettings {
   readonly schemaVersion: 1
   readonly shell: MetisShellSetting
   readonly direnv: {
     readonly enabled: MetisDirenvMode
   }
+  readonly terminal?: MetisTerminalIsolationSettings
 }
 
 export interface MetisEnvShellStatus {
@@ -76,6 +96,7 @@ export interface MetisUpdateEnvSettingsRequest {
   readonly direnv?: {
     readonly enabled?: MetisDirenvMode
   }
+  readonly terminal?: MetisTerminalIsolationSettings | null
 }
 
 const MAX_SHELL_SETTING_LENGTH = 512
@@ -84,6 +105,17 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
   'prototype',
+])
+const ALLOWED_TERMINAL_ISOLATION_KEYS: ReadonlySet<string> = new Set([
+  'isolationMode',
+  'taskMemoryMaxBytes',
+  'taskMemoryHighBytes',
+  'taskMemorySwapMaxBytes',
+  'taskTasksMax',
+  'sliceMemoryMaxBytes',
+  'sliceMemoryHighBytes',
+  'sliceMemorySwapMaxBytes',
+  'sliceTasksMax',
 ])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -119,6 +151,162 @@ function validateDirenvMode(value: unknown, fieldPath: string): MetisDirenvMode 
     return value
   }
   throw new Error(`Invalid ${fieldPath}: expected "auto" or a boolean`)
+}
+
+function validateTerminalIsolationMode(
+  value: unknown,
+  fieldPath: string,
+): MetisTerminalIsolationMode {
+  if (value === 'auto' || value === 'off') {
+    return value
+  }
+  throw new Error(`Invalid ${fieldPath}: expected "auto" or "off"`)
+}
+
+function validateTerminalMemoryLimitBytes(value: unknown, fieldPath: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_TERMINAL_MEMORY_LIMIT_BYTES
+  ) {
+    throw new Error(
+      `Invalid ${fieldPath}: expected a safe integer >= ${MIN_TERMINAL_MEMORY_LIMIT_BYTES}`,
+    )
+  }
+  return value
+}
+
+function validateTerminalSwapLimitBytes(value: unknown, fieldPath: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid ${fieldPath}: expected a non-negative safe integer`)
+  }
+  return value
+}
+
+function validateTerminalTasksMax(value: unknown, fieldPath: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_TERMINAL_TASKS_MAX ||
+    value > MAX_TERMINAL_TASKS_MAX
+  ) {
+    throw new Error(
+      `Invalid ${fieldPath}: expected a safe integer in [${MIN_TERMINAL_TASKS_MAX}, ${MAX_TERMINAL_TASKS_MAX}]`,
+    )
+  }
+  return value
+}
+
+function parseTerminalIsolationSettings(
+  raw: unknown,
+  fieldPath: string,
+): MetisTerminalIsolationSettings | undefined {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid ${fieldPath}: expected an object`)
+  }
+  for (const key of Object.getOwnPropertyNames(raw)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      throw new Error(`Invalid ${fieldPath}: forbidden key "${key}"`)
+    }
+    if (!ALLOWED_TERMINAL_ISOLATION_KEYS.has(key)) {
+      throw new Error(`Invalid ${fieldPath}: unknown key "${key}"`)
+    }
+  }
+
+  const rawIsolationMode = getSafeProp(raw, 'isolationMode')
+  const isolationMode =
+    rawIsolationMode !== undefined
+      ? validateTerminalIsolationMode(rawIsolationMode, `${fieldPath}.isolationMode`)
+      : undefined
+
+  const rawTaskMemoryMaxBytes = getSafeProp(raw, 'taskMemoryMaxBytes')
+  const taskMemoryMaxBytes =
+    rawTaskMemoryMaxBytes !== undefined
+      ? validateTerminalMemoryLimitBytes(rawTaskMemoryMaxBytes, `${fieldPath}.taskMemoryMaxBytes`)
+      : undefined
+
+  const rawTaskMemoryHighBytes = getSafeProp(raw, 'taskMemoryHighBytes')
+  const taskMemoryHighBytes =
+    rawTaskMemoryHighBytes !== undefined
+      ? validateTerminalMemoryLimitBytes(rawTaskMemoryHighBytes, `${fieldPath}.taskMemoryHighBytes`)
+      : undefined
+
+  const rawTaskMemorySwapMaxBytes = getSafeProp(raw, 'taskMemorySwapMaxBytes')
+  const taskMemorySwapMaxBytes =
+    rawTaskMemorySwapMaxBytes !== undefined
+      ? validateTerminalSwapLimitBytes(
+          rawTaskMemorySwapMaxBytes,
+          `${fieldPath}.taskMemorySwapMaxBytes`,
+        )
+      : undefined
+
+  const rawTaskTasksMax = getSafeProp(raw, 'taskTasksMax')
+  const taskTasksMax =
+    rawTaskTasksMax !== undefined
+      ? validateTerminalTasksMax(rawTaskTasksMax, `${fieldPath}.taskTasksMax`)
+      : undefined
+
+  const rawSliceMemoryMaxBytes = getSafeProp(raw, 'sliceMemoryMaxBytes')
+  const sliceMemoryMaxBytes =
+    rawSliceMemoryMaxBytes !== undefined
+      ? validateTerminalMemoryLimitBytes(rawSliceMemoryMaxBytes, `${fieldPath}.sliceMemoryMaxBytes`)
+      : undefined
+
+  const rawSliceMemoryHighBytes = getSafeProp(raw, 'sliceMemoryHighBytes')
+  const sliceMemoryHighBytes =
+    rawSliceMemoryHighBytes !== undefined
+      ? validateTerminalMemoryLimitBytes(
+          rawSliceMemoryHighBytes,
+          `${fieldPath}.sliceMemoryHighBytes`,
+        )
+      : undefined
+
+  const rawSliceMemorySwapMaxBytes = getSafeProp(raw, 'sliceMemorySwapMaxBytes')
+  const sliceMemorySwapMaxBytes =
+    rawSliceMemorySwapMaxBytes !== undefined
+      ? validateTerminalSwapLimitBytes(
+          rawSliceMemorySwapMaxBytes,
+          `${fieldPath}.sliceMemorySwapMaxBytes`,
+        )
+      : undefined
+
+  const rawSliceTasksMax = getSafeProp(raw, 'sliceTasksMax')
+  const sliceTasksMax =
+    rawSliceTasksMax !== undefined
+      ? validateTerminalTasksMax(rawSliceTasksMax, `${fieldPath}.sliceTasksMax`)
+      : undefined
+
+  if (
+    taskMemoryHighBytes !== undefined &&
+    taskMemoryMaxBytes !== undefined &&
+    taskMemoryHighBytes > taskMemoryMaxBytes
+  ) {
+    throw new Error(
+      `Invalid ${fieldPath}: taskMemoryHighBytes (${taskMemoryHighBytes}) must not exceed taskMemoryMaxBytes (${taskMemoryMaxBytes})`,
+    )
+  }
+  if (
+    sliceMemoryHighBytes !== undefined &&
+    sliceMemoryMaxBytes !== undefined &&
+    sliceMemoryHighBytes > sliceMemoryMaxBytes
+  ) {
+    throw new Error(
+      `Invalid ${fieldPath}: sliceMemoryHighBytes (${sliceMemoryHighBytes}) must not exceed sliceMemoryMaxBytes (${sliceMemoryMaxBytes})`,
+    )
+  }
+
+  const normalized: MetisTerminalIsolationSettings = {
+    ...(isolationMode !== undefined ? { isolationMode } : {}),
+    ...(taskMemoryMaxBytes !== undefined ? { taskMemoryMaxBytes } : {}),
+    ...(taskMemoryHighBytes !== undefined ? { taskMemoryHighBytes } : {}),
+    ...(taskMemorySwapMaxBytes !== undefined ? { taskMemorySwapMaxBytes } : {}),
+    ...(taskTasksMax !== undefined ? { taskTasksMax } : {}),
+    ...(sliceMemoryMaxBytes !== undefined ? { sliceMemoryMaxBytes } : {}),
+    ...(sliceMemoryHighBytes !== undefined ? { sliceMemoryHighBytes } : {}),
+    ...(sliceMemorySwapMaxBytes !== undefined ? { sliceMemorySwapMaxBytes } : {}),
+    ...(sliceTasksMax !== undefined ? { sliceTasksMax } : {}),
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined
 }
 
 /** Create a fresh default `MetisEnvSettings` object. */
@@ -164,12 +352,19 @@ export function parseMetisEnvSettings(raw: unknown): MetisEnvSettings {
     }
   }
 
+  const rawTerminal = getSafeProp(raw, 'terminal')
+  const terminal =
+    rawTerminal !== undefined
+      ? parseTerminalIsolationSettings(rawTerminal, 'env settings terminal')
+      : undefined
+
   return {
     schemaVersion: METIS_ENV_SETTINGS_SCHEMA_VERSION,
     shell,
     direnv: {
       enabled: direnvEnabled,
     },
+    ...(terminal !== undefined ? { terminal } : {}),
   }
 }
 
@@ -205,9 +400,18 @@ export function parseMetisUpdateEnvSettingsRequest(raw: unknown): MetisUpdateEnv
     }
   }
 
+  const rawTerminal = getSafeProp(raw, 'terminal')
+  let terminal: MetisTerminalIsolationSettings | null | undefined
+  if (rawTerminal === null) {
+    terminal = null
+  } else if (rawTerminal !== undefined) {
+    terminal = parseTerminalIsolationSettings(rawTerminal, 'env settings patch.terminal')
+  }
+
   return {
     ...(shell !== undefined ? { shell } : {}),
     ...(direnvEnabled !== undefined ? { direnv: { enabled: direnvEnabled } } : {}),
+    ...(terminal !== undefined ? { terminal } : {}),
   }
 }
 
@@ -221,11 +425,27 @@ export function mergeMetisEnvSettings(
 ): MetisEnvSettings {
   const base = parseMetisEnvSettings(current)
   const normalizedPatch = parseMetisUpdateEnvSettingsRequest(patch)
-  return {
+
+  let nextTerminal: MetisTerminalIsolationSettings | undefined
+  if (normalizedPatch.terminal === null) {
+    nextTerminal = undefined
+  } else if (normalizedPatch.terminal !== undefined) {
+    const mergedTerminal: MetisTerminalIsolationSettings = {
+      ...(base.terminal ?? {}),
+      ...normalizedPatch.terminal,
+    }
+    nextTerminal = Object.keys(mergedTerminal).length > 0 ? mergedTerminal : undefined
+  } else if (base.terminal !== undefined) {
+    nextTerminal = { ...base.terminal }
+  }
+
+  const mergedCandidate: MetisEnvSettings = {
     schemaVersion: METIS_ENV_SETTINGS_SCHEMA_VERSION,
     shell: normalizedPatch.shell ?? base.shell,
     direnv: {
       enabled: normalizedPatch.direnv?.enabled ?? base.direnv.enabled,
     },
+    ...(nextTerminal !== undefined ? { terminal: nextTerminal } : {}),
   }
+  return parseMetisEnvSettings(mergedCandidate)
 }

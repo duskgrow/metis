@@ -32,9 +32,16 @@ EnvironmentFile=-%h/.config/metis/hub.env
 # Environment=METIS_NODE_NAME=metis-server
 # Environment=METIS_NODE_ID=
 # Environment=METIS_PUBLIC_URL=
-# Child agent/terminal commands share this unit's cgroup; do not tear down
-# metis-server when the kernel OOM-kills a child. Main-process OOM still
-# exits with SIGKILL and triggers Restart=on-failure.
+# Optional terminal cgroup v2 isolation overrides (host-controlled only;
+# defaults derive dynamic limits from host RAM with MemorySwapMax=0):
+# Environment=METIS_TERMINAL_ISOLATION=auto
+# Environment=METIS_TERMINAL_TASK_MEMORY_MAX=8G
+# Environment=METIS_TERMINAL_SLICE_MEMORY_MAX=12G
+# MetisTerminalService isolates terminal command trees into transient
+# metis-terminal.slice / metis-term-*.scope units (MemorySwapMax=0) when
+# systemd --user cgroup v2 delegation is available. OOMPolicy=continue remains
+# the second-line defense for external engine children or non-delegated hosts;
+# main-process OOM still exits with SIGKILL and triggers Restart=on-failure.
 OOMPolicy=continue
 Restart=on-failure
 RestartSec=5

@@ -17,6 +17,7 @@ import {
   type MetisGlobalPermissionBaseline,
   type MetisRoleOverridePatch,
   type MetisRoleSpec,
+  type MetisTerminalIsolationSettings,
   type MetisUpdateEnvSettingsRequest,
 } from '@metis/protocol'
 import type { EnvSettingsStore } from './env-settings.ts'
@@ -513,6 +514,34 @@ function verifyConfigWriteRedlinesPreserved(
   return undefined
 }
 
+function sanitizeTerminalIsolationSettings(
+  terminal: MetisTerminalIsolationSettings,
+): MetisTerminalIsolationSettings {
+  return {
+    ...(terminal.isolationMode !== undefined ? { isolationMode: terminal.isolationMode } : {}),
+    ...(terminal.taskMemoryMaxBytes !== undefined
+      ? { taskMemoryMaxBytes: terminal.taskMemoryMaxBytes }
+      : {}),
+    ...(terminal.taskMemoryHighBytes !== undefined
+      ? { taskMemoryHighBytes: terminal.taskMemoryHighBytes }
+      : {}),
+    ...(terminal.taskMemorySwapMaxBytes !== undefined
+      ? { taskMemorySwapMaxBytes: terminal.taskMemorySwapMaxBytes }
+      : {}),
+    ...(terminal.taskTasksMax !== undefined ? { taskTasksMax: terminal.taskTasksMax } : {}),
+    ...(terminal.sliceMemoryMaxBytes !== undefined
+      ? { sliceMemoryMaxBytes: terminal.sliceMemoryMaxBytes }
+      : {}),
+    ...(terminal.sliceMemoryHighBytes !== undefined
+      ? { sliceMemoryHighBytes: terminal.sliceMemoryHighBytes }
+      : {}),
+    ...(terminal.sliceMemorySwapMaxBytes !== undefined
+      ? { sliceMemorySwapMaxBytes: terminal.sliceMemorySwapMaxBytes }
+      : {}),
+    ...(terminal.sliceTasksMax !== undefined ? { sliceTasksMax: terminal.sliceTasksMax } : {}),
+  }
+}
+
 function sanitizeEnvStatusResponse(status: MetisEnvSettingsResponse): MetisEnvSettingsResponse {
   return {
     settings: {
@@ -521,6 +550,9 @@ function sanitizeEnvStatusResponse(status: MetisEnvSettingsResponse): MetisEnvSe
       direnv: {
         enabled: status.settings.direnv.enabled,
       },
+      ...(status.settings.terminal !== undefined
+        ? { terminal: sanitizeTerminalIsolationSettings(status.settings.terminal) }
+        : {}),
     },
     shell: {
       configured: status.shell.configured,
@@ -927,6 +959,15 @@ export class MetisConfigService {
         valid: false,
         configOp,
         error: err instanceof Error ? err.message : String(err),
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(cleanData, 'terminal')) {
+      return {
+        valid: false,
+        configOp,
+        error:
+          'Terminal resource isolation limits are host-controlled and cannot be modified via config_propose',
       }
     }
 

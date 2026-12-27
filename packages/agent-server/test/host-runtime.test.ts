@@ -3091,6 +3091,62 @@ test('Phase 2B: GET and PUT /api/metis/runtime/env-settings round-trip, validate
     )
     assert.equal(badDirenvRes.status, 400)
 
+    // 3b. PUT terminal isolation settings round-trips, rejects cross-field merged violation with 400 BAD_REQUEST, and clears via null
+    const putTerminalRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          terminal: {
+            isolationMode: 'auto',
+            taskMemoryMaxBytes: 512 * 1024 * 1024,
+            taskMemoryHighBytes: 256 * 1024 * 1024,
+            taskMemorySwapMaxBytes: 0,
+          },
+        }),
+      }),
+    )
+    assert.equal(putTerminalRes.status, 200)
+    const terminalPayload = (await putTerminalRes.json()) as MetisEnvSettingsResponse
+    assert.deepEqual(terminalPayload.settings.terminal, {
+      isolationMode: 'auto',
+      taskMemoryMaxBytes: 512 * 1024 * 1024,
+      taskMemoryHighBytes: 256 * 1024 * 1024,
+      taskMemorySwapMaxBytes: 0,
+    })
+
+    // Partial patch lowering taskMemoryMaxBytes below stored taskMemoryHighBytes must return 400 BAD_REQUEST
+    const invalidMergedTerminalRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          terminal: {
+            taskMemoryMaxBytes: 128 * 1024 * 1024,
+          },
+        }),
+      }),
+    )
+    assert.equal(invalidMergedTerminalRes.status, 400)
+    const invalidMergedBody = (await invalidMergedTerminalRes.json()) as {
+      ok: boolean
+      code: string
+    }
+    assert.equal(invalidMergedBody.ok, false)
+    assert.equal(invalidMergedBody.code, 'BAD_REQUEST')
+
+    // Clearing terminal via `terminal: null` restores dynamic defaults
+    const clearTerminalRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ terminal: null }),
+      }),
+    )
+    assert.equal(clearTerminalRes.status, 200)
+    const clearedPayload = (await clearTerminalRes.json()) as MetisEnvSettingsResponse
+    assert.equal(clearedPayload.settings.terminal, undefined)
+
     // 4. Unconfigured runtime returns 503 RUNTIME_UNAVAILABLE
     const unconfiguredHandler = createHostRuntimeFetchHandler(new MetisHostRuntime([]))
     const unavailRes = await unconfiguredHandler(

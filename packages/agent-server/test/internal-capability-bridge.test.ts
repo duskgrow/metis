@@ -1051,7 +1051,10 @@ test('C3: InternalCapabilityBridge authorizer & terminal handler block symlink c
     roleRegistry,
     homeDir: fakeHome,
   })
-  const terminalService = new MetisTerminalService({ metisHome })
+  const terminalService = new MetisTerminalService({
+    metisHome,
+    resourceOverrides: { isolationMode: 'off' },
+  })
   const handler = createInternalTerminalCapabilityHandler(terminalService, {
     homeDir: fakeHome,
   })

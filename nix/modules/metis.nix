@@ -225,13 +225,19 @@ in
     );
     systemd.user.services.metis-server = mkIf cfg.server.enable (
       mkService "${cfg.package}/bin/metis server" serverEnv serverTokenFile {
-        # Child agent/terminal commands share this unit's cgroup; do not tear down
-        # metis-server when the kernel OOM-kills a child. Main-process OOM still
+        # MetisTerminalService isolates terminal command trees into transient
+        # metis-terminal.slice / metis-term-*.scope units (with MemorySwapMax=0)
+        # when systemd --user cgroup v2 delegation is available. Keep
+        # OOMPolicy = "continue" here as the second-line defense for external
+        # engine child processes or non-delegated hosts; main-process OOM still
         # exits with SIGKILL and triggers Restart=on-failure.
         OOMPolicy = "continue";
       }
       // {
-        path = [ pkgs.git ];
+        path = [
+          pkgs.git
+          pkgs.systemd
+        ];
       }
     );
   };

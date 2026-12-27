@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  MAX_TERMINAL_TASKS_MAX,
   METIS_ENV_SETTINGS_SCHEMA_VERSION,
   METIS_ENV_SHELL_SOURCES,
   METIS_SHELL_DIALECTS,
+  METIS_TERMINAL_ISOLATION_MODES,
+  MIN_TERMINAL_MEMORY_LIMIT_BYTES,
+  MIN_TERMINAL_TASKS_MAX,
   createDefaultMetisEnvSettings,
   mergeMetisEnvSettings,
   parseMetisEnvSettings,
@@ -207,5 +211,134 @@ describe('Metis host env & shell settings contract', () => {
       /patch\.direnv\.enabled/i,
     )
     assert.throws(() => mergeMetisEnvSettings(base, { schemaVersion: 2 }), /schemaVersion/i)
+  })
+
+  it('validates and merges optional terminal resource isolation settings cleanly', () => {
+    assert.deepEqual(METIS_TERMINAL_ISOLATION_MODES, ['auto', 'off'])
+    assert.equal(MIN_TERMINAL_MEMORY_LIMIT_BYTES, 64 * 1024 * 1024)
+    assert.equal(MIN_TERMINAL_TASKS_MAX, 16)
+    assert.equal(MAX_TERMINAL_TASKS_MAX, 1_048_576)
+
+    // Defaults and empty objects omit the optional `terminal` key for backwards compatibility
+    assert.equal('terminal' in createDefaultMetisEnvSettings(), false)
+    assert.equal('terminal' in parseMetisEnvSettings({}), false)
+    assert.equal('terminal' in parseMetisEnvSettings({ terminal: {} }), false)
+
+    const validTerminal = {
+      isolationMode: 'auto' as const,
+      taskMemoryMaxBytes: 4 * 1024 * 1024 * 1024,
+      taskMemoryHighBytes: 3 * 1024 * 1024 * 1024,
+      taskMemorySwapMaxBytes: 0,
+      taskTasksMax: 4096,
+      sliceMemoryMaxBytes: 8 * 1024 * 1024 * 1024,
+      sliceMemoryHighBytes: 7 * 1024 * 1024 * 1024,
+      sliceMemorySwapMaxBytes: 0,
+      sliceTasksMax: 16384,
+    }
+    const parsed = parseMetisEnvSettings({ terminal: validTerminal })
+    assert.deepEqual(parsed.terminal, validTerminal)
+
+    // Partial updates merge field-by-field; omitting `terminal` preserves it; `null` clears it
+    const base = parseMetisEnvSettings({
+      shell: '/bin/zsh',
+      terminal: {
+        isolationMode: 'auto',
+        taskMemoryMaxBytes: 512 * 1024 * 1024,
+        taskMemoryHighBytes: 256 * 1024 * 1024,
+      },
+    })
+    const preserved = mergeMetisEnvSettings(base, { shell: '/bin/bash' })
+    assert.deepEqual(preserved.terminal, base.terminal)
+    assert.notEqual(preserved.terminal, base.terminal)
+
+    const updated = mergeMetisEnvSettings(base, {
+      terminal: { taskTasksMax: 2048, taskMemorySwapMaxBytes: 0 },
+    })
+    assert.deepEqual(updated.terminal, {
+      isolationMode: 'auto',
+      taskMemoryMaxBytes: 512 * 1024 * 1024,
+      taskMemoryHighBytes: 256 * 1024 * 1024,
+      taskTasksMax: 2048,
+      taskMemorySwapMaxBytes: 0,
+    })
+
+    // Cross-field validation fires AFTER merging partial patch with stored settings
+    assert.throws(
+      () =>
+        mergeMetisEnvSettings(base, {
+          terminal: { taskMemoryMaxBytes: 128 * 1024 * 1024 },
+        }),
+      /taskMemoryHighBytes.*must not exceed taskMemoryMaxBytes/i,
+    )
+
+    // Explicit `terminal: null` clears custom terminal settings back to dynamic defaults
+    assert.deepEqual(parseMetisUpdateEnvSettingsRequest({ terminal: null }), { terminal: null })
+    const cleared = mergeMetisEnvSettings(base, { terminal: null })
+    assert.equal('terminal' in cleared, false)
+
+    // Rejects invalid terminal containers, unknown keys, prototype pollution keys, and out-of-range values
+    for (const badTerminal of [null, 'auto', true, 123, []]) {
+      assert.throws(() => parseMetisEnvSettings({ terminal: badTerminal }), /terminal/i)
+    }
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { isolationMode: 'strict' } }),
+      /isolationMode/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { taskMemoryMaxBytes: 64 * 1024 * 1024 - 1 } }),
+      /taskMemoryMaxBytes/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { sliceMemoryHighBytes: 1.5 } }),
+      /sliceMemoryHighBytes/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { taskMemorySwapMaxBytes: -1 } }),
+      /taskMemorySwapMaxBytes/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { taskTasksMax: 15 } }),
+      /taskTasksMax/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { sliceTasksMax: 1_048_577 } }),
+      /sliceTasksMax/i,
+    )
+    assert.throws(
+      () =>
+        parseMetisEnvSettings({
+          terminal: {
+            taskMemoryMaxBytes: 128 * 1024 * 1024,
+            taskMemoryHighBytes: 256 * 1024 * 1024,
+          },
+        }),
+      /taskMemoryHighBytes.*must not exceed taskMemoryMaxBytes/i,
+    )
+    assert.throws(
+      () =>
+        parseMetisEnvSettings({
+          terminal: {
+            sliceMemoryMaxBytes: 128 * 1024 * 1024,
+            sliceMemoryHighBytes: 256 * 1024 * 1024,
+          },
+        }),
+      /sliceMemoryHighBytes.*must not exceed sliceMemoryMaxBytes/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { unknownQuota: 123 } }),
+      /unknown key "unknownQuota"/i,
+    )
+    const poisonedTerminal = JSON.parse(
+      '{"terminal":{"__proto__":{"pollutedTerminal":true}}}',
+    ) as unknown
+    assert.throws(() => parseMetisEnvSettings(poisonedTerminal), /forbidden key "__proto__"/i)
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { constructor: 'bad' } }),
+      /forbidden key "constructor"/i,
+    )
+    assert.throws(
+      () => parseMetisEnvSettings({ terminal: { prototype: 'bad' } }),
+      /forbidden key "prototype"/i,
+    )
   })
 })

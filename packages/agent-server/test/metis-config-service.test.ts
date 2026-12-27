@@ -358,6 +358,31 @@ describe('MetisConfigService', () => {
         }).valid,
         false,
       )
+
+      // Mechanically reject model attempts to mutate host-controlled terminal resource limits
+      const blockedTerminalPatch = service.previewPropose({
+        target: 'env',
+        action: 'upsert',
+        data: { terminal: { isolationMode: 'off' } },
+      })
+      assert.equal(blockedTerminalPatch.valid, false)
+      assert.equal(blockedTerminalPatch.configOp, 'write_env')
+      assert.match(
+        blockedTerminalPatch.error ?? '',
+        /Terminal resource isolation limits are host-controlled and cannot be modified via config_propose/,
+      )
+
+      const blockedTerminalNull = service.previewPropose({
+        target: 'env',
+        action: 'upsert',
+        data: { terminal: null },
+      })
+      assert.equal(blockedTerminalNull.valid, false)
+      assert.equal(blockedTerminalNull.configOp, 'write_env')
+      assert.match(
+        blockedTerminalNull.error ?? '',
+        /Terminal resource isolation limits are host-controlled and cannot be modified via config_propose/,
+      )
     } finally {
       safeRemoveTree(root)
     }
@@ -636,6 +661,58 @@ describe('MetisConfigService', () => {
       assert.equal(postExpiryApply.isError, undefined)
       assert.equal(getMutationCount(), 2)
       assert.equal(envSettingsStore.getSettings().shell, '/bin/zsh')
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('echoes host-configured settings.terminal read-only via config_read(target: env) while blocking config_propose writes', async () => {
+    const root = makeTempDir('metis-config-terminal-read-')
+    try {
+      const { envSettingsStore, service } = createHarness(root)
+      envSettingsStore.saveSettings({
+        terminal: {
+          isolationMode: 'auto',
+          taskMemoryMaxBytes: 2 * 1024 * 1024 * 1024,
+          taskMemorySwapMaxBytes: 0,
+          taskTasksMax: 4096,
+        },
+      })
+
+      const readRes = await service.callTool({ sessionId: 'sess-term-read' }, 'config_read', {
+        target: 'env',
+      })
+      assert.equal(readRes.isError, undefined)
+      const payload = readRes.result as {
+        target: string
+        settings: {
+          terminal?: Record<string, unknown>
+        }
+      }
+      assert.equal(payload.target, 'env')
+      assert.deepEqual(payload.settings.terminal, {
+        isolationMode: 'auto',
+        taskMemoryMaxBytes: 2 * 1024 * 1024 * 1024,
+        taskMemorySwapMaxBytes: 0,
+        taskTasksMax: 4096,
+      })
+
+      // Attempting to apply a terminal override via config_propose is rejected cleanly
+      const blockedApply = await service.callTool(
+        { sessionId: 'sess-term-read' },
+        'config_propose',
+        {
+          target: 'env',
+          action: 'upsert',
+          data: { terminal: { isolationMode: 'off' } },
+        },
+      )
+      assert.equal(blockedApply.isError, true)
+      assert.match(
+        String((blockedApply.result as { error?: string }).error ?? ''),
+        /host-controlled/i,
+      )
+      assert.equal(envSettingsStore.getSettings().terminal?.isolationMode, 'auto')
     } finally {
       safeRemoveTree(root)
     }

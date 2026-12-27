@@ -602,7 +602,11 @@ describe('Phase 2C full integration wiring', () => {
       envSettingsStore,
       probeDirenvBinary: async () => ({ available: false }),
     })
-    const terminalService = new MetisTerminalService({ metisHome, envResolver: projectEnvResolver })
+    const terminalService = new MetisTerminalService({
+      metisHome,
+      envResolver: projectEnvResolver,
+      resourceOverrides: { isolationMode: 'off' },
+    })
     const searchService = new MetisSearchService({ envResolver: projectEnvResolver, forceEngine: 'node' })
     const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
     const bridge = new InternalCapabilityBridge({

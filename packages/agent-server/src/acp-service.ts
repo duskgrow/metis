@@ -3659,7 +3659,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     const nextStatus: AcpToolCallSnapshot['status'] = event.running
       ? 'in_progress'
-      : event.exitCode === 0
+      : !event.oomKilled && event.exitCode === 0
         ? 'completed'
         : 'failed'
     const tailBytes = Buffer.byteLength(event.outputTail, 'utf8')

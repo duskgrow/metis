@@ -72,7 +72,7 @@ services.metis = {
 };
 ```
 
-模块通过 `EnvironmentFile` 注入 `METIS_HUB_TOKEN`，为 Server 设置 `METIS_NODE_KIND=persistent`，并以 `WantedBy=default.target` 启用用户服务。`services.metis.metisHome` 默认为 `%h/.metis`；其他监听地址、端口与节点身份选项见 `nix/modules/metis.nix`。
+模块通过 `EnvironmentFile` 注入 `METIS_HUB_TOKEN`，为 Server 设置 `METIS_NODE_KIND=persistent`，并以 `WantedBy=default.target` 启用用户服务。`metis-server` 单元同时将 `pkgs.git` 与 `pkgs.systemd` 纳入 `PATH` 并设置 `OOMPolicy=continue`：在支持用户态 cgroup v2 `memory` / `pids` 委派的 Linux 宿主机上，`MetisTerminalService` 自动通过 `systemd-run --user --scope` 将每条终端命令进程树隔离至 `metis-terminal.slice/metis-term-<taskId>.scope`（按主机有效物理内存动态计算单任务与聚合 slice 上限，默认 `MemorySwapMax=0` 禁止终端命令换页抖动，越界时仅触发局部 OOM 而不影响 `metis-server` 及其他会话）。如需为重型构建任务覆写配额，可在宿主环境变量中配置 `METIS_TERMINAL_*`（如 `METIS_TERMINAL_TASK_MEMORY_MAX`、`METIS_TERMINAL_SLICE_MEMORY_MAX`、`METIS_TERMINAL_TASK_SWAP_MAX`、`METIS_TERMINAL_ISOLATION=off`）或写入 `<METIS_HOME>/host/env-settings.json` 的 `terminal` 字段（模型侧无法提权修改）。`services.metis.metisHome` 默认为 `%h/.metis`；其他监听地址、端口与节点身份选项见 `nix/modules/metis.nix`。
 
 无头主机需要允许用户服务在未登录时继续运行：
 
@@ -110,7 +110,7 @@ systemctl --user enable --now metis-hub metis-server
 sudo loginctl enable-linger "$USER"
 ```
 
-两个模板默认让 Server 连接同机 Hub。若 Hub 在另一台主机，将 `metis-server.service` 中的 `METIS_HUB_URL` 改为 Hub 的 HTTPS 入口，并在 `EnvironmentFile` 中配置相同的 `METIS_HUB_TOKEN`；Server 仍只需监听 `127.0.0.1`，无需开放入站端口。仅运行 Server 时，不要启用 `metis-hub.service`。
+两个模板默认让 Server 连接同机 Hub。若 Hub 在另一台主机，将 `metis-server.service` 中的 `METIS_HUB_URL` 改为 Hub 的 HTTPS 入口，并在 `EnvironmentFile` 中配置相同的 `METIS_HUB_TOKEN`；Server 仍只需监听 `127.0.0.1`，无需开放入站端口。仅运行 Server 时，不要启用 `metis-hub.service`。在具备 cgroup v2 `memory` / `pids` 委派的 `systemd --user` 宿主机上，Server 会自动启用与 NixOS 模块一致的两级 `metis-terminal.slice` / 瞬态 `.scope` 隔离（默认禁用终端子进程 Swap），可在 `metis-server.service` 中取消注释 `METIS_TERMINAL_*` 环境变量或编辑 `<METIS_HOME>/host/env-settings.json` 调整配额；无委派环境自动静默回退至进程组隔离。
 
 首次接入前，先用同一发行包导入 Desktop / Mobile 等客户端的 Ed25519 公钥。`--pubkey -` 可从标准输入读取 PEM，无需单独维护公钥文件（Desktop 的“设置 → 身份”可直接复制包含公钥的完整配对命令）：
 

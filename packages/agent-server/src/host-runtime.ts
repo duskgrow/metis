@@ -19,6 +19,7 @@ import {
   isValidMetisCapabilityId,
   isValidRoleId,
   mapDshPermissionPreset,
+  mergeMetisEnvSettings,
   parseFastSlotsRequest,
   parseHostPermissionDecision,
   parseHostPermissionMode,
@@ -7705,6 +7706,7 @@ export class MetisHostRuntime {
     let validated: MetisUpdateEnvSettingsRequest
     try {
       validated = parseMetisUpdateEnvSettingsRequest(patch)
+      mergeMetisEnvSettings(store.getSettings(), validated)
     } catch (error) {
       throw new HostRuntimeError(
         400,

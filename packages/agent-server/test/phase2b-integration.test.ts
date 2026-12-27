@@ -219,6 +219,7 @@ describe('Phase 2B full integration wiring', () => {
     const terminalService = new MetisTerminalService({
       metisHome,
       envResolver: projectEnvResolver,
+      resourceOverrides: { isolationMode: 'off' },
     })
     const searchService = new MetisSearchService({
       envResolver: projectEnvResolver,
@@ -448,7 +449,10 @@ describe('Phase 2B full integration wiring', () => {
       metisHome,
       roleRegistry,
     })
-    const terminalService = new MetisTerminalService({ metisHome })
+    const terminalService = new MetisTerminalService({
+      metisHome,
+      resourceOverrides: { isolationMode: 'off' },
+    })
     const searchService = new MetisSearchService({ forceEngine: 'node' })
     const bridge = new InternalCapabilityBridge({
       terminalHandler: createInternalTerminalCapabilityHandler(terminalService),
@@ -620,6 +624,7 @@ describe('Phase 2B full integration wiring', () => {
     const terminalService = new MetisTerminalService({
       metisHome,
       streamThrottleMs: 15,
+      resourceOverrides: { isolationMode: 'off' },
       onOutputChunk: (ev) => acpServiceRef?.pushLiveMcpTerminalOutput(ev),
     })
 
@@ -797,6 +802,32 @@ describe('Phase 2B full integration wiring', () => {
         if (!foundEarly) await new Promise((r) => setTimeout(r, 10))
       }
       assert.equal(foundEarly, true, 'expected buffered pre-tool_call chunk to flush on tool_call arrival')
+
+      // Defensive OOM status check: `oomKilled: true` forces tool_call status to 'failed' even if exitCode is 0
+      const oomBanner =
+        '[metis-terminal] Process tree terminated by cgroup OOM killer (unit=metis-term-early-task-1.scope, MemoryMax=96 MiB, MemorySwapMax=0 B).'
+      acpService.pushLiveMcpTerminalOutput({
+        sessionId: created.sessionId,
+        taskId: 'early-task-1',
+        command: 'echo early-bird',
+        cwd: workspaceDir,
+        chunk: `\n${oomBanner}\n`,
+        outputTail: `early-bird\n${oomBanner}\n`,
+        totalBytes: 11 + oomBanner.length + 2,
+        running: false,
+        exitCode: 0,
+        signal: null,
+        envStale: false,
+        oomKilled: true,
+        memoryMaxBytes: 96 * 1024 * 1024,
+      })
+      const postOomEvents = acpService.getSessionEvents(created.sessionId, 0).events
+      const finalEarlyOom = [...postOomEvents]
+        .reverse()
+        .find((e) => e.event.kind === 'tool_call' && e.event.tool.toolCallId === 'tc-early-1')
+      assert.ok(finalEarlyOom && finalEarlyOom.event.kind === 'tool_call')
+      assert.equal(finalEarlyOom.event.tool.status, 'failed')
+      assert.match(finalEarlyOom.event.tool.outputTail ?? '', /cgroup OOM killer/)
     } finally {
       await acpService.dispose()
       await terminalService.dispose()
@@ -1009,7 +1040,10 @@ describe('Phase 2B full integration wiring', () => {
       metisHome,
       roleRegistry,
     })
-    const terminalService = new MetisTerminalService({ metisHome })
+    const terminalService = new MetisTerminalService({
+      metisHome,
+      resourceOverrides: { isolationMode: 'off' },
+    })
     const searchService = new MetisSearchService({ forceEngine: 'node' })
     const bridge = new InternalCapabilityBridge({
       terminalHandler: createInternalTerminalCapabilityHandler(terminalService),
