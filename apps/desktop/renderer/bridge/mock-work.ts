@@ -17,6 +17,7 @@ import type {
   WorkAskRequest,
   WorkAskResponse,
   WorkAskStatusResponse,
+  WorkAutopilotStatusDto,
   WorkBridgeClusterDto,
   WorkBridgeFeedItemDto,
   WorkBridgeNodeDto,
@@ -37,6 +38,7 @@ import type {
   WorkEvolutionLensView,
   WorkEvolveRequest,
   WorkEvolveResponse,
+  WorkExecutionLeaseDto,
   WorkFrictionClusterDto,
   WorkFrictionClusterKind,
   WorkGlassBoxCardDto,
@@ -45,9 +47,11 @@ import type {
   WorkHostSnapshotState,
   WorkHygieneResponse,
   WorkId,
+  WorkIsolationKind,
   WorkLearningDecayBucket,
   WorkLearningDeckItemDto,
   WorkLearningLensView,
+  WorkLeaseId,
   WorkLensQuery,
   WorkLensResponse,
   WorkLifeCheckInRequest,
@@ -56,6 +60,7 @@ import type {
   WorkLifePillarSummaryDto,
   WorkLifeRhythmItemDto,
   WorkListQuery,
+  WorkLiveExecutionDto,
   WorkMemoryHitDto,
   WorkMountDto,
   WorkMountId,
@@ -70,6 +75,9 @@ import type {
   WorkSessionBindRequest,
   WorkSessionBindResponse,
   WorkStatus,
+  WorkStreamEventDto,
+  WorkStreamEventKind,
+  WorkWorkspaceCapabilitiesDto,
 } from "./types";
 
 interface MockWorkDataset {
@@ -78,14 +86,229 @@ interface MockWorkDataset {
   artifacts: WorkArtifactDto[];
   artifactContents: Record<string, string>;
   runs: WorkRunDto[];
+  leases: WorkExecutionLeaseDto[];
   events: WorkEventDto[];
+  streamEvents: WorkStreamEventDto[];
   mounts: Record<string, WorkMountDto>;
   qaAnswers: Record<string, { answer: string; workId: WorkId }>;
   sessionBindings: Record<string, WorkId>;
   coordinatorSessions: Record<string, string>;
   installedPacks: CapabilityPackDto[];
+  autopilot: WorkAutopilotStatusDto;
   nextSeq: number;
+  nextStreamSeq: number;
   nextId: number;
+}
+
+function buildWorkspaceCapabilities(
+  mount: WorkMountDto | null,
+): WorkWorkspaceCapabilitiesDto {
+  if (!mount || mount.driver === "null") {
+    return {
+      driver: "null",
+      supportsIsolatedCheckout: false,
+      isolationKind: "none",
+      supportsBranchRef: false,
+      supportsDiff: false,
+      supportsPublishReview: false,
+      supportsConcurrentWriteLeases: false,
+    };
+  }
+  if (mount.driver === "git") {
+    return {
+      driver: "git",
+      supportsIsolatedCheckout: true,
+      isolationKind: "git_worktree",
+      supportsBranchRef: true,
+      supportsDiff: true,
+      supportsPublishReview: true,
+      supportsConcurrentWriteLeases: true,
+    };
+  }
+  return {
+    driver: mount.driver,
+    supportsIsolatedCheckout: false,
+    isolationKind: "none",
+    supportsBranchRef: false,
+    supportsDiff: false,
+    supportsPublishReview: false,
+    supportsConcurrentWriteLeases: false,
+  };
+}
+
+function deriveMockLiveExecution(
+  work: WorkRecordDto,
+  dataset: MockWorkDataset,
+): WorkLiveExecutionDto {
+  const workRuns = dataset.runs.filter((r) => r.workId === work.id);
+  const latestRun =
+    workRuns.find((r) => r.status === "running" || r.status === "queued") ??
+    workRuns[0] ??
+    null;
+
+  const inferRoleId = (run: WorkRunDto | null): string | null => {
+    if (!run) return null;
+    if (run.kind === "audit") return "reviewer";
+    if (run.kind === "ask") return "explorer";
+    if (run.kind === "router") return "planner";
+    if (run.kind === "execute") return "orchestrator";
+    return null;
+  };
+
+  if (latestRun?.status === "running") {
+    return {
+      state:
+        latestRun.kind === "audit"
+          ? "auditing"
+          : latestRun.kind === "ask"
+            ? "discussing"
+            : "running",
+      runId: latestRun.id,
+      sessionId: latestRun.executorId,
+      roleId: inferRoleId(latestRun),
+      stage: latestRun.stage ?? work.status,
+      stopReason: latestRun.stopReason ?? null,
+      summary: latestRun.summary || null,
+      updatedAt: latestRun.endedAt ?? latestRun.startedAt,
+    };
+  }
+  if (latestRun?.status === "queued") {
+    return {
+      state: "queued",
+      runId: latestRun.id,
+      sessionId: latestRun.executorId,
+      roleId: inferRoleId(latestRun),
+      stage: latestRun.stage ?? work.status,
+      stopReason: latestRun.stopReason ?? null,
+      summary: latestRun.summary || null,
+      updatedAt: latestRun.startedAt,
+    };
+  }
+  if (latestRun?.status === "paused") {
+    return {
+      state: "paused",
+      runId: latestRun.id,
+      sessionId: latestRun.executorId,
+      roleId: inferRoleId(latestRun),
+      stage: latestRun.stage ?? work.status,
+      stopReason: latestRun.stopReason ?? "user_paused",
+      summary: latestRun.summary || null,
+      updatedAt: latestRun.endedAt ?? latestRun.startedAt,
+    };
+  }
+  if (work.status === "review") {
+    return {
+      state: "awaiting_human",
+      runId: latestRun?.id ?? null,
+      sessionId: latestRun?.executorId ?? null,
+      roleId: inferRoleId(latestRun),
+      stage: "review",
+      stopReason: latestRun?.stopReason ?? "ready_for_review",
+      summary: latestRun?.summary ?? (work.summary || null),
+      updatedAt: latestRun?.endedAt ?? work.updatedAt,
+    };
+  }
+  if (work.status === "blocked") {
+    return {
+      state: "waiting_human",
+      runId: latestRun?.id ?? null,
+      sessionId: latestRun?.executorId ?? null,
+      roleId: inferRoleId(latestRun),
+      stage: "blocked",
+      stopReason: latestRun?.stopReason ?? "blocked_external",
+      summary: work.summary || null,
+      updatedAt: work.updatedAt,
+    };
+  }
+  if (latestRun?.status === "failed") {
+    return {
+      state: "failed",
+      runId: latestRun.id,
+      sessionId: latestRun.executorId,
+      roleId: inferRoleId(latestRun),
+      stage: latestRun.stage ?? work.status,
+      stopReason: latestRun.stopReason ?? "error",
+      summary: latestRun.summary || null,
+      updatedAt: latestRun.endedAt ?? latestRun.startedAt,
+    };
+  }
+  return {
+    state: "idle",
+    runId: latestRun?.id ?? null,
+    sessionId: latestRun?.executorId ?? null,
+    roleId: inferRoleId(latestRun),
+    stage: work.status,
+    stopReason:
+      latestRun?.stopReason ??
+      (work.status === "done"
+        ? "completed"
+        : work.status === "superseded"
+          ? "superseded"
+          : work.status === "composted"
+            ? "composted"
+            : null),
+    summary: latestRun?.summary ?? null,
+    updatedAt: work.updatedAt,
+  };
+}
+
+function enrichWorkRecord(
+  work: WorkRecordDto,
+  dataset: MockWorkDataset,
+): WorkRecordDto {
+  const activeLeases = dataset.leases.filter(
+    (l) => l.workId === work.id && l.status === "active",
+  );
+  return {
+    ...work,
+    liveExecution: deriveMockLiveExecution(work, dataset),
+    activeLeases,
+  };
+}
+
+function buildArtifactRefs(
+  workArtifacts: readonly WorkArtifactDto[],
+): WorkGlassBoxCardDto["l3"]["artifactRefs"] {
+  return workArtifacts.map((a) => ({
+    artifactId: a.id,
+    kind: a.kind,
+    title: a.title,
+    ...(a.stage ? { stage: a.stage } : {}),
+    ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+    ...(a.originRoleId ? { originRoleId: a.originRoleId } : {}),
+    contentHash: a.contentHash,
+    uri: `metis-cas://${a.contentHash}`,
+  }));
+}
+
+function pushMockStreamEvent(
+  dataset: MockWorkDataset,
+  kind: WorkStreamEventKind,
+  opts?: {
+    readonly workId?: WorkId | null;
+    readonly runId?: WorkRunId | null;
+    readonly sessionId?: string | null;
+    readonly projectKey?: string | null;
+    readonly work?: WorkRecordDto;
+    readonly payload?: Readonly<Record<string, unknown>>;
+  },
+): WorkStreamEventDto {
+  const ev: WorkStreamEventDto = {
+    streamSeq: dataset.nextStreamSeq++,
+    kind,
+    ts: new Date().toISOString(),
+    ...(opts?.workId !== undefined ? { workId: opts.workId } : {}),
+    ...(opts?.runId !== undefined ? { runId: opts.runId } : {}),
+    ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+    ...(opts?.projectKey !== undefined ? { projectKey: opts.projectKey } : {}),
+    ...(opts?.work ? { work: enrichWorkRecord(opts.work, dataset) } : {}),
+    ...(opts?.payload ? { payload: opts.payload } : {}),
+  };
+  dataset.streamEvents.push(ev);
+  if (dataset.streamEvents.length > 200) {
+    dataset.streamEvents.splice(0, dataset.streamEvents.length - 200);
+  }
+  return ev;
 }
 
 function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
@@ -124,6 +347,17 @@ function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
     },
   ];
 }
+
+const MOCK_STATUS_BADGE: Readonly<Record<WorkStatus, string>> = {
+  shaping: "想法",
+  ready: "待开始",
+  active: "进行中",
+  blocked: "阻塞",
+  review: "待确认",
+  done: "已完成",
+  superseded: "已替换",
+  composted: "已放弃 · 保留经验",
+};
 
 const EMPTY_COUNTS: Record<WorkStatus, number> = {
   shaping: 0,
@@ -290,12 +524,7 @@ function buildCardForWork(
         ],
       },
       l3: {
-        artifactRefs: workArtifacts.map((a) => ({
-          artifactId: a.id,
-          kind: a.kind,
-          contentHash: a.contentHash,
-          uri: `metis-cas://${a.contentHash}`,
-        })),
+        artifactRefs: buildArtifactRefs(workArtifacts),
         runIds: workRuns.map((r) => r.id),
         eventSeqRange: [minSeq, maxSeq],
         ...(work.workspaceMountId
@@ -387,12 +616,7 @@ function buildCardForWork(
         ],
       },
       l3: {
-        artifactRefs: workArtifacts.map((a) => ({
-          artifactId: a.id,
-          kind: a.kind,
-          contentHash: a.contentHash,
-          uri: `metis-cas://${a.contentHash}`,
-        })),
+        artifactRefs: buildArtifactRefs(workArtifacts),
         runIds: workRuns.map((r) => r.id),
         eventSeqRange: [minSeq, maxSeq],
         ...(work.workspaceMountId
@@ -422,13 +646,7 @@ function buildCardForWork(
             ? "间隔复习"
             : work.cadence === "recurring"
               ? "周期习惯"
-              : work.status === "composted"
-                ? "已放弃 · 保留经验"
-                : work.status === "shaping"
-                  ? "想法"
-                  : work.status === "ready"
-                    ? "待开始"
-                    : work.status,
+              : MOCK_STATUS_BADGE[work.status],
       title: work.title,
       deltaLine: work.summary || "点击查看详细说明、验收标准与文档",
       risk: "low",
@@ -451,12 +669,7 @@ function buildCardForWork(
           : [],
     },
     l3: {
-      artifactRefs: workArtifacts.map((a) => ({
-        artifactId: a.id,
-        kind: a.kind,
-        contentHash: a.contentHash,
-        uri: `metis-cas://${a.contentHash}`,
-      })),
+      artifactRefs: buildArtifactRefs(workArtifacts),
       runIds: workRuns.map((r) => r.id),
       eventSeqRange: [minSeq, maxSeq],
     },
@@ -475,7 +688,7 @@ function buildDigestFromDataset(dataset: MockWorkDataset): WorkDigestResponse {
     .sort((a, b) => b.priorityScore - a.priorityScore)
     .slice(0, 8)
     .map((w, idx) => ({
-      work: w,
+      work: enrichWorkRecord(w, dataset),
       computedScore: Number((w.priorityScore + (idx === 0 ? 12 : 4)).toFixed(1)),
       focusWeight: w.projectKey === "metis" ? 1.2 : 1.0,
       downstreamBlocksCount: dataset.edges.filter(
@@ -541,7 +754,7 @@ function buildGraphFromDataset(
   const digest = buildDigestFromDataset(dataset);
   return {
     ok: true,
-    works,
+    works: works.map((w) => enrichWorkRecord(w, dataset)),
     edges,
     readyFrontier: digest.topReady,
     mermaid: buildMockMermaid(works, edges, opts?.direction ?? "LR"),
@@ -1697,6 +1910,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_peer_cookie",
       kind: "contradicts",
       reason: "短生命周期滚动 Token 与长连接进程级 LaunchToken 互斥",
+      source: "intake",
       createdAt: "2026-12-21T10:30:00.000Z",
     },
     {
@@ -1704,6 +1918,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_mobile_sync",
       kind: "blocks",
       reason: "移动端复用统一 Work HTTP/Client 协议契约",
+      source: "planner",
       createdAt: "2026-12-20T15:35:00.000Z",
     },
     {
@@ -1711,6 +1926,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_review_ipc",
       kind: "discovered_from",
       reason: "继承 GPUI 原型沉淀的 6 焦点区、IME 安全 Esc 与单层壳设计教训",
+      source: "human",
       createdAt: "2026-12-06T09:00:00.000Z",
     },
     {
@@ -1718,6 +1934,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_shape_zero",
       kind: "relates_to",
       reason: "移动端缓存模型将直接支撑单手收件箱手势交互",
+      source: "human",
       createdAt: "2026-12-21T07:45:00.000Z",
     },
     {
@@ -1725,6 +1942,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_learn_send_sync",
       kind: "blocks",
       reason: "前置基础概念已掌握，解锁下一前置前沿主题",
+      source: "human",
       createdAt: daysAgo(8),
     },
     {
@@ -1732,6 +1950,7 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_bridge_desktop",
       kind: "blocks",
       reason: "桌面端控制室直接复用已定型的核心协议与客户端接口",
+      source: "planner",
       createdAt: daysAgo(3),
     },
     {
@@ -1739,9 +1958,13 @@ function createRichMockDataset(): MockWorkDataset {
       toId: "wrk_bridge_docs",
       kind: "blocks",
       reason: "桌面端交互落稳后同步更新跨端接入文档",
+      source: "planner",
       createdAt: daysAgo(2),
     },
   ];
+
+  const mockPreviewPngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
   const artifacts: WorkArtifactDto[] = [
     {
@@ -1755,6 +1978,10 @@ function createRichMockDataset(): MockWorkDataset {
       freshness: "fresh",
       l1Summary: "定义 16 条 metis:work:* IPC 通道与老节点 404 精确判定规则",
       l2Detail: { channels: 16, legacyFallback: "code === undefined || code === 'NOT_FOUND'" },
+      stage: "active",
+      originRoleId: "worker",
+      mimeType: "text/markdown",
+      encoding: "utf8",
       createdAt: "2026-12-21T11:00:00.000Z",
     },
     {
@@ -1768,7 +1995,47 @@ function createRichMockDataset(): MockWorkDataset {
       freshness: "fresh",
       l1Summary: "深浅双主题 × 1440/960 视口 0 溢出、0 console error",
       l2Detail: { passed: true, viewports: ["1440x900", "960x720"] },
+      stage: "review",
+      originRoleId: "worker",
+      mimeType: "text/markdown",
+      encoding: "utf8",
       createdAt: "2026-12-21T11:18:00.000Z",
+    },
+    {
+      id: "art_review_audit",
+      workId: "wrk_review_ipc",
+      runId: "run_audit_01",
+      kind: "review",
+      title: "独立审查回执：IPC 边界与 404 降级核验",
+      contentHash: "f1280c4a9b773301ee4412cc98aa1120",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "只读审校通过：404 路由降级与 ERR_NOT_FOUND 边界清晰，无残留模拟数据",
+      l2Detail: { verdict: "pass", findings: 0, reviewer: "reviewer" },
+      stage: "review",
+      originRoleId: "reviewer",
+      mimeType: "text/markdown",
+      encoding: "utf8",
+      createdAt: "2026-12-21T11:22:00.000Z",
+    },
+    {
+      id: "art_ui_preview_png",
+      workId: "wrk_review_ipc",
+      runId: "run_work_01",
+      kind: "media",
+      title: "控制室深浅主题实测截图",
+      contentHash: "b5541a9e7c210884dd3129fe8012aa77",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "1440×900 视口控制室宏观布局实测截图（PNG）",
+      l2Detail: { width: 1, height: 1, format: "png" },
+      stage: "review",
+      originRoleId: "worker",
+      mimeType: "image/png",
+      byteLength: 68,
+      encoding: "base64",
+      sourceRef: "verify-ui/work-bridge-1440.png",
+      createdAt: "2026-12-21T11:24:00.000Z",
     },
     {
       id: "art_auth_decision",
@@ -1781,6 +2048,10 @@ function createRichMockDataset(): MockWorkDataset {
       freshness: "fresh",
       l1Summary: "对比短生命周期 Token 与进程 LaunchToken 的安全暴露面与升级成本",
       l2Detail: { risk: "high", reversible: false },
+      stage: "blocked",
+      originRoleId: "planner",
+      mimeType: "text/markdown",
+      encoding: "utf8",
       createdAt: "2026-12-21T10:35:00.000Z",
     },
     {
@@ -1794,6 +2065,10 @@ function createRichMockDataset(): MockWorkDataset {
       freshness: "fresh",
       l1Summary: "中文 IME 与排版工程成本评估；保留 6 焦点区与 Helix 键位设计",
       l2Detail: { inheritedBy: ["wrk_review_ipc"] },
+      stage: "composted",
+      originRoleId: "human",
+      mimeType: "text/markdown",
+      encoding: "utf8",
       createdAt: "2026-12-05T17:50:00.000Z",
     },
   ];
@@ -1816,6 +2091,14 @@ function createRichMockDataset(): MockWorkDataset {
       "| 跨项目关系图谱 | SVG 渲染通过 | SVG 渲染通过 |",
       "| 弹窗 Esc 退出 | 通过 | 通过 |",
     ].join("\n"),
+    art_review_audit: [
+      "# 独立审查回执（只读）",
+      "",
+      "- **结论**：通过（0 阻塞问题）",
+      "- **核验范围**：`node-rpc-dispatch.ts` 404 路由降级、`electron-work-actions.ts` 竞态保护与 `WorkView` 令牌合规性。",
+      "- **残余注意项**：多节点快速切换时按需拉取图谱，已在边界提示中注明。",
+    ].join("\n"),
+    art_ui_preview_png: mockPreviewPngBase64,
     art_auth_decision: [
       "# 鉴权方案冲突决策记录",
       "",
@@ -1834,7 +2117,74 @@ function createRichMockDataset(): MockWorkDataset {
     ].join("\n"),
   };
 
+  const leases: WorkExecutionLeaseDto[] = [
+    {
+      id: "lse_bridge_desktop_01",
+      mountId: "mnt_metis_repo",
+      workId: "wrk_bridge_desktop",
+      runId: "run_bridge_01",
+      checkoutPath: "~/project/metis/.worktrees/wrk-bridge-desktop",
+      isolationKind: "git_worktree",
+      access: "read_write",
+      status: "active",
+      baseRef: "main",
+      refName: "work/wrk-bridge-desktop",
+      metadata: { driver: "git", branch: "work/wrk-bridge-desktop" },
+      createdAt: hoursAgo(2),
+      releasedAt: null,
+    },
+    {
+      id: "lse_review_ipc_01",
+      mountId: "mnt_metis_repo",
+      workId: "wrk_review_ipc",
+      runId: "run_work_01",
+      checkoutPath: "~/project/metis/.worktrees/wrk-review-ipc",
+      isolationKind: "git_worktree",
+      access: "read_write",
+      status: "released",
+      baseRef: "main",
+      refName: "work/wrk-review-ipc",
+      metadata: { driver: "git", branch: "work/wrk-review-ipc" },
+      createdAt: "2026-12-21T10:50:00.000Z",
+      releasedAt: "2026-12-21T11:18:00.000Z",
+    },
+  ];
+
   const runs: WorkRunDto[] = [
+    {
+      id: "run_bridge_01",
+      workId: "wrk_bridge_desktop",
+      kind: "execute",
+      executorId: "s-1",
+      status: "running",
+      inputsDelivered: 3,
+      inputsRead: 3,
+      spawnsUsed: 1,
+      contextWatermark: 0.36,
+      summary: "推进桌面端控制室宏观/微观重构与实时事件流接入",
+      leaseId: "lse_bridge_desktop_01",
+      stopReason: null,
+      stage: "active",
+      startedAt: hoursAgo(2),
+      endedAt: null,
+    },
+    {
+      id: "run_audit_01",
+      workId: "wrk_review_ipc",
+      kind: "audit",
+      executorId: "reviewer-readonly",
+      status: "completed",
+      inputsDelivered: 1,
+      inputsRead: 1,
+      spawnsUsed: 0,
+      contextWatermark: 0.21,
+      summary: "独立只读审查通过，已生成审查回执",
+      leaseId: null,
+      stopReason: "ready_for_review",
+      stage: "review",
+      startedAt: "2026-12-21T11:19:00.000Z",
+      endedAt: "2026-12-21T11:22:00.000Z",
+    },
     {
       id: "run_work_01",
       workId: "wrk_review_ipc",
@@ -1846,6 +2196,9 @@ function createRichMockDataset(): MockWorkDataset {
       spawnsUsed: 0,
       contextWatermark: 0.42,
       summary: "完成 Desktop Work IPC 桥接与控制室 UI 初版自检",
+      leaseId: "lse_review_ipc_01",
+      stopReason: "ready_for_review",
+      stage: "review",
       startedAt: "2026-12-21T10:50:00.000Z",
       endedAt: "2026-12-21T11:18:00.000Z",
     },
@@ -1990,7 +2343,9 @@ function createRichMockDataset(): MockWorkDataset {
     artifacts,
     artifactContents,
     runs,
+    leases,
     events,
+    streamEvents: [],
     mounts,
     qaAnswers: {},
     sessionBindings: {
@@ -2001,7 +2356,18 @@ function createRichMockDataset(): MockWorkDataset {
       "work:wrk_bridge_desktop": "s-1",
     },
     installedPacks: buildDefaultMockPacks(nowIso),
+    autopilot: {
+      enabled: true,
+      paused: false,
+      pausedReason: null,
+      pausedAt: null,
+      activeAutoRuns: 1,
+      maxAutoConcurrency: 2,
+      lastHygieneAt: hoursAgo(2),
+      lastSchedulerTickAt: hoursAgo(0.1),
+    },
     nextSeq: 11,
+    nextStreamSeq: 1,
     nextId: 100,
   };
 }
@@ -2013,13 +2379,26 @@ function createEmptyMockDataset(): MockWorkDataset {
     artifacts: [],
     artifactContents: {},
     runs: [],
+    leases: [],
     events: [],
+    streamEvents: [],
     mounts: {},
     qaAnswers: {},
     sessionBindings: {},
     coordinatorSessions: {},
     installedPacks: buildDefaultMockPacks(new Date().toISOString()),
+    autopilot: {
+      enabled: true,
+      paused: false,
+      pausedReason: null,
+      pausedAt: null,
+      activeAutoRuns: 0,
+      maxAutoConcurrency: 2,
+      lastHygieneAt: null,
+      lastSchedulerTickAt: null,
+    },
     nextSeq: 1,
+    nextStreamSeq: 1,
     nextId: 1,
   };
 }
@@ -2113,7 +2492,7 @@ function buildBridgeFromDataset(
       (e) => worksById.get(e.toId)?.status === "done",
     ).length;
     return {
-      work,
+      work: enrichWorkRecord(work, dataset),
       card: buildCardForWork(work, dataset),
       mount,
       workspaceLabel: workspaces[0] ?? null,
@@ -2456,10 +2835,11 @@ function buildHostStateFromDataset(
   return {
     status: "ready",
     digest,
-    works: dataset.works.map((w) => ({ ...w })),
+    works: dataset.works.map((w) => enrichWorkRecord(w, dataset)),
     cardsByWorkId,
     graph: buildGraphFromDataset(dataset),
     bridge: buildBridgeFromDataset(dataset),
+    autopilot: { ...dataset.autopilot },
     error: null,
     updatedAtMs: Date.now(),
   };
@@ -2520,6 +2900,8 @@ type MockWorkMethods = Pick<
   | "mutateWorkPack"
   | "getWorkStream"
   | "dispatchWork"
+  | "getWorkAutopilot"
+  | "updateWorkAutopilot"
   | "triageWork"
   | "listSidecarThreads"
   | "getSidecarThread"
@@ -2683,7 +3065,13 @@ export function createMockWorkActions(
       }
       const cardsByWorkId: Record<string, WorkGlassBoxCardDto> = {};
       for (const w of items) cardsByWorkId[w.id] = buildCardForWork(w, ds);
-      return { ok: true, supported: true, works: items, cardsByWorkId, total: items.length };
+      return {
+        ok: true,
+        supported: true,
+        works: items.map((w) => enrichWorkRecord(w, ds)),
+        cardsByWorkId,
+        total: items.length,
+      };
     },
 
     async getWorkDetail(nodeId, workId) {
@@ -2703,8 +3091,10 @@ export function createMockWorkActions(
         .filter((w): w is WorkRecordDto => Boolean(w));
       const artifacts = ds.artifacts.filter((a) => a.workId === workId);
       const runs = ds.runs.filter((r) => r.workId === workId);
+      const leases = ds.leases.filter((l) => l.workId === workId);
       const events = ds.events.filter((e) => e.workId === workId);
       const mount = work.workspaceMountId ? (ds.mounts[work.workspaceMountId] ?? null) : null;
+      const workspaceCapabilities = buildWorkspaceCapabilities(mount);
       const heritagePreview: WorkHeritageBundleDto = {
         sourceWorkId: work.id,
         sourceTitle: work.title,
@@ -2728,10 +3118,10 @@ export function createMockWorkActions(
       };
       const detail: WorkDetailResponse = {
         ok: true,
-        work,
+        work: enrichWorkRecord(work, ds),
         card,
-        children,
-        parents,
+        children: children.map((c) => enrichWorkRecord(c, ds)),
+        parents: parents.map((p) => enrichWorkRecord(p, ds)),
         parentProgress: {
           parentId: work.id,
           total: children.length,
@@ -2758,6 +3148,8 @@ export function createMockWorkActions(
         heritagePreview,
         mount,
         linkedCwd: mount?.rootPath ?? null,
+        leases,
+        workspaceCapabilities,
       };
       return { ok: true, detail };
     },
@@ -2767,12 +3159,29 @@ export function createMockWorkActions(
       if (!ds) return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点暂不支持 Metis Work OS" };
       const nowIso = new Date().toISOString();
       const id = `wrk_mock_${++ds.nextId}` as WorkId;
+      const blockedByIds = req.blockedByIds ?? [];
+      const hasUnmetBlocker = blockedByIds.some((bid) => {
+        const blocker = ds.works.find((w) => w.id === bid);
+        return (
+          !blocker ||
+          (blocker.status !== "done" &&
+            blocker.status !== "superseded" &&
+            blocker.status !== "composted")
+        );
+      });
+      const initialStatus: WorkStatus =
+        req.status ??
+        (hasUnmetBlocker
+          ? "blocked"
+          : req.skipShaping === true
+            ? "ready"
+            : "shaping");
       const newWork: WorkRecordDto = {
         id,
         title: req.title.trim(),
         summary: req.summary?.trim() ?? "",
         livingSpec: req.livingSpec?.trim() ?? req.summary?.trim() ?? "",
-        status: req.status ?? "shaping",
+        status: initialStatus,
         cadence: req.cadence ?? "once",
         cadenceState: req.cadenceState ?? {},
         autonomy: req.autonomy ?? "observe",
@@ -2782,6 +3191,10 @@ export function createMockWorkActions(
         acceptance: req.acceptance ? [...req.acceptance] : [],
         anchors: req.anchors ? [...req.anchors] : [],
         traits: req.traits ?? {},
+        ...(req.expectedOutputs
+          ? { expectedOutputs: [...req.expectedOutputs] }
+          : {}),
+        ...(req.sizingTier !== undefined ? { sizingTier: req.sizingTier } : {}),
         priorityScore: req.priorityScore ?? 50,
         ttlAt: req.ttlAt ?? null,
         revision: 1,
@@ -2789,6 +3202,27 @@ export function createMockWorkActions(
         updatedAt: nowIso,
       };
       ds.works.unshift(newWork);
+      const edgeSource = req.edgeSource ?? "human";
+      if (req.parentId) {
+        ds.edges.push({
+          fromId: req.parentId,
+          toId: id,
+          kind: "parent_of",
+          reason: "子事项归属关系",
+          source: edgeSource,
+          createdAt: nowIso,
+        });
+      }
+      for (const bid of blockedByIds) {
+        ds.edges.push({
+          fromId: bid,
+          toId: id,
+          kind: "blocks",
+          reason: "前置依赖阻塞",
+          source: edgeSource,
+          createdAt: nowIso,
+        });
+      }
       ds.events.push({
         seq: ds.nextSeq++,
         id: `evt_mock_${ds.nextSeq}`,
@@ -2799,11 +3233,17 @@ export function createMockWorkActions(
         type: "work.created",
         payload: { title: newWork.title, cadence: newWork.cadence },
       });
+      pushMockStreamEvent(ds, "work_upserted", {
+        workId: id,
+        projectKey: newWork.projectKey,
+        work: newWork,
+      });
       syncNodeState(nodeId);
+      const enriched = enrichWorkRecord(newWork, ds);
       const result: WorkCreateResponse = {
         ok: true,
         outcome: "created",
-        work: newWork,
+        work: enriched,
         card: buildCardForWork(newWork, ds),
         verdict: { decision: "distinct", reason: "New work item captured" },
         stage1Matches: [],
@@ -2855,15 +3295,29 @@ export function createMockWorkActions(
         ...(req.livingSpec !== undefined ? { livingSpec: req.livingSpec } : {}),
         ...(req.status !== undefined ? { status: req.status } : {}),
         ...(req.cadence !== undefined ? { cadence: req.cadence } : {}),
+        ...(req.autonomy !== undefined ? { autonomy: req.autonomy } : {}),
         ...(req.projectKey !== undefined ? { projectKey: req.projectKey } : {}),
         ...(req.acceptance !== undefined ? { acceptance: [...req.acceptance] } : {}),
+        ...(req.expectedOutputs !== undefined
+          ? { expectedOutputs: [...req.expectedOutputs] }
+          : {}),
+        ...(req.sizingTier !== undefined ? { sizingTier: req.sizingTier } : {}),
         traits: nextTraits,
         revision: cur.revision + 1,
         updatedAt: nowIso,
       };
       ds.works[idx] = updated;
+      pushMockStreamEvent(ds, "work_upserted", {
+        workId: updated.id,
+        projectKey: updated.projectKey,
+        work: updated,
+      });
       syncNodeState(nodeId);
-      return { ok: true, work: updated, card: buildCardForWork(updated, ds) };
+      return {
+        ok: true,
+        work: enrichWorkRecord(updated, ds),
+        card: buildCardForWork(updated, ds),
+      };
     },
 
     async performWorkAction(nodeId, req: WorkActionRequest) {
@@ -2955,6 +3409,50 @@ export function createMockWorkActions(
       const nowIso = new Date().toISOString();
       let updated: WorkRecordDto = { ...cur, revision: cur.revision + 1, updatedAt: nowIso };
       let addedArtifact: WorkArtifactDto | undefined;
+      const unlockedWorks: WorkRecordDto[] = [];
+
+      const isTerminalStatus = (status: WorkStatus): boolean =>
+        status === "done" || status === "superseded" || status === "composted";
+
+      const unlockDownstreamIfReady = (completedId: WorkId): void => {
+        const downstreamIds = ds.edges
+          .filter((e) => e.kind === "blocks" && e.fromId === completedId)
+          .map((e) => e.toId);
+        for (const targetId of downstreamIds) {
+          const targetIdx = ds.works.findIndex((w) => w.id === targetId);
+          if (targetIdx < 0) continue;
+          const target = ds.works[targetIdx]!;
+          if (target.status !== "blocked") continue;
+          const hasUnmetBlock = ds.edges.some((e) => {
+            if (e.kind !== "blocks" || e.toId !== target.id) return false;
+            const upstream = ds.works.find((w) => w.id === e.fromId);
+            return Boolean(upstream && !isTerminalStatus(upstream.status));
+          });
+          const hasConflict = ds.edges.some((e) => {
+            if (
+              e.kind !== "contradicts" ||
+              (e.fromId !== target.id && e.toId !== target.id)
+            ) {
+              return false;
+            }
+            const peerId = e.fromId === target.id ? e.toId : e.fromId;
+            const peer = ds.works.find((w) => w.id === peerId);
+            return Boolean(
+              peer && peer.status !== "superseded" && peer.status !== "composted",
+            );
+          });
+          if (!hasUnmetBlock && !hasConflict) {
+            const nextTarget: WorkRecordDto = {
+              ...target,
+              status: "ready",
+              revision: target.revision + 1,
+              updatedAt: nowIso,
+            };
+            ds.works[targetIdx] = nextTarget;
+            unlockedWorks.push(enrichWorkRecord(nextTarget, ds));
+          }
+        }
+      };
 
       if (req.action === "approve") {
         const nextStatus: WorkStatus =
@@ -2965,7 +3463,7 @@ export function createMockWorkActions(
         updated = { ...updated, status: req.toStatus ?? "ready" };
       } else if (req.action === "defer") {
         updated = { ...updated, status: "shaping" };
-      } else if (req.action === "reopen") {
+      } else if (req.action === "reopen" || req.action === "reawaken") {
         updated = { ...updated, status: req.toStatus ?? "ready" };
       } else if (req.action === "transition" && req.toStatus) {
         updated = { ...updated, status: req.toStatus };
@@ -2973,6 +3471,126 @@ export function createMockWorkActions(
         updated = { ...updated, status: "composted" };
       } else if (req.action === "supersede") {
         updated = { ...updated, status: "superseded" };
+      } else if (req.action === "override_block") {
+        const blockerId = req.blockerWorkId;
+        ds.edges = ds.edges.filter(
+          (e) =>
+            !(
+              e.kind === "blocks" &&
+              e.toId === cur.id &&
+              (!blockerId || e.fromId === blockerId)
+            ),
+        );
+        const remainingUnmetBlocks = ds.edges.some((e) => {
+          if (e.kind !== "blocks" || e.toId !== cur.id) return false;
+          const upstream = ds.works.find((w) => w.id === e.fromId);
+          return Boolean(upstream && !isTerminalStatus(upstream.status));
+        });
+        if (!remainingUnmetBlocks && !hasActiveContradiction && cur.status === "blocked") {
+          updated = { ...updated, status: "ready" };
+          unlockedWorks.push(enrichWorkRecord(updated, ds));
+        }
+        pushMockStreamEvent(ds, "edge_updated", {
+          workId: cur.id,
+          projectKey: cur.projectKey,
+          payload: { action: "override_block", blockerWorkId: blockerId ?? null },
+        });
+      } else if (req.action === "materialize_split") {
+        const proposal = req.proposal;
+        if (!proposal || !Array.isArray(proposal.children) || proposal.children.length === 0) {
+          return {
+            ok: false,
+            code: "ERR_INVALID_INPUT",
+            error: "materialize_split 需要至少 1 个拆分子事项",
+          };
+        }
+        const tempIdToWorkId = new Map<string, WorkId>();
+        const createdChildren: Array<{
+          work: WorkRecordDto;
+          dependsOn: readonly string[];
+          skipShaping: boolean;
+        }> = [];
+        for (const child of proposal.children) {
+          const childId = `wrk_split_${++ds.nextId}` as WorkId;
+          if (child.tempId) tempIdToWorkId.set(child.tempId, childId);
+          const childWork: WorkRecordDto = {
+            id: childId,
+            title: child.title.trim(),
+            summary: child.summary?.trim() ?? "",
+            livingSpec: child.livingSpec?.trim() ?? child.summary?.trim() ?? "",
+            status: child.skipShaping === true ? "ready" : "shaping",
+            cadence: "once",
+            cadenceState: {},
+            autonomy: cur.autonomy,
+            prototypeMode: cur.prototypeMode,
+            workspaceMountId: cur.workspaceMountId,
+            projectKey: cur.projectKey,
+            acceptance: child.acceptance ? [...child.acceptance] : [],
+            anchors: [],
+            traits: {
+              ...(child.boundaryReason
+                ? { boundaryReason: child.boundaryReason }
+                : {}),
+              materializedFromParent: cur.id,
+            },
+            ...(child.expectedOutputs
+              ? { expectedOutputs: [...child.expectedOutputs] }
+              : {}),
+            sizingTier: "atomic",
+            priorityScore: cur.priorityScore,
+            ttlAt: null,
+            revision: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          createdChildren.push({
+            work: childWork,
+            dependsOn: child.dependsOn ?? [],
+            skipShaping: child.skipShaping === true,
+          });
+          ds.edges.push({
+            fromId: cur.id,
+            toId: childId,
+            kind: "parent_of",
+            reason: "双向拆解物化子事项",
+            source: "planner",
+            createdAt: nowIso,
+          });
+        }
+        for (const entry of createdChildren) {
+          let blocked = false;
+          for (const depRef of entry.dependsOn) {
+            const depWorkId =
+              tempIdToWorkId.get(depRef) ??
+              (ds.works.some((w) => w.id === depRef) ? (depRef as WorkId) : undefined);
+            if (!depWorkId || depWorkId === entry.work.id) continue;
+            ds.edges.push({
+              fromId: depWorkId,
+              toId: entry.work.id,
+              kind: "blocks",
+              reason: "拆解规划前置依赖",
+              source: "planner",
+              createdAt: nowIso,
+            });
+            const depWork =
+              ds.works.find((w) => w.id === depWorkId) ??
+              createdChildren.find((c) => c.work.id === depWorkId)?.work;
+            if (!depWork || !isTerminalStatus(depWork.status)) {
+              blocked = true;
+            }
+          }
+          const finalChild: WorkRecordDto = blocked
+            ? { ...entry.work, status: "blocked" }
+            : entry.work;
+          ds.works.unshift(finalChild);
+          if (finalChild.status === "ready") {
+            unlockedWorks.push(enrichWorkRecord(finalChild, ds));
+          }
+        }
+        updated = {
+          ...updated,
+          sizingTier: cur.sizingTier === "epic" ? "epic" : "milestone",
+        };
       } else if (req.action === "resolve_conflict") {
         const resChoice = req.resolution ?? "keep_both";
         ds.edges = ds.edges.filter(
@@ -3004,21 +3622,38 @@ export function createMockWorkActions(
         };
       } else if (req.action === "add_artifact" && req.artifact) {
         const artId = `art_mock_${++ds.nextId}` as WorkArtifactId;
+        const rawContent = req.artifact.content ?? req.artifact.title;
         addedArtifact = {
           id: artId,
           workId: cur.id,
-          runId: null,
+          runId: req.artifact.runId ?? null,
           kind: req.artifact.kind,
           title: req.artifact.title.trim(),
           contentHash: `mockhash_${ds.nextId}`,
-          depAnchors: [],
-          freshness: "fresh",
+          depAnchors: req.artifact.depAnchors ? [...req.artifact.depAnchors] : [],
+          freshness: req.artifact.freshness ?? "fresh",
           l1Summary: req.artifact.l1Summary ?? req.artifact.title.trim(),
           l2Detail: req.artifact.l2Detail ?? {},
+          ...(req.artifact.stage !== undefined
+            ? { stage: req.artifact.stage }
+            : { stage: cur.status }),
+          ...(req.artifact.originRoleId !== undefined
+            ? { originRoleId: req.artifact.originRoleId }
+            : {}),
+          ...(req.artifact.mimeType !== undefined
+            ? { mimeType: req.artifact.mimeType }
+            : {}),
+          ...(req.artifact.encoding !== undefined
+            ? { encoding: req.artifact.encoding }
+            : {}),
+          ...(req.artifact.sourceRef !== undefined
+            ? { sourceRef: req.artifact.sourceRef }
+            : {}),
+          byteLength: new TextEncoder().encode(rawContent).byteLength,
           createdAt: nowIso,
         };
         ds.artifacts.unshift(addedArtifact);
-        ds.artifactContents[artId] = req.artifact.content ?? req.artifact.title;
+        ds.artifactContents[artId] = rawContent;
       } else if (req.action === "inherit") {
         const srcId = req.sourceWorkId ?? req.targetWorkId;
         const srcArts = ds.artifacts.filter(
@@ -3032,6 +3667,9 @@ export function createMockWorkActions(
       }
 
       ds.works[idx] = updated;
+      if (isTerminalStatus(updated.status) && !isTerminalStatus(cur.status)) {
+        unlockDownstreamIfReady(updated.id);
+      }
       const eventSeq = ds.nextSeq++;
       ds.events.push({
         seq: eventSeq,
@@ -3043,13 +3681,18 @@ export function createMockWorkActions(
         type: "signal.human_action",
         payload: { action: req.action, status: updated.status, reason: req.reason ?? req.note ?? "" },
       });
+      pushMockStreamEvent(ds, "work_upserted", {
+        workId: updated.id,
+        projectKey: updated.projectKey,
+        work: updated,
+      });
       syncNodeState(nodeId);
       const response: WorkActionResponse = {
         ok: true,
         action: req.action,
-        work: updated,
+        work: enrichWorkRecord(updated, ds),
         card: buildCardForWork(updated, ds),
-        unlockedWorks: [],
+        unlockedWorks,
         eventSeq,
         ...(addedArtifact ? { artifact: addedArtifact } : {}),
       };
@@ -3084,15 +3727,24 @@ export function createMockWorkActions(
           toId: req.toId,
           kind: req.kind,
           reason: req.reason ?? "",
+          source: req.source ?? "human",
           createdAt: new Date().toISOString(),
         };
         ds.edges.push(edge);
+        pushMockStreamEvent(ds, "edge_updated", {
+          workId: req.toId,
+          payload: { op: "add", fromId: req.fromId, toId: req.toId, kind: req.kind },
+        });
         syncNodeState(nodeId);
         return { ok: true, result: { ok: true, op: "add", edge } };
       }
       ds.edges = ds.edges.filter(
         (e) => !(e.fromId === req.fromId && e.toId === req.toId && e.kind === req.kind),
       );
+      pushMockStreamEvent(ds, "edge_updated", {
+        workId: req.toId,
+        payload: { op: "remove", fromId: req.fromId, toId: req.toId, kind: req.kind },
+      });
       syncNodeState(nodeId);
       return { ok: true, result: { ok: true, op: "remove", removed: true } };
     },
@@ -3105,6 +3757,15 @@ export function createMockWorkActions(
       if (!art) return { ok: false, code: "ERR_NOT_FOUND", error: `Artifact not found: ${id}` };
       const layer = query.layer ?? "l3";
       const text = ds.artifactContents[art.id] ?? art.l1Summary;
+      const encoding: "utf8" | "base64" =
+        art.encoding === "base64" ? "base64" : "utf8";
+      const mimeType =
+        art.mimeType ??
+        (encoding === "base64" ? "application/octet-stream" : "text/markdown");
+      const totalBytes =
+        typeof art.byteLength === "number" && art.byteLength >= 0
+          ? art.byteLength
+          : new TextEncoder().encode(text).byteLength;
       const data: WorkArtifactReadResponse = {
         ok: true,
         layer,
@@ -3114,8 +3775,10 @@ export function createMockWorkActions(
             ? {
                 content: text,
                 truncated: false,
-                totalBytes: text.length,
+                totalBytes,
                 contentHash: art.contentHash,
+                encoding,
+                mimeType,
               }
             : null,
       };
@@ -3789,13 +4452,27 @@ export function createMockWorkActions(
     async getWorkStream(nodeId, query) {
       const ds = ensureDataset(nodeId);
       if (!ds) return { ok: true, supported: false };
+      const afterSeq =
+        typeof query?.afterSeq === "number" && Number.isFinite(query.afterSeq)
+          ? Math.max(0, Math.trunc(query.afterSeq))
+          : 0;
+      const projectFilter = query?.projectKey?.trim() || undefined;
+      const events = ds.streamEvents
+        .filter((e) => e.streamSeq > afterSeq)
+        .filter((e) => !projectFilter || !e.projectKey || e.projectKey === projectFilter);
+      const limit =
+        typeof query?.limit === "number" && query.limit > 0
+          ? Math.trunc(query.limit)
+          : events.length;
+      const sliced = events.slice(0, limit);
+      const latestStreamSeq = Math.max(afterSeq, ds.nextStreamSeq - 1);
       return {
         ok: true,
         supported: true,
         data: {
           ok: true,
-          events: [],
-          latestStreamSeq: query?.afterSeq ?? 0,
+          events: sliced,
+          latestStreamSeq,
         },
       };
     },
@@ -3810,34 +4487,132 @@ export function createMockWorkActions(
         };
       }
       const nowIso = new Date().toISOString();
-      const workId = `wrk_dispatch_${ds.nextId++}` as WorkId;
+      const existingIdx = req.workId
+        ? ds.works.findIndex((w) => w.id === req.workId)
+        : -1;
+      const existingWork = existingIdx >= 0 ? ds.works[existingIdx]! : null;
+
+      // Resolve logical mount without overwriting an existing work's workspaceMountId!
+      const findOrCreateMount = (rootPath: string): WorkMountDto => {
+        const normalized = rootPath.trim();
+        const existing = Object.values(ds.mounts).find(
+          (m) => m.rootPath === normalized,
+        );
+        if (existing) return existing;
+        const mountId = `mnt_dispatch_${++ds.nextId}` as WorkMountId;
+        const driver = normalized.includes("docs") ? "folder" : "git";
+        const created: WorkMountDto = {
+          id: mountId,
+          driver,
+          rootPath: normalized,
+          config: driver === "git" ? { branch: "main" } : {},
+          createdAt: nowIso,
+        };
+        ds.mounts[mountId] = created;
+        return created;
+      };
+
+      const mount: WorkMountDto =
+        existingWork?.workspaceMountId && ds.mounts[existingWork.workspaceMountId]
+          ? ds.mounts[existingWork.workspaceMountId]!
+          : findOrCreateMount(req.cwd);
+
+      const workId = existingWork
+        ? existingWork.id
+        : (`wrk_dispatch_${ds.nextId++}` as WorkId);
       const runId = `run_dispatch_${ds.nextId++}` as WorkRunId;
       const sessionId = `ses-dispatch-${ds.nextId++}`;
-      const work: WorkRecordDto = {
-        id: workId,
-        title: req.title.trim(),
-        summary: req.summary?.trim() ?? req.prompt?.trim() ?? req.title.trim(),
-        livingSpec: req.livingSpec ?? "",
+      const nextStatus: WorkStatus =
+        req.planFirst === true || req.roleId === "planner"
+          ? "shaping"
+          : "active";
+
+      const work: WorkRecordDto = existingWork
+        ? {
+            ...existingWork,
+            status: nextStatus,
+            workspaceMountId: existingWork.workspaceMountId ?? mount.id,
+            revision: existingWork.revision + 1,
+            updatedAt: nowIso,
+          }
+        : {
+            id: workId,
+            title: req.title.trim(),
+            summary: req.summary?.trim() ?? req.prompt?.trim() ?? req.title.trim(),
+            livingSpec: req.livingSpec ?? "",
+            status: nextStatus,
+            cadence: "once",
+            cadenceState: {},
+            autonomy: "observe",
+            prototypeMode: false,
+            workspaceMountId: mount.id,
+            projectKey: req.projectKey ?? null,
+            acceptance: req.acceptance ? [...req.acceptance] : [],
+            anchors: [],
+            traits: {},
+            sizingTier: "atomic",
+            priorityScore: 50,
+            ttlAt: null,
+            revision: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+      const isolationMode =
+        req.isolation ??
+        (req.createWorktree === true
+          ? "isolated"
+          : req.createWorktree === false
+            ? "in_place"
+            : "auto");
+      const caps = buildWorkspaceCapabilities(mount);
+      const wantsIsolated =
+        caps.supportsIsolatedCheckout &&
+        (isolationMode === "isolated" || isolationMode === "auto");
+      const isolationKind: WorkIsolationKind = wantsIsolated
+        ? caps.isolationKind
+        : "none";
+      const checkoutPath = wantsIsolated
+        ? `${mount.rootPath.replace(/\/+$/, "")}/.worktrees/${workId}`
+        : mount.rootPath;
+      const refName = wantsIsolated
+        ? req.worktreeBranch?.trim() || `work/${workId}`
+        : null;
+      const baseRef =
+        req.baseBranch?.trim() || (caps.supportsBranchRef ? "main" : null);
+
+      const lease: WorkExecutionLeaseDto = {
+        id: `lse_dispatch_${++ds.nextId}` as WorkLeaseId,
+        mountId: mount.id,
+        workId,
+        runId,
+        checkoutPath,
+        isolationKind,
+        access:
+          req.roleId === "explorer" || req.planFirst === true
+            ? "read_only"
+            : "read_write",
         status: "active",
-        cadence: "once",
-        cadenceState: {},
-        autonomy: "observe",
-        prototypeMode: false,
-        workspaceMountId: null,
-        projectKey: req.projectKey ?? null,
-        acceptance: req.acceptance ? [...req.acceptance] : [],
-        anchors: [],
-        traits: {},
-        priorityScore: 50,
-        ttlAt: null,
-        revision: 1,
+        baseRef,
+        refName,
+        metadata: {
+          driver: mount.driver,
+          isolationRequested: isolationMode,
+          ...(req.planFirst === true ? { planFirst: true } : {}),
+        },
         createdAt: nowIso,
-        updatedAt: nowIso,
+        releasedAt: null,
       };
+
       const run: WorkRunDto = {
         id: runId,
         workId,
-        kind: req.roleId === "explorer" ? "ask" : "execute",
+        kind:
+          req.roleId === "explorer"
+            ? "ask"
+            : req.roleId === "planner" || req.planFirst === true
+              ? "router"
+              : "execute",
         executorId: sessionId,
         status: "running",
         inputsDelivered: 1,
@@ -3845,23 +4620,88 @@ export function createMockWorkActions(
         spawnsUsed: 0,
         contextWatermark: 0,
         summary: req.title.trim(),
+        leaseId: lease.id,
+        stopReason: null,
+        stage: work.status,
         startedAt: nowIso,
         endedAt: null,
       };
-      ds.works.unshift(work);
+
+      if (existingIdx >= 0) {
+        ds.works[existingIdx] = work;
+      } else {
+        ds.works.unshift(work);
+      }
+      ds.leases.unshift(lease);
       ds.runs.unshift(run);
       ds.sessionBindings[sessionId] = workId;
+      pushMockStreamEvent(ds, "run_updated", {
+        workId,
+        runId,
+        sessionId,
+        projectKey: work.projectKey,
+        work,
+      });
       syncNodeState(nodeId);
+      const enriched = enrichWorkRecord(work, ds);
       return {
         ok: true,
         data: {
           ok: true,
-          work,
+          work: enriched,
           run,
           sessionId,
-          cwd: req.cwd,
+          cwd: checkoutPath,
+          card: buildCardForWork(work, ds),
+          mount,
+          lease,
+          worktreeCreated: wantsIsolated && isolationKind === "git_worktree",
           ...(req.clientRequestId ? { clientRequestId: req.clientRequestId } : {}),
         },
+      };
+    },
+
+    async getWorkAutopilot(nodeId) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      const activeAutoRuns = ds.runs.filter(
+        (r) => r.status === "running" || r.status === "queued",
+      ).length;
+      const autopilot: WorkAutopilotStatusDto = {
+        ...ds.autopilot,
+        activeAutoRuns,
+      };
+      return {
+        ok: true,
+        supported: true,
+        data: { ok: true, autopilot },
+      };
+    },
+
+    async updateWorkAutopilot(nodeId, req) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持自驱调度控制",
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const activeAutoRuns = ds.runs.filter(
+        (r) => r.status === "running" || r.status === "queued",
+      ).length;
+      ds.autopilot = {
+        ...ds.autopilot,
+        paused: req.paused,
+        pausedReason: req.paused ? (req.reason?.trim() || null) : null,
+        pausedAt: req.paused ? nowIso : null,
+        activeAutoRuns,
+      };
+      syncNodeState(nodeId);
+      return {
+        ok: true,
+        data: { ok: true, autopilot: { ...ds.autopilot } },
       };
     },
 
@@ -3881,23 +4721,104 @@ export function createMockWorkActions(
       }
       const prev = ds.works[idx]!;
       const nowIso = new Date().toISOString();
-      const updated: WorkRecordDto = {
+      const prevTriage =
+        prev.traits.intakeTriage && typeof prev.traits.intakeTriage === "object"
+          ? (prev.traits.intakeTriage as { candidateWorkId?: WorkId })
+          : undefined;
+      const nextTraits: Record<string, unknown> = { ...prev.traits };
+      delete nextTraits.intakeTriage;
+
+      let updated: WorkRecordDto = {
         ...prev,
-        ...(req.action === "assign_project" && req.projectKey !== undefined
-          ? { projectKey: req.projectKey }
-          : {}),
-        ...(req.action === "promote_ready" ? { status: "ready" } : {}),
+        traits: nextTraits,
         revision: prev.revision + 1,
         updatedAt: nowIso,
       };
+      let peerWork: WorkRecordDto | undefined;
+      let createdEdge: WorkEdgeDto | undefined;
+
+      if (req.action === "assign_project" && req.projectKey !== undefined) {
+        updated = { ...updated, projectKey: req.projectKey };
+      } else if (req.action === "promote_ready") {
+        updated = { ...updated, status: "ready" };
+      } else if (req.action === "accept_merge") {
+        const peerId = req.targetWorkId ?? prevTriage?.candidateWorkId;
+        updated = { ...updated, status: "superseded" };
+        if (peerId && peerId !== prev.id) {
+          const peerIdx = ds.works.findIndex((w) => w.id === peerId);
+          if (peerIdx >= 0) {
+            const existingPeer = ds.works[peerIdx]!;
+            const mergeNote = req.note?.trim() || prev.summary || prev.title;
+            peerWork = {
+              ...existingPeer,
+              livingSpec: existingPeer.livingSpec
+                ? `${existingPeer.livingSpec}\n\n- 合并来源：${mergeNote}`
+                : mergeNote,
+              revision: existingPeer.revision + 1,
+              updatedAt: nowIso,
+            };
+            ds.works[peerIdx] = peerWork;
+            createdEdge = {
+              fromId: peerId,
+              toId: prev.id,
+              kind: "supersedes",
+              reason: req.note?.trim() || "入库分拣合并",
+              source: "intake",
+              createdAt: nowIso,
+            };
+            if (
+              !ds.edges.some(
+                (e) =>
+                  e.fromId === createdEdge!.fromId &&
+                  e.toId === createdEdge!.toId &&
+                  e.kind === createdEdge!.kind,
+              )
+            ) {
+              ds.edges.push(createdEdge);
+            }
+          }
+        }
+      } else if (req.action === "accept_conflict") {
+        const peerId = req.targetWorkId ?? prevTriage?.candidateWorkId;
+        if (peerId && peerId !== prev.id) {
+          peerWork = ds.works.find((w) => w.id === peerId);
+          createdEdge = {
+            fromId: prev.id,
+            toId: peerId,
+            kind: "contradicts",
+            reason: req.note?.trim() || "检测到互斥方案分歧",
+            source: "intake",
+            createdAt: nowIso,
+          };
+          if (
+            !ds.edges.some(
+              (e) =>
+                e.fromId === createdEdge!.fromId &&
+                e.toId === createdEdge!.toId &&
+                e.kind === createdEdge!.kind,
+            )
+          ) {
+            ds.edges.push(createdEdge);
+          }
+        }
+      }
+
       ds.works[idx] = updated;
+      pushMockStreamEvent(ds, "work_upserted", {
+        workId: updated.id,
+        projectKey: updated.projectKey,
+        work: updated,
+      });
       syncNodeState(nodeId);
       return {
         ok: true,
         data: {
           ok: true,
           action: req.action,
-          work: updated,
+          work: enrichWorkRecord(updated, ds),
+          ...(peerWork ? { targetWork: enrichWorkRecord(peerWork, ds) } : {}),
+          ...(createdEdge ? { edge: createdEdge } : {}),
+          triage: null,
         },
       };
     },

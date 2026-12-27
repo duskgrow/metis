@@ -26,10 +26,18 @@ import {
   type WorkDagPositionedEdge,
   type WorkDagPositionedNode,
 } from "@metis/client-core";
-import type { WorkEdgeKind, WorkId, WorkStatus } from "../bridge/types";
+import type {
+  WorkEdgeKind,
+  WorkEdgeSource,
+  WorkId,
+  WorkLiveExecutionDto,
+  WorkStatus,
+} from "../bridge/types";
 import {
+  WORK_LIVE_EXECUTION_LABEL,
   WORK_STATUS_LABEL,
   formatWorkAccessibleLabel,
+  formatWorkEdgeSourceLabel,
 } from "./work-view-utils";
 
 export interface WorkDagViewport {
@@ -72,9 +80,17 @@ function resolveStatusFillVar(status: WorkStatus): string {
   return `var(--metis-work-${status})`;
 }
 
+export type WorkInteractiveDagNodeInput = WorkDagNodeInput & {
+  readonly liveExecution?: WorkLiveExecutionDto | null;
+};
+
+export type WorkInteractiveDagEdgeInput = WorkDagEdgeInput & {
+  readonly source?: WorkEdgeSource | string;
+};
+
 export interface WorkInteractiveDagProps {
-  readonly works: readonly WorkDagNodeInput[];
-  readonly edges: readonly WorkDagEdgeInput[];
+  readonly works: readonly WorkInteractiveDagNodeInput[];
+  readonly edges: readonly WorkInteractiveDagEdgeInput[];
   readonly mode?: "full" | "neighborhood";
   readonly centerWorkId?: WorkId;
   readonly direction?: WorkDagDirection;
@@ -210,6 +226,29 @@ export function WorkInteractiveDag({
     }
     return { works, edges, found: works.length > 0 };
   }, [centerWorkId, edges, mode, works]);
+
+  const edgeSourceById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const edge of edges) {
+      if (edge.source) {
+        map.set(
+          formatWorkDagEdgeId(edge.fromId, edge.toId, edge.kind),
+          edge.source,
+        );
+      }
+    }
+    return map;
+  }, [edges]);
+
+  const liveExecutionByWorkId = useMemo(() => {
+    const map = new Map<WorkId, WorkLiveExecutionDto>();
+    for (const w of works) {
+      if (w.liveExecution) {
+        map.set(w.id, w.liveExecution);
+      }
+    }
+    return map;
+  }, [works]);
 
   const layout = useMemo(() => {
     const isNeighborhood = mode === "neighborhood";
@@ -664,8 +703,18 @@ export function WorkInteractiveDag({
             {layout.edges.map((edge) => {
               const highlighted = isEdgeHighlighted(edge);
               const dimmed = isEdgeDimmed(edge);
+              const edgeSource = edgeSourceById.get(edge.id);
+              const sourceLabel = formatWorkEdgeSourceLabel(edgeSource);
+              const isAutoProvenance = Boolean(
+                edgeSource && edgeSource !== "human" && sourceLabel,
+              );
               const showPill =
                 EDGE_KIND_SHOW_PILL.has(edge.kind) || highlighted;
+              const pillText =
+                highlighted && isAutoProvenance
+                  ? `${EDGE_KIND_LABEL[edge.kind]} · ${sourceLabel}`
+                  : EDGE_KIND_LABEL[edge.kind];
+              const pillWidth = Math.max(36, pillText.length * 10 + 12);
               return (
                 <g
                   key={edge.id}
@@ -676,11 +725,14 @@ export function WorkInteractiveDag({
                   }`}
                   data-edge-id={edge.id}
                   data-edge-kind={edge.kind}
+                  data-edge-source={edgeSource || undefined}
                   data-dimmed={dimmed ? "true" : undefined}
                   data-highlighted={highlighted ? "true" : undefined}
                 >
                   <title>
-                    {`${EDGE_KIND_LABEL[edge.kind]}${edge.reason ? `：${edge.reason}` : ""}`}
+                    {`${EDGE_KIND_LABEL[edge.kind]}${
+                      sourceLabel ? `（${sourceLabel}）` : ""
+                    }${edge.reason ? `：${edge.reason}` : ""}`}
                   </title>
                   <path
                     className={`work-dag-edge-path kind-${edge.kind}`}
@@ -693,9 +745,15 @@ export function WorkInteractiveDag({
                       className={`work-dag-edge-badge kind-${edge.kind}`}
                       transform={`translate(${edge.labelPoint.x} ${edge.labelPoint.y})`}
                     >
-                      <rect x={-18} y={-9} width={36} height={18} rx={4} />
+                      <rect
+                        x={-pillWidth / 2}
+                        y={-9}
+                        width={pillWidth}
+                        height={18}
+                        rx={4}
+                      />
                       <text textAnchor="middle" dominantBaseline="central" y={0.5}>
-                        {EDGE_KIND_LABEL[edge.kind]}
+                        {pillText}
                       </text>
                     </g>
                   )}
@@ -719,9 +777,19 @@ export function WorkInteractiveDag({
                 node.status,
               );
               const titleChars = mode === "neighborhood" ? 18 : 22;
+              const liveExec = liveExecutionByWorkId.get(node.id);
+              const liveState = liveExec?.state;
+              const liveLabel =
+                liveState &&
+                liveState !== "idle" &&
+                liveState !== "awaiting_human"
+                  ? WORK_LIVE_EXECUTION_LABEL[liveState]
+                  : null;
               const subMeta = [
-                WORK_STATUS_LABEL[node.status],
-                node.isReadyFrontier ? "可立即推进" : node.projectKey ?? "未绑定目录",
+                liveLabel ?? WORK_STATUS_LABEL[node.status],
+                node.isReadyFrontier
+                  ? "可立即推进"
+                  : (node.projectKey ?? "未绑定目录"),
               ].join(" · ");
 
               return (
@@ -748,6 +816,9 @@ export function WorkInteractiveDag({
                   data-work-id={node.id}
                   data-testid={`work-dag-node-${node.id}`}
                   data-status={node.status}
+                  data-live-execution={
+                    liveState && liveState !== "idle" ? liveState : undefined
+                  }
                   data-ready-frontier={node.isReadyFrontier ? "true" : undefined}
                   data-active-execution={
                     node.hasActiveExecution ? "true" : undefined

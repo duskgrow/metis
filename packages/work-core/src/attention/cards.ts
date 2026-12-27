@@ -11,9 +11,96 @@ import {
   type ReadyFrontierEntry,
   type ReviewBackpressureStatus,
   type RiskLevel,
+  type Run,
   type RunId,
+  type Work,
   type WorkId,
+  type WorkLiveExecution,
+  type WorkLiveExecutionState,
+  type WorkStatus,
+  type WorkStopReason,
 } from '../types.ts'
+
+const WORK_STATUS_BADGE_LABELS: Readonly<Record<WorkStatus, string>> = {
+  shaping: '待澄清',
+  ready: '待执行',
+  active: '执行中',
+  blocked: '已阻塞',
+  review: '待验收',
+  done: '已完成',
+  superseded: '已替代',
+  composted: '已归档',
+}
+
+export interface DeriveWorkLiveExecutionInput {
+  readonly work: Work
+  readonly latestRun?: Run | null
+  readonly sessionId?: string | null
+  readonly sessionState?: string | null
+  readonly roleId?: string | null
+  readonly hasPendingApproval?: boolean
+  readonly hasPendingQuestion?: boolean
+}
+
+export function deriveWorkLiveExecution(input: DeriveWorkLiveExecutionInput): WorkLiveExecution {
+  const { work, latestRun = null, sessionId = null, sessionState = null, roleId = null } = input
+  const stage: WorkStatus | null = latestRun?.stage ?? work.status
+  const stopReason: WorkStopReason | null =
+    latestRun?.stopReason ??
+    (work.status === 'superseded'
+      ? 'superseded'
+      : work.status === 'composted'
+        ? 'composted'
+        : null)
+
+  let state: WorkLiveExecutionState = 'idle'
+  if (input.hasPendingApproval) {
+    state = 'waiting_human'
+  } else if (input.hasPendingQuestion) {
+    state = 'needs_input'
+  } else if (latestRun?.status === 'running') {
+    if (latestRun.kind === 'audit') {
+      state = 'auditing'
+    } else if (work.status === 'shaping' || roleId === 'planner') {
+      state = 'discussing'
+    } else {
+      state = 'running'
+    }
+  } else if (latestRun?.status === 'queued') {
+    state = 'queued'
+  } else if (latestRun?.stopReason === 'needs_input') {
+    state = 'needs_input'
+  } else if (latestRun?.stopReason === 'waiting_approval') {
+    state = 'waiting_human'
+  } else if (latestRun?.stopReason === 'stalled') {
+    state = 'stalled'
+  } else if (latestRun?.stopReason === 'user_paused') {
+    state = 'paused'
+  } else if (work.status === 'review' || latestRun?.stopReason === 'ready_for_review') {
+    state = 'awaiting_human'
+  } else if (latestRun?.status === 'paused' || latestRun?.status === 'parked') {
+    state = 'paused'
+  } else if (latestRun?.status === 'failed') {
+    state = 'failed'
+  } else if (sessionState === 'waiting_approval') {
+    state = 'waiting_human'
+  } else if (sessionState === 'waiting_input' || sessionState === 'needs_input') {
+    state = 'needs_input'
+  } else if (sessionState === 'running' || sessionState === 'streaming') {
+    state = work.status === 'shaping' ? 'discussing' : 'running'
+  }
+
+  return {
+    state,
+    runId: latestRun?.id ?? null,
+    sessionId,
+    roleId,
+    stage,
+    stopReason,
+    summary: latestRun?.summary && latestRun.summary.trim().length > 0 ? latestRun.summary : null,
+    updatedAt: latestRun?.endedAt ?? latestRun?.startedAt ?? work.updatedAt,
+  }
+}
 
 export interface AttentionPolicy {
   readonly maxPendingReviews: number
@@ -245,32 +332,35 @@ export function buildCardForWork(
   const staleArts = artifacts.filter((a) => a.freshness === 'stale')
 
   const blindspots: string[] = []
-  if (work.acceptance.length === 0) {
-    blindspots.push('No explicit acceptance criteria recorded')
+  const shouldCheckDeliveryBlindspots = work.status === 'review' || work.status === 'blocked'
+  if (shouldCheckDeliveryBlindspots && work.acceptance.length === 0) {
+    blindspots.push('尚未补充明确的验收标准')
   }
-  if (proofArts.length === 0) {
-    blindspots.push('No automated proof artifact attached yet')
+  if (shouldCheckDeliveryBlindspots && proofArts.length === 0) {
+    blindspots.push('尚未附带自动化验证产物')
   }
   if (staleArts.length > 0) {
-    blindspots.push(`${staleArts.length} stale artifact(s) detected`)
+    blindspots.push(`检测到 ${staleArts.length} 份已过期产物，建议复核`)
   }
   if (work.traits.stale === true) {
-    blindspots.push('Work is marked stale due to upstream change or anchor drift')
+    blindspots.push('上游任务变更或现实锚点漂移，当前任务已标记为过期')
   }
 
-  const badgePrefix = work.projectKey ? work.projectKey.toUpperCase() : 'WORK'
+  const badgePrefix = work.projectKey ? work.projectKey : '任务'
+  const statusBadgeLabel = WORK_STATUS_BADGE_LABELS[work.status] ?? work.status
+  const fallbackDeltaLine =
+    artifacts.length === 0 && runs.length === 0
+      ? '尚未产生执行记录或产物'
+      : `${artifacts.length} 份产物 · ${runs.length} 次执行`
 
   return buildGlassBoxCard({
     cardId: repo.idGen.next('crd') as CardId,
     workId: work.id,
     kind,
     createdAt: repo.store.clock.nowIso(),
-    badge: `${badgePrefix} · ${work.status.toUpperCase()}`,
+    badge: `${badgePrefix} · ${statusBadgeLabel}`,
     title: work.title,
-    deltaLine:
-      decisionArt?.l1Summary ||
-      work.summary ||
-      `${artifacts.length} artifact(s), ${runs.length} run(s)`,
+    deltaLine: decisionArt?.l1Summary || work.summary || fallbackDeltaLine,
     risk,
     reversible,
     confidence: opts.confidence ?? (proofArts.length > 0 ? 0.85 : 0.6),
@@ -285,6 +375,10 @@ export function buildCardForWork(
     artifactRefs: artifacts.map((a) => ({
       artifactId: a.id,
       kind: a.kind,
+      title: a.title,
+      ...(a.stage ? { stage: a.stage } : {}),
+      ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+      ...(a.originRoleId ? { originRoleId: a.originRoleId } : {}),
       contentHash: a.contentHash,
       uri: `work://artifact/${a.id}`,
     })),

@@ -77,6 +77,15 @@ export interface SaveMetisFileArtifactInput {
   readonly originRoleId?: string
 }
 
+export interface MetisFileArtifactSavedEvent {
+  readonly sessionId: string
+  readonly artifact: MetisSessionArtifact
+  readonly bytes: Buffer
+  readonly sha256: string
+  readonly originChildSessionId?: string
+  readonly originRoleId?: string
+}
+
 export interface MirrorArtifactsFromSessionInput {
   readonly targetSessionId: string
   readonly sourceArtifacts: readonly MetisSessionArtifact[]
@@ -718,6 +727,7 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
   private readonly now: () => number
   private readonly homeDir?: string
   private readonly sessionLocks = new Map<string, Promise<unknown>>()
+  private readonly savedListeners = new Set<(event: MetisFileArtifactSavedEvent) => void>()
 
   constructor(options: MetisFileArtifactStoreOptions = {}) {
     this.homeDir = options.homeDir
@@ -727,6 +737,31 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
         : resolveMetisHome()
     this.baseDir = resolve(options.baseDir ?? resolveMetisArtifactsDir(this.metisHome))
     this.now = options.now ?? (() => Date.now())
+  }
+
+  /**
+   * Subscribe to newly persisted or mirrored artifacts without impacting store writes.
+   * Listener exceptions are strictly isolated.
+   */
+  onArtifactSaved(listener: (event: MetisFileArtifactSavedEvent) => void): () => void {
+    this.savedListeners.add(listener)
+    let removed = false
+    return () => {
+      if (removed) return
+      removed = true
+      this.savedListeners.delete(listener)
+    }
+  }
+
+  private emitArtifactSaved(event: MetisFileArtifactSavedEvent): void {
+    if (this.savedListeners.size === 0) return
+    for (const listener of [...this.savedListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Isolate observer errors from file artifact store persistence.
+      }
+    }
   }
 
   private resolveSessionDir(sessionId: string): string {
@@ -800,7 +835,11 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
 
   private async saveArtifactUnlocked(
     input: SaveMetisFileArtifactInput & { readonly sourceArtifactId?: string },
-  ): Promise<{ readonly artifact: MetisSessionArtifact; readonly entry: PersistedArtifactEntry }> {
+  ): Promise<{
+    readonly artifact: MetisSessionArtifact
+    readonly entry: PersistedArtifactEntry
+    readonly bytes: Buffer
+  }> {
     const sessionDir = this.resolveSessionDir(input.sessionId)
     const normalizedRelPath = normalizeMetisArtifactRelativePath(input.relativePath)
 
@@ -900,6 +939,7 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
     return {
       artifact: toPublicArtifact(entry),
       entry,
+      bytes,
     }
   }
 
@@ -908,10 +948,20 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
    * and update the session manifest.
    */
   async saveArtifact(input: SaveMetisFileArtifactInput): Promise<MetisSessionArtifact> {
-    return this.withSessionLock(input.sessionId, async () => {
-      const saved = await this.saveArtifactUnlocked(input)
-      return saved.artifact
+    const saved = await this.withSessionLock(input.sessionId, async () =>
+      this.saveArtifactUnlocked(input),
+    )
+    this.emitArtifactSaved({
+      sessionId: saved.entry.sessionId,
+      artifact: saved.artifact,
+      bytes: saved.bytes,
+      sha256: saved.entry.sha256,
+      ...(saved.entry.originChildSessionId
+        ? { originChildSessionId: saved.entry.originChildSessionId }
+        : {}),
+      ...(saved.entry.originRoleId ? { originRoleId: saved.entry.originRoleId } : {}),
     })
+    return saved.artifact
   }
 
   /**
@@ -950,7 +1000,8 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
     const originChildSessionId = input.originChildSessionId.trim()
     const originRoleId = input.originRoleId?.trim() || undefined
 
-    return this.withSessionLock(input.targetSessionId, async () => {
+    const savedEvents: MetisFileArtifactSavedEvent[] = []
+    const result = await this.withSessionLock(input.targetSessionId, async () => {
       const sessionDir = this.resolveSessionDir(input.targetSessionId)
       let existingEntries: PersistedArtifactEntry[] = []
       let realSessionDir: string | undefined
@@ -1048,6 +1099,16 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
           mirrored.push(saved.artifact)
           newlyMirrored.push(saved.artifact)
           bytesByArtifactId.set(saved.artifact.id, bytes)
+          savedEvents.push({
+            sessionId: saved.entry.sessionId,
+            artifact: saved.artifact,
+            bytes: saved.bytes,
+            sha256: saved.entry.sha256,
+            ...(saved.entry.originChildSessionId
+              ? { originChildSessionId: saved.entry.originChildSessionId }
+              : {}),
+            ...(saved.entry.originRoleId ? { originRoleId: saved.entry.originRoleId } : {}),
+          })
           usedRelPaths.set(saved.entry.relativePath, sourceArtifact.id)
           existingEntries = existingEntries.filter((item) => item.id !== saved.entry.id)
           existingEntries.push(saved.entry)
@@ -1088,6 +1149,10 @@ export class MetisFileArtifactStore implements HostSessionArtifactProvider {
         warnings,
       }
     })
+    for (const event of savedEvents) {
+      this.emitArtifactSaved(event)
+    }
+    return result
   }
 
   /**

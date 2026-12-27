@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowUpRight,
-  Bot,
+  Archive,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Clock,
-  FileDiff,
+  Columns3,
   GitBranch,
   Layers,
   List,
   MessageSquare,
   Package,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
+  Search,
   Send,
   Server,
   Sparkles,
@@ -26,8 +28,11 @@ import {
   type GraphViewportMemory,
   type WorkbenchLedgerTab,
 } from "@metis/client-core";
-import { formatDurationMs } from "@metis/client-core/presentation";
 import { useMetisBridge } from "../bridge/context";
+import {
+  useWorkStream,
+  type WorkStreamBatchMeta,
+} from "../hooks/use-work-stream";
 import {
   useOptionalKeyboard,
   useRegisterNodePeek,
@@ -36,7 +41,6 @@ import type {
   OpenFileReferenceOptions,
   ParsedFileReference,
 } from "../bridge/path-utils";
-import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
@@ -45,8 +49,9 @@ import type {
   PendingInteractionTarget,
   SessionItem,
   WorkActionRequest,
-  WorkArtifactId,
   WorkAskQuoteContextDto,
+  WorkAutonomyLevel,
+  WorkAutopilotStatusDto,
   WorkBridgeNodeDto,
   WorkConflictResolution,
   WorkGlassBoxCardDto,
@@ -56,21 +61,22 @@ import type {
   WorkLensView,
   WorkLifeCheckInOutcome,
   WorkRecordDto,
+  WorkStatus,
+  WorkStreamEventDto,
+  WorkTriageRequest,
   WorkWorkspaceDriverKind,
 } from "../bridge/types";
 import { CapabilityPacksModal } from "./CapabilityPacksModal";
 import { PendingEnvelopeCard } from "./PendingEnvelopeCard";
-import { useLiveElapsedMs } from "./useLiveElapsedMs";
 import {
   WorkFrictionConfirm,
   type WorkFrictionConfirmResult,
   type WorkFrictionPayload,
 } from "./WorkFrictionConfirm";
-import { WorkGlassCard } from "./WorkGlassCard";
+import { WorkStageDrawer } from "./WorkGlassCard";
 import { WorkGraphView } from "./WorkGraphView";
 import type { WorkDagViewport } from "./WorkInteractiveDag";
 import { WorkItemHomeView } from "./WorkItemHomeView";
-import { WorkL3Drawer } from "./WorkL3Drawer";
 import { WorkLensPanel } from "./WorkLensPanel";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
@@ -82,7 +88,15 @@ import {
   isCapabilityPackInstalled,
   mergeBridgePendingInteractions,
 } from "./bridge-view-utils";
-import { WORK_STATUS_LABEL } from "./work-view-utils";
+import {
+  WORK_CADENCE_LABEL,
+  WORK_LIVE_EXECUTION_LABEL,
+  WORK_MAINLINE_STAGES,
+  WORK_STATUS_LABEL,
+  formatRelativeIso,
+  isWorkTerminal,
+  resolveMainlineStageIndex,
+} from "./work-view-utils";
 
 export type LedgerTab = WorkbenchLedgerTab;
 
@@ -113,6 +127,7 @@ export interface WorkLedgerViewProps {
   readonly graphHighlightLabel?: string | null;
   readonly onClearGraphHighlight?: () => void;
   readonly quickCaptureFocusNonce?: number;
+  readonly externalRefreshNonce?: number;
   readonly onSelectWorkId: (workId: WorkId | null, hostId?: string) => void;
   readonly onBackFromWork?: () => void;
   readonly onFocusProjectInGraph?: (projectKey: string) => void;
@@ -154,19 +169,33 @@ interface LedgerBanner {
   readonly text: string;
 }
 
-interface IntakeTriageHint {
-  readonly state?: string;
-  readonly reason?: string;
-  readonly summary?: string;
-  readonly candidateWorkId?: WorkId;
-  readonly suggestedProjectKey?: string;
-}
+type BoardColId =
+  | "shaping"
+  | "ready"
+  | "active"
+  | "blocked"
+  | "review"
+  | "terminal";
 
-const LENS_TABS: readonly { readonly id: WorkLensKind; readonly label: string }[] = [
-  { id: "learning", label: "间隔复习" },
-  { id: "life", label: "周期习惯" },
-  { id: "evolution", label: "流程复盘" },
+const BOARD_COLUMNS: ReadonlyArray<{
+  readonly id: BoardColId;
+  readonly label: string;
+  readonly cold?: boolean;
+}> = [
+  { id: "shaping", label: "立项", cold: true },
+  { id: "ready", label: "就绪" },
+  { id: "active", label: "执行" },
+  { id: "blocked", label: "阻塞" },
+  { id: "review", label: "验收" },
+  { id: "terminal", label: "终态", cold: true },
 ];
+
+const LENS_TABS: readonly { readonly id: WorkLensKind; readonly label: string }[] =
+  [
+    { id: "learning", label: "间隔复习" },
+    { id: "life", label: "周期习惯" },
+    { id: "evolution", label: "流程复盘" },
+  ];
 
 function resolveConflictResolutionFromActionId(
   actionId: string,
@@ -180,10 +209,37 @@ function resolveConflictResolutionFromActionId(
   return "supersede_peer";
 }
 
-function readIntakeTriageHint(work: WorkRecordDto): IntakeTriageHint | null {
-  const raw = work.traits?.intakeTriage;
-  if (!raw || typeof raw !== "object") return null;
-  return raw as IntakeTriageHint;
+function isFrictionGatedReviewCard(card: WorkGlassBoxCardDto): boolean {
+  const primaryCardAction = card.l1.actions.find((a) => a.primary);
+  return Boolean(
+    card.kind === "conflict" ||
+      card.l1.intentionalFriction ||
+      card.l1.risk === "high" ||
+      card.l1.risk === "critical" ||
+      !card.l1.reversible ||
+      (primaryCardAction?.requiresChecklist?.length ?? 0) > 0,
+  );
+}
+
+function hasActionableShapingProposal(work: WorkRecordDto): boolean {
+  if (work.status !== "shaping") return false;
+  const split = work.traits?.splitProposal;
+  if (
+    split &&
+    typeof split === "object" &&
+    Array.isArray((split as { children?: unknown }).children) &&
+    ((split as { children?: unknown[] }).children?.length ?? 0) > 0
+  ) {
+    return true;
+  }
+  const triage = work.traits?.intakeTriage;
+  if (triage && typeof triage === "object") {
+    const st = (triage as { state?: unknown }).state;
+    if (st === "suggested_merge" || st === "suggested_conflict") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function synthesizeFallbackCard(work: WorkRecordDto): WorkGlassBoxCardDto {
@@ -223,61 +279,34 @@ function synthesizeFallbackCard(work: WorkRecordDto): WorkGlassBoxCardDto {
   };
 }
 
-function WorkActiveRunStrip({
-  session,
-  onOpenSession,
-}: {
-  readonly session: SessionItem;
-  readonly onOpenSession: (sessionId: string) => void;
-}) {
-  const pres = deriveDesktopSubagentPresentation({ session });
-  const liveElapsedMs = useLiveElapsedMs({
-    active: pres.isActive,
-    startedAtMs: pres.startedAtMs,
-    settledMs: pres.isActive ? pres.settledBaseMs : pres.elapsedMs,
-    minElapsedMs: pres.minElapsedMs,
-    cadence: "second",
-  });
-
-  const elapsedDisplay =
-    liveElapsedMs > 0
-      ? formatDurationMs(liveElapsedMs, {
-          variant: "compact",
-          live: pres.isActive,
-        })
-      : pres.fallbackElapsedLabel || (pres.isActive ? "0s" : "—");
-
-  const roleLabel =
-    session.subagentLabel?.trim() ||
-    session.subagentName?.trim() ||
-    session.roleName?.trim() ||
-    session.roleId?.trim() ||
-    "执行会话";
-
+function MicroStageRail({ status }: { readonly status: WorkStatus }) {
+  const stageIdx = resolveMainlineStageIndex(status);
+  const terminalStopped = status === "composted" || status === "superseded";
   return (
-    <div
-      className={`work-peek-run-strip is-${pres.tone}`}
-      data-testid="work-peek-run-strip"
+    <span
+      className="ledger-micro-rail"
+      aria-hidden="true"
+      title={`阶段：${WORK_STATUS_LABEL[status]}`}
     >
-      <div className="work-peek-run-left">
-        <span className="work-peek-run-dot" aria-hidden="true" />
-        <Bot size={12} aria-hidden="true" />
-        <span className="work-peek-run-role">{roleLabel}</span>
-        <span className="work-peek-run-status">{pres.label}</span>
-        <span className="work-peek-run-elapsed mono tnum">
-          <Clock size={10} aria-hidden="true" />
-          <span>{elapsedDisplay}</span>
-        </span>
-      </div>
-      <button
-        type="button"
-        className="work-btn work-btn-xs work-btn-ghost"
-        onClick={() => onOpenSession(session.id)}
-      >
-        <span>查看</span>
-        <ArrowUpRight size={11} aria-hidden="true" />
-      </button>
-    </div>
+      {WORK_MAINLINE_STAGES.map((stage, idx) => {
+        let dotClass = "is-future";
+        if (terminalStopped) {
+          dotClass = "is-muted";
+        } else if (status === "blocked" && idx === 2) {
+          dotClass = "is-blocked";
+        } else if (idx < stageIdx) {
+          dotClass = "is-done";
+        } else if (idx === stageIdx) {
+          dotClass = `is-current status-${status}`;
+        }
+        return (
+          <span
+            key={stage}
+            className={`ledger-micro-dot ${dotClass}`}
+          />
+        );
+      })}
+    </span>
   );
 }
 
@@ -294,6 +323,7 @@ export function WorkLedgerView({
   graphHighlightLabel = null,
   onClearGraphHighlight,
   quickCaptureFocusNonce = 0,
+  externalRefreshNonce = 0,
   onSelectWorkId,
   onBackFromWork,
   onFocusProjectInGraph,
@@ -338,7 +368,7 @@ export function WorkLedgerView({
   ]);
 
   const [localHostId, setLocalHostId] = useState(defaultHostId);
-  const [internalLedgerTab, setInternalLedgerTab] = useState<LedgerTab>("graph");
+  const [internalLedgerTab, setInternalLedgerTab] = useState<LedgerTab>("list");
   const [internalViewport, setInternalViewport] = useState<GraphViewportMemory>(
     () => createDefaultGraphViewportMemory(),
   );
@@ -347,6 +377,8 @@ export function WorkLedgerView({
   );
 
   const ledgerTab = controlledLedgerTab ?? internalLedgerTab;
+  const ledgerTabRef = useRef<LedgerTab>(ledgerTab);
+  ledgerTabRef.current = ledgerTab;
   const setLedgerTab = useCallback(
     (next: LedgerTab) => {
       if (controlledLedgerTab === undefined) {
@@ -380,18 +412,30 @@ export function WorkLedgerView({
     [controlledGraphViewport, onChangeGraphViewport],
   );
 
-  const graphProject = viewportMemory.projectFilter;
+  const projectFilter = viewportMemory.projectFilter;
   const graphIncludeTerminal = viewportMemory.includeTerminal;
   const graphDirection = viewportMemory.direction;
-  const peekedWorkId = viewportMemory.selectedNodeId;
+  const inspectedWorkId = viewportMemory.selectedNodeId;
   const highlightedNodeIds = viewportMemory.highlightedNodeIds ?? null;
   const effectiveHighlightLabel = graphHighlightLabel ?? localHighlightLabel;
 
-  const [expandedWorkId, setExpandedWorkId] = useState<WorkId | null>(null);
-  const [detailDrawerTarget, setDetailDrawerTarget] = useState<{
-    readonly workId: WorkId;
-    readonly artifactId?: WorkArtifactId;
-  } | null>(null);
+  // Shared search + List/Board UI state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [foldRunning, setFoldRunning] = useState(false);
+  const [terminalExpanded, setTerminalExpanded] = useState(false);
+  const [collapsedBoardCols, setCollapsedBoardCols] = useState<
+    Readonly<Record<string, boolean>>
+  >({ shaping: false, terminal: true });
+  const [selectedBulkIds, setSelectedBulkIds] = useState<readonly WorkId[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  // Autopilot status state
+  const [autopilot, setAutopilot] = useState<WorkAutopilotStatusDto | null>(
+    null,
+  );
+  const [autopilotSupported, setAutopilotSupported] = useState(false);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+
   const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busyWorkId, setBusyWorkId] = useState<WorkId | null>(null);
@@ -404,6 +448,8 @@ export function WorkLedgerView({
   const [promotingSessionId, setPromotingSessionId] = useState<string | null>(
     null,
   );
+  const [drawerRefreshSeq, setDrawerRefreshSeq] = useState(0);
+  const [homeRefreshSeq, setHomeRefreshSeq] = useState(0);
 
   // Graph data state
   const [graphData, setGraphData] = useState<WorkGraphResponse | null>(null);
@@ -426,6 +472,9 @@ export function WorkLedgerView({
 
   const mountedRef = useRef(true);
   const loadReqSeqRef = useRef(0);
+  const graphReqSeqRef = useRef(0);
+  const autopilotReqSeqRef = useRef(0);
+  const lensReqSeqRef = useRef(0);
   const lastQuickFocusNonceRef = useRef(0);
   const quickInputRef = useRef<HTMLInputElement | null>(null);
   const offlineRecoveryKeyRef = useRef<string | null>(null);
@@ -484,11 +533,14 @@ export function WorkLedgerView({
     prevHostIdRef.current = effectiveHostId;
     offlineRecoveryKeyRef.current = null;
     loadReqSeqRef.current += 1;
+    graphReqSeqRef.current += 1;
+    autopilotReqSeqRef.current += 1;
+    lensReqSeqRef.current += 1;
     setBanner(null);
     setBusyWorkId(null);
     setDeferredIds([]);
-    setExpandedWorkId(null);
-    setDetailDrawerTarget(null);
+    setSelectedBulkIds([]);
+    setBulkBusy(false);
     setFrictionRequest(null);
     setFrictionError(null);
     setFrictionBusy(false);
@@ -497,6 +549,8 @@ export function WorkLedgerView({
     setLensError(null);
     setLensUnsupported(false);
     setPacksModalOpen(false);
+    setAutopilot(null);
+    setAutopilotSupported(false);
     if (viewportMemoryRef.current.selectedNodeId !== null) {
       updateViewportMemory((prev) => ({ ...prev, selectedNodeId: null }));
     }
@@ -522,29 +576,31 @@ export function WorkLedgerView({
     });
   }, [quickCaptureFocusNonce, setLedgerTab]);
 
-  const closePeek = useCallback(() => {
+  const closeStageDrawer = useCallback(() => {
     updateViewportMemory((prev) =>
       prev.selectedNodeId === null ? prev : { ...prev, selectedNodeId: null },
     );
   }, [updateViewportMemory]);
 
-  const nodePeekActive = Boolean(
-    peekedWorkId && !selectedWorkId && ledgerTab === "graph",
+  const stageDrawerOpen = Boolean(
+    inspectedWorkId &&
+      !selectedWorkId &&
+      (ledgerTab === "list" || ledgerTab === "board" || ledgerTab === "graph"),
   );
 
   // Layer 5 in KeyboardProvider's 9-layer Esc priority stack
-  useRegisterNodePeek(nodePeekActive, closePeek);
+  useRegisterNodePeek(stageDrawerOpen, closeStageDrawer);
 
-  // Standalone fallback ONLY when KeyboardContext is absent in isolated unit tests
+  // Standalone Esc fallback when KeyboardContext is absent in unit tests
   useEffect(() => {
-    if (kb || !nodePeekActive) return;
+    if (kb || !stageDrawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
       if (
         document.querySelector(
-          ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop, .work-drawer-backdrop",
+          ".modal-backdrop, .popover-menu, .session-context-menu, .cmdk-modal, .work-modal-backdrop",
         )
       ) {
         return;
@@ -561,11 +617,11 @@ export function WorkLedgerView({
       }
       e.preventDefault();
       e.stopPropagation();
-      closePeek();
+      closeStageDrawer();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closePeek, kb, nodePeekActive]);
+  }, [closeStageDrawer, kb, stageDrawerOpen]);
 
   const activeHost = useMemo(
     () => snapshot.hosts.find((h) => h.id === effectiveHostId) ?? null,
@@ -614,58 +670,72 @@ export function WorkLedgerView({
     [allKnownWorks],
   );
 
-  // Synthesize an immediately usable graph fallback when `getWorkGraph` is still loading or unavailable
+  const bridgeNodeByWorkId = useMemo(() => {
+    const map = new Map<WorkId, WorkBridgeNodeDto>();
+    for (const c of bridgeData.connectedClusters) {
+      for (const n of c.nodes) map.set(n.work.id, n);
+    }
+    for (const n of bridgeData.standaloneWorks) {
+      map.set(n.work.id, n);
+    }
+    return map;
+  }, [bridgeData.connectedClusters, bridgeData.standaloneWorks]);
+
+  const getCardForWork = useCallback(
+    (work: WorkRecordDto): WorkGlassBoxCardDto => {
+      if (cardsByWorkId[work.id]) return cardsByWorkId[work.id]!;
+      const bn = bridgeNodeByWorkId.get(work.id);
+      if (bn) return bn.card;
+      return synthesizeFallbackCard(work);
+    },
+    [bridgeNodeByWorkId, cardsByWorkId],
+  );
+
+  const matchesFacetFilters = useCallback(
+    (w: WorkRecordDto): boolean => {
+      if (
+        projectFilter &&
+        (w.projectKey ?? "").toLowerCase() !== projectFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return true;
+      const hay = [w.id, w.title, w.summary, w.projectKey ?? ""]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    },
+    [projectFilter, searchQuery],
+  );
+
+  const filteredWorks = useMemo(
+    () => allKnownWorks.filter(matchesFacetFilters),
+    [allKnownWorks, matchesFacetFilters],
+  );
+
+  // Graph data filtered by shared project + search facets
   const hostGraph = useMemo<WorkGraphResponse | null>(() => {
     const base = graphData ?? hostWorkState?.graph ?? null;
+    const sourceWorks = base ? base.works : allKnownWorks;
+    if (sourceWorks.length === 0 && !base) return null;
+
+    const visibleGraphWorks = sourceWorks.filter((w) => {
+      if (!graphIncludeTerminal && isWorkTerminal(w.status)) return false;
+      return matchesFacetFilters(w);
+    });
+    const idSet = new Set(visibleGraphWorks.map((w) => w.id));
     if (base) {
-      if (graphData) return base;
-      const filteredWorks = base.works.filter((w) => {
-        if (
-          !graphIncludeTerminal &&
-          (w.status === "done" ||
-            w.status === "composted" ||
-            w.status === "superseded")
-        ) {
-          return false;
-        }
-        if (
-          graphProject &&
-          (w.projectKey ?? "").toLowerCase() !== graphProject.toLowerCase()
-        ) {
-          return false;
-        }
-        return true;
-      });
-      const idSet = new Set(filteredWorks.map((w) => w.id));
       return {
         ...base,
-        direction: graphDirection,
-        works: filteredWorks,
+        works: visibleGraphWorks,
         edges: base.edges.filter(
           (e) => idSet.has(e.fromId) && idSet.has(e.toId),
         ),
         readyFrontier: base.readyFrontier.filter((f) => idSet.has(f.work.id)),
       };
     }
-    if (allKnownWorks.length === 0) return null;
-    const filteredWorks = allKnownWorks.filter((w) => {
-      if (
-        !graphIncludeTerminal &&
-        (w.status === "done" ||
-          w.status === "composted" ||
-          w.status === "superseded")
-      ) {
-        return false;
-      }
-      if (
-        graphProject &&
-        (w.projectKey ?? "").toLowerCase() !== graphProject.toLowerCase()
-      ) {
-        return false;
-      }
-      return true;
-    });
-    const counts = {
+    const counts: Record<WorkStatus, number> = {
       shaping: 0,
       ready: 0,
       active: 0,
@@ -675,13 +745,12 @@ export function WorkLedgerView({
       superseded: 0,
       composted: 0,
     };
-    for (const w of filteredWorks) counts[w.status] += 1;
+    for (const w of visibleGraphWorks) counts[w.status] += 1;
     return {
       ok: true,
-      direction: graphDirection,
-      works: filteredWorks,
+      works: visibleGraphWorks,
       edges: [],
-      readyFrontier: filteredWorks
+      readyFrontier: visibleGraphWorks
         .filter((w) => w.status === "ready")
         .map((w) => ({
           work: w,
@@ -696,10 +765,9 @@ export function WorkLedgerView({
   }, [
     allKnownWorks,
     graphData,
-    graphDirection,
     graphIncludeTerminal,
-    graphProject,
     hostWorkState?.graph,
+    matchesFacetFilters,
   ]);
 
   const allProjects = useMemo(() => {
@@ -715,6 +783,23 @@ export function WorkLedgerView({
     }
     return [...set].sort();
   }, [activeHost?.projects, activeHost?.workspaceEntries, allKnownWorks]);
+
+  const projectCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const w of allKnownWorks) {
+      if (isWorkTerminal(w.status)) continue;
+      if (w.projectKey?.trim()) {
+        const key = w.projectKey.trim();
+        map.set(key, (map.get(key) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [allKnownWorks]);
+
+  const activeNonTerminalCount = useMemo(
+    () => allKnownWorks.filter((w) => !isWorkTerminal(w.status)).length,
+    [allKnownWorks],
+  );
 
   const installedPacks =
     bridgeData.installedPacks.length > 0
@@ -755,35 +840,91 @@ export function WorkLedgerView({
   const loadGraph = useCallback(
     async (hostId: string) => {
       if (!hostId || !bridge.getWorkGraph) return;
+      const seq = (graphReqSeqRef.current += 1);
       setGraphLoading(true);
       try {
         const res = await bridge.getWorkGraph(hostId, {
-          ...(graphProject ? { projectKey: graphProject } : {}),
+          ...(projectFilter ? { projectKey: projectFilter } : {}),
           includeTerminal: graphIncludeTerminal,
           direction: graphDirection,
         });
-        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          graphReqSeqRef.current !== seq
+        ) {
+          return;
+        }
         if (res.ok && res.graph) {
           setGraphData(res.graph);
         }
       } finally {
-        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          graphReqSeqRef.current === seq
+        ) {
           setGraphLoading(false);
         }
       }
     },
-    [bridge, graphDirection, graphIncludeTerminal, graphProject],
+    [bridge, graphDirection, graphIncludeTerminal, projectFilter],
+  );
+
+  const loadAutopilot = useCallback(
+    async (hostId: string) => {
+      if (!hostId || !bridge.getWorkAutopilot) {
+        setAutopilotSupported(false);
+        setAutopilot(null);
+        return;
+      }
+      const seq = (autopilotReqSeqRef.current += 1);
+      try {
+        const res = await bridge.getWorkAutopilot(hostId);
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          autopilotReqSeqRef.current !== seq
+        ) {
+          return;
+        }
+        if (res.supported === false || !res.ok || !res.data?.autopilot) {
+          setAutopilotSupported(false);
+          setAutopilot(null);
+          return;
+        }
+        setAutopilotSupported(true);
+        setAutopilot(res.data.autopilot);
+      } catch {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          autopilotReqSeqRef.current === seq
+        ) {
+          setAutopilotSupported(false);
+          setAutopilot(null);
+        }
+      }
+    },
+    [bridge],
   );
 
   const loadLens = useCallback(
     async (hostId: string, kind: WorkLensKind) => {
       if (!hostId || !bridge.getWorkLens) return;
+      const seq = (lensReqSeqRef.current += 1);
       setLensLoading(true);
       setLensError(null);
       setLensUnsupported(false);
       try {
         const res = await bridge.getWorkLens(hostId, kind);
-        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          lensReqSeqRef.current !== seq
+        ) {
+          return;
+        }
         if (res.supported === false) {
           setLensUnsupported(true);
           setLensView(null);
@@ -796,7 +937,11 @@ export function WorkLedgerView({
         }
         setLensView(res.data.view);
       } finally {
-        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          lensReqSeqRef.current === seq
+        ) {
           setLensLoading(false);
         }
       }
@@ -848,6 +993,12 @@ export function WorkLedgerView({
   ]);
 
   useEffect(() => {
+    if (effectiveHostId && activeHostStatus === "online") {
+      void loadAutopilot(effectiveHostId);
+    }
+  }, [activeHostStatus, effectiveHostId, loadAutopilot]);
+
+  useEffect(() => {
     if (ledgerTab === "graph" && effectiveHostId && activeHostStatus === "online") {
       void loadGraph(effectiveHostId);
     }
@@ -858,6 +1009,80 @@ export function WorkLedgerView({
       void loadLens(effectiveHostId, lensKind);
     }
   }, [activeHostStatus, effectiveHostId, ledgerTab, lensKind, loadLens]);
+
+  // Refresh graph, drawer & L2 home when external actions (e.g. QuickSummonBar) mutate Work state
+  useEffect(() => {
+    if (!externalRefreshNonce || !effectiveHostId || activeHostStatus !== "online") {
+      return;
+    }
+    void loadHostWorkData(effectiveHostId);
+    if (ledgerTab === "graph") {
+      void loadGraph(effectiveHostId);
+    }
+    setDrawerRefreshSeq((n) => n + 1);
+    if (selectedWorkIdRef.current) {
+      setHomeRefreshSeq((n) => n + 1);
+    }
+  }, [
+    activeHostStatus,
+    effectiveHostId,
+    externalRefreshNonce,
+    ledgerTab,
+    loadGraph,
+    loadHostWorkData,
+  ]);
+
+  // Real-time Work stream subscription via /api/metis/work/stream
+  const streamHostId = selectedWorkId ? workItemHostId : effectiveHostId;
+  const streamHostIdRef = useRef(streamHostId);
+  streamHostIdRef.current = streamHostId;
+  const streamHost = useMemo(
+    () => snapshot.hosts.find((h) => h.id === streamHostId) ?? null,
+    [snapshot.hosts, streamHostId],
+  );
+  const streamHostWorkState = streamHostId
+    ? snapshot.workByNode?.[streamHostId]
+    : undefined;
+
+  const handleWorkStreamEvents = useCallback(
+    (batch: readonly WorkStreamEventDto[], meta: WorkStreamBatchMeta) => {
+      if (!mountedRef.current || streamHostIdRef.current !== meta.hostId) {
+        return;
+      }
+      const curSelectedWorkId = selectedWorkIdRef.current;
+      if (curSelectedWorkId) {
+        const touchesSelected =
+          meta.resyncRequired ||
+          batch.some((ev) => !ev.workId || ev.workId === curSelectedWorkId);
+        if (touchesSelected) {
+          setHomeRefreshSeq((n) => n + 1);
+        }
+      }
+      if (effectiveHostIdRef.current === meta.hostId) {
+        void loadHostWorkData(meta.hostId);
+        if (ledgerTabRef.current === "graph") {
+          void loadGraph(meta.hostId);
+        }
+        void loadAutopilot(meta.hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } else {
+        if (bridge.loadWorkBridge) void bridge.loadWorkBridge(meta.hostId);
+        if (bridge.loadWorkDigest) void bridge.loadWorkDigest(meta.hostId);
+      }
+    },
+    [bridge, loadAutopilot, loadGraph, loadHostWorkData],
+  );
+
+  useWorkStream({
+    hostId: streamHostId,
+    hostStatus: streamHost?.status ?? null,
+    bridge,
+    enabled:
+      Boolean(streamHostId) &&
+      streamHost?.status === "online" &&
+      streamHostWorkState?.status !== "unsupported",
+    onEvents: handleWorkStreamEvents,
+  });
 
   const allMergedPending = useMemo(
     () =>
@@ -886,23 +1111,21 @@ export function WorkLedgerView({
     [allMergedPending, deferredIds],
   );
 
-  const shapingTriageWorks = useMemo(
-    () =>
-      allKnownWorks.filter((w) => {
-        if (w.status !== "shaping") return false;
-        if (
-          graphProject &&
-          (w.projectKey ?? "").toLowerCase() !== graphProject.toLowerCase()
-        ) {
-          return false;
-        }
-        return true;
-      }),
-    [allKnownWorks, graphProject],
-  );
+  const pendingByWorkId = useMemo(() => {
+    const map = new Map<WorkId, BridgePendingInteractionDto[]>();
+    for (const p of visiblePending) {
+      if (!p.source.workId) continue;
+      const list = map.get(p.source.workId) ?? [];
+      list.push(p);
+      map.set(p.source.workId, list);
+    }
+    return map;
+  }, [visiblePending]);
 
-  const hasDecisionRailContent =
-    visiblePending.length > 0 || shapingTriageWorks.length > 0;
+  const unboundPending = useMemo(
+    () => visiblePending.filter((p) => !p.source.workId),
+    [visiblePending],
+  );
 
   const hostSessions = useMemo(
     () =>
@@ -918,6 +1141,18 @@ export function WorkLedgerView({
     const blockedSet = new Set<WorkId>();
     for (const w of allKnownWorks) {
       if (w.status === "blocked") blockedSet.add(w.id);
+      if (
+        w.liveExecution?.state === "running" ||
+        w.liveExecution?.state === "auditing"
+      ) {
+        activeSet.add(w.id);
+      }
+      if (
+        w.liveExecution?.state === "waiting_human" ||
+        w.liveExecution?.state === "needs_input"
+      ) {
+        blockedSet.add(w.id);
+      }
     }
     const hostSessionById = new Map(hostSessions.map((s) => [s.id, s]));
     const checkBridgeNode = (node: WorkBridgeNodeDto) => {
@@ -971,6 +1206,88 @@ export function WorkLedgerView({
     visiblePending,
   ]);
 
+  // Urgency-grouped List buckets
+  const listGroups = useMemo(() => {
+    const needsDecision: WorkRecordDto[] = [];
+    const running: WorkRecordDto[] = [];
+    const queue: WorkRecordDto[] = [];
+    const terminal: WorkRecordDto[] = [];
+
+    const sorted = [...filteredWorks].sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt),
+    );
+    for (const w of sorted) {
+      if (isWorkTerminal(w.status)) {
+        terminal.push(w);
+        continue;
+      }
+      const card = getCardForWork(w);
+      const hasPending = (pendingByWorkId.get(w.id)?.length ?? 0) > 0;
+      const isUrgent =
+        card.kind === "conflict" ||
+        w.status === "review" ||
+        w.status === "blocked" ||
+        hasPending ||
+        hasActionableShapingProposal(w);
+      if (isUrgent) {
+        needsDecision.push(w);
+      } else if (w.status === "active") {
+        running.push(w);
+      } else {
+        queue.push(w);
+      }
+    }
+
+    // Order needsDecision: conflict/blocked first, then review, then shaping triage
+    const decisionRank = (w: WorkRecordDto) => {
+      if (getCardForWork(w).kind === "conflict") return 0;
+      if (w.status === "blocked") return 1;
+      if (w.status === "review") return 2;
+      return 3;
+    };
+    needsDecision.sort(
+      (a, b) =>
+        decisionRank(a) - decisionRank(b) ||
+        b.updatedAt.localeCompare(a.updatedAt),
+    );
+
+    return { needsDecision, running, queue, terminal };
+  }, [filteredWorks, getCardForWork, pendingByWorkId]);
+
+  const flatVisibleListWorks = useMemo(() => {
+    const out: WorkRecordDto[] = [
+      ...listGroups.needsDecision,
+      ...(foldRunning ? [] : listGroups.running),
+      ...listGroups.queue,
+      ...(terminalExpanded ? listGroups.terminal : []),
+    ];
+    return out;
+  }, [foldRunning, listGroups, terminalExpanded]);
+
+  // Board buckets (6 columns)
+  const boardColumnsData = useMemo(() => {
+    const buckets: Record<BoardColId, WorkRecordDto[]> = {
+      shaping: [],
+      ready: [],
+      active: [],
+      blocked: [],
+      review: [],
+      terminal: [],
+    };
+    for (const w of filteredWorks) {
+      if (
+        w.status === "done" ||
+        w.status === "superseded" ||
+        w.status === "composted"
+      ) {
+        buckets.terminal.push(w);
+      } else {
+        buckets[w.status].push(w);
+      }
+    }
+    return buckets;
+  }, [filteredWorks]);
+
   const unboundHostSessions = useMemo(
     () =>
       hostSessions
@@ -1006,8 +1323,7 @@ export function WorkLedgerView({
   const isUnsupported = hostWorkState?.status === "unsupported";
   const isError = hostWorkState?.status === "error";
 
-  // Dedicated L2 WorkItemHomeView host data so selecting a remote Work under hostScope === "all"
-  // resolves nodeId, bridgeData, allWorks, and host status from selectedWorkHostId ?? effectiveHostId.
+  // Dedicated L2 WorkItemHomeView host data
   const workItemHost = useMemo(
     () => snapshot.hosts.find((h) => h.id === workItemHostId) ?? null,
     [snapshot.hosts, workItemHostId],
@@ -1093,35 +1409,21 @@ export function WorkLedgerView({
     (h) => h.id !== effectiveHostId && h.status === "online",
   );
 
-  // In-place Node Peek derived data (L1)
-  const peekedWork = useMemo(
-    () => (peekedWorkId ? (worksById.get(peekedWorkId) ?? null) : null),
-    [peekedWorkId, worksById],
+  // Unified Right Micro Stage Drawer derived context
+  const inspectedWork = useMemo(
+    () => (inspectedWorkId ? (worksById.get(inspectedWorkId) ?? null) : null),
+    [inspectedWorkId, worksById],
   );
-  const peekedCard = useMemo(() => {
-    if (!peekedWork) return null;
-    if (cardsByWorkId[peekedWork.id]) return cardsByWorkId[peekedWork.id]!;
-    for (const c of bridgeData.connectedClusters) {
-      const hit = c.nodes.find((n) => n.work.id === peekedWork.id);
-      if (hit) return hit.card;
-    }
-    const standalone = bridgeData.standaloneWorks.find(
-      (n) => n.work.id === peekedWork.id,
-    );
-    if (standalone) return standalone.card;
-    return synthesizeFallbackCard(peekedWork);
-  }, [
-    bridgeData.connectedClusters,
-    bridgeData.standaloneWorks,
-    cardsByWorkId,
-    peekedWork,
-  ]);
-  const peekedPendingItems = useMemo(() => {
-    if (!peekedWork) return [];
-    return visiblePending.filter((p) => p.source.workId === peekedWork.id);
-  }, [peekedWork, visiblePending]);
-  const peekedBoundSessionIds = useMemo(() => {
-    if (!peekedWork) return [] as readonly string[];
+  const inspectedCard = useMemo(
+    () => (inspectedWork ? getCardForWork(inspectedWork) : null),
+    [getCardForWork, inspectedWork],
+  );
+  const inspectedPendingItems = useMemo(
+    () => (inspectedWork ? (pendingByWorkId.get(inspectedWork.id) ?? []) : []),
+    [inspectedWork, pendingByWorkId],
+  );
+  const inspectedBoundSessionIds = useMemo(() => {
+    if (!inspectedWork) return [] as readonly string[];
     const bindings = bridgeData.sessionBindings ?? {};
     const boundIds: string[] = [];
     const seen = new Set<string>();
@@ -1132,34 +1434,23 @@ export function WorkLedgerView({
       boundIds.push(trimmed);
     };
     for (const [sid, wid] of Object.entries(bindings)) {
-      if (wid === peekedWork.id) add(sid);
+      if (wid === inspectedWork.id) add(sid);
     }
-    for (const node of bridgeData.standaloneWorks ?? []) {
-      if (node.work.id === peekedWork.id) {
-        for (const s of node.boundSessions ?? []) add(s.sessionId);
-      }
-    }
-    for (const cluster of bridgeData.connectedClusters ?? []) {
-      for (const node of cluster.nodes ?? []) {
-        if (node.work.id === peekedWork.id) {
-          for (const s of node.boundSessions ?? []) add(s.sessionId);
-        }
-      }
-    }
+    const bn = bridgeNodeByWorkId.get(inspectedWork.id);
+    for (const s of bn?.boundSessions ?? []) add(s.sessionId);
     for (const s of hostSessions) {
-      if (s.pendingWorkId === peekedWork.id) add(s.id);
+      if (s.pendingWorkId === inspectedWork.id) add(s.id);
     }
     return boundIds;
   }, [
-    bridgeData.connectedClusters,
     bridgeData.sessionBindings,
-    bridgeData.standaloneWorks,
+    bridgeNodeByWorkId,
     hostSessions,
-    peekedWork,
+    inspectedWork,
   ]);
-  const peekedBoundSessions = useMemo(() => {
-    if (!peekedWork || peekedBoundSessionIds.length === 0) return [];
-    const boundSet = new Set(peekedBoundSessionIds);
+  const inspectedBoundSessions = useMemo(() => {
+    if (!inspectedWork || inspectedBoundSessionIds.length === 0) return [];
+    const boundSet = new Set(inspectedBoundSessionIds);
     const list = hostSessions.filter((s) => boundSet.has(s.id));
     const priority = (s: SessionItem) =>
       s.status === "approval"
@@ -1173,47 +1464,103 @@ export function WorkLedgerView({
       (a, b) =>
         priority(a) - priority(b) || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0),
     );
-  }, [hostSessions, peekedBoundSessionIds, peekedWork]);
-  const peekedActiveSession = useMemo(
+  }, [hostSessions, inspectedBoundSessionIds, inspectedWork]);
+  const inspectedActiveSession = useMemo(
     () =>
-      peekedBoundSessions.find(
+      inspectedBoundSessions.find(
         (s) =>
           s.status === "running" ||
           s.status === "approval" ||
           s.status === "question",
       ) ?? null,
-    [peekedBoundSessions],
+    [inspectedBoundSessions],
   );
-  const peekedWorkCwd = useMemo(() => {
-    if (!peekedWork) return undefined;
-    const workspaces = extractWorkWorkspaces(peekedWork);
-    const wsEntries = activeHost?.workspaceEntries ?? [];
-    for (const candidate of workspaces) {
-      if (candidate.startsWith("/") || candidate.startsWith("~") || /^[A-Za-z]:[\\/]/.test(candidate)) {
-        return candidate;
+  const resolveWorkCwd = useCallback(
+    (w: WorkRecordDto | null): string | undefined => {
+      if (!w) return undefined;
+      const activeLeasePath = w.activeLeases?.find(
+        (l) => l.status === "active" && l.checkoutPath?.trim(),
+      )?.checkoutPath?.trim();
+      if (activeLeasePath) return activeLeasePath;
+      const workspaces = extractWorkWorkspaces(w);
+      const wsEntries = activeHost?.workspaceEntries ?? [];
+      for (const candidate of workspaces) {
+        if (
+          candidate.startsWith("/") ||
+          candidate.startsWith("~") ||
+          /^[A-Za-z]:[\\/]/.test(candidate)
+        ) {
+          return candidate;
+        }
+        const match = wsEntries.find(
+          (e) =>
+            e.project.toLowerCase() === candidate.toLowerCase() ||
+            e.cwd === candidate,
+        );
+        if (match?.cwd) return match.cwd;
       }
-      const match = wsEntries.find(
-        (e) => e.project.toLowerCase() === candidate.toLowerCase(),
+      if (w.projectKey) {
+        const match = wsEntries.find(
+          (e) =>
+            e.project.toLowerCase() === w.projectKey!.toLowerCase() ||
+            e.cwd === w.projectKey,
+        );
+        if (match?.cwd) return match.cwd;
+      }
+      const bindings = bridgeData.sessionBindings ?? {};
+      for (const s of hostSessions) {
+        const boundWorkId = bindings[s.id] ?? s.pendingWorkId;
+        if (boundWorkId === w.id && s.cwd?.trim()) {
+          return s.cwd.trim();
+        }
+      }
+      return undefined;
+    },
+    [activeHost?.workspaceEntries, bridgeData.sessionBindings, hostSessions],
+  );
+  const inspectedWorkCwd = useMemo(() => {
+    if (!inspectedWork) return undefined;
+    const sessionCwd = inspectedBoundSessions.find((s) => s.cwd?.trim())?.cwd;
+    return resolveWorkCwd(inspectedWork) ?? sessionCwd;
+  }, [inspectedBoundSessions, inspectedWork, resolveWorkCwd]);
+
+  const selectInspectedWork = useCallback(
+    (workId: WorkId | null) => {
+      updateViewportMemory((prev) =>
+        prev.selectedNodeId === workId
+          ? prev
+          : { ...prev, selectedNodeId: workId },
       );
-      if (match?.cwd) return match.cwd;
-    }
-    if (peekedWork.projectKey) {
-      const match = wsEntries.find(
-        (e) =>
-          e.project.toLowerCase() === peekedWork.projectKey!.toLowerCase(),
-      );
-      if (match?.cwd) return match.cwd;
-    }
-    const sessionCwd = peekedBoundSessions.find((s) => s.cwd?.trim())?.cwd;
-    if (sessionCwd) return sessionCwd;
-    return workspaces[0];
-  }, [activeHost?.workspaceEntries, peekedBoundSessions, peekedWork]);
+    },
+    [updateViewportMemory],
+  );
 
   const handleOpenPacks = () => {
     if (onOpenPacks) {
       onOpenPacks(effectiveHostIdRef.current);
     } else {
       setPacksModalOpen(true);
+    }
+  };
+
+  const handleToggleAutopilot = async () => {
+    const hostId = effectiveHostIdRef.current;
+    if (!hostId || !bridge.updateWorkAutopilot || !autopilot || autopilotBusy) {
+      return;
+    }
+    setAutopilotBusy(true);
+    try {
+      const res = await bridge.updateWorkAutopilot(hostId, {
+        paused: !autopilot.paused,
+      });
+      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+      if (res.ok && res.data?.autopilot) {
+        setAutopilot(res.data.autopilot);
+      } else {
+        setBanner({ tone: "error", text: res.error ?? "切换自动推进状态失败" });
+      }
+    } finally {
+      if (mountedRef.current) setAutopilotBusy(false);
     }
   };
 
@@ -1226,7 +1573,7 @@ export function WorkLedgerView({
     try {
       const res = await bridge.createWork(hostId, {
         title: clean,
-        projectKey: quickWorkspace.trim() || null,
+        projectKey: quickWorkspace.trim() || projectFilter || null,
       });
       if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
       if (!res.ok || !res.result) {
@@ -1257,9 +1604,7 @@ export function WorkLedgerView({
         });
       }
       await loadHostWorkData(hostId);
-      if (ledgerTab === "graph") {
-        void loadGraph(hostId);
-      }
+      if (ledgerTabRef.current === "graph") void loadGraph(hostId);
     } finally {
       if (mountedRef.current) setCreatingQuick(false);
     }
@@ -1309,6 +1654,7 @@ export function WorkLedgerView({
         text: `已将对话转为事项「${createdWork.title}」`,
       });
       await loadHostWorkData(hostId);
+      if (ledgerTabRef.current === "graph") void loadGraph(hostId);
     } finally {
       if (mountedRef.current) setPromotingSessionId(null);
     }
@@ -1355,10 +1701,83 @@ export function WorkLedgerView({
     if (!frictionRequest || !hostId || !bridge.performWorkAction) return;
     setFrictionBusy(true);
     setFrictionError(null);
+
+    if (frictionRequest.batchWorks && frictionRequest.batchWorks.length > 1) {
+      const batchTargets = frictionRequest.batchWorks;
+      const succeededIds = new Set<WorkId>();
+      let firstError: string | null = null;
+      try {
+        for (const target of batchTargets) {
+          if (
+            !mountedRef.current ||
+            effectiveHostIdRef.current !== hostId ||
+            (frictionHostIdRef.current && frictionHostIdRef.current !== hostId)
+          ) {
+            return;
+          }
+          const res = await bridge.performWorkAction(hostId, {
+            workId: target.id,
+            action: frictionRequest.action,
+            checkedItems: result.checkedItems,
+            frictionAck: {
+              confirmed: true,
+              checkedItems: result.checkedItems,
+              ...(result.reason ? { reason: result.reason } : {}),
+            },
+            ...(result.reason ? { reason: result.reason } : {}),
+            ...(result.cascade ? { cascade: true } : {}),
+          });
+          if (
+            !mountedRef.current ||
+            effectiveHostIdRef.current !== hostId ||
+            (frictionHostIdRef.current && frictionHostIdRef.current !== hostId)
+          ) {
+            return;
+          }
+          if (res.ok) {
+            succeededIds.add(target.id);
+          } else if (!firstError) {
+            firstError = res.error ?? "部分事项弃用失败";
+          }
+        }
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          (frictionHostIdRef.current && frictionHostIdRef.current !== hostId)
+        ) {
+          return;
+        }
+        setFrictionRequest(null);
+        setSelectedBulkIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+        const failedCount = batchTargets.length - succeededIds.size;
+        setBanner(
+          failedCount > 0
+            ? {
+                tone: "warn",
+                text: `已批量弃用并停止 ${succeededIds.size}/${batchTargets.length} 项（${failedCount} 项失败：${firstError ?? "请重试"}）`,
+              }
+            : {
+                tone: "info",
+                text: `已批量弃用并停止 ${succeededIds.size} 项`,
+              },
+        );
+        await loadHostWorkData(hostId);
+        if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setFrictionBusy(false);
+        }
+      }
+      return;
+    }
+
     const res = await bridge.performWorkAction(hostId, {
       workId: frictionRequest.work.id,
       action: frictionRequest.action,
-      ...(frictionRequest.toStatus ? { toStatus: frictionRequest.toStatus } : {}),
+      ...(frictionRequest.toStatus
+        ? { toStatus: frictionRequest.toStatus }
+        : {}),
       checkedItems: result.checkedItems,
       frictionAck: {
         confirmed: true,
@@ -1381,50 +1800,227 @@ export function WorkLedgerView({
       setFrictionError(res.error ?? "执行确认操作失败");
       return;
     }
+    const confirmedWorkId = frictionRequest.work.id;
     setFrictionRequest(null);
+    setSelectedBulkIds((prev) => prev.filter((id) => id !== confirmedWorkId));
     setBanner({ tone: "info", text: "已完成确认操作" });
     await loadHostWorkData(hostId);
+    if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+    setDrawerRefreshSeq((n) => n + 1);
   };
 
-  const handleQuickWorkAction = async (req: WorkActionRequest) => {
-    const hostId = effectiveHostIdRef.current;
-    const workId = req.workId;
-    if (!hostId || !workId || !bridge.performWorkAction) return;
-    setBusyWorkId(workId);
-    setBanner(null);
-    try {
-      const res = await bridge.performWorkAction(hostId, req);
-      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
-      if (!res.ok) {
-        const targetWork = worksById.get(workId);
-        if (
-          res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
-          targetWork &&
-          (req.action === "approve" ||
-            req.action === "compost" ||
-            req.action === "supersede" ||
-            req.action === "resolve_conflict")
-        ) {
-          handleRequestFriction(req.action, targetWork, cardsByWorkId[workId], {
-            ...(req.resolution ? { resolution: req.resolution } : {}),
-            explicitChecklist: res.requiredChecklist,
-            reason: req.reason,
+  const handleQuickWorkAction = useCallback(
+    async (req: WorkActionRequest): Promise<boolean> => {
+      const hostId = effectiveHostIdRef.current;
+      const workId = req.workId;
+      if (!hostId || !workId || !bridge.performWorkAction) return false;
+      setBusyWorkId(workId);
+      setBanner(null);
+      try {
+        const res = await bridge.performWorkAction(hostId, req);
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) {
+          return false;
+        }
+        if (!res.ok) {
+          const targetWork = worksById.get(workId);
+          if (
+            res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
+            targetWork &&
+            (req.action === "approve" ||
+              req.action === "compost" ||
+              req.action === "supersede" ||
+              req.action === "resolve_conflict")
+          ) {
+            handleRequestFriction(req.action, targetWork, cardsByWorkId[workId], {
+              ...(req.resolution ? { resolution: req.resolution } : {}),
+              explicitChecklist: res.requiredChecklist,
+              reason: req.reason,
+            });
+            return false;
+          }
+          setBanner({
+            tone: "error",
+            text: res.error ?? "操作失败，请稍后重试",
+          });
+          return false;
+        }
+        await loadHostWorkData(hostId);
+        if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+        return true;
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setBusyWorkId(null);
+        }
+      }
+    },
+    [
+      bridge,
+      cardsByWorkId,
+      handleRequestFriction,
+      loadGraph,
+      loadHostWorkData,
+      worksById,
+    ],
+  );
+
+  const handleDispatchFromWork = useCallback(
+    async (work: WorkRecordDto, cwdHint?: string) => {
+      const hostId = effectiveHostIdRef.current;
+      if (!hostId || !bridge.dispatchWork) {
+        setBanner({ tone: "warn", text: "当前节点暂不支持后台派发执行" });
+        return;
+      }
+      const targetCwd = cwdHint?.trim() || resolveWorkCwd(work);
+      if (!targetCwd) {
+        setBanner({
+          tone: "warn",
+          text: `请先为「${work.title}」挂载或绑定工作区目录后再派发执行`,
+        });
+        return;
+      }
+      setBusyWorkId(work.id);
+      setBanner(null);
+      try {
+        const res = await bridge.dispatchWork(hostId, {
+          workId: work.id,
+          title: work.title,
+          prompt: work.livingSpec?.trim() || work.summary?.trim() || work.title,
+          projectKey: work.projectKey,
+          cwd: targetCwd,
+        });
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (!res.ok) {
+          setBanner({ tone: "error", text: res.error ?? "派发执行失败" });
+          return;
+        }
+        setBanner({
+          tone: "info",
+          text: `已派发「${work.title}」到后台执行`,
+        });
+        await loadHostWorkData(hostId);
+        if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setBusyWorkId(null);
+        }
+      }
+    },
+    [bridge, loadGraph, loadHostWorkData, resolveWorkCwd],
+  );
+
+  const handleTriageWork = useCallback(
+    async (req: WorkTriageRequest) => {
+      const hostId = effectiveHostIdRef.current;
+      if (!hostId || !bridge.triageWork || !req.workId) return;
+      setBusyWorkId(req.workId);
+      setBanner(null);
+      try {
+        const res = await bridge.triageWork(hostId, req);
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (!res.ok) {
+          setBanner({ tone: "error", text: res.error ?? "处理分拣建议失败" });
+          return;
+        }
+        setBanner({ tone: "info", text: "已处理分拣建议" });
+        await loadHostWorkData(hostId);
+        if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setBusyWorkId(null);
+        }
+      }
+    },
+    [bridge, loadGraph, loadHostWorkData],
+  );
+
+  const handleUpdateWork = useCallback(
+    async (patch: {
+      readonly workId: WorkId;
+      readonly autonomy?: WorkAutonomyLevel;
+      readonly traits?: Readonly<Record<string, unknown>>;
+    }) => {
+      const hostId = effectiveHostIdRef.current;
+      if (!hostId || !bridge.updateWork) return;
+      setBusyWorkId(patch.workId);
+      try {
+        const res = await bridge.updateWork(hostId, patch);
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (!res.ok) {
+          setBanner({ tone: "error", text: res.error ?? "更新事项失败" });
+          return;
+        }
+        await loadHostWorkData(hostId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setBusyWorkId(null);
+        }
+      }
+    },
+    [bridge, loadHostWorkData],
+  );
+
+  const handleInheritHeritage = useCallback(
+    async (sourceWorkId: WorkId, targetWorkId: WorkId | "__new__") => {
+      const hostId = effectiveHostIdRef.current;
+      if (!hostId || !bridge.performWorkAction) return;
+      const source = worksById.get(sourceWorkId);
+      setBusyWorkId(sourceWorkId);
+      setBanner(null);
+      try {
+        let resolvedTargetId: WorkId | null =
+          targetWorkId === "__new__" ? null : targetWorkId;
+        if (!resolvedTargetId) {
+          if (!bridge.createWork) {
+            setBanner({ tone: "error", text: "当前桥接不支持新建继承事项" });
+            return;
+          }
+          const created = await bridge.createWork(hostId, {
+            title: source ? `延续：${source.title}` : "复用历史经验的新事项",
+            projectKey: source?.projectKey ?? null,
+            skipDedup: true,
+          });
+          if (!mountedRef.current || effectiveHostIdRef.current !== hostId) {
+            return;
+          }
+          if (!created.ok || !created.result?.work) {
+            setBanner({
+              tone: "error",
+              text: created.error ?? "创建继承目标事项失败",
+            });
+            return;
+          }
+          resolvedTargetId = created.result.work.id;
+        }
+        const inheritRes = await bridge.performWorkAction(hostId, {
+          workId: resolvedTargetId,
+          action: "inherit",
+          sourceWorkId,
+        });
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (!inheritRes.ok) {
+          setBanner({
+            tone: "error",
+            text: inheritRes.error ?? "复用历史经验失败",
           });
           return;
         }
-        setBanner({ tone: "error", text: res.error ?? "操作失败，请稍后重试" });
-        return;
+        setBanner({ tone: "info", text: "已将历史经验复用到目标事项" });
+        await loadHostWorkData(hostId);
+        if (ledgerTabRef.current === "graph") void loadGraph(hostId);
+        selectInspectedWork(resolvedTargetId);
+        setDrawerRefreshSeq((n) => n + 1);
+      } finally {
+        if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+          setBusyWorkId(null);
+        }
       }
-      await loadHostWorkData(hostId);
-      if (ledgerTab === "graph") {
-        void loadGraph(hostId);
-      }
-    } finally {
-      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
-        setBusyWorkId(null);
-      }
-    }
-  };
+    },
+    [bridge, loadGraph, loadHostWorkData, selectInspectedWork, worksById],
+  );
 
   const handleLifeCheckIn = async (
     workId: WorkId,
@@ -1437,6 +2033,7 @@ export function WorkLedgerView({
       await bridge.recordWorkLifeCheckIn(hostId, { workId, outcome });
       if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
       await loadHostWorkData(hostId);
+      setDrawerRefreshSeq((n) => n + 1);
     } finally {
       if (mountedRef.current && effectiveHostIdRef.current === hostId) {
         setBusyWorkId(null);
@@ -1447,7 +2044,10 @@ export function WorkLedgerView({
   const handleMountWorkspace = async (
     workId: WorkId,
     op: "mount" | "unmount",
-    opts?: { driver?: WorkWorkspaceDriverKind; rootPath?: string },
+    opts?: {
+      readonly driver?: WorkWorkspaceDriverKind;
+      readonly rootPath?: string;
+    },
   ) => {
     const hostId = effectiveHostIdRef.current;
     if (!hostId || !bridge.mountWorkWorkspace) return;
@@ -1461,6 +2061,7 @@ export function WorkLedgerView({
       });
       if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
       await loadHostWorkData(hostId);
+      setDrawerRefreshSeq((n) => n + 1);
     } finally {
       if (mountedRef.current && effectiveHostIdRef.current === hostId) {
         setBusyWorkId(null);
@@ -1642,31 +2243,321 @@ export function WorkLedgerView({
     onClearGraphHighlight?.();
   }, [onClearGraphHighlight, updateViewportMemory]);
 
-  const handleAcceptTriageReady = async (work: WorkRecordDto) => {
-    const hint = readIntakeTriageHint(work);
+  // Bulk selection helpers
+  const toggleBulkSelect = useCallback((id: WorkId) => {
+    setSelectedBulkIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }, []);
+
+  const handleBulkApprove = async () => {
     const hostId = effectiveHostIdRef.current;
-    if (hint?.suggestedProjectKey && !work.projectKey && bridge.updateWork) {
-      await bridge.updateWork(hostId, {
-        workId: work.id,
-        projectKey: hint.suggestedProjectKey,
-      });
+    if (!hostId || !bridge.performWorkAction || bulkBusy) return;
+    const reviewWorks = selectedBulkIds
+      .map((id) => worksById.get(id))
+      .filter((w): w is WorkRecordDto => Boolean(w && w.status === "review"));
+    if (reviewWorks.length === 0) {
+      setBanner({ tone: "warn", text: "所选事项中没有处于「待确认」状态的项" });
+      return;
     }
-    await handleQuickWorkAction({
-      workId: work.id,
-      action: "transition",
-      toStatus: "ready",
+    const eligibleWorks: WorkRecordDto[] = [];
+    const skippedHighRiskIds = new Set<WorkId>();
+    for (const w of reviewWorks) {
+      if (isFrictionGatedReviewCard(getCardForWork(w))) {
+        skippedHighRiskIds.add(w.id);
+      } else {
+        eligibleWorks.push(w);
+      }
+    }
+    if (eligibleWorks.length === 0) {
+      setBanner({
+        tone: "warn",
+        text: `已跳过 ${skippedHighRiskIds.size} 项高风险或不可逆事项，请逐项打开抽屉完成二次确认`,
+      });
+      return;
+    }
+    setBulkBusy(true);
+    const approvedIds = new Set<WorkId>();
+    let runtimeFrictionSkipped = 0;
+    try {
+      for (const w of eligibleWorks) {
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        const res = await bridge.performWorkAction(hostId, {
+          workId: w.id,
+          action: "approve",
+        });
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (res.ok) {
+          approvedIds.add(w.id);
+        } else if (res.code === "INTENTIONAL_FRICTION_REQUIRED") {
+          runtimeFrictionSkipped += 1;
+        }
+      }
+      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+      const totalSkipped = skippedHighRiskIds.size + runtimeFrictionSkipped;
+      setSelectedBulkIds((prev) => prev.filter((id) => !approvedIds.has(id)));
+      setBanner(
+        totalSkipped > 0
+          ? {
+              tone: "warn",
+              text: `已批量批准 ${approvedIds.size}/${eligibleWorks.length} 项；已跳过 ${totalSkipped} 项高风险/不可逆事项，需逐项二次确认`,
+            }
+          : {
+              tone: "info",
+              text: `已批量批准 ${approvedIds.size}/${eligibleWorks.length} 项`,
+            },
+      );
+      await loadHostWorkData(hostId);
+      if (
+        mountedRef.current &&
+        effectiveHostIdRef.current === hostId &&
+        ledgerTabRef.current === "graph"
+      ) {
+        void loadGraph(hostId);
+      }
+      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        setDrawerRefreshSeq((n) => n + 1);
+      }
+    } finally {
+      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        setBulkBusy(false);
+      }
+    }
+  };
+
+  const handleBulkPause = async () => {
+    const hostId = effectiveHostIdRef.current;
+    if (!hostId || !bridge.performWorkAction || bulkBusy) return;
+    const activeIds = selectedBulkIds.filter(
+      (id) => worksById.get(id)?.status === "active",
+    );
+    if (activeIds.length === 0) {
+      setBanner({ tone: "warn", text: "所选事项中没有处于「进行中」的项" });
+      return;
+    }
+    setBulkBusy(true);
+    const pausedIds = new Set<WorkId>();
+    try {
+      for (const id of activeIds) {
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        const res = await bridge.performWorkAction(hostId, {
+          workId: id,
+          action: "transition",
+          toStatus: "ready",
+          reason: "批量暂停，退回就绪队列",
+        });
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (res.ok) pausedIds.add(id);
+      }
+      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+      setSelectedBulkIds((prev) => prev.filter((id) => !pausedIds.has(id)));
+      setBanner({
+        tone: "info",
+        text: `已批量暂停 ${pausedIds.size}/${activeIds.length} 项`,
+      });
+      await loadHostWorkData(hostId);
+      if (
+        mountedRef.current &&
+        effectiveHostIdRef.current === hostId &&
+        ledgerTabRef.current === "graph"
+      ) {
+        void loadGraph(hostId);
+      }
+      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        setDrawerRefreshSeq((n) => n + 1);
+      }
+    } finally {
+      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
+        setBulkBusy(false);
+      }
+    }
+  };
+
+  const handleBulkCompost = () => {
+    const hostId = effectiveHostIdRef.current;
+    if (!hostId || !bridge.performWorkAction || bulkBusy) return;
+    const targets = selectedBulkIds
+      .map((id) => worksById.get(id))
+      .filter((w): w is WorkRecordDto => Boolean(w && w.status !== "composted"));
+    if (targets.length === 0) {
+      setBanner({ tone: "warn", text: "所选事项中没有可弃用的项" });
+      return;
+    }
+    if (targets.length === 1) {
+      const target = targets[0]!;
+      handleRequestFriction("compost", target, getCardForWork(target));
+      return;
+    }
+    frictionHostIdRef.current = hostId;
+    setFrictionError(null);
+    setFrictionRequest({
+      action: "compost",
+      work: targets[0]!,
+      batchWorks: targets,
+      reason: "批量弃用并强停",
     });
   };
 
+  // IME-safe, focus-region-safe, overlay/editor/terminal-safe keyboard triage for List view (j / k / x / a / Enter)
+  const kbActiveRegion = kb?.activeRegion;
+  const kbHasOverlay = kb?.hasOverlay ?? false;
+  const kbShortcutSheetOpen = kb?.shortcutSheetOpen ?? false;
+  const kbQuickSummonOpen = kb?.quickSummonOpen ?? false;
+  const kbPendingChord = kb?.pendingChord ?? null;
+
+  useEffect(() => {
+    if (
+      selectedWorkId ||
+      ledgerTab !== "list" ||
+      flatVisibleListWorks.length === 0 ||
+      frictionRequest ||
+      packsModalOpen ||
+      kbActiveRegion !== "stream" ||
+      kbHasOverlay ||
+      kbShortcutSheetOpen ||
+      kbQuickSummonOpen ||
+      Boolean(kbPendingChord)
+    ) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "SELECT" ||
+          (activeEl as HTMLElement).isContentEditable ||
+          Boolean(
+            activeEl.closest?.(
+              '.cm-editor, .xterm, .popover-menu, .session-context-menu, .work-stage-more-menu, [contenteditable="true"], [role="dialog"], [role="menu"]',
+            ),
+          ))
+      ) {
+        return;
+      }
+      const focusedRegion = activeEl
+        ?.closest?.("[data-focus-region]")
+        ?.getAttribute("data-focus-region");
+      if (focusedRegion && focusedRegion !== "stream") {
+        return;
+      }
+      if (
+        document.querySelector(
+          ".modal-backdrop, .cmdk-modal, .work-modal-backdrop, .quick-summon-bar, .popover-menu, .session-context-menu, .work-stage-more-menu",
+        )
+      ) {
+        return;
+      }
+
+      const curIdx = inspectedWorkId
+        ? flatVisibleListWorks.findIndex((w) => w.id === inspectedWorkId)
+        : -1;
+
+      if (e.key === "j") {
+        e.preventDefault();
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : Math.min(flatVisibleListWorks.length - 1, curIdx + 1);
+        const nextWork = flatVisibleListWorks[nextIdx];
+        if (nextWork) selectInspectedWork(nextWork.id);
+        return;
+      }
+      if (e.key === "k") {
+        e.preventDefault();
+        const nextIdx = curIdx <= 0 ? 0 : curIdx - 1;
+        const nextWork = flatVisibleListWorks[nextIdx];
+        if (nextWork) selectInspectedWork(nextWork.id);
+        return;
+      }
+      if (e.key === "x" && curIdx >= 0) {
+        e.preventDefault();
+        const curWork = flatVisibleListWorks[curIdx];
+        if (curWork) toggleBulkSelect(curWork.id);
+        return;
+      }
+      if (e.key === "a" && curIdx >= 0) {
+        const curWork = flatVisibleListWorks[curIdx];
+        if (curWork && curWork.status === "review") {
+          e.preventDefault();
+          const card = getCardForWork(curWork);
+          if (isFrictionGatedReviewCard(card)) {
+            handleRequestFriction("approve", curWork, card);
+          } else {
+            const actionHostId = effectiveHostIdRef.current;
+            const nextCandidate =
+              flatVisibleListWorks[curIdx + 1] ??
+              flatVisibleListWorks[curIdx - 1] ??
+              null;
+            void handleQuickWorkAction({
+              workId: curWork.id,
+              action: "approve",
+            }).then((succeeded) => {
+              if (
+                succeeded &&
+                nextCandidate &&
+                mountedRef.current &&
+                effectiveHostIdRef.current === actionHostId
+              ) {
+                selectInspectedWork(nextCandidate.id);
+              }
+            });
+          }
+        }
+        return;
+      }
+      if (e.key === "Enter" && curIdx >= 0) {
+        // Avoid intercepting Enter when focus is explicitly on a button
+        if (activeEl && activeEl.tagName === "BUTTON") return;
+        const curWork = flatVisibleListWorks[curIdx];
+        if (curWork) {
+          e.preventDefault();
+          onSelectWorkId(curWork.id, effectiveHostIdRef.current);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    flatVisibleListWorks,
+    frictionRequest,
+    getCardForWork,
+    handleQuickWorkAction,
+    handleRequestFriction,
+    inspectedWorkId,
+    kbActiveRegion,
+    kbHasOverlay,
+    kbPendingChord,
+    kbQuickSummonOpen,
+    kbShortcutSheetOpen,
+    ledgerTab,
+    onSelectWorkId,
+    packsModalOpen,
+    selectInspectedWork,
+    selectedWorkId,
+    toggleBulkSelect,
+  ]);
+
   const renderLedgerHeader = () => (
-    <header className="work-header ledger-header" data-testid="work-ledger-header">
+    <header
+      className="work-header ledger-header"
+      data-testid="work-ledger-header"
+    >
       <div className="work-header-left">
         <Layers size={15} className="work-head-icon" aria-hidden="true" />
         <h2 className="work-head-title">全局总览</h2>
         {snapshot.hosts.length > 1 && (
           <div className="work-host-switcher">
             {activeHost && !activeHost.isLocal && (
-              <Server size={12} className="work-remote-icon" aria-hidden="true" />
+              <Server
+                size={12}
+                className="work-remote-icon"
+                aria-hidden="true"
+              />
             )}
             <select
               className="work-host-select"
@@ -1691,40 +2582,35 @@ export function WorkLedgerView({
           !isUnsupported &&
           !isHydrating &&
           !isError &&
-          ledgerTab === "graph" &&
-          hasAnyWorks &&
-          !hasDecisionRailContent && (
-            <span
-              className="ledger-quiet-pill"
-              data-testid="ledger-quiet-pill"
+          autopilotSupported &&
+          autopilot && (
+            <button
+              type="button"
+              className={`ledger-autopilot-pill${
+                autopilot.paused ? " is-paused" : " is-active"
+              }`}
+              disabled={autopilotBusy}
+              onClick={() => void handleToggleAutopilot()}
+              title={
+                autopilot.paused
+                  ? "点击恢复自动调度就绪队列"
+                  : "点击暂停自动调度（不影响当前已运行任务）"
+              }
+              data-testid="ledger-autopilot-toggle"
             >
-              <CheckCircle2 size={12} aria-hidden="true" />
-              <span>无待拍板项</span>
-              {deferredIds.length > 0 && (
-                <button
-                  type="button"
-                  className="ledger-quiet-restore"
-                  onClick={() => setDeferredIds([])}
-                >
-                  恢复 ({deferredIds.length})
-                </button>
-              )}
-            </span>
+              <span className="ledger-autopilot-dot" aria-hidden="true" />
+              <span>
+                {autopilot.paused
+                  ? "自动推进已暂停"
+                  : autopilot.activeAutoRuns > 0
+                    ? `自动推进中 (${autopilot.activeAutoRuns})`
+                    : "自动推进中"}
+              </span>
+            </button>
           )}
 
         {!isOffline && !isUnsupported && !isHydrating && !isError && (
           <div className="segmented-mini" role="tablist" aria-label="全局总览视图">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={ledgerTab === "graph"}
-              className={ledgerTab === "graph" ? "active" : ""}
-              onClick={() => setLedgerTab("graph")}
-              data-testid="ledger-tab-graph"
-            >
-              <GitBranch size={12} aria-hidden="true" />
-              <span>图谱</span>
-            </button>
             <button
               type="button"
               role="tab"
@@ -1735,6 +2621,28 @@ export function WorkLedgerView({
             >
               <List size={12} aria-hidden="true" />
               <span>列表</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ledgerTab === "board"}
+              className={ledgerTab === "board" ? "active" : ""}
+              onClick={() => setLedgerTab("board")}
+              data-testid="ledger-tab-board"
+            >
+              <Columns3 size={12} aria-hidden="true" />
+              <span>看板</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ledgerTab === "graph"}
+              className={ledgerTab === "graph" ? "active" : ""}
+              onClick={() => setLedgerTab("graph")}
+              data-testid="ledger-tab-graph"
+            >
+              <GitBranch size={12} aria-hidden="true" />
+              <span>图谱</span>
             </button>
             <button
               type="button"
@@ -1780,7 +2688,8 @@ export function WorkLedgerView({
           disabled={refreshing || isOffline}
           onClick={() => {
             void loadHostWorkData(effectiveHostId);
-            if (ledgerTab === "graph") void loadGraph(effectiveHostId);
+            if (ledgerTabRef.current === "graph") void loadGraph(effectiveHostId);
+            void loadAutopilot(effectiveHostId);
           }}
           aria-label="刷新全局总览"
           title="刷新"
@@ -1790,6 +2699,82 @@ export function WorkLedgerView({
         </button>
       </div>
     </header>
+  );
+
+  const renderUnifiedFacetBar = () => (
+    <div className="ledger-facet-bar" data-testid="ledger-filter-bar">
+      <div
+        className="ledger-project-facets"
+        role="group"
+        aria-label="按项目筛选"
+      >
+        <button
+          type="button"
+          className={`ledger-facet-btn${!projectFilter ? " is-active" : ""}`}
+          onClick={() =>
+            updateViewportMemory((prev) => ({
+              ...prev,
+              projectFilter: "",
+            }))
+          }
+          data-testid="ledger-facet-all"
+        >
+          <span>全部</span>
+          <span className="ledger-facet-count tnum">
+            {activeNonTerminalCount}
+          </span>
+        </button>
+        {allProjects.map((proj) => (
+          <button
+            key={proj}
+            type="button"
+            className={`ledger-facet-btn${
+              projectFilter.toLowerCase() === proj.toLowerCase()
+                ? " is-active"
+                : ""
+            }`}
+            onClick={() =>
+              updateViewportMemory((prev) => ({
+                ...prev,
+                projectFilter:
+                  prev.projectFilter.toLowerCase() === proj.toLowerCase()
+                    ? ""
+                    : proj,
+              }))
+            }
+            data-testid={`ledger-facet-project-${proj}`}
+          >
+            <span>{proj}</span>
+            <span className="ledger-facet-count tnum">
+              {projectCounts.get(proj) ?? 0}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      <div className="ledger-search-wrap">
+        <Search size={12} className="ledger-search-icon" aria-hidden="true" />
+        <input
+          type="text"
+          className="ledger-search-input"
+          placeholder="筛选事项标题、项目或说明…"
+          aria-label="筛选事项"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          data-testid="ledger-search-input"
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            className="ledger-search-clear"
+            onClick={() => setSearchQuery("")}
+            aria-label="清除搜索"
+          >
+            <X size={11} />
+          </button>
+        )}
+      </div>
+    </div>
   );
 
   const renderQuickCaptureBar = () => (
@@ -1906,7 +2891,9 @@ export function WorkLedgerView({
                   />
                   <span className="bridge-unbound-session-title">{s.title}</span>
                   {s.project && (
-                    <span className="bridge-ws-chip is-compact">{s.project}</span>
+                    <span className="bridge-ws-chip is-compact">
+                      {s.project}
+                    </span>
                   )}
                 </button>
                 <div className="bridge-unbound-session-actions">
@@ -1938,182 +2925,704 @@ export function WorkLedgerView({
     </section>
   );
 
-  const renderPendingCards = (items: readonly BridgePendingInteractionDto[]) =>
-    items.map((item) => (
-      <PendingEnvelopeCard
-        key={item.id}
-        item={item}
-        busy={busyWorkId !== null && item.source.workId === busyWorkId}
-        onOpenWork={(id) => onSelectWorkId(id, effectiveHostId)}
-        onOpenSession={(sid) => onSelectSession(sid, effectiveHostId)}
-        onOpenSubagent={(sid) =>
-          (onOpenSubagent ?? onSelectSession)(sid, effectiveHostId)
-        }
-        onResolveWorkAction={handleResolveWorkPending}
-        onResolveApproval={handleResolveApproval}
-        onAnswerQuestion={handleAnswerQuestion}
-        onRespondElicitation={handleRespondElicitation}
-        onOpenExternalUrl={
-          bridge.openExternalUrl
-            ? async (url) => {
-                await bridge.openExternalUrl!(url);
-              }
-            : undefined
-        }
-        onDefer={(entry) =>
-          setDeferredIds((prev) =>
-            prev.includes(entry.id) ? prev : [...prev, entry.id],
-          )
-        }
-        onOpenFile={onOpenFile}
-      />
-    ));
+  const renderListRow = (work: WorkRecordDto) => {
+    const isInspected = inspectedWorkId === work.id;
+    const isChecked = selectedBulkIds.includes(work.id);
+    const bn = bridgeNodeByWorkId.get(work.id);
+    const card = getCardForWork(work);
+    const pendingCount = pendingByWorkId.get(work.id)?.length ?? 0;
+    const liveState = work.liveExecution?.state;
+    const signalText =
+      card.kind === "conflict"
+        ? "方案分歧"
+        : pendingCount > 0
+          ? `${pendingCount} 项待拍板`
+          : liveState && liveState !== "idle" && liveState !== "awaiting_human"
+            ? WORK_LIVE_EXECUTION_LABEL[liveState]
+            : formatRelativeIso(work.updatedAt);
 
-  const renderInPlaceNodePeek = () => {
-    if (!peekedWork || !peekedCard) return null;
-    const primaryTakeoverSession =
-      peekedActiveSession ?? peekedBoundSessions[0] ?? null;
+    const subtaskTotal = bn?.subtaskProgress.total ?? 0;
+    const subtaskDone = bn?.subtaskProgress.done ?? 0;
 
     return (
-      <aside
-        className="work-graph-node-peek"
-        role="region"
-        aria-label={`事项速览：${peekedWork.title}`}
-        data-testid="work-graph-node-peek"
-        data-peek-work-id={peekedWork.id}
+      <div
+        key={work.id}
+        className={`ledger-list-row status-${work.status}${
+          isInspected ? " is-inspected" : ""
+        }${isChecked ? " is-checked" : ""}`}
+        data-testid={`ledger-list-row-${work.id}`}
+        data-work-id={work.id}
       >
-        <div className="work-peek-header">
-          <div className="work-peek-title-group">
-            <WorkStatusMark status={peekedWork.status} size={13} decorative />
-            <h3 className="work-peek-title" title={peekedWork.title}>
-              {peekedWork.title}
-            </h3>
-          </div>
-          <button
-            type="button"
-            className="work-icon-btn"
-            onClick={() =>
-              updateViewportMemory((prev) => ({
-                ...prev,
-                selectedNodeId: null,
-              }))
-            }
-            aria-label="关闭节点速览"
-            title="关闭 (Esc)"
-            data-testid="work-peek-close"
+        <input
+          type="checkbox"
+          className="ledger-row-checkbox"
+          checked={isChecked}
+          aria-label={`选择事项 ${work.title}`}
+          onChange={() => toggleBulkSelect(work.id)}
+          data-testid={`ledger-row-check-${work.id}`}
+        />
+
+        <button
+          type="button"
+          className="ledger-row-main"
+          onClick={() => selectInspectedWork(work.id)}
+          onDoubleClick={() => onSelectWorkId(work.id, effectiveHostId)}
+        >
+          <WorkStatusMark status={work.status} size={12} decorative />
+          <span className="ledger-row-title" title={work.title}>
+            {work.title}
+          </span>
+          {subtaskTotal > 0 && (
+            <span className="ledger-row-subtask mono tnum">
+              {subtaskDone}/{subtaskTotal}
+            </span>
+          )}
+          {work.cadence !== "once" && (
+            <span className={`work-micro-tag cadence-${work.cadence}`}>
+              {WORK_CADENCE_LABEL[work.cadence]}
+            </span>
+          )}
+        </button>
+
+        <div className="ledger-row-meta">
+          <MicroStageRail status={work.status} />
+          <span className="ledger-row-project mono">
+            {work.projectKey || "未绑定"}
+          </span>
+          <span
+            className={`ledger-row-signal mono tnum${
+              card.kind === "conflict" || work.status === "blocked"
+                ? " is-danger"
+                : pendingCount > 0 || work.status === "review"
+                  ? " is-review"
+                  : ""
+            }`}
           >
-            <X size={13} />
-          </button>
+            {signalText}
+          </span>
         </div>
 
-        <div className="work-peek-body">
-          {peekedActiveSession && (
-            <WorkActiveRunStrip
-              session={peekedActiveSession}
-              onOpenSession={(sid) =>
-                onSelectSession(
-                  sid,
-                  peekedActiveSession.hostId || effectiveHostId,
-                )
-              }
-            />
+        <div className="ledger-row-hover-actions">
+          {work.status === "review" && (
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-primary"
+              disabled={busyWorkId === work.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (
+                  card.l1.intentionalFriction ||
+                  card.l1.risk === "high" ||
+                  card.l1.risk === "critical" ||
+                  !card.l1.reversible
+                ) {
+                  handleRequestFriction("approve", work, card);
+                } else {
+                  void handleQuickWorkAction({
+                    workId: work.id,
+                    action: "approve",
+                  });
+                }
+              }}
+              data-testid={`ledger-quick-approve-${work.id}`}
+            >
+              <Check size={11} aria-hidden="true" />
+              <span>批准</span>
+            </button>
+          )}
+          {work.status === "ready" && bridge.dispatchWork && (
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-secondary"
+              disabled={busyWorkId === work.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleDispatchFromWork(work);
+              }}
+              data-testid={`ledger-quick-dispatch-${work.id}`}
+            >
+              <Play size={10} aria-hidden="true" />
+              <span>派发</span>
+            </button>
+          )}
+          {work.status === "blocked" && (
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-secondary"
+              disabled={busyWorkId === work.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleQuickWorkAction({
+                  workId: work.id,
+                  action: "override_block",
+                });
+              }}
+            >
+              忽略阻塞
+            </button>
+          )}
+          <button
+            type="button"
+            className="work-btn work-btn-xs work-btn-ghost"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectWorkId(work.id, effectiveHostId);
+            }}
+          >
+            主页
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderListView = () => (
+    <div className="ledger-list-view" data-testid="ledger-list-view">
+      {renderQuickCaptureBar()}
+
+      {!hasAnyWorks ? (
+        <>
+          {visiblePending.length > 0 && (
+            <section
+              className="bridge-section"
+              data-testid="bridge-pending-section"
+              data-decision-queue="true"
+            >
+              <div className="bridge-section-head">
+                <div className="bridge-section-title-group">
+                  <h3 className="bridge-section-title">待拍板</h3>
+                  <span className="bridge-count-pill is-attention tnum">
+                    {visiblePending.length}
+                  </span>
+                </div>
+              </div>
+              <div className="bridge-pending-list">
+                {visiblePending.map((item) => (
+                  <PendingEnvelopeCard
+                    key={item.id}
+                    item={item}
+                    onOpenWork={(id) => selectInspectedWork(id)}
+                    onOpenSession={(sid) =>
+                      onSelectSession(sid, effectiveHostId)
+                    }
+                    onOpenSubagent={(sid) =>
+                      (onOpenSubagent ?? onSelectSession)(sid, effectiveHostId)
+                    }
+                    onResolveWorkAction={handleResolveWorkPending}
+                    onResolveApproval={handleResolveApproval}
+                    onAnswerQuestion={handleAnswerQuestion}
+                    onRespondElicitation={handleRespondElicitation}
+                    onOpenExternalUrl={
+                      bridge.openExternalUrl
+                        ? async (url) => {
+                            await bridge.openExternalUrl!(url);
+                          }
+                        : undefined
+                    }
+                    onDefer={(entry) =>
+                      setDeferredIds((prev) =>
+                        prev.includes(entry.id) ? prev : [...prev, entry.id],
+                      )
+                    }
+                    onOpenFile={onOpenFile}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+          {renderZeroWorksOnboarding()}
+        </>
+      ) : (
+        <>
+          {/* Group 1: Needs Your Decision */}
+          {(listGroups.needsDecision.length > 0 ||
+            unboundPending.length > 0) && (
+            <section
+              className="ledger-group is-urgent"
+              data-testid="ledger-group-decision"
+            >
+              <div className="ledger-group-head">
+                <div className="ledger-group-title-wrap">
+                  <h3 className="ledger-group-title">需要你拍板</h3>
+                  <span className="bridge-count-pill is-attention tnum">
+                    {listGroups.needsDecision.length + unboundPending.length}
+                  </span>
+                </div>
+                {deferredIds.length > 0 && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-ghost"
+                    onClick={() => setDeferredIds([])}
+                  >
+                    恢复已暂缓 ({deferredIds.length})
+                  </button>
+                )}
+              </div>
+
+              {unboundPending.length > 0 && (
+                <div
+                  className="ledger-unbound-pending"
+                  data-decision-queue="true"
+                >
+                  {unboundPending.map((item) => (
+                    <PendingEnvelopeCard
+                      key={item.id}
+                      item={item}
+                      onOpenWork={(id) => selectInspectedWork(id)}
+                      onOpenSession={(sid) =>
+                        onSelectSession(sid, effectiveHostId)
+                      }
+                      onOpenSubagent={(sid) =>
+                        (onOpenSubagent ?? onSelectSession)(
+                          sid,
+                          effectiveHostId,
+                        )
+                      }
+                      onResolveWorkAction={handleResolveWorkPending}
+                      onResolveApproval={handleResolveApproval}
+                      onAnswerQuestion={handleAnswerQuestion}
+                      onRespondElicitation={handleRespondElicitation}
+                      onOpenExternalUrl={
+                        bridge.openExternalUrl
+                          ? async (url) => {
+                              await bridge.openExternalUrl!(url);
+                            }
+                          : undefined
+                      }
+                      onDefer={(entry) =>
+                        setDeferredIds((prev) =>
+                          prev.includes(entry.id) ? prev : [...prev, entry.id],
+                        )
+                      }
+                      onOpenFile={onOpenFile}
+                    />
+                  ))}
+                </div>
+              )}
+
+              <div className="ledger-list-rows">
+                {listGroups.needsDecision.map(renderListRow)}
+              </div>
+            </section>
           )}
 
-          {peekedPendingItems.length > 0 && (
-            <div className="work-peek-pending" data-decision-queue="true">
-              {renderPendingCards(peekedPendingItems)}
+          {/* Group 2: System Active / Running (foldable to 1-line summary) */}
+          {listGroups.running.length > 0 && (
+            <section
+              className="ledger-group"
+              data-testid="ledger-group-running"
+            >
+              <div className="ledger-group-head">
+                <div className="ledger-group-title-wrap">
+                  <h3 className="ledger-group-title">系统推进中</h3>
+                  <span className="work-count-chip tnum">
+                    {listGroups.running.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-ghost"
+                  onClick={() => setFoldRunning((v) => !v)}
+                  data-testid="ledger-fold-running-toggle"
+                >
+                  {foldRunning ? "展开列表" : "折为 1 行摘要"}
+                </button>
+              </div>
+              {foldRunning ? (
+                <button
+                  type="button"
+                  className="ledger-running-folded-strip"
+                  onClick={() => setFoldRunning(false)}
+                  data-testid="ledger-running-folded-summary"
+                >
+                  <WorkStatusMark status="active" size={11} decorative />
+                  <span>
+                    {listGroups.running.length} 项后台推进中：
+                    {listGroups.running
+                      .slice(0, 3)
+                      .map((w) => w.title)
+                      .join(" · ")}
+                    {listGroups.running.length > 3 ? " …" : ""}
+                  </span>
+                </button>
+              ) : (
+                <div className="ledger-list-rows">
+                  {listGroups.running.map(renderListRow)}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Group 3: Shaping & Ready Queue */}
+          {listGroups.queue.length > 0 && (
+            <section className="ledger-group" data-testid="ledger-group-queue">
+              <div className="ledger-group-head">
+                <div className="ledger-group-title-wrap">
+                  <h3 className="ledger-group-title">立项与就绪队列</h3>
+                  <span className="work-count-chip tnum">
+                    {listGroups.queue.length}
+                  </span>
+                </div>
+              </div>
+              <div className="ledger-list-rows">
+                {listGroups.queue.map(renderListRow)}
+              </div>
+            </section>
+          )}
+
+          {/* Empty filtered notice */}
+          {filteredWorks.length === 0 && (
+            <div className="work-state-panel compact">
+              <div className="work-state-title">当前筛选条件下无匹配事项</div>
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-secondary"
+                onClick={() => {
+                  setSearchQuery("");
+                  updateViewportMemory((prev) => ({
+                    ...prev,
+                    projectFilter: "",
+                  }));
+                }}
+              >
+                清空筛选条件
+              </button>
             </div>
           )}
 
-          <WorkGlassCard
-            work={peekedWork}
-            card={peekedCard}
-            allWorks={allKnownWorks}
-            hostWorkspaces={activeHost?.workspaceEntries ?? []}
-            busy={busyWorkId === peekedWork.id}
-            defaultExpanded
-            onQuickAction={handleQuickWorkAction}
-            onLifeCheckIn={handleLifeCheckIn}
-            onRequestFriction={handleRequestFriction}
-            onMountWorkspace={handleMountWorkspace}
-            onInheritHeritage={async () => {}}
-            onOpenL3={(workId, artifactId) =>
-              setDetailDrawerTarget({ workId, artifactId })
-            }
-            onOpenAsk={
-              onAskMetis
-                ? (work, quote) =>
-                    onAskMetis({ work, quote, hostId: effectiveHostId })
-                : undefined
-            }
-            onOpenFile={onOpenFile}
-          />
-        </div>
-
-        <div className="work-peek-footer">
-          <button
-            type="button"
-            className="work-btn work-btn-sm work-btn-primary"
-            onClick={() => onSelectWorkId(peekedWork.id, effectiveHostId)}
-            data-testid="work-peek-open-detail"
-          >
-            <span>展开详情</span>
-          </button>
-
-          {codeWorkspaceEnabled && onOpenWorkInspector && (
-            <button
-              type="button"
-              className="work-btn work-btn-sm work-btn-secondary"
-              disabled={!peekedWorkCwd}
-              title={
-                peekedWorkCwd
-                  ? `查看 ${peekedWorkCwd} 的文件与 Diff`
-                  : "当前事项尚未绑定代码目录"
-              }
-              onClick={() => {
-                if (!peekedWorkCwd) return;
-                onOpenWorkInspector({
-                  hostId: effectiveHostId,
-                  cwd: peekedWorkCwd,
-                  project: peekedWork.projectKey ?? undefined,
-                  tab: "diff",
-                });
-              }}
-              data-testid="work-peek-open-inspector"
+          {/* Group 4: Terminal (Collapsed by default) */}
+          {listGroups.terminal.length > 0 && (
+            <section
+              className="ledger-group is-terminal"
+              data-testid="ledger-group-terminal"
             >
-              <FileDiff size={12} aria-hidden="true" />
-              <span>查看文件与 Diff</span>
-            </button>
+              <button
+                type="button"
+                className="ledger-group-collapse-head"
+                aria-expanded={terminalExpanded}
+                onClick={() => setTerminalExpanded((v) => !v)}
+                data-testid="ledger-terminal-toggle"
+              >
+                {terminalExpanded ? (
+                  <ChevronDown size={13} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={13} aria-hidden="true" />
+                )}
+                <h3 className="ledger-group-title">
+                  终态：已完成 / 已弃用 / 已替代
+                </h3>
+                <span className="work-count-chip tnum">
+                  {listGroups.terminal.length}
+                </span>
+              </button>
+              {terminalExpanded && (
+                <div className="ledger-list-rows">
+                  {listGroups.terminal.map(renderListRow)}
+                </div>
+              )}
+            </section>
           )}
 
-          <button
-            type="button"
-            className="work-btn work-btn-sm work-btn-secondary"
-            onClick={() => {
-              if (primaryTakeoverSession) {
-                onSelectSession(
-                  primaryTakeoverSession.id,
-                  primaryTakeoverSession.hostId || effectiveHostId,
-                );
-              } else if (peekedBoundSessionIds[0]) {
-                onSelectSession(peekedBoundSessionIds[0], effectiveHostId);
-              } else if (onCreateWorkSession) {
-                void onCreateWorkSession(
-                  peekedWork,
-                  peekedWorkCwd ?? null,
-                  effectiveHostId,
-                );
-              } else {
-                onSelectWorkId(peekedWork.id, effectiveHostId);
-              }
-            }}
-            data-testid="work-peek-takeover-session"
-          >
-            <MessageSquare size={12} aria-hidden="true" />
-            <span>接管会话</span>
-          </button>
+          {/* Collapsible Recent Feed */}
+          {bridgeData.recentAutonomousFeed.length > 0 && (
+            <section
+              className="bridge-feed-section"
+              data-testid="bridge-feed-section"
+            >
+              <button
+                type="button"
+                className="bridge-feed-toggle"
+                aria-expanded={feedOpen}
+                onClick={() => setFeedOpen((v) => !v)}
+              >
+                <div className="bridge-section-title-group">
+                  {feedOpen ? (
+                    <ChevronDown size={13} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={13} aria-hidden="true" />
+                  )}
+                  <h3 className="bridge-section-title">近期动态</h3>
+                  <span className="work-count-chip tnum">
+                    {bridgeData.recentAutonomousFeed.length}
+                  </span>
+                </div>
+              </button>
+
+              {feedOpen && (
+                <div className="bridge-feed-list">
+                  {bridgeData.recentAutonomousFeed.map((entry) => (
+                    <div key={entry.id} className="bridge-feed-row">
+                      <span className="bridge-feed-time mono tnum">
+                        {formatBridgeClockTime(entry.ts)}
+                      </span>
+                      <span className="bridge-feed-summary">
+                        {entry.summary}
+                      </span>
+                      <span className="bridge-feed-rel mono tnum">
+                        {formatBridgeRelativeTime(entry.ts)}
+                      </span>
+                      {entry.workId && (
+                        <button
+                          type="button"
+                          className="bridge-feed-jump"
+                          onClick={() => selectInspectedWork(entry.workId!)}
+                        >
+                          查看
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </>
+      )}
+
+      {/* Sticky Floating Bulk Action Bar */}
+      {selectedBulkIds.length > 0 && (
+        <div
+          className="ledger-bulk-bar"
+          role="region"
+          aria-label="批量操作条"
+          data-testid="ledger-bulk-bar"
+        >
+          <span className="ledger-bulk-count tnum">
+            已选 {selectedBulkIds.length} 项
+          </span>
+          <div className="ledger-bulk-actions">
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-primary"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkApprove()}
+              data-testid="ledger-bulk-approve"
+            >
+              <Check size={11} aria-hidden="true" />
+              <span>批量批准</span>
+            </button>
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-secondary"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkPause()}
+              data-testid="ledger-bulk-pause"
+            >
+              <Pause size={11} aria-hidden="true" />
+              <span>批量暂停</span>
+            </button>
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-danger-soft"
+              disabled={bulkBusy}
+              onClick={handleBulkCompost}
+              data-testid="ledger-bulk-compost"
+            >
+              <Archive size={11} aria-hidden="true" />
+              <span>批量弃用强停</span>
+            </button>
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-ghost"
+              disabled={bulkBusy}
+              onClick={() => {
+                setSelectedBulkIds([]);
+              }}
+            >
+              清空
+            </button>
+          </div>
         </div>
-      </aside>
+      )}
+    </div>
+  );
+
+  const renderBoardView = () => (
+    <div className="ledger-board-view" data-testid="ledger-board-view">
+      {!hasAnyWorks ? (
+        <>
+          {renderQuickCaptureBar()}
+          {renderZeroWorksOnboarding()}
+        </>
+      ) : (
+        <div className="ledger-board-columns">
+          {BOARD_COLUMNS.map((col) => {
+            const items = boardColumnsData[col.id];
+            const isCollapsed = Boolean(col.cold && collapsedBoardCols[col.id]);
+            if (isCollapsed) {
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  className="ledger-board-col is-collapsed"
+                  onClick={() =>
+                    setCollapsedBoardCols((prev) => ({
+                      ...prev,
+                      [col.id]: false,
+                    }))
+                  }
+                  title={`展开「${col.label}」列 (${items.length})`}
+                  data-testid={`board-col-toggle-${col.id}`}
+                >
+                  <span className="ledger-board-collapsed-label">
+                    {col.label}
+                  </span>
+                  <span className="work-count-chip tnum">{items.length}</span>
+                </button>
+              );
+            }
+            return (
+              <section
+                key={col.id}
+                className={`ledger-board-col col-${col.id}`}
+                data-testid={`board-col-${col.id}`}
+              >
+                <div className="ledger-board-col-head">
+                  <div className="ledger-board-col-title-wrap">
+                    <WorkStatusMark
+                      status={col.id === "terminal" ? "done" : col.id}
+                      size={11}
+                      pulse={false}
+                      decorative
+                    />
+                    <span className="ledger-board-col-title">{col.label}</span>
+                    <span className="work-count-chip tnum">{items.length}</span>
+                  </div>
+                  {col.cold && (
+                    <button
+                      type="button"
+                      className="work-icon-btn"
+                      onClick={() =>
+                        setCollapsedBoardCols((prev) => ({
+                          ...prev,
+                          [col.id]: true,
+                        }))
+                      }
+                      aria-label={`折叠「${col.label}」列`}
+                      title={`折叠「${col.label}」列`}
+                      data-testid={`board-col-toggle-${col.id}`}
+                    >
+                      <ChevronLeftMini />
+                    </button>
+                  )}
+                </div>
+
+                <div className="ledger-board-cards">
+                  {items.length === 0 ? (
+                    <div className="ledger-board-empty">暂无</div>
+                  ) : (
+                    items.map((w) => {
+                      const isInspected = inspectedWorkId === w.id;
+                      const bn = bridgeNodeByWorkId.get(w.id);
+                      const liveState = w.liveExecution?.state;
+                      const subLabel =
+                        liveState &&
+                        liveState !== "idle" &&
+                        liveState !== "awaiting_human"
+                          ? WORK_LIVE_EXECUTION_LABEL[liveState]
+                          : bn && bn.subtaskProgress.total > 0
+                            ? `${bn.subtaskProgress.done}/${bn.subtaskProgress.total}`
+                            : formatRelativeIso(w.updatedAt);
+
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          className={`ledger-board-card status-${w.status}${
+                            isInspected ? " is-inspected" : ""
+                          }`}
+                          onClick={() => selectInspectedWork(w.id)}
+                          onDoubleClick={() =>
+                            onSelectWorkId(w.id, effectiveHostId)
+                          }
+                          data-testid={`board-card-${w.id}`}
+                        >
+                          <div className="ledger-board-card-line1">
+                            <WorkStatusMark
+                              status={w.status}
+                              size={11}
+                              decorative
+                            />
+                            <span className="ledger-board-card-title">
+                              {w.title}
+                            </span>
+                          </div>
+                          <div className="ledger-board-card-line2 mono tnum">
+                            <span>{w.projectKey || "未绑定"}</span>
+                            <span>{subLabel}</span>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  const renderUnifiedStageDrawer = () => {
+    if (!inspectedWork || !inspectedCard) return null;
+    return (
+      <div
+        className={`ledger-micro-drawer-slot${
+          ledgerTab === "graph" ? " is-graph-overlay" : ""
+        }`}
+        data-testid="ledger-micro-drawer-slot"
+      >
+        <WorkStageDrawer
+          nodeId={effectiveHostId}
+          work={inspectedWork}
+          card={inspectedCard}
+          allWorks={allKnownWorks}
+          edges={hostGraph?.edges}
+          hostWorkspaces={activeHost?.workspaceEntries ?? []}
+          pendingItems={inspectedPendingItems}
+          activeSession={inspectedActiveSession}
+          boundSessions={inspectedBoundSessions}
+          effectiveCwd={inspectedWorkCwd}
+          codeWorkspaceEnabled={codeWorkspaceEnabled}
+          busy={busyWorkId === inspectedWork.id}
+          refreshSeq={drawerRefreshSeq}
+          onClose={closeStageDrawer}
+          onOpenHome={(id) => onSelectWorkId(id, effectiveHostId)}
+          onSelectWork={(id) => selectInspectedWork(id)}
+          onSelectSession={(sid, hid) =>
+            onSelectSession(sid, hid || effectiveHostId)
+          }
+          onOpenSubagent={(sid, hid) =>
+            (onOpenSubagent ?? onSelectSession)(sid, hid || effectiveHostId)
+          }
+          onOpenWorkInspector={onOpenWorkInspector}
+          onQuickAction={handleQuickWorkAction}
+          onDispatchWork={bridge.dispatchWork ? handleDispatchFromWork : undefined}
+          onTriageWork={bridge.triageWork ? handleTriageWork : undefined}
+          onUpdateWork={handleUpdateWork}
+          onLifeCheckIn={handleLifeCheckIn}
+          onRequestFriction={handleRequestFriction}
+          onMountWorkspace={handleMountWorkspace}
+          onInheritHeritage={handleInheritHeritage}
+          onResolveWorkPending={handleResolveWorkPending}
+          onResolveApproval={handleResolveApproval}
+          onAnswerQuestion={handleAnswerQuestion}
+          onRespondElicitation={handleRespondElicitation}
+          onDeferPending={(entry) =>
+            setDeferredIds((prev) =>
+              prev.includes(entry.id) ? prev : [...prev, entry.id],
+            )
+          }
+          onOpenAsk={
+            onAskMetis
+              ? (work, quote) =>
+                  onAskMetis({ work, quote, hostId: effectiveHostId })
+              : undefined
+          }
+          onOpenFile={onOpenFile}
+        />
+      </div>
     );
   };
 
@@ -2171,25 +3680,19 @@ export function WorkLedgerView({
               ? (work) => onAskMetis({ work, hostId: workItemHostId })
               : undefined
           }
-          onUpdated={() => loadHostWorkData(workItemHostId)}
+          onUpdated={async () => {
+            await loadHostWorkData(workItemHostId);
+            if (ledgerTabRef.current === "graph") void loadGraph(workItemHostId);
+          }}
+          refreshSeq={homeRefreshSeq}
         />
       ) : (
         <div className="ledger-shell" data-testid="work-ledger-view">
           {renderLedgerHeader()}
 
-          <div
-            className={`work-scroll${
-              ledgerTab === "graph" && hasAnyWorks ? " is-graph-primary" : ""
-            }`}
-          >
-            <div
-              className={`work-container ${
-                ledgerTab === "graph" && hasAnyWorks
-                  ? "ledger-graph-container"
-                  : "ledger-container"
-              }`}
-            >
-              {isHydrating ? (
+          {isHydrating ? (
+            <div className="work-scroll">
+              <div className="work-container ledger-container">
                 <div
                   className="work-skeleton-stack"
                   data-testid="work-loading-state"
@@ -2198,7 +3701,11 @@ export function WorkLedgerView({
                   <div className="work-skeleton-card" />
                   <div className="work-skeleton-card short" />
                 </div>
-              ) : isOffline ? (
+              </div>
+            </div>
+          ) : isOffline ? (
+            <div className="work-scroll">
+              <div className="work-container ledger-container">
                 <div
                   className="work-state-panel"
                   data-testid="work-offline-state"
@@ -2221,7 +3728,11 @@ export function WorkLedgerView({
                     </button>
                   )}
                 </div>
-              ) : isUnsupported ? (
+              </div>
+            </div>
+          ) : isUnsupported ? (
+            <div className="work-scroll">
+              <div className="work-container ledger-container">
                 <div
                   className="work-state-panel"
                   data-testid="work-unsupported-state"
@@ -2243,7 +3754,11 @@ export function WorkLedgerView({
                     </button>
                   )}
                 </div>
-              ) : isError ? (
+              </div>
+            </div>
+          ) : isError ? (
+            <div className="work-scroll">
+              <div className="work-container ledger-container">
                 <div className="work-state-panel" data-testid="work-error-state">
                   <AlertTriangle
                     size={22}
@@ -2262,246 +3777,11 @@ export function WorkLedgerView({
                     <span>重试加载</span>
                   </button>
                 </div>
-              ) : ledgerTab === "graph" ? (
-                <>
-                  {banner && (
-                    <div
-                      className={`work-notice-banner tone-${banner.tone}`}
-                      role="status"
-                    >
-                      <span>{banner.text}</span>
-                      <button
-                        type="button"
-                        className="work-icon-btn"
-                        onClick={() => setBanner(null)}
-                        aria-label="关闭提示"
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  )}
-
-                  {!hasAnyWorks ? (
-                    <>
-                      {renderQuickCaptureBar()}
-                      {visiblePending.length > 0 && (
-                        <section
-                          className="bridge-section"
-                          data-testid="bridge-pending-section"
-                          data-decision-queue="true"
-                        >
-                          <div className="bridge-section-head">
-                            <div className="bridge-section-title-group">
-                              <h3 className="bridge-section-title">待拍板</h3>
-                              <span className="bridge-count-pill is-attention tnum">
-                                {visiblePending.length}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="bridge-pending-list">
-                            {renderPendingCards(visiblePending)}
-                          </div>
-                        </section>
-                      )}
-                      {renderZeroWorksOnboarding()}
-                    </>
-                  ) : (
-                    <div
-                      className={`ledger-graph-workspace${
-                        hasDecisionRailContent
-                          ? " has-decision-rail"
-                          : " is-full-width"
-                      }`}
-                      data-testid="ledger-graph-workspace"
-                    >
-                      <div className="ledger-graph-stage">
-                        <WorkGraphView
-                          graph={hostGraph}
-                          loading={graphLoading}
-                          projectFilter={graphProject}
-                          projects={allProjects}
-                          includeTerminal={graphIncludeTerminal}
-                          direction={graphDirection}
-                          onChangeProject={(project) =>
-                            updateViewportMemory((prev) => ({
-                              ...prev,
-                              projectFilter: project,
-                              selectedNodeId: null,
-                            }))
-                          }
-                          onToggleTerminal={(next) =>
-                            updateViewportMemory((prev) => ({
-                              ...prev,
-                              includeTerminal: next,
-                            }))
-                          }
-                          onChangeDirection={(dir) =>
-                            updateViewportMemory((prev) => ({
-                              ...prev,
-                              direction: dir,
-                            }))
-                          }
-                          onRefresh={() => void loadGraph(effectiveHostId)}
-                          onPeekWork={(id) =>
-                            updateViewportMemory((prev) => ({
-                              ...prev,
-                              selectedNodeId:
-                                prev.selectedNodeId === id ? null : id,
-                            }))
-                          }
-                          onSelectWork={(id) =>
-                            onSelectWorkId(id, effectiveHostId)
-                          }
-                          onBackgroundClick={() => {
-                            if (peekedWorkId !== null) {
-                              updateViewportMemory((prev) => ({
-                                ...prev,
-                                selectedNodeId: null,
-                              }));
-                            }
-                          }}
-                          selectedNodeId={peekedWorkId}
-                          viewport={{
-                            panX: viewportMemory.panX,
-                            panY: viewportMemory.panY,
-                            zoom: viewportMemory.zoom,
-                          }}
-                          onViewportChange={handleGraphViewportChange}
-                          highlightedNodeIds={highlightedNodeIds}
-                          highlightLabel={effectiveHighlightLabel}
-                          onClearHighlight={handleClearHighlight}
-                          activeWorkIds={activeWorkIds}
-                          blockedWorkIds={blockedWorkIds}
-                          hideSidebar
-                        />
-
-                        {/* In-Place Node Peek Overlay (Zero Viewport Displacement) */}
-                        {renderInPlaceNodePeek()}
-                      </div>
-
-                      {/* Auto-Collapsing Decision & Triage Rail */}
-                      {hasDecisionRailContent && (
-                        <aside
-                          className="ledger-decision-rail"
-                          aria-label="待拍板与收件箱分拣"
-                          data-testid="ledger-decision-rail"
-                          data-decision-queue="true"
-                        >
-                          {visiblePending.length > 0 && (
-                            <section
-                              className="ledger-rail-section"
-                              data-testid="bridge-pending-section"
-                            >
-                              <div className="bridge-section-head">
-                                <div className="bridge-section-title-group">
-                                  <h3 className="bridge-section-title">待拍板</h3>
-                                  <span className="bridge-count-pill is-attention tnum">
-                                    {visiblePending.length}
-                                  </span>
-                                </div>
-                                {deferredIds.length > 0 && (
-                                  <button
-                                    type="button"
-                                    className="work-btn work-btn-xs work-btn-ghost"
-                                    onClick={() => setDeferredIds([])}
-                                  >
-                                    恢复 ({deferredIds.length})
-                                  </button>
-                                )}
-                              </div>
-                              <div className="bridge-pending-list">
-                                {renderPendingCards(visiblePending)}
-                              </div>
-                            </section>
-                          )}
-
-                          {shapingTriageWorks.length > 0 && (
-                            <section
-                              className="ledger-rail-section"
-                              data-testid="ledger-triage-section"
-                            >
-                              <div className="bridge-section-head">
-                                <div className="bridge-section-title-group">
-                                  <h3 className="bridge-section-title">
-                                    待整理分拣
-                                  </h3>
-                                  <span className="work-count-chip tnum">
-                                    {shapingTriageWorks.length}
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="ledger-triage-list">
-                                {shapingTriageWorks.map((item) => {
-                                  const hint = readIntakeTriageHint(item);
-                                  return (
-                                    <div
-                                      key={item.id}
-                                      className="ledger-triage-row"
-                                      data-testid={`ledger-triage-item-${item.id}`}
-                                    >
-                                      <button
-                                        type="button"
-                                        className="ledger-triage-main"
-                                        onClick={() =>
-                                          updateViewportMemory((prev) => ({
-                                            ...prev,
-                                            selectedNodeId: item.id,
-                                          }))
-                                        }
-                                      >
-                                        <WorkStatusMark
-                                          status={item.status}
-                                          size={11}
-                                          decorative
-                                        />
-                                        <span className="ledger-triage-title">
-                                          {item.title}
-                                        </span>
-                                      </button>
-                                      {hint?.summary && (
-                                        <div className="ledger-triage-hint">
-                                          {hint.summary}
-                                        </div>
-                                      )}
-                                      <div className="ledger-triage-actions">
-                                        <button
-                                          type="button"
-                                          className="work-btn work-btn-xs work-btn-secondary"
-                                          disabled={busyWorkId === item.id}
-                                          onClick={() =>
-                                            void handleAcceptTriageReady(item)
-                                          }
-                                        >
-                                          {hint?.suggestedProjectKey &&
-                                          !item.projectKey
-                                            ? `归入 ${hint.suggestedProjectKey}`
-                                            : "设为待开始"}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="work-btn work-btn-xs work-btn-ghost"
-                                          onClick={() =>
-                                            onSelectWorkId(
-                                              item.id,
-                                              effectiveHostId,
-                                            )
-                                          }
-                                        >
-                                          详情
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </section>
-                          )}
-                        </aside>
-                      )}
-                    </div>
-                  )}
-                </>
-              ) : ledgerTab === "lenses" ? (
+              </div>
+            </div>
+          ) : ledgerTab === "lenses" ? (
+            <div className="work-scroll">
+              <div className="work-container ledger-container">
                 <div
                   className="ledger-lenses-wrap"
                   data-testid="work-ledger-lenses"
@@ -2517,7 +3797,9 @@ export function WorkLedgerView({
                         type="button"
                         role="tab"
                         aria-selected={lensKind === tab.id}
-                        className={`work-lens-tab ${lensKind === tab.id ? "active" : ""}`}
+                        className={`work-lens-tab ${
+                          lensKind === tab.id ? "active" : ""
+                        }`}
                         onClick={() => setLensKind(tab.id)}
                         data-testid={`ledger-lens-tab-${tab.id}`}
                       >
@@ -2538,385 +3820,120 @@ export function WorkLedgerView({
                     onProposeEvolution={() => void handleProposeEvolution()}
                   />
                 </div>
-              ) : (
-                <>
-                  {banner && (
+              </div>
+            </div>
+          ) : (
+            <div className="ledger-workbench-body">
+              {banner && (
+                <div
+                  className={`work-notice-banner ledger-top-banner tone-${banner.tone}`}
+                  role="status"
+                >
+                  <span>{banner.text}</span>
+                  <button
+                    type="button"
+                    className="work-icon-btn"
+                    onClick={() => setBanner(null)}
+                    aria-label="关闭提示"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+
+              {hasAnyWorks && renderUnifiedFacetBar()}
+
+              <div
+                className={`ledger-split-workbench mode-${ledgerTab}${
+                  inspectedWork ? " has-drawer" : ""
+                }`}
+                data-testid="ledger-split-workbench"
+              >
+                <div
+                  className={`ledger-macro-pane${
+                    ledgerTab === "graph" ? " is-graph" : ""
+                  }`}
+                >
+                  {ledgerTab === "list" ? (
+                    renderListView()
+                  ) : ledgerTab === "board" ? (
+                    renderBoardView()
+                  ) : !hasAnyWorks ? (
+                    <div className="ledger-graph-empty-wrap">
+                      {renderQuickCaptureBar()}
+                      {renderZeroWorksOnboarding()}
+                    </div>
+                  ) : (
                     <div
-                      className={`work-notice-banner tone-${banner.tone}`}
-                      role="status"
+                      className="ledger-graph-stage"
+                      data-testid="ledger-graph-workspace"
                     >
-                      <span>{banner.text}</span>
-                      <button
-                        type="button"
-                        className="work-icon-btn"
-                        onClick={() => setBanner(null)}
-                        aria-label="关闭提示"
-                      >
-                        <X size={12} />
-                      </button>
+                      <WorkGraphView
+                        graph={hostGraph}
+                        loading={graphLoading}
+                        projectFilter={projectFilter}
+                        projects={allProjects}
+                        includeTerminal={graphIncludeTerminal}
+                        direction={graphDirection}
+                        onChangeProject={(project) =>
+                          updateViewportMemory((prev) => ({
+                            ...prev,
+                            projectFilter: project,
+                            selectedNodeId: null,
+                          }))
+                        }
+                        onToggleTerminal={(next) =>
+                          updateViewportMemory((prev) => ({
+                            ...prev,
+                            includeTerminal: next,
+                          }))
+                        }
+                        onChangeDirection={(dir) =>
+                          updateViewportMemory((prev) => ({
+                            ...prev,
+                            direction: dir,
+                          }))
+                        }
+                        onRefresh={() => void loadGraph(effectiveHostId)}
+                        onPeekWork={(id) =>
+                          updateViewportMemory((prev) => ({
+                            ...prev,
+                            selectedNodeId:
+                              prev.selectedNodeId === id ? null : id,
+                          }))
+                        }
+                        onSelectWork={(id) =>
+                          onSelectWorkId(id, effectiveHostId)
+                        }
+                        onBackgroundClick={() => {
+                          if (inspectedWorkId !== null) {
+                            closeStageDrawer();
+                          }
+                        }}
+                        selectedNodeId={inspectedWorkId}
+                        viewport={{
+                          panX: viewportMemory.panX,
+                          panY: viewportMemory.panY,
+                          zoom: viewportMemory.zoom,
+                        }}
+                        onViewportChange={handleGraphViewportChange}
+                        highlightedNodeIds={highlightedNodeIds}
+                        highlightLabel={effectiveHighlightLabel}
+                        onClearHighlight={handleClearHighlight}
+                        activeWorkIds={activeWorkIds}
+                        blockedWorkIds={blockedWorkIds}
+                        hideSidebar
+                      />
                     </div>
                   )}
+                </div>
 
-                  {renderQuickCaptureBar()}
-
-                  {/* Pending Attention Items */}
-                  {visiblePending.length > 0 ? (
-                    <section
-                      className="bridge-section"
-                      data-testid="bridge-pending-section"
-                      data-decision-queue="true"
-                    >
-                      <div className="bridge-section-head">
-                        <div className="bridge-section-title-group">
-                          <h3 className="bridge-section-title">待拍板</h3>
-                          <span className="bridge-count-pill is-attention tnum">
-                            {visiblePending.length}
-                          </span>
-                        </div>
-                        {deferredIds.length > 0 && (
-                          <button
-                            type="button"
-                            className="work-btn work-btn-xs work-btn-ghost"
-                            onClick={() => setDeferredIds([])}
-                          >
-                            显示已暂缓 ({deferredIds.length})
-                          </button>
-                        )}
-                      </div>
-                      <div className="bridge-pending-list">
-                        {renderPendingCards(visiblePending)}
-                      </div>
-                    </section>
-                  ) : (
-                    hasAnyWorks && (
-                      <div
-                        className="bridge-all-clear-strip"
-                        data-testid="bridge-all-clear"
-                      >
-                        <div className="bridge-all-clear-left">
-                          <CheckCircle2 size={14} aria-hidden="true" />
-                          <span>当前没有阻塞或待确认项</span>
-                        </div>
-                        {deferredIds.length > 0 && (
-                          <button
-                            type="button"
-                            className="work-btn work-btn-xs work-btn-ghost"
-                            onClick={() => setDeferredIds([])}
-                          >
-                            恢复已暂缓 ({deferredIds.length})
-                          </button>
-                        )}
-                      </div>
-                    )
-                  )}
-
-                  {/* Day-1 Zero-Works Empty State + Unbound Sessions */}
-                  {!hasAnyWorks &&
-                    (visiblePending.length === 0 ||
-                      unboundHostSessions.length > 0) &&
-                    renderZeroWorksOnboarding()}
-
-                  {bridgeData.connectedClusters.length > 0 && (
-                    <section
-                      className="bridge-section"
-                      data-testid="bridge-clusters-section"
-                    >
-                      <div className="bridge-section-head">
-                        <div className="bridge-section-title-group">
-                          <h3 className="bridge-section-title">关联事项组</h3>
-                          <span className="work-count-chip tnum">
-                            {bridgeData.connectedClusters.length}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="bridge-clusters-list">
-                        {bridgeData.connectedClusters.map((cluster) => (
-                          <div
-                            key={cluster.id}
-                            className="bridge-cluster-card"
-                            data-testid="bridge-cluster-card"
-                          >
-                            <div className="bridge-cluster-head">
-                              <div className="bridge-cluster-ws-list">
-                                {cluster.workspaces.length > 0 ? (
-                                  cluster.workspaces.map((ws) => (
-                                    <span key={ws} className="bridge-ws-chip">
-                                      {ws}
-                                    </span>
-                                  ))
-                                ) : (
-                                  <span className="bridge-ws-chip is-unmounted">
-                                    跨工作区
-                                  </span>
-                                )}
-                              </div>
-                              <span className="bridge-subtask-badge tnum">
-                                子项 {cluster.subtaskProgress.done}/
-                                {cluster.subtaskProgress.total} 完成
-                              </span>
-                            </div>
-
-                            <div className="bridge-cluster-chain">
-                              {cluster.nodes.map((node, idx) => (
-                                <div
-                                  key={node.work.id}
-                                  className="bridge-chain-step"
-                                >
-                                  {idx > 0 && (
-                                    <span
-                                      className="bridge-chain-arrow"
-                                      aria-hidden="true"
-                                    >
-                                      →
-                                    </span>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className={`bridge-chain-node status-${node.work.status}`}
-                                    onClick={() =>
-                                      onSelectWorkId(
-                                        node.work.id,
-                                        effectiveHostId,
-                                      )
-                                    }
-                                    data-testid={`bridge-work-node-${node.work.id}`}
-                                  >
-                                    <WorkStatusMark
-                                      status={node.work.status}
-                                      size={12}
-                                      decorative
-                                    />
-                                    <span className="bridge-chain-node-title">
-                                      {node.work.title}
-                                    </span>
-                                    <span className="bridge-chain-node-status">
-                                      {WORK_STATUS_LABEL[node.work.status]}
-                                    </span>
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* Standalone Works */}
-                  {bridgeData.standaloneWorks.length > 0 && (
-                    <section
-                      className="bridge-section"
-                      data-testid="bridge-standalone-section"
-                    >
-                      <div className="bridge-section-head">
-                        <div className="bridge-section-title-group">
-                          <h3 className="bridge-section-title">独立事项</h3>
-                          <span className="work-count-chip tnum">
-                            {bridgeData.standaloneWorks.length}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="bridge-standalone-list">
-                        {bridgeData.standaloneWorks.map((node) => {
-                          const isExpanded = expandedWorkId === node.work.id;
-                          return (
-                            <div
-                              key={node.work.id}
-                              className="ledger-work-item"
-                              data-testid={`bridge-standalone-${node.work.id}`}
-                            >
-                              <div className="bridge-standalone-row">
-                                <button
-                                  type="button"
-                                  className="bridge-standalone-main"
-                                  onClick={() =>
-                                    onSelectWorkId(
-                                      node.work.id,
-                                      effectiveHostId,
-                                    )
-                                  }
-                                >
-                                  <WorkStatusMark
-                                    status={node.work.status}
-                                    size={12}
-                                    decorative
-                                  />
-                                  <span className="bridge-standalone-title">
-                                    {node.work.title}
-                                  </span>
-                                  <span className="bridge-ws-chip is-compact">
-                                    {node.workspaceLabel ?? "未绑定目录"}
-                                  </span>
-                                  <span
-                                    className={`bridge-standalone-status status-${node.work.status}`}
-                                  >
-                                    {WORK_STATUS_LABEL[node.work.status]}
-                                  </span>
-                                  {node.subtaskProgress.total > 0 && (
-                                    <span className="bridge-subtask-inline tnum">
-                                      {node.subtaskProgress.done}/
-                                      {node.subtaskProgress.total}
-                                    </span>
-                                  )}
-                                </button>
-                                <div className="ledger-row-actions">
-                                  <button
-                                    type="button"
-                                    className="work-btn work-btn-xs work-btn-ghost"
-                                    onClick={() =>
-                                      setExpandedWorkId(
-                                        isExpanded ? null : node.work.id,
-                                      )
-                                    }
-                                    data-testid={`ledger-expand-${node.work.id}`}
-                                  >
-                                    {isExpanded ? "收起卡片" : "详情"}
-                                  </button>
-                                  {onAskMetis && (
-                                    <button
-                                      type="button"
-                                      className="work-btn work-btn-xs work-btn-secondary"
-                                      onClick={() =>
-                                        onAskMetis({
-                                          work: node.work,
-                                          hostId: effectiveHostId,
-                                        })
-                                      }
-                                      data-testid={`ledger-ask-${node.work.id}`}
-                                    >
-                                      问 Metis
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                              {isExpanded && (
-                                <div className="ledger-expanded-card">
-                                  <WorkGlassCard
-                                    work={node.work}
-                                    card={node.card}
-                                    allWorks={allKnownWorks}
-                                    hostWorkspaces={
-                                      activeHost?.workspaceEntries ?? []
-                                    }
-                                    busy={busyWorkId === node.work.id}
-                                    defaultExpanded
-                                    onQuickAction={handleQuickWorkAction}
-                                    onLifeCheckIn={handleLifeCheckIn}
-                                    onRequestFriction={handleRequestFriction}
-                                    onMountWorkspace={handleMountWorkspace}
-                                    onInheritHeritage={async () => {}}
-                                    onOpenL3={(workId, artifactId) =>
-                                      setDetailDrawerTarget({
-                                        workId,
-                                        artifactId,
-                                      })
-                                    }
-                                    onOpenAsk={
-                                      onAskMetis
-                                        ? (work, quote) =>
-                                            onAskMetis({
-                                              work,
-                                              quote,
-                                              hostId: effectiveHostId,
-                                            })
-                                        : undefined
-                                    }
-                                    onOpenFile={onOpenFile}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* Collapsible Recent Feed */}
-                  {bridgeData.recentAutonomousFeed.length > 0 && (
-                    <section
-                      className="bridge-feed-section"
-                      data-testid="bridge-feed-section"
-                    >
-                      <button
-                        type="button"
-                        className="bridge-feed-toggle"
-                        aria-expanded={feedOpen}
-                        onClick={() => setFeedOpen((v) => !v)}
-                      >
-                        <div className="bridge-section-title-group">
-                          {feedOpen ? (
-                            <ChevronDown size={13} aria-hidden="true" />
-                          ) : (
-                            <ChevronRight size={13} aria-hidden="true" />
-                          )}
-                          <h3 className="bridge-section-title">近期动态</h3>
-                          <span className="work-count-chip tnum">
-                            {bridgeData.recentAutonomousFeed.length}
-                          </span>
-                        </div>
-                      </button>
-
-                      {feedOpen && (
-                        <div className="bridge-feed-list">
-                          {bridgeData.recentAutonomousFeed.map((entry) => (
-                            <div key={entry.id} className="bridge-feed-row">
-                              <span className="bridge-feed-time mono tnum">
-                                {formatBridgeClockTime(entry.ts)}
-                              </span>
-                              <span className="bridge-feed-summary">
-                                {entry.summary}
-                              </span>
-                              <span className="bridge-feed-rel mono tnum">
-                                {formatBridgeRelativeTime(entry.ts)}
-                              </span>
-                              {entry.workId && (
-                                <button
-                                  type="button"
-                                  className="bridge-feed-jump"
-                                  onClick={() =>
-                                    onSelectWorkId(
-                                      entry.workId!,
-                                      effectiveHostId,
-                                    )
-                                  }
-                                >
-                                  查看
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-                  )}
-                </>
-              )}
+                {/* Unified Docked Right Micro Stage & Artifact Drawer */}
+                {renderUnifiedStageDrawer()}
+              </div>
             </div>
-          </div>
+          )}
         </div>
-      )}
-
-      {detailDrawerTarget && (
-        <WorkL3Drawer
-          nodeId={effectiveHostId}
-          workId={detailDrawerTarget.workId}
-          initialArtifactId={detailDrawerTarget.artifactId}
-          onClose={() => setDetailDrawerTarget(null)}
-          onSelectWork={(id) => {
-            setDetailDrawerTarget(null);
-            onSelectWorkId(id, effectiveHostId);
-          }}
-          onOpenAsk={
-            onAskMetis
-              ? (work, quote) => {
-                  setDetailDrawerTarget(null);
-                  onAskMetis({ work, quote, hostId: effectiveHostId });
-                }
-              : undefined
-          }
-          onOpenFile={onOpenFile}
-        />
       )}
 
       <CapabilityPacksModal
@@ -2931,7 +3948,7 @@ export function WorkLedgerView({
 
       {frictionRequest && (
         <WorkFrictionConfirm
-          key={`${frictionRequest.work.id}:${frictionRequest.action}`}
+          key={`${frictionRequest.work.id}:${frictionRequest.action}:${frictionRequest.batchWorks?.length ?? 1}`}
           request={frictionRequest}
           busy={frictionBusy}
           error={frictionError}
@@ -2942,5 +3959,25 @@ export function WorkLedgerView({
         />
       )}
     </section>
+  );
+}
+
+function ChevronLeftMini() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M10 3.5 L5.5 8 L10 12.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }

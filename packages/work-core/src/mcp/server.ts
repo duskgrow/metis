@@ -6,7 +6,9 @@ import { ALL_MCP_VERBS, type McpVerb, READ_ONLY_MCP_VERBS } from '../ports/index
 import type { WorkDispatcher } from '../scheduler/dispatcher.ts'
 import type { DecayingReviewRating } from '../scheduler/frontier.ts'
 import {
+  ARTIFACT_ENCODINGS,
   ARTIFACT_KINDS,
+  type ArtifactEncoding,
   type ArtifactId,
   type ArtifactKind,
   AUTONOMY_LEVELS,
@@ -17,8 +19,10 @@ import {
   type GuardOverride,
   type RunId,
   WORK_CADENCES,
+  WORK_EDGE_SOURCES,
   WORK_STATUSES,
   type WorkCadence,
+  type WorkEdgeSource,
   type WorkId,
   WorkKernelError,
   WORKSPACE_DRIVER_KINDS,
@@ -125,13 +129,24 @@ export const WORK_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'work_signal',
-    description: 'Emit human_action, friction, andon, review_rating, or ack_read signal.',
+    description: 'Emit structured work signal, blocker, split proposal, or artifact report.',
     inputSchema: {
       type: 'object',
       properties: {
         op: {
           type: 'string',
-          enum: ['human_action', 'friction', 'andon', 'review_rating', 'ack_read'],
+          enum: [
+            'human_action',
+            'friction',
+            'andon',
+            'review_rating',
+            'ack_read',
+            'stage_ready',
+            'needs_input',
+            'propose_split',
+            'report_blocker',
+            'report_artifact',
+          ],
         },
         workId: { type: 'string' },
         runId: { type: 'string' },
@@ -576,11 +591,13 @@ export function createWorkMcpServer(
           const removed = kernel.removeEdge(fromId, toId, kind, actor)
           return { removed, fromId, kind, toId }
         }
+        const source = asEnum<WorkEdgeSource>(data.source, WORK_EDGE_SOURCES, 'edge source')
         const edge = kernel.addEdge({
           fromId,
           toId,
           kind,
           reason: asOptionalString(data.reason),
+          source,
           runId: asOptionalString(data.runId) as RunId | undefined,
           actor,
           override,
@@ -641,6 +658,12 @@ export function createWorkMcpServer(
           asOptionalString(data.l1Summary ?? data.l1) ??
           (content ? content.slice(0, 160) : title)
         const l2Detail = asRecord(data.l2Detail ?? data.l2)
+        const stage = asEnum<WorkStatus>(data.stage, WORK_STATUSES, 'artifact stage')
+        const encoding = asEnum<ArtifactEncoding>(
+          data.encoding,
+          ARTIFACT_ENCODINGS,
+          'artifact encoding',
+        )
         const artifact = kernel.recordArtifact({
           workId,
           runId: asOptionalString(data.runId) as RunId | undefined,
@@ -649,6 +672,11 @@ export function createWorkMcpServer(
           content,
           l1Summary,
           l2Detail,
+          stage,
+          originRoleId: asOptionalString(data.originRoleId),
+          mimeType: asOptionalString(data.mimeType),
+          encoding,
+          sourceRef: asOptionalString(data.sourceRef),
           actor,
         })
         return { artifact }
@@ -911,7 +939,18 @@ export function createWorkMcpServer(
     if (!op) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal requires string field "op"')
     }
-    const workId = (asOptionalString(args.workId) as WorkId | undefined) ?? boundWorkId ?? null
+    if (args.workId !== undefined && typeof args.workId !== 'string') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal "workId" must be a string')
+    }
+    const requestedWorkId = asOptionalString(args.workId) as WorkId | undefined
+    if (boundWorkId && requestedWorkId && requestedWorkId !== boundWorkId) {
+      throw new WorkKernelError(
+        'ERR_FORBIDDEN_IN_ASK_MODE',
+        `ERR_FORBIDDEN_IN_ASK_MODE: work_signal(${op}) for work '${requestedWorkId}' is forbidden for server bound to work '${boundWorkId}'`,
+        { role, tool: 'work_signal', op, workId: requestedWorkId, boundWorkId },
+      )
+    }
+    const workId = requestedWorkId ?? boundWorkId ?? null
     if (args.runId !== undefined && typeof args.runId !== 'string') {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'work_signal "runId" must be a string')
     }
@@ -1042,6 +1081,96 @@ export function createWorkMcpServer(
         }
         const run = kernel.repo.ackRunInputsRead(targetRunId, count)
         return { run }
+      }
+      // Structured Work OS v2 readOnly-safe signal ops (allowed for planner/worker/explorer/reviewer without work_mutate!)
+      case 'stage_ready': {
+        const targetStage = asOptionalString(payload.targetStage ?? payload.stage) ?? null
+        const event = kernel.repo.appendEvent({
+          workId,
+          runId: runId ?? boundRunId,
+          actor,
+          type: 'signal.stage_ready',
+          payload: {
+            summary: summary || 'Stage ready signal emitted',
+            targetStage,
+            ...payload,
+          },
+        })
+        return { event }
+      }
+      case 'needs_input': {
+        const event = kernel.repo.appendEvent({
+          workId,
+          runId: runId ?? boundRunId,
+          actor,
+          type: 'signal.needs_input',
+          payload: {
+            summary: summary || asOptionalString(payload.question) || 'Human input requested',
+            ...payload,
+          },
+        })
+        return { event }
+      }
+      case 'propose_split': {
+        const validation =
+          workId && kernel.getWork(workId) && Array.isArray(payload.children)
+            ? kernel.validateDecompositionProposal({
+                parentId: workId,
+                actor,
+                children: payload.children as readonly {
+                  readonly tempId?: string
+                  readonly title: string
+                }[],
+                parentMetrics:
+                  payload.parentMetrics && typeof payload.parentMetrics === 'object'
+                    ? (payload.parentMetrics as Record<string, unknown>)
+                    : undefined,
+              })
+            : undefined
+        const event = kernel.repo.appendEvent({
+          workId,
+          runId: runId ?? boundRunId,
+          actor,
+          type: 'signal.propose_split',
+          payload: {
+            summary: summary || 'Split proposal submitted',
+            ...(validation ? { validationValid: validation.valid } : {}),
+            ...payload,
+          },
+        })
+        return validation ? { event, validation } : { event }
+      }
+      case 'report_blocker': {
+        const event = kernel.repo.appendEvent({
+          workId,
+          runId: runId ?? boundRunId,
+          actor,
+          type: 'signal.report_blocker',
+          payload: {
+            summary: summary || asOptionalString(payload.reason) || 'Blocker reported',
+            blockerWorkId: asOptionalString(payload.blockerWorkId) ?? null,
+            kind: asOptionalString(payload.kind) ?? 'external',
+            ...payload,
+          },
+        })
+        return { event }
+      }
+      case 'report_artifact': {
+        const event = kernel.repo.appendEvent({
+          workId,
+          runId: runId ?? boundRunId,
+          actor,
+          type: 'signal.report_artifact',
+          payload: {
+            summary: summary || asOptionalString(payload.title) || 'Artifact reported',
+            kind: asOptionalString(payload.kind) ?? null,
+            title: asOptionalString(payload.title) ?? null,
+            path: asOptionalString(payload.path) ?? null,
+            verdict: asOptionalString(payload.verdict) ?? null,
+            ...payload,
+          },
+        })
+        return { event }
       }
       default:
         throw new WorkKernelError('ERR_INVALID_INPUT', `Unknown work_signal op '${op}'`)

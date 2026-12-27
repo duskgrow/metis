@@ -818,4 +818,44 @@ describe('workbenchNavStack viewport-memory helpers', () => {
     assert.equal(invalidTruncate.matchedIndex, -1)
     assert.equal(invalidTruncate.stack, stack)
   })
+
+  it("preserves 'board' ledgerTab across L0 -> L2 -> back pop and breadcrumb truncation", () => {
+    const boardViewport = createDefaultGraphViewportMemory({
+      projectFilter: 'metis',
+      selectedNodeId: 'wrk_board_1',
+    })
+
+    let stack: readonly WorkbenchNavStop[] = []
+    stack = pushWorkbenchNavStop(stack, {
+      layer: 'L0_overview',
+      hostId: 'local',
+      ledgerTab: 'board',
+      viewport: boardViewport,
+    })
+    stack = pushWorkbenchNavStop(stack, {
+      layer: 'L2_work',
+      hostId: 'local',
+      workId: 'wrk_board_1',
+    })
+
+    const poppedWork = popWorkbenchNavStop(stack)
+    assert.equal(poppedWork.stop?.layer, 'L2_work')
+
+    const poppedBoard = popWorkbenchNavStop(poppedWork.stack)
+    assert.equal(poppedBoard.stop?.layer, 'L0_overview')
+    if (poppedBoard.stop?.layer === 'L0_overview') {
+      assert.equal(poppedBoard.stop.ledgerTab, 'board')
+      assert.deepEqual(poppedBoard.stop.viewport, boardViewport)
+    }
+
+    const truncatedBoard = truncateWorkbenchNavStackTo(stack, {
+      layer: 'L0_overview',
+      ledgerTab: 'board',
+    })
+    assert.equal(truncatedBoard.matchedIndex, 0)
+    assert.equal(truncatedBoard.stop?.layer, 'L0_overview')
+    if (truncatedBoard.stop?.layer === 'L0_overview') {
+      assert.equal(truncatedBoard.stop.ledgerTab, 'board')
+    }
+  })
 })

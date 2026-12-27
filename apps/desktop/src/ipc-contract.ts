@@ -63,6 +63,9 @@ import type {
   WorkAskResponse,
   WorkAskStatusQuery,
   WorkAskStatusResponse,
+  WorkAutopilotResponse,
+  WorkAutopilotStatusDto,
+  WorkAutopilotUpdateRequest,
   WorkBridgeClusterDto,
   WorkBridgeFeedItemDto,
   WorkBridgeNodeDto,
@@ -337,6 +340,8 @@ export const METIS_IPC_CHANNELS = {
   workPacks: "metis:work:packs",
   workStream: "metis:work:stream",
   workDispatch: "metis:work:dispatch",
+  workAutopilotGet: "metis:work:autopilotGet",
+  workAutopilotUpdate: "metis:work:autopilotUpdate",
   workTriage: "metis:work:triage",
   workSidecarThreads: "metis:work:sidecarThreads",
   workSidecarThreadGet: "metis:work:sidecarThreadGet",
@@ -1234,6 +1239,12 @@ export type WorkStreamIpcResponse =
       readonly latestStreamSeq: number;
     });
 
+export type WorkAutopilotIpcResponse =
+  | (WorkAutopilotResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly autopilot: WorkAutopilotStatusDto;
+    });
+
 export type WorkSidecarThreadsIpcResponse =
   | (SidecarThreadsResponse & { readonly supported?: true })
   | (WorkUnsupportedPayload & {
@@ -1289,6 +1300,10 @@ export interface WorkStreamIpcRequest
 export interface WorkDispatchIpcRequest
   extends NodeScopedRequest,
     WorkDispatchRequest {}
+export type WorkAutopilotGetIpcRequest = NodeScopedRequest;
+export interface WorkAutopilotUpdateIpcRequest
+  extends NodeScopedRequest,
+    WorkAutopilotUpdateRequest {}
 export interface WorkTriageIpcRequest
   extends NodeScopedRequest,
     WorkTriageRequest {}
@@ -1668,6 +1683,12 @@ export interface MetisDesktopBridge {
     dispatch(
       req: WorkDispatchIpcRequest,
     ): Promise<IpcResult<WorkDispatchResponse>>;
+    autopilotGet(
+      req: WorkAutopilotGetIpcRequest,
+    ): Promise<IpcResult<WorkAutopilotIpcResponse>>;
+    autopilotUpdate(
+      req: WorkAutopilotUpdateIpcRequest,
+    ): Promise<IpcResult<WorkAutopilotResponse>>;
     triage(req: WorkTriageIpcRequest): Promise<IpcResult<WorkTriageResponse>>;
     sidecarThreads(
       req: WorkSidecarThreadsIpcRequest,

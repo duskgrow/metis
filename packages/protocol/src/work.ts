@@ -48,6 +48,7 @@ export const METIS_WORK_ROUTES = {
   sidecarCancel: '/api/metis/work/sidecar/cancel',
   sidecarEvents: '/api/metis/work/sidecar/events',
   sidecarPromote: '/api/metis/work/sidecar/promote',
+  autopilot: '/api/metis/work/autopilot',
 } as const
 
 export const METIS_WORKSPACE_FILE_ROUTE = '/api/metis/workspace-file' as const
@@ -65,6 +66,7 @@ export type WorkArtifactId = `art_${string}`
 export type WorkEventId = `evt_${string}`
 export type WorkMountId = `mnt_${string}`
 export type WorkCardId = `crd_${string}`
+export type WorkLeaseId = `lse_${string}`
 
 export const WORK_STATUSES = [
   'shaping',
@@ -142,6 +144,134 @@ export function parseWorkEdgeKind(value: unknown): WorkEdgeKind | undefined {
   return WORK_EDGE_KINDS.find((kind) => kind === normalized)
 }
 
+export const WORK_EDGE_SOURCES = [
+  'human',
+  'planner',
+  'intake',
+  'hotspot',
+  'runtime',
+  'supersede',
+  'system',
+] as const
+export type WorkEdgeSource = (typeof WORK_EDGE_SOURCES)[number]
+
+export function parseWorkEdgeSource(value: unknown): WorkEdgeSource | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_EDGE_SOURCES.find((source) => source === normalized)
+}
+
+export const WORK_SIZING_TIERS = ['atomic', 'milestone', 'epic'] as const
+export type WorkSizingTier = (typeof WORK_SIZING_TIERS)[number]
+
+export function parseWorkSizingTier(value: unknown): WorkSizingTier | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_SIZING_TIERS.find((tier) => tier === normalized)
+}
+
+export const WORK_DECOMPOSITION_BOUNDARY_REASONS = [
+  'cross_workspace',
+  'independent_deliverable',
+  'external_gate',
+  'multi_milestone',
+] as const
+export type WorkDecompositionBoundaryReason =
+  (typeof WORK_DECOMPOSITION_BOUNDARY_REASONS)[number]
+
+export function parseWorkDecompositionBoundaryReason(
+  value: unknown,
+): WorkDecompositionBoundaryReason | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_DECOMPOSITION_BOUNDARY_REASONS.find((reason) => reason === normalized)
+}
+
+export const WORK_ISOLATION_KINDS = [
+  'none',
+  'git_worktree',
+  'vcs_checkout',
+  'copy_on_write',
+] as const
+export type WorkIsolationKind = (typeof WORK_ISOLATION_KINDS)[number]
+
+export function parseWorkIsolationKind(value: unknown): WorkIsolationKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_ISOLATION_KINDS.find((kind) => kind === normalized)
+}
+
+export const WORK_LEASE_ACCESS_MODES = ['read_only', 'read_write'] as const
+export type WorkLeaseAccess = (typeof WORK_LEASE_ACCESS_MODES)[number]
+
+export function parseWorkLeaseAccess(value: unknown): WorkLeaseAccess | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_LEASE_ACCESS_MODES.find((mode) => mode === normalized)
+}
+
+export const WORK_LEASE_STATUSES = ['active', 'released', 'orphaned'] as const
+export type WorkLeaseStatus = (typeof WORK_LEASE_STATUSES)[number]
+
+export function parseWorkLeaseStatus(value: unknown): WorkLeaseStatus | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_LEASE_STATUSES.find((status) => status === normalized)
+}
+
+export const WORK_LIVE_EXECUTION_STATES = [
+  'idle',
+  'queued',
+  'running',
+  'discussing',
+  'waiting_human',
+  'needs_input',
+  'auditing',
+  'awaiting_human',
+  'paused',
+  'stalled',
+  'failed',
+] as const
+export type WorkLiveExecutionState = (typeof WORK_LIVE_EXECUTION_STATES)[number]
+
+export function parseWorkLiveExecutionState(value: unknown): WorkLiveExecutionState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_LIVE_EXECUTION_STATES.find((state) => state === normalized)
+}
+
+export const WORK_STOP_REASONS = [
+  'completed',
+  'ready_for_review',
+  'needs_input',
+  'waiting_approval',
+  'stalled',
+  'user_paused',
+  'error',
+  'quota_exceeded',
+  'blocked_external',
+  'superseded',
+  'composted',
+] as const
+export type WorkStopReason = (typeof WORK_STOP_REASONS)[number]
+
+export function parseWorkStopReason(value: unknown): WorkStopReason | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_STOP_REASONS.find((reason) => reason === normalized)
+}
+
+export const WORK_DISPATCH_ISOLATION_MODES = ['auto', 'isolated', 'in_place'] as const
+export type WorkDispatchIsolationMode = (typeof WORK_DISPATCH_ISOLATION_MODES)[number]
+
+export function parseWorkDispatchIsolationMode(
+  value: unknown,
+): WorkDispatchIsolationMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_DISPATCH_ISOLATION_MODES.find((mode) => mode === normalized)
+}
+
 export const WORK_RUN_KINDS = ['execute', 'ask', 'audit', 'router', 'hygiene'] as const
 export type WorkRunKind = (typeof WORK_RUN_KINDS)[number]
 
@@ -166,9 +296,14 @@ export const WORK_ARTIFACT_KINDS = [
   'proof',
   'digest',
   'note',
+  'review',
+  'media',
 ] as const
 
 export type WorkArtifactKind = (typeof WORK_ARTIFACT_KINDS)[number]
+
+export const WORK_ARTIFACT_ENCODINGS = ['utf8', 'base64', 'binary'] as const
+export type WorkArtifactEncoding = (typeof WORK_ARTIFACT_ENCODINGS)[number]
 
 export function parseWorkArtifactKind(value: unknown): WorkArtifactKind | undefined {
   if (typeof value !== 'string') return undefined
@@ -247,6 +382,9 @@ export const WORK_ACTION_TYPES = [
   'review_rating',
   'resolve_conflict',
   'add_artifact',
+  'override_block',
+  'materialize_split',
+  'reawaken',
 ] as const
 
 export type WorkActionType = (typeof WORK_ACTION_TYPES)[number]
@@ -393,6 +531,88 @@ export interface WorkMountDto {
   readonly createdAt: string
 }
 
+export interface WorkWorkspaceCapabilitiesDto {
+  readonly driver: WorkWorkspaceDriverKind
+  readonly supportsIsolatedCheckout: boolean
+  readonly isolationKind: WorkIsolationKind
+  readonly supportsBranchRef: boolean
+  readonly supportsDiff: boolean
+  readonly supportsPublishReview: boolean
+  readonly supportsConcurrentWriteLeases: boolean
+}
+
+export interface WorkExecutionLeaseDto {
+  readonly id: WorkLeaseId
+  readonly mountId: WorkMountId
+  readonly workId: WorkId
+  readonly runId: WorkRunId | null
+  readonly checkoutPath: string
+  readonly isolationKind: WorkIsolationKind
+  readonly access: WorkLeaseAccess
+  readonly status: WorkLeaseStatus
+  readonly baseRef: string | null
+  readonly refName: string | null
+  readonly metadata: Readonly<Record<string, unknown>>
+  readonly createdAt: string
+  readonly releasedAt: string | null
+}
+
+export interface WorkLiveExecutionDto {
+  readonly state: WorkLiveExecutionState
+  readonly runId: WorkRunId | null
+  readonly sessionId: string | null
+  readonly roleId: string | null
+  readonly stage: WorkStatus | null
+  readonly stopReason: WorkStopReason | null
+  readonly summary: string | null
+  readonly updatedAt: string | null
+}
+
+export interface WorkExpectedOutputDto {
+  readonly kind?: string
+  readonly title: string
+  readonly path?: string
+  readonly verification?: string
+}
+
+export interface WorkDecompositionChildProposalDto {
+  readonly tempId?: string
+  readonly title: string
+  readonly summary?: string
+  readonly livingSpec?: string
+  readonly acceptance?: readonly string[]
+  readonly expectedOutputs?: readonly WorkExpectedOutputDto[]
+  readonly boundaryReason?: WorkDecompositionBoundaryReason
+  readonly dependsOn?: readonly string[]
+  readonly estimatedFiles?: number
+  readonly estimatedRuns?: number
+  readonly crossesSubsystems?: boolean
+  readonly parallelizableSlices?: number
+  readonly skipShaping?: boolean
+}
+
+export interface WorkDecompositionProposalDto {
+  readonly parentId: WorkId
+  readonly summary?: string
+  readonly children: readonly WorkDecompositionChildProposalDto[]
+  readonly parentMetrics?: {
+    readonly crossesSubsystems?: boolean
+    readonly parallelizableSlices?: number
+    readonly estimatedFiles?: number
+  }
+}
+
+export interface WorkAutopilotStatusDto {
+  readonly enabled: boolean
+  readonly paused: boolean
+  readonly pausedReason?: string | null
+  readonly pausedAt?: string | null
+  readonly activeAutoRuns: number
+  readonly maxAutoConcurrency: number
+  readonly lastHygieneAt?: string | null
+  readonly lastSchedulerTickAt?: string | null
+}
+
 export interface WorkRecordDto {
   readonly id: WorkId
   readonly title: string
@@ -408,6 +628,10 @@ export interface WorkRecordDto {
   readonly acceptance: readonly string[]
   readonly anchors: readonly WorkRealityAnchorDto[]
   readonly traits: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutputDto[]
+  readonly sizingTier?: WorkSizingTier | null
+  readonly liveExecution?: WorkLiveExecutionDto | null
+  readonly activeLeases?: readonly WorkExecutionLeaseDto[]
   readonly priorityScore: number
   readonly ttlAt: string | null
   readonly revision: number
@@ -420,6 +644,7 @@ export interface WorkEdgeDto {
   readonly toId: WorkId
   readonly kind: WorkEdgeKind
   readonly reason: string
+  readonly source?: WorkEdgeSource
   readonly createdAt: string
 }
 
@@ -434,6 +659,9 @@ export interface WorkRunDto {
   readonly spawnsUsed: number
   readonly contextWatermark: number
   readonly summary: string
+  readonly leaseId?: WorkLeaseId | null
+  readonly stopReason?: WorkStopReason | null
+  readonly stage?: WorkStatus | null
   readonly startedAt: string
   readonly endedAt: string | null
 }
@@ -449,6 +677,12 @@ export interface WorkArtifactDto {
   readonly freshness: WorkArtifactFreshness
   readonly l1Summary: string
   readonly l2Detail: Readonly<Record<string, unknown>>
+  readonly stage?: WorkStatus | null
+  readonly originRoleId?: string | null
+  readonly mimeType?: string | null
+  readonly byteLength?: number | null
+  readonly encoding?: WorkArtifactEncoding | null
+  readonly sourceRef?: string | null
   readonly createdAt: string
 }
 
@@ -457,6 +691,8 @@ export interface WorkArtifactCasContentDto {
   readonly truncated: boolean
   readonly totalBytes: number
   readonly contentHash: string
+  readonly encoding?: 'utf8' | 'base64'
+  readonly mimeType?: string
 }
 
 export interface WorkEventDto {
@@ -518,6 +754,10 @@ export interface WorkGlassBoxCardDto {
     readonly artifactRefs: ReadonlyArray<{
       readonly artifactId: WorkArtifactId
       readonly kind: WorkArtifactKind
+      readonly title?: string
+      readonly stage?: WorkStatus
+      readonly mimeType?: string
+      readonly originRoleId?: string
       readonly contentHash: string
       readonly uri: string
     }>
@@ -787,9 +1027,14 @@ export interface WorkCreateRequest {
   readonly acceptance?: readonly string[]
   readonly anchors?: readonly WorkRealityAnchorDto[]
   readonly traits?: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutputDto[]
+  readonly sizingTier?: WorkSizingTier | null
   readonly priorityScore?: number
   readonly ttlAt?: string | null
   readonly parentId?: WorkId
+  readonly blockedByIds?: readonly WorkId[]
+  readonly skipShaping?: boolean
+  readonly edgeSource?: WorkEdgeSource
   readonly runId?: WorkRunId
   readonly crossesBoundary?: boolean
   readonly estimatedRuns?: number
@@ -834,6 +1079,8 @@ export interface WorkDetailResponse {
   readonly heritagePreview: WorkHeritageBundleDto
   readonly mount: WorkMountDto | null
   readonly linkedCwd: string | null
+  readonly leases?: readonly WorkExecutionLeaseDto[]
+  readonly workspaceCapabilities?: WorkWorkspaceCapabilitiesDto | null
 }
 
 // 5. POST /api/metis/work/item/update
@@ -852,6 +1099,8 @@ export interface WorkUpdateRequest {
   readonly acceptance?: readonly string[]
   readonly anchors?: readonly WorkRealityAnchorDto[]
   readonly traits?: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutputDto[]
+  readonly sizingTier?: WorkSizingTier | null
   readonly priorityScore?: number
   readonly ttlAt?: string | null
   readonly expectedRevision?: number
@@ -883,6 +1132,11 @@ export interface WorkActionArtifactInputDto {
   readonly depAnchors?: readonly WorkRealityAnchorDto[]
   readonly freshness?: WorkArtifactFreshness
   readonly runId?: WorkRunId | null
+  readonly stage?: WorkStatus | null
+  readonly originRoleId?: string | null
+  readonly mimeType?: string | null
+  readonly encoding?: WorkArtifactEncoding | null
+  readonly sourceRef?: string | null
 }
 
 export interface WorkActionRequest {
@@ -925,6 +1179,10 @@ export interface WorkActionRequest {
   /** Optional TTL or priority adjustments for `defer`. */
   readonly ttlAt?: string | null
   readonly priorityScore?: number
+  /** Blocker work ID for `override_block` (1-click ignore false blocker). */
+  readonly blockerWorkId?: WorkId
+  /** Decomposition proposal payload for `materialize_split`. */
+  readonly proposal?: WorkDecompositionProposalDto
 }
 
 export interface WorkActionResponse {
@@ -967,6 +1225,7 @@ export interface WorkEdgeMutateRequest {
   readonly toId: WorkId
   readonly kind: WorkEdgeKind
   readonly reason?: string
+  readonly source?: WorkEdgeSource
   readonly runId?: WorkRunId
   readonly actor?: string
   readonly override?: WorkGuardOverrideDto
@@ -1680,6 +1939,8 @@ export interface WorkDispatchRequest {
   readonly projectKey?: string | null
   readonly cwd: string
   readonly roleId?: WorkDispatchRoleId
+  readonly isolation?: WorkDispatchIsolationMode
+  readonly planFirst?: boolean
   readonly createWorktree?: boolean
   readonly worktreeBranch?: string
   readonly baseBranch?: string
@@ -1699,8 +1960,21 @@ export interface WorkDispatchResponse {
   readonly cwd: string
   readonly card?: WorkGlassBoxCardDto
   readonly mount?: WorkMountDto | null
+  readonly lease?: WorkExecutionLeaseDto | null
   readonly worktreeCreated?: boolean
   readonly clientRequestId?: string
+}
+
+// 24b. GET / POST /api/metis/work/autopilot
+export interface WorkAutopilotUpdateRequest {
+  readonly paused: boolean
+  readonly reason?: string
+  readonly actor?: string
+}
+
+export interface WorkAutopilotResponse {
+  readonly ok: true
+  readonly autopilot: WorkAutopilotStatusDto
 }
 
 // 25. POST /api/metis/work/triage

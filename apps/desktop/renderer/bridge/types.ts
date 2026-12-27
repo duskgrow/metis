@@ -246,6 +246,30 @@ import type {
   WorkspaceFileWriteResponse,
 } from "@metis/protocol/work";
 import type {
+  WorkArtifactEncoding,
+  WorkAutopilotResponse,
+  WorkAutopilotStatusDto,
+  WorkAutopilotUpdateRequest,
+  WorkDecompositionBoundaryReason,
+  WorkDecompositionChildProposalDto,
+  WorkDecompositionProposalDto,
+  WorkDispatchIsolationMode,
+  WorkDispatchRoleId,
+  WorkEdgeSource,
+  WorkExecutionLeaseDto,
+  WorkExpectedOutputDto,
+  WorkIsolationKind,
+  WorkLeaseAccess,
+  WorkLeaseId,
+  WorkLeaseStatus,
+  WorkLiveExecutionDto,
+  WorkLiveExecutionState,
+  WorkSizingTier,
+  WorkStopReason,
+  WorkStreamEventKind,
+  WorkWorkspaceCapabilitiesDto,
+} from "@metis/client-core";
+import type {
   ConfigurableProviderInfo,
   CustomProviderInput,
   ExternalEngineInfo,
@@ -564,6 +588,31 @@ export type {
   WorkspaceFileWriteResponse,
 };
 
+export type {
+  WorkArtifactEncoding,
+  WorkAutopilotResponse,
+  WorkAutopilotStatusDto,
+  WorkAutopilotUpdateRequest,
+  WorkDecompositionBoundaryReason,
+  WorkDecompositionChildProposalDto,
+  WorkDecompositionProposalDto,
+  WorkDispatchIsolationMode,
+  WorkDispatchRoleId,
+  WorkEdgeSource,
+  WorkExecutionLeaseDto,
+  WorkExpectedOutputDto,
+  WorkIsolationKind,
+  WorkLeaseAccess,
+  WorkLeaseId,
+  WorkLeaseStatus,
+  WorkLiveExecutionDto,
+  WorkLiveExecutionState,
+  WorkSizingTier,
+  WorkStopReason,
+  WorkStreamEventKind,
+  WorkWorkspaceCapabilitiesDto,
+};
+
 export interface WorkHostSnapshotState {
   readonly status:
     | "idle"
@@ -577,6 +626,7 @@ export interface WorkHostSnapshotState {
   readonly cardsByWorkId?: Readonly<Record<string, WorkGlassBoxCardDto>>;
   readonly graph?: WorkGraphResponse;
   readonly bridge?: WorkBridgeResponse | null;
+  readonly autopilot?: WorkAutopilotStatusDto | null;
   readonly error?: string | null;
   readonly updatedAtMs?: number;
 }
@@ -1815,6 +1865,24 @@ export interface RendererBridge {
   ): Promise<{
     ok: boolean;
     data?: WorkDispatchResponse;
+    error?: string;
+    code?: string;
+  }>;
+  getWorkAutopilot?(
+    nodeId: string,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: WorkAutopilotResponse;
+    error?: string;
+    code?: string;
+  }>;
+  updateWorkAutopilot?(
+    nodeId: string,
+    req: WorkAutopilotUpdateRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkAutopilotResponse;
     error?: string;
     code?: string;
   }>;

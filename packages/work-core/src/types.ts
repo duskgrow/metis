@@ -14,6 +14,7 @@ export type CardId = `crd_${string}`
 export type SnapId = `snp_${string}`
 export type SidecarThreadId = `sct_${string}`
 export type SidecarMessageId = `scm_${string}`
+export type LeaseId = `lse_${string}`
 
 export type IdPrefix =
   | 'wrk'
@@ -27,6 +28,7 @@ export type IdPrefix =
   | 'snp'
   | 'sct'
   | 'scm'
+  | 'lse'
 
 export const WORK_STATUSES = [
   'shaping',
@@ -71,6 +73,77 @@ export const EDGE_KINDS = [
 ] as const
 export type EdgeKind = (typeof EDGE_KINDS)[number]
 
+export const WORK_EDGE_SOURCES = [
+  'human',
+  'planner',
+  'intake',
+  'hotspot',
+  'runtime',
+  'supersede',
+  'system',
+] as const
+export type WorkEdgeSource = (typeof WORK_EDGE_SOURCES)[number]
+
+export const WORK_SIZING_TIERS = ['atomic', 'milestone', 'epic'] as const
+export type WorkSizingTier = (typeof WORK_SIZING_TIERS)[number]
+
+export interface WorkExpectedOutput {
+  readonly kind?: string
+  readonly title: string
+  readonly path?: string
+  readonly verification?: string
+}
+
+export const WORK_DECOMPOSITION_BOUNDARY_REASONS = [
+  'cross_workspace',
+  'independent_deliverable',
+  'external_gate',
+  'multi_milestone',
+] as const
+export type WorkDecompositionBoundaryReason =
+  (typeof WORK_DECOMPOSITION_BOUNDARY_REASONS)[number]
+
+export const WORK_LIVE_EXECUTION_STATES = [
+  'idle',
+  'queued',
+  'running',
+  'discussing',
+  'waiting_human',
+  'needs_input',
+  'auditing',
+  'awaiting_human',
+  'paused',
+  'stalled',
+  'failed',
+] as const
+export type WorkLiveExecutionState = (typeof WORK_LIVE_EXECUTION_STATES)[number]
+
+export const WORK_STOP_REASONS = [
+  'completed',
+  'ready_for_review',
+  'needs_input',
+  'waiting_approval',
+  'stalled',
+  'user_paused',
+  'error',
+  'quota_exceeded',
+  'blocked_external',
+  'superseded',
+  'composted',
+] as const
+export type WorkStopReason = (typeof WORK_STOP_REASONS)[number]
+
+export interface WorkLiveExecution {
+  readonly state: WorkLiveExecutionState
+  readonly runId: RunId | null
+  readonly sessionId: string | null
+  readonly roleId: string | null
+  readonly stage: WorkStatus | null
+  readonly stopReason: WorkStopReason | null
+  readonly summary: string | null
+  readonly updatedAt: string | null
+}
+
 export const RUN_KINDS = ['execute', 'ask', 'audit', 'router', 'hygiene'] as const
 export type RunKind = (typeof RUN_KINDS)[number]
 
@@ -94,8 +167,13 @@ export const ARTIFACT_KINDS = [
   'proof',
   'digest',
   'note',
+  'review',
+  'media',
 ] as const
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number]
+
+export const ARTIFACT_ENCODINGS = ['utf8', 'base64', 'binary'] as const
+export type ArtifactEncoding = (typeof ARTIFACT_ENCODINGS)[number]
 
 export const HERITAGE_ARTIFACT_KINDS: readonly ArtifactKind[] = [
   'decision',
@@ -120,6 +198,47 @@ export type SubscriptionMode = (typeof SUBSCRIPTION_MODES)[number]
 
 export const WORKSPACE_DRIVER_KINDS = ['null', 'folder', 'git', 'svn_rbt'] as const
 export type WorkspaceDriverKind = (typeof WORKSPACE_DRIVER_KINDS)[number]
+
+export const WORKSPACE_ISOLATION_KINDS = [
+  'none',
+  'git_worktree',
+  'vcs_checkout',
+  'copy_on_write',
+] as const
+export type WorkspaceIsolationKind = (typeof WORKSPACE_ISOLATION_KINDS)[number]
+
+export const WORKSPACE_LEASE_ACCESS_MODES = ['read_only', 'read_write'] as const
+export type WorkspaceLeaseAccess = (typeof WORKSPACE_LEASE_ACCESS_MODES)[number]
+
+export const WORKSPACE_LEASE_STATUSES = ['active', 'released', 'orphaned'] as const
+export type WorkspaceLeaseStatus = (typeof WORKSPACE_LEASE_STATUSES)[number]
+
+export interface WorkspaceCapabilities {
+  readonly driver: WorkspaceDriverKind
+  readonly supportsIsolatedCheckout: boolean
+  readonly isolationKind: WorkspaceIsolationKind
+  readonly supportsBranchRef: boolean
+  readonly supportsDiff: boolean
+  readonly supportsPublishReview: boolean
+  readonly supportsConcurrentWriteLeases: boolean
+}
+
+export interface ExecutionLease {
+  readonly id: LeaseId
+  readonly mountId: MountId
+  readonly workId: WorkId
+  readonly runId: RunId | null
+  readonly checkoutPath: string
+  readonly isolationKind: WorkspaceIsolationKind
+  readonly access: WorkspaceLeaseAccess
+  readonly status: WorkspaceLeaseStatus
+  readonly baseRef: string | null
+  readonly refName: string | null
+  readonly metadata: Readonly<Record<string, unknown>>
+  readonly createdAt: string
+  readonly releasedAt: string | null
+}
+export type ExecutionLeaseRecord = ExecutionLease
 
 export const GLASS_BOX_CARD_KINDS = ['review', 'decision', 'conflict', 'andon', 'digest'] as const
 export type GlassBoxCardKind = (typeof GLASS_BOX_CARD_KINDS)[number]
@@ -225,6 +344,8 @@ export interface Work {
   readonly acceptance: readonly string[]
   readonly anchors: readonly RealityAnchor[]
   readonly traits: Readonly<Record<string, unknown>>
+  readonly expectedOutputs: readonly WorkExpectedOutput[]
+  readonly sizingTier: WorkSizingTier | null
   readonly priorityScore: number
   readonly ttlAt: string | null
   readonly revision: number
@@ -238,6 +359,7 @@ export interface WorkEdge {
   readonly toId: WorkId
   readonly kind: EdgeKind
   readonly reason: string
+  readonly source: WorkEdgeSource
   readonly createdAt: string
 }
 export type WorkEdgeRecord = WorkEdge
@@ -253,6 +375,9 @@ export interface Run {
   readonly spawnsUsed: number
   readonly contextWatermark: number
   readonly summary: string
+  readonly leaseId: LeaseId | null
+  readonly stopReason: WorkStopReason | null
+  readonly stage: WorkStatus | null
   readonly startedAt: string
   readonly endedAt: string | null
 }
@@ -269,6 +394,12 @@ export interface Artifact {
   readonly freshness: ArtifactFreshness
   readonly l1Summary: string
   readonly l2Detail: Readonly<Record<string, unknown>>
+  readonly stage: WorkStatus | null
+  readonly originRoleId: string | null
+  readonly mimeType: string | null
+  readonly byteLength: number | null
+  readonly encoding: ArtifactEncoding | null
+  readonly sourceRef: string | null
   readonly createdAt: string
 }
 export type ArtifactRecord = Artifact
@@ -410,6 +541,10 @@ export interface GlassBoxCard {
     readonly artifactRefs: ReadonlyArray<{
       readonly artifactId: ArtifactId
       readonly kind: ArtifactKind
+      readonly title: string
+      readonly stage?: WorkStatus
+      readonly mimeType?: string
+      readonly originRoleId?: string
       readonly contentHash: string
       readonly uri: string
     }>

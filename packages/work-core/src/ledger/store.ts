@@ -1,9 +1,25 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import { SCHEMA_V1_SQL, SCHEMA_V3_SQL, SCHEMA_VERSION } from './schema.ts'
+import {
+  SCHEMA_V1_SQL,
+  SCHEMA_V3_SQL,
+  SCHEMA_V4_ARTIFACTS_REBUILD_SQL,
+  SCHEMA_V4_SQL,
+  SCHEMA_VERSION,
+} from './schema.ts'
 import {
   type Clock,
   createSystemClock,
@@ -30,7 +46,45 @@ export interface CasReadResult {
   readonly totalBytes: number
 }
 
+export interface CasBinaryReadResult {
+  readonly bytes: Uint8Array
+  readonly byteLength: number
+  readonly truncated: boolean
+}
+
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  const len = buf.byteLength
+  if (len === 0) return buf
+
+  let i = len - 1
+  let contCount = 0
+  while (i >= 0 && contCount < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1
+    contCount += 1
+  }
+  if (i < 0) {
+    return buf.subarray(0, len - contCount)
+  }
+
+  const lead = buf[i]!
+  let expectedLen = 1
+  if ((lead & 0x80) === 0x00) {
+    expectedLen = 1
+  } else if ((lead & 0xe0) === 0xc0) {
+    expectedLen = 2
+  } else if ((lead & 0xf0) === 0xe0) {
+    expectedLen = 3
+  } else if ((lead & 0xf8) === 0xf0) {
+    expectedLen = 4
+  } else {
+    return buf.subarray(0, i)
+  }
+
+  const actualLen = len - i
+  return actualLen < expectedLen ? buf.subarray(0, i) : buf
+}
 
 export function escapeLikeTerm(term: string): string {
   return term.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
@@ -152,7 +206,7 @@ export class WorkStore {
         this.db.exec('PRAGMA synchronous = NORMAL;')
       }
 
-      // 4. Run sequential schema migrations atomically (v0 -> v1 -> v3)
+      // 4. Run sequential schema migrations atomically (v0 -> v1 -> v3 -> v4)
       this.transaction(() => {
         this.runMigrations()
       })
@@ -161,6 +215,35 @@ export class WorkStore {
       this.closed = true
       throw error
     }
+  }
+
+  private hasTableColumn(tableName: string, columnName: string): boolean {
+    const cols = this.all<{ name: string }>(`PRAGMA table_info(${tableName})`)
+    return cols.some((col) => col.name === columnName)
+  }
+
+  private addColumnIfMissing(tableName: string, columnName: string, columnDef: string): void {
+    if (!this.hasTableColumn(tableName, columnName)) {
+      this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef};`)
+    }
+  }
+
+  private needsArtifactsV4Rebuild(): boolean {
+    const row = this.get<{ sql?: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'",
+    )
+    const ddl = row?.sql ?? ''
+    if (!ddl.includes("'review'") || !ddl.includes("'media'")) {
+      return true
+    }
+    return (
+      !this.hasTableColumn('artifacts', 'stage') ||
+      !this.hasTableColumn('artifacts', 'origin_role_id') ||
+      !this.hasTableColumn('artifacts', 'mime_type') ||
+      !this.hasTableColumn('artifacts', 'byte_length') ||
+      !this.hasTableColumn('artifacts', 'encoding') ||
+      !this.hasTableColumn('artifacts', 'source_ref')
+    )
   }
 
   private runMigrations(): void {
@@ -185,6 +268,36 @@ export class WorkStore {
       this.run(
         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
         [3, this.clock.nowIso()],
+      )
+    }
+
+    if (currentVersion < 4) {
+      this.db.exec(SCHEMA_V4_SQL)
+
+      // Additive columns on runs, works, and work_edges (idempotent)
+      this.addColumnIfMissing('runs', 'lease_id', 'TEXT')
+      this.addColumnIfMissing('runs', 'stop_reason', 'TEXT')
+      this.addColumnIfMissing('runs', 'stage', 'TEXT')
+
+      this.addColumnIfMissing('works', 'expected_outputs_json', "TEXT NOT NULL DEFAULT '[]'")
+      this.addColumnIfMissing('works', 'sizing_tier', 'TEXT')
+
+      this.addColumnIfMissing('work_edges', 'source', "TEXT NOT NULL DEFAULT 'human'")
+
+      // Rebuild artifacts table safely to extend kind CHECK ('review', 'media') + v4 columns + FTS5
+      if (this.needsArtifactsV4Rebuild()) {
+        this.db.exec(SCHEMA_V4_ARTIFACTS_REBUILD_SQL)
+      }
+
+      this.run(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [4, this.clock.nowIso()],
+      )
+    }
+
+    if (this.hasTableColumn('artifacts', 'source_ref')) {
+      this.db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_artifacts_work_source_hash ON artifacts(work_id, source_ref, content_hash);',
       )
     }
   }
@@ -313,38 +426,87 @@ export class WorkStore {
     }
   }
 
-  readCasBlob(contentHash: string, opts?: { readonly maxBytes?: number }): CasReadResult | null {
+  private readCasSlice(
+    contentHash: string,
+    maxBytes?: number,
+  ): { readonly buf: Buffer; readonly totalBytes: number; readonly truncated: boolean } | null {
     this.assertOpen()
     if (!SHA256_HEX_RE.test(contentHash)) {
       throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid CAS content hash: ${contentHash}`)
     }
 
-    let buf: Buffer | undefined
+    const cap =
+      maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes >= 0
+        ? Math.trunc(maxBytes)
+        : undefined
+
     if (this.memoryCas !== null) {
-      buf = this.memoryCas.get(contentHash)
-    } else {
-      const targetPath = join(this.dataDir, 'artifacts', contentHash.slice(0, 2), contentHash)
-      if (existsSync(targetPath)) {
-        buf = readFileSync(targetPath)
+      const full = this.memoryCas.get(contentHash)
+      if (!full) return null
+      const totalBytes = full.byteLength
+      if (cap !== undefined && totalBytes > cap) {
+        return {
+          buf: full.subarray(0, cap),
+          totalBytes,
+          truncated: true,
+        }
       }
+      return { buf: full, totalBytes, truncated: false }
     }
 
-    if (!buf) return null
-
-    const totalBytes = buf.byteLength
-    const maxBytes = opts?.maxBytes
-    if (maxBytes !== undefined && maxBytes >= 0 && totalBytes > maxBytes) {
-      return {
-        content: buf.subarray(0, maxBytes).toString('utf8'),
-        truncated: true,
-        totalBytes,
-      }
+    const targetPath = join(this.dataDir, 'artifacts', contentHash.slice(0, 2), contentHash)
+    let fd: number
+    try {
+      fd = openSync(targetPath, 'r')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      throw err
     }
+
+    try {
+      const totalBytes = fstatSync(fd).size
+      const truncated = cap !== undefined && totalBytes > cap
+      const bytesToRead = truncated ? cap! : totalBytes
+      if (bytesToRead === 0) {
+        return { buf: Buffer.alloc(0), totalBytes, truncated }
+      }
+      const out = Buffer.allocUnsafe(bytesToRead)
+      let offset = 0
+      while (offset < bytesToRead) {
+        const bytesRead = readSync(fd, out, offset, bytesToRead - offset, offset)
+        if (bytesRead <= 0) break
+        offset += bytesRead
+      }
+      const buf = offset === bytesToRead ? out : out.subarray(0, offset)
+      return { buf, totalBytes, truncated }
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  readCasBlob(contentHash: string, opts?: { readonly maxBytes?: number }): CasReadResult | null {
+    const slice = this.readCasSlice(contentHash, opts?.maxBytes)
+    if (!slice) return null
+
+    const safeBuf = slice.truncated ? trimIncompleteUtf8Tail(slice.buf) : slice.buf
+    return {
+      content: safeBuf.toString('utf8'),
+      truncated: slice.truncated,
+      totalBytes: slice.totalBytes,
+    }
+  }
+
+  readCasBlobBinary(
+    contentHash: string,
+    opts?: { readonly maxBytes?: number },
+  ): CasBinaryReadResult | null {
+    const slice = this.readCasSlice(contentHash, opts?.maxBytes)
+    if (!slice) return null
 
     return {
-      content: buf.toString('utf8'),
-      truncated: false,
-      totalBytes,
+      bytes: Uint8Array.from(slice.buf),
+      byteLength: slice.totalBytes,
+      truncated: slice.truncated,
     }
   }
 

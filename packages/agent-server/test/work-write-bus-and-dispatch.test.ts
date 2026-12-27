@@ -432,7 +432,7 @@ describe('Phase 1 Slice P1-C: Work write bus, isolation, atomic dispatch, triage
     const forbiddenRepo = join(tempDir, 'repo-unregistered')
     const symlinkEscape = join(allowedRepo, 'escape-link')
     const worktreeDir = join(metisHome, 'worktrees', 'repo-allowed', 'feat-dispatch')
-    mkdirSync(allowedRepo, { recursive: true })
+    mkdirSync(join(allowedRepo, '.git'), { recursive: true })
     mkdirSync(forbiddenRepo, { recursive: true })
     mkdirSync(join(metisHome, 'work', 'sidecar'), { recursive: true })
     symlinkSync(forbiddenRepo, symlinkEscape)
@@ -588,7 +588,7 @@ describe('Phase 1 Slice P1-C: Work write bus, isolation, atomic dispatch, triage
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             title: 'Sync failure rollback work',
-            roleId: 'planner',
+            roleId: 'orchestrator',
             cwd: allowedRepo,
             createWorktree: true,
           }),
@@ -706,10 +706,10 @@ describe('Phase 1 Slice P1-C: Work write bus, isolation, atomic dispatch, triage
     assert.equal(sanitized.includes('\ufffd'), false)
 
     // 2. Verify bypass closures & shim exact byte budgets
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1_644)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1_210)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_634)
-    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_200)
+    assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
+    assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
+    assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
     assert.deepStrictEqual(
       getCapabilityMcpTools('metis-work', 'execute'),
       getWorkMcpToolDefinitions('execute'),

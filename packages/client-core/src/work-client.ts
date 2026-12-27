@@ -1,13 +1,19 @@
 import {
   METIS_WORK_ROUTES,
   METIS_WORKSPACE_FILE_ROUTE,
+  WORK_ACTION_TYPES,
   WORK_CAPABILITY_PACK_IDS,
+  WORK_DISPATCH_ISOLATION_MODES,
   WORK_DISPATCH_ROLE_IDS,
+  WORK_EDGE_SOURCES,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_TRIAGE_ACTIONS,
   parseCapabilityPackId,
+  parseWorkActionType,
+  parseWorkDispatchIsolationMode,
   parseWorkDispatchRoleId,
+  parseWorkEdgeSource,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkTriageAction,
@@ -36,6 +42,8 @@ import {
   type WorkAskResponse,
   type WorkAskStatusQuery,
   type WorkAskStatusResponse,
+  type WorkAutopilotResponse,
+  type WorkAutopilotUpdateRequest,
   type WorkBridgeQuery,
   type WorkBridgeResponse,
   type WorkCoordinatorQuery,
@@ -61,6 +69,7 @@ import {
   type WorkHygieneResponse,
   type WorkId,
   type WorkItemQuery,
+  type WorkLeaseId,
   type WorkLensKind,
   type WorkLensQuery,
   type WorkLensResponse,
@@ -148,6 +157,11 @@ export interface MetisWorkClient {
   mutatePack(req: WorkPacksMutateRequest): Promise<WorkPacksResponse>
   getStream(query?: WorkStreamQuery, opts?: WorkRequestOptions): Promise<WorkStreamResponse>
   dispatch(req: WorkDispatchRequest): Promise<WorkDispatchResponse>
+  getAutopilot(opts?: WorkRequestOptions): Promise<WorkAutopilotResponse>
+  updateAutopilot(
+    req: WorkAutopilotUpdateRequest,
+    opts?: WorkRequestOptions,
+  ): Promise<WorkAutopilotResponse>
   triage(req: WorkTriageRequest): Promise<WorkTriageResponse>
   listSidecarThreads(query?: SidecarThreadsQuery): Promise<SidecarThreadsResponse>
   getSidecarThread(query: SidecarThreadQuery | string): Promise<SidecarThreadDetailResponse>
@@ -529,10 +543,16 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
 
     async performAction(req: WorkActionRequest): Promise<WorkActionResponse> {
       const workId = requireNonEmptyField(req.workId ?? req.id, 'workId', 'performAction') as WorkId
-      requireNonEmptyField(req.action, 'action', 'performAction')
+      const rawAction = requireNonEmptyField(req.action, 'action', 'performAction')
+      const action = parseWorkActionType(rawAction)
+      if (!action) {
+        throw new Error(
+          `metis-work-client: performAction requires action to be one of ${WORK_ACTION_TYPES.join(' | ')}`,
+        )
+      }
       const raw = await transport.fetchJson(
         METIS_WORK_ROUTES.action,
-        jsonPostInit({ ...req, workId }),
+        jsonPostInit({ ...req, workId, action }),
       )
       return assertWorkOkResponse<WorkActionResponse>(raw, 'performAction')
     },
@@ -546,7 +566,20 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
       requireNonEmptyField(req.fromId, 'fromId', 'mutateEdge')
       requireNonEmptyField(req.toId, 'toId', 'mutateEdge')
       requireNonEmptyField(req.kind, 'kind', 'mutateEdge')
-      const raw = await transport.fetchJson(METIS_WORK_ROUTES.edges, jsonPostInit(req))
+      let source = req.source
+      if (source !== undefined) {
+        const parsed = parseWorkEdgeSource(source)
+        if (!parsed) {
+          throw new Error(
+            `metis-work-client: mutateEdge requires source to be one of ${WORK_EDGE_SOURCES.join(' | ')}`,
+          )
+        }
+        source = parsed
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.edges,
+        jsonPostInit(source !== undefined ? { ...req, source } : req),
+      )
       return assertWorkOkResponse<WorkEdgeMutateResponse>(raw, 'mutateEdge')
     },
 
@@ -728,6 +761,16 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
         }
         roleId = parsed
       }
+      let isolation = req.isolation
+      if (isolation !== undefined) {
+        const parsed = parseWorkDispatchIsolationMode(isolation)
+        if (!parsed) {
+          throw new Error(
+            `metis-work-client: dispatch requires isolation to be one of ${WORK_DISPATCH_ISOLATION_MODES.join(' | ')}`,
+          )
+        }
+        isolation = parsed
+      }
       const raw = await transport.fetchJson(
         METIS_WORK_ROUTES.dispatch,
         jsonPostInit({
@@ -735,9 +778,33 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
           title,
           cwd,
           ...(roleId !== undefined ? { roleId } : {}),
+          ...(isolation !== undefined ? { isolation } : {}),
         }),
       )
       return assertWorkOkResponse<WorkDispatchResponse>(raw, 'dispatch')
+    },
+
+    async getAutopilot(opts?: WorkRequestOptions): Promise<WorkAutopilotResponse> {
+      const init = getInit(opts)
+      const raw =
+        init !== undefined
+          ? await transport.fetchJson(METIS_WORK_ROUTES.autopilot, init)
+          : await transport.fetchJson(METIS_WORK_ROUTES.autopilot)
+      return assertWorkOkResponse<WorkAutopilotResponse>(raw, 'getAutopilot')
+    },
+
+    async updateAutopilot(
+      req: WorkAutopilotUpdateRequest,
+      opts?: WorkRequestOptions,
+    ): Promise<WorkAutopilotResponse> {
+      if (typeof req.paused !== 'boolean') {
+        throw new Error('metis-work-client: updateAutopilot requires boolean paused')
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.autopilot,
+        jsonPostInit({ ...req, paused: req.paused }, opts),
+      )
+      return assertWorkOkResponse<WorkAutopilotResponse>(raw, 'updateAutopilot')
     },
 
     async triage(req: WorkTriageRequest): Promise<WorkTriageResponse> {
@@ -825,4 +892,4 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
   }
 }
 
-export type { WorkArtifactId, WorkId, WorkRunId }
+export type { WorkArtifactId, WorkId, WorkLeaseId, WorkRunId }

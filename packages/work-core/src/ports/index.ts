@@ -5,13 +5,16 @@ import type {
   ArtifactKind,
   AttentionLevel,
   CardActionId,
+  ExecutionLease,
   GlassBoxCard,
   ModelTier,
   MountId,
   RunId,
   RunKind,
   WorkId,
+  WorkspaceCapabilities,
   WorkspaceDriverKind,
+  WorkspaceLeaseAccess,
 } from '../types.ts'
 
 // ============================================================================
@@ -229,9 +232,31 @@ export interface ReviewSyncResult {
   readonly comments: readonly ReviewComment[]
 }
 
+export interface WorkspaceAcquireLeaseOpts {
+  readonly mountId: MountId
+  readonly rootPath: string
+  readonly workId: WorkId
+  readonly runId?: RunId | null
+  readonly access?: WorkspaceLeaseAccess
+  readonly isolation?: 'auto' | 'isolated' | 'in_place'
+  readonly baseRef?: string
+  readonly refName?: string
+  readonly checkoutPath?: string
+  readonly config?: Readonly<Record<string, unknown>>
+}
+
+export interface WorkspaceReleaseLeaseOpts {
+  readonly force?: boolean
+  readonly removeCheckout?: boolean
+  readonly removeRef?: boolean
+}
+
 export interface WorkspacePort {
   readonly driver: WorkspaceDriverKind
+  getCapabilities?(rootPath: string): Promise<WorkspaceCapabilities> | WorkspaceCapabilities
   acquire(opts: WorkspaceAcquireOpts): Promise<WorkspaceHandle>
+  acquireLease?(opts: WorkspaceAcquireLeaseOpts): Promise<ExecutionLease>
+  releaseLease?(lease: ExecutionLease, opts?: WorkspaceReleaseLeaseOpts): Promise<void>
   snapshot(handle: WorkspaceHandle, label: string): Promise<WorkspaceSnapshot>
   diff(handle: WorkspaceHandle, fromSnap: string, toSnap: string): Promise<WorkspaceDiff>
   publishReview(handle: WorkspaceHandle, opts: ReviewPublishOpts): Promise<ReviewRef>

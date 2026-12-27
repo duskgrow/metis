@@ -547,9 +547,9 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     assert.equal(WORK_MCP_TOOL_DEFINITIONS.length, 4)
     assert.equal(getWorkMcpToolDefinitions('execute').length, 4)
     assert.equal(getWorkMcpToolDefinitions('ask').length, 3)
-    assert.equal(getWorkMcpToolsByteSize('execute'), 1644)
-    assert.equal(getWorkMcpToolsByteSize('ask'), 1210)
-    assert.equal(getWorkMcpToolsByteSize('audit'), 1210)
+    assert.equal(getWorkMcpToolsByteSize('execute'), 1726)
+    assert.equal(getWorkMcpToolsByteSize('ask'), 1292)
+    assert.equal(getWorkMcpToolsByteSize('audit'), 1292)
 
     const parsedEnv = parseWorkMcpStdioArgs([], { METIS_HOME: metisHome }, metisHome)
     assert.equal(parsedEnv.dataDir, dataDir)

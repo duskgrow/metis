@@ -65,6 +65,8 @@ import type {
   WorkAskResponse,
   WorkAskStatusQuery,
   WorkAskStatusResponse,
+  WorkAutopilotResponse,
+  WorkAutopilotUpdateRequest,
   WorkBridgeQuery,
   WorkBridgeResponse,
   WorkCoordinatorQuery,
@@ -1000,6 +1002,14 @@ export interface ElectronDesktopApi {
     dispatch?(
       req: { readonly nodeId: string } & WorkDispatchRequest,
     ): RpcRes<WorkDispatchResponse>;
+    autopilotGet?(req: {
+      readonly nodeId: string;
+    }): RpcRes<
+      WorkAutopilotResponse & { readonly supported?: boolean; readonly reason?: string }
+    >;
+    autopilotUpdate?(
+      req: { readonly nodeId: string } & WorkAutopilotUpdateRequest,
+    ): RpcRes<WorkAutopilotResponse>;
     triage?(
       req: { readonly nodeId: string } & WorkTriageRequest,
     ): RpcRes<WorkTriageResponse>;

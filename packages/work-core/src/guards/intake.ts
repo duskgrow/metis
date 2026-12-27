@@ -15,13 +15,17 @@ import {
   type RunId,
   type Work,
   type WorkCadence,
+  type WorkEdgeSource,
+  type WorkExpectedOutput,
   type WorkId,
+  type WorkSizingTier,
   type WorkStatus,
 } from '../types.ts'
 import {
   DEFAULT_FORK_GUARD_POLICY,
   enforceForkGuards,
   type ForkGuardPolicy,
+  resolveFastTrackChildStatus,
 } from './fork-bomb.ts'
 
 export interface IntakeCandidateInput {
@@ -38,9 +42,14 @@ export interface IntakeCandidateInput {
   readonly acceptance?: readonly string[]
   readonly anchors?: readonly RealityAnchor[]
   readonly traits?: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutput[]
+  readonly sizingTier?: WorkSizingTier | null
   readonly priorityScore?: number
   readonly ttlAt?: string | null
   readonly parentId?: WorkId
+  readonly blockedByIds?: readonly WorkId[]
+  readonly skipShaping?: boolean
+  readonly edgeSource?: WorkEdgeSource
   readonly runId?: RunId
   readonly crossesBoundary?: boolean
   readonly estimatedRuns?: number
@@ -289,7 +298,13 @@ export class IntakeFunnel {
         }
 
         if (target) {
-          const work = this.createGuardedWork(input, input.status ?? 'shaping')
+          const resolvedStatus = resolveFastTrackChildStatus(this.repo, {
+            parentId: input.parentId,
+            blockedByIds: input.blockedByIds,
+            skipShaping: input.skipShaping,
+            explicitStatus: input.status,
+          })
+          const work = this.createGuardedWork(input, resolvedStatus)
           this.repo.addEdge({
             fromId: work.id,
             toId: target.id,
@@ -418,7 +433,13 @@ export class IntakeFunnel {
       }
 
       // Distinct path (including fail-safe fallback)
-      const work = this.createGuardedWork(input, input.status ?? 'shaping')
+      const resolvedStatus = resolveFastTrackChildStatus(this.repo, {
+        parentId: input.parentId,
+        blockedByIds: input.blockedByIds,
+        skipShaping: input.skipShaping,
+        explicitStatus: input.status,
+      })
+      const work = this.createGuardedWork(input, resolvedStatus)
 
       if (classifierFallback && stage1Matches[0]) {
         this.repo.addEdge({
@@ -482,17 +503,34 @@ export class IntakeFunnel {
       acceptance: input.acceptance,
       anchors: input.anchors,
       traits: input.traits,
+      expectedOutputs: input.expectedOutputs,
+      sizingTier: input.sizingTier,
       priorityScore: input.priorityScore,
       ttlAt: input.ttlAt,
     })
 
+    const edgeSource = input.edgeSource ?? 'human'
     if (input.parentId !== undefined) {
       this.repo.addEdge({
         fromId: input.parentId,
         toId: work.id,
         kind: 'parent_of',
         reason: 'Created child work',
+        source: edgeSource,
       })
+    }
+
+    if (input.blockedByIds && input.blockedByIds.length > 0) {
+      for (const blockerId of input.blockedByIds) {
+        if (blockerId === work.id) continue
+        this.repo.addEdge({
+          fromId: blockerId,
+          toId: work.id,
+          kind: 'blocks',
+          reason: 'Declared upstream dependency',
+          source: edgeSource,
+        })
+      }
     }
 
     this.repo.appendEvent({

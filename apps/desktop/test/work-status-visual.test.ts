@@ -96,7 +96,7 @@ const { WorkStatusMark, WORK_STATUS_GLYPH } = await import(
 const { MetisWorkCard } = await import(
   "../renderer/components/ToolCallCards.tsx"
 );
-const { WorkGlassCard } = await import(
+const { WorkStageDrawer } = await import(
   "../renderer/components/WorkGlassCard.tsx"
 );
 const { WorkGraphView } = await import(
@@ -110,9 +110,6 @@ const { WorkLedgerView } = await import(
 );
 const { ThreadHeader } = await import(
   "../renderer/components/ThreadHeader.tsx"
-);
-const { WorkL3Drawer } = await import(
-  "../renderer/components/WorkL3Drawer.tsx"
 );
 
 function makeWorkRecord(status: WorkStatus, id?: string): WorkRecordDto {
@@ -271,54 +268,57 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
   assert.equal(formatWorkStatusLabel("blocked"), "阻塞");
   assert.equal(formatWorkAccessibleLabel("重构图标", "review"), "重构图标 · 待确认");
 
-  // Verify WorkGlassCard, WorkGraphView, WorkLedgerView, WorkItemHomeView, and ThreadHeader adopt <WorkStatusMark />
+  // Verify WorkStageDrawer, WorkGraphView, WorkLedgerView, WorkItemHomeView, and ThreadHeader adopt <WorkStatusMark />
   const bridge = createMockBridge("normal");
   const snap = await bridge.getSnapshot();
   const sampleWork = makeWorkRecord("review", "wrk_ssot_review");
-  const glassHtml = renderToStaticMarkup(
-    React.createElement(WorkGlassCard, {
-      work: sampleWork,
-      card: makeCard(sampleWork),
-      allWorks: [sampleWork],
-      hostWorkspaces: [],
-      onQuickAction: async () => {},
-      onRequestFriction: () => {},
-      onMountWorkspace: async () => {},
-      onInheritHeritage: async () => {},
-      onOpenL3: () => {},
-      onOpenAsk: () => {},
-    }),
+  const stageDrawerHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+      React.createElement(WorkStageDrawer, {
+        nodeId: "local",
+        work: sampleWork,
+        card: makeCard(sampleWork),
+        allWorks: [sampleWork],
+        hostWorkspaces: [],
+        onQuickAction: async () => {},
+        onRequestFriction: () => {},
+        onMountWorkspace: async () => {},
+        onInheritHeritage: async () => {},
+        onOpenAsk: () => {},
+      }),
+    ),
   );
-  assert.ok(glassHtml.includes('data-work-status="review"'));
-  assert.ok(glassHtml.includes('data-work-glyph="eye"'));
-  assert.ok(
-    glassHtml.includes("rail-review"),
-    "review WorkGlassCard must use violet rail-review instead of amber rail-approval",
-  );
-  assert.equal(glassHtml.includes("work-status-dot"), false);
+  assert.ok(stageDrawerHtml.includes('data-testid="work-stage-drawer"'));
+  assert.ok(stageDrawerHtml.includes('data-work-status="review"'));
+  assert.ok(stageDrawerHtml.includes('data-work-glyph="eye"'));
+  assert.ok(stageDrawerHtml.includes('data-testid="work-stage-stepper"'));
+  assert.equal(stageDrawerHtml.includes("work-status-dot"), false);
 
-  // Expanded WorkGlassCard L2 transition bar uses canonical WORK_STATUS_LABEL + <WorkStatusMark />
-  const expandedGlassHtml = renderToStaticMarkup(
-    React.createElement(WorkGlassCard, {
-      work: makeWorkRecord("shaping", "wrk_ssot_shaping"),
-      card: makeCard(makeWorkRecord("shaping", "wrk_ssot_shaping")),
-      allWorks: [],
-      hostWorkspaces: [],
-      defaultExpanded: true,
-      onQuickAction: async () => {},
-      onRequestFriction: () => {},
-      onMountWorkspace: async () => {},
-      onInheritHeritage: async () => {},
-      onOpenL3: () => {},
-      onOpenAsk: () => {},
-    }),
+  // Shaping WorkStageDrawer shows exact 5 mainline pills and truthful footer actions
+  const shapingDrawerHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+      React.createElement(WorkStageDrawer, {
+        nodeId: "local",
+        work: makeWorkRecord("shaping", "wrk_ssot_shaping"),
+        card: makeCard(makeWorkRecord("shaping", "wrk_ssot_shaping")),
+        allWorks: [],
+        hostWorkspaces: [],
+        onQuickAction: async () => {},
+        onRequestFriction: () => {},
+        onMountWorkspace: async () => {},
+        onInheritHeritage: async () => {},
+        onOpenAsk: () => {},
+      }),
+    ),
   );
-  assert.ok(expandedGlassHtml.includes(">标记待开始<"));
-  assert.ok(expandedGlassHtml.includes(">待开始<"));
-  assert.ok(expandedGlassHtml.includes(">进行中<"));
-  assert.ok(expandedGlassHtml.includes(">待确认<"));
-  assert.equal(expandedGlassHtml.includes(">就绪<"), false);
-  assert.equal(expandedGlassHtml.includes(">待审<"), false);
+  assert.ok(shapingDrawerHtml.includes(">整理就绪<"));
+  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-pill-shaping"'));
+  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-pill-done"'));
+  assert.equal(shapingDrawerHtml.includes(">待审<"), false);
 
   const graph: WorkGraphResponse = {
     works: [makeWorkRecord("ready"), makeWorkRecord("blocked")],
@@ -428,27 +428,6 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
     headerHtml.includes('aria-label="打开事项：事项-blocked · 阻塞"'),
     "ThreadHeader linked work breadcrumb must carry status-inclusive aria-label",
   );
-
-  // WorkL3Drawer SSR renders without errors or legacy work-status-dot
-  const drawerHtml = renderToStaticMarkup(
-    React.createElement(
-      KeyboardProvider,
-      null,
-      React.createElement(
-        MetisBridgeContext.Provider,
-        { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-        React.createElement(WorkL3Drawer, {
-          nodeId: "local",
-          workId: "wrk_review_ipc",
-          onClose: () => {},
-          onSelectWork: () => {},
-          onOpenAsk: () => {},
-        }),
-      ),
-    ),
-  );
-  assert.ok(drawerHtml.includes('data-testid="work-l3-drawer"'));
-  assert.equal(drawerHtml.includes("work-status-dot"), false);
 });
 
 test("MetisWorkCard preserves distinct tones for ready, review, blocked, active, and done", async () => {

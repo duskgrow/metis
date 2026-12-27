@@ -51,4 +51,4 @@ Metis 作为独立的多主机个人智能体工作台（覆盖 Desktop、TUI、
 - **代价与约束**：
   - 宿主侧接线（DSH / ACP 驱动适配、`/api/metis/work/*` 路由、Desktop 玻璃箱 `WorkView`）须严格通过窄驱动口与 `@metis/protocol` 同构契约交互，不得绕过边界直接耦合微内核私有表；
   - 因微内核严禁引入第三方运行时依赖，SQLite WAL 并发锁治理、FTS5 短词回退及 Windows NTFS Junction 安全目录清理需在包内自包含维护并由确定性单测覆盖；
-  - 既有的早期工作系统草案（[docs/work-system.md](../work-system.md)）将在后续实现阶段按本 ADR 收敛更新。
+  - 既有的早期工作系统草案（[docs/work-system.md](../work-system.md)）已按本决策收敛更新；后续控制面重构、Schema v4、VCS 无关 `ExecutionLease` 租约扩展、自驱引擎与宏观/微观工作台的增量演进分别记录于 [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md) 与 [ADR 0016](./0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)。

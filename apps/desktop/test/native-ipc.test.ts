@@ -1202,6 +1202,8 @@ test("P1-D IPC cutover: retires all 9 chief:* channels and registers runtime:fas
       METIS_IPC_CHANNELS.runtimeSuggestFastSlots,
       METIS_IPC_CHANNELS.workStream,
       METIS_IPC_CHANNELS.workDispatch,
+      METIS_IPC_CHANNELS.workAutopilotGet,
+      METIS_IPC_CHANNELS.workAutopilotUpdate,
       METIS_IPC_CHANNELS.workTriage,
       METIS_IPC_CHANNELS.workSidecarThreads,
       METIS_IPC_CHANNELS.workSidecarThreadGet,

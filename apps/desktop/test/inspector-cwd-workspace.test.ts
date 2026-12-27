@@ -87,8 +87,8 @@ const {
   resolveVisibleInspectorTabs,
   stepInspectorTab,
 } = await import("../renderer/components/InspectorPane.tsx");
-const { resolveWorkL3DrawerDiffTarget, WorkL3Drawer } = await import(
-  "../renderer/components/WorkL3Drawer.tsx"
+const { resolveWorkStageDiffTarget, WorkStageDrawer } = await import(
+  "../renderer/components/WorkGlassCard.tsx"
 );
 const { createElectronExtraActions } = await import(
   "../renderer/bridge/electron-actions.ts"
@@ -897,7 +897,7 @@ test("InspectorPane hides artifacts when sessionless and switches inline review 
   assert.ok(!sessionBoundHtml.includes('data-testid="diff-batch-copy"'));
 });
 
-test("WorkL3Drawer passes explicit hostId and linkedCwd to embedded DiffView without inheriting unrelated activeSessionId", async () => {
+test("WorkStageDrawer resolves explicit hostId and linkedCwd for InspectorPane without inheriting unrelated activeSessionId", async () => {
   const detail: WorkDetailResponse = {
     ok: true,
     work: {
@@ -957,13 +957,13 @@ test("WorkL3Drawer passes explicit hostId and linkedCwd to embedded DiffView wit
     linkedCwd: "/home/dev/work-target",
   };
 
-  assert.deepEqual(resolveWorkL3DrawerDiffTarget("fallback-node", detail), {
+  assert.deepEqual(resolveWorkStageDiffTarget("fallback-node", detail), {
     hostId: "local",
     workspaceId: "mnt_target",
     cwd: "/home/dev/work-target",
   });
   assert.deepEqual(
-    resolveWorkL3DrawerDiffTarget("remote-box", {
+    resolveWorkStageDiffTarget("remote-box", {
       ...detail,
       mount: { ...detail.mount!, config: {} },
     }),
@@ -974,7 +974,7 @@ test("WorkL3Drawer passes explicit hostId and linkedCwd to embedded DiffView wit
     },
   );
 
-  // Mount WorkL3Drawer in a minimal DOM with an unrelated activeSessionId and open the diff tab
+  // Mount WorkStageDrawer in a minimal DOM with an unrelated activeSessionId and open the diff tab
   class MiniEvent {
     readonly type: string;
     readonly bubbles: boolean;
@@ -1315,6 +1315,13 @@ test("WorkL3Drawer passes explicit hostId and linkedCwd to embedded DiffView wit
     },
   } as unknown as RendererBridge;
 
+  const inspectorTargets: Array<{
+    hostId: string;
+    cwd: string;
+    project?: string;
+    tab?: "diff" | "files";
+  }> = [];
+
   try {
     await act(async () => {
       root.render(
@@ -1331,33 +1338,66 @@ test("WorkL3Drawer passes explicit hostId and linkedCwd to embedded DiffView wit
                 setTheme: () => {},
               },
             },
-            React.createElement(WorkL3Drawer, {
+            React.createElement(WorkStageDrawer, {
               nodeId: "local",
-              workId: "wrk_leak_check",
-              onClose: () => {},
-              onSelectWork: () => {},
+              work: detail.work,
+              card: {
+                cardId: "crd_leak_check",
+                workId: detail.work.id,
+                kind: "decision",
+                attentionLevel: "L1",
+                createdAt: detail.work.updatedAt,
+                l1: {
+                  badge: "进行中",
+                  title: detail.work.title,
+                  deltaLine: "",
+                  risk: "low",
+                  reversible: true,
+                  intentionalFriction: false,
+                  confidence: 1,
+                  actions: [],
+                },
+                l2: {
+                  rationale: "",
+                  rejectedOptions: [],
+                  semanticDiffChunks: [],
+                  testProofs: [],
+                  seamfulBlindspots: [],
+                },
+                l3: { artifactRefs: [], runIds: [], eventSeqRange: [0, 0] },
+              },
+              allWorks: [detail.work],
+              hostWorkspaces: [],
+              onQuickAction: async () => {},
+              onRequestFriction: () => {},
+              onMountWorkspace: async () => {},
+              onInheritHeritage: async () => {},
+              onOpenWorkInspector: (target) => {
+                inspectorTargets.push(target);
+              },
             }),
           ),
         ),
       );
     });
 
-    const diffTab = container.querySelector('[data-testid="work-l3-tab-diff"]');
-    assert.ok(diffTab, "expected WorkL3Drawer diff tab to be rendered");
+    const inspBtn = container.querySelector('[data-testid="work-stage-open-inspector"]');
+    assert.ok(inspBtn, "expected WorkStageDrawer inspector button to be rendered");
     await act(async () => {
-      diffTab.click();
+      inspBtn.click();
     });
 
-    assert.ok(diffCalls.length >= 1, "expected DiffView to fetch working-tree diff");
-    const call = diffCalls[0]!;
-    assert.equal(call.nodeId, "local");
-    assert.equal(call.opts?.hostId, "local");
-    assert.equal(call.opts?.cwd, "/home/dev/work-target");
-    assert.equal(call.opts?.mode, "working-tree");
+    assert.equal(inspectorTargets.length, 1);
+    assert.deepEqual(inspectorTargets[0], {
+      hostId: "local",
+      cwd: "/home/dev/work-target",
+      project: "work-target",
+      tab: "diff",
+    });
     assert.equal(
-      call.opts?.sessionId,
-      undefined,
-      "WorkL3Drawer DiffView must never leak background snapshot.activeSessionId",
+      diffCalls.length,
+      0,
+      "WorkStageDrawer routes diff inspection cleanly to InspectorPane without leaking activeSessionId",
     );
   } finally {
     await act(async () => {

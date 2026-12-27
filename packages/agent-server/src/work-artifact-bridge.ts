@@ -1,0 +1,551 @@
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import type { MetisSessionArtifact } from '@metis/protocol'
+import {
+  type Artifact,
+  type ArtifactEncoding,
+  type ArtifactKind,
+  METIS_SESSION_CHANNEL_ID,
+  type RunId,
+  type WorkId,
+  type WorkKernel,
+  type WorkStatus,
+} from '@metis/work-core'
+import type {
+  MetisFileArtifactSavedEvent,
+  MetisFileArtifactStore,
+} from './metis-file-artifact-store.ts'
+import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
+import type { WorkHostEventBus } from './work-event-bus.ts'
+
+const MAX_HARVESTED_DIFF_BYTES = 64 * 1024
+
+export interface WorkArtifactBridgeOptions {
+  readonly fileArtifactStore?: MetisFileArtifactStore
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  readonly eventBus?: WorkHostEventBus
+  readonly getKernelIfOpen: () => WorkKernel | null
+  readonly getKernel: () => WorkKernel
+  readonly hasLedgerOnDisk: () => boolean
+  readonly runGitDiff?: (
+    checkoutPath: string,
+  ) => Promise<{
+    readonly stat: string
+    readonly statusShort: string
+    readonly unifiedDiff: string
+    readonly filesChanged: number
+    readonly insertions: number
+    readonly deletions: number
+  } | null>
+}
+
+export interface MirrorSessionArtifactToWorkOptions {
+  readonly runId?: RunId | null
+  readonly stage?: WorkStatus | null
+  readonly originRoleId?: string | null
+  readonly actor?: string
+}
+
+export interface HarvestRunCompletionArtifactsInput {
+  readonly kernel: WorkKernel
+  readonly workId: WorkId
+  readonly runId: RunId
+  readonly checkoutPath?: string | null
+  readonly stage?: WorkStatus | null
+  readonly originRoleId?: string | null
+  readonly assistantText?: string
+  readonly toolProofs?: ReadonlyArray<{
+    readonly label: string
+    readonly status: 'passed' | 'failed' | 'skipped'
+    readonly summary: string
+  }>
+  readonly actor?: string
+}
+
+export interface HarvestRunCompletionArtifactsResult {
+  readonly diffArtifact: Artifact | null
+  readonly proofArtifact: Artifact | null
+}
+
+export function isSvgMimeType(mimeType: string | null | undefined): boolean {
+  if (typeof mimeType !== 'string') return false
+  const base = mimeType.split(';', 1)[0]?.trim().toLowerCase()
+  return base === 'image/svg+xml'
+}
+
+export function isBinaryMimeOrKind(
+  kind: MetisSessionArtifact['kind'],
+  mimeType: string | undefined,
+): boolean {
+  // Always check SVG FIRST (before kind === 'image') so .svg is stored as UTF-8 text, never binary/XSS base64.
+  if (isSvgMimeType(mimeType)) return false
+  if (kind === 'image') return true
+  if (!mimeType) return false
+  const lower = mimeType.split(';', 1)[0]!.trim().toLowerCase()
+  return (
+    lower.startsWith('image/') ||
+    lower.startsWith('audio/') ||
+    lower.startsWith('video/') ||
+    lower === 'application/pdf' ||
+    lower === 'application/octet-stream'
+  )
+}
+
+export function isBinaryWorkArtifact(
+  artifact: Pick<Artifact, 'kind' | 'encoding' | 'mimeType'>,
+): boolean {
+  // Always check SVG FIRST (before encoding === 'binary' or kind === 'media') so .svg is ALWAYS served as UTF-8 text.
+  if (isSvgMimeType(artifact.mimeType)) return false
+  if (artifact.encoding === 'binary' || artifact.encoding === 'base64') return true
+  if (artifact.kind === 'media') return true
+  if (typeof artifact.mimeType === 'string') {
+    const lower = artifact.mimeType.split(';', 1)[0]!.trim().toLowerCase()
+    if (
+      lower.startsWith('image/') ||
+      lower.startsWith('audio/') ||
+      lower.startsWith('video/') ||
+      lower === 'application/pdf' ||
+      lower === 'application/octet-stream'
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function mapSessionArtifactToWorkKind(
+  artifact: MetisSessionArtifact,
+  originRoleId: string | null,
+  stage: WorkStatus | null,
+): ArtifactKind {
+  if (isBinaryMimeOrKind(artifact.kind, artifact.mimeType)) {
+    return 'media'
+  }
+  const typeHint = artifact.artifactType?.trim().toLowerCase() ?? ''
+  // Only independent `reviewer` role may produce `review` artifacts via file mirroring.
+  if (originRoleId === 'reviewer') return 'review'
+  if (typeHint === 'diff') return 'diff'
+  if (typeHint === 'proof' || typeHint === 'verification' || typeHint === 'test') return 'proof'
+  if (typeHint === 'decision') return 'decision'
+  if (typeHint === 'lesson') return 'lesson'
+  if (typeHint === 'digest') return 'digest'
+  if (
+    typeHint === 'spec' ||
+    typeHint === 'plan' ||
+    typeHint === 'implementation_plan' ||
+    originRoleId === 'planner' ||
+    stage === 'shaping'
+  ) {
+    return 'spec'
+  }
+  const lowerPath = artifact.relativePath.toLowerCase()
+  if (lowerPath.includes('plan') || lowerPath.includes('spec')) return 'spec'
+  if (lowerPath.includes('proof') || lowerPath.includes('test-report')) return 'proof'
+  return 'note'
+}
+
+function sha256Hex(data: Buffer | Uint8Array | string): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+function execGitText(cwd: string, args: readonly string[]): Promise<string | null> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      'git',
+      [...args],
+      {
+        cwd,
+        timeout: 10_000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      },
+      (err, stdout) => {
+        if (err) {
+          resolvePromise(null)
+          return
+        }
+        resolvePromise(stdout)
+      },
+    )
+  })
+}
+
+function parseGitShortStat(shortStat: string): {
+  readonly filesChanged: number
+  readonly insertions: number
+  readonly deletions: number
+} {
+  const filesMatch = /(\d+)\s+file/.exec(shortStat)
+  const insMatch = /(\d+)\s+insertion/.exec(shortStat)
+  const delMatch = /(\d+)\s+deletion/.exec(shortStat)
+  return {
+    filesChanged: filesMatch ? Number(filesMatch[1]) : 0,
+    insertions: insMatch ? Number(insMatch[1]) : 0,
+    deletions: delMatch ? Number(delMatch[1]) : 0,
+  }
+}
+
+async function defaultCollectGitDiff(checkoutPath: string): Promise<{
+  readonly stat: string
+  readonly statusShort: string
+  readonly unifiedDiff: string
+  readonly filesChanged: number
+  readonly insertions: number
+  readonly deletions: number
+} | null> {
+  if (!existsSync(checkoutPath) || !existsSync(join(checkoutPath, '.git'))) {
+    return null
+  }
+  const [statusShortRaw, shortStatRaw, diffStatRaw, unifiedRaw] = await Promise.all([
+    execGitText(checkoutPath, ['status', '--short']),
+    execGitText(checkoutPath, ['diff', '--shortstat', 'HEAD']),
+    execGitText(checkoutPath, ['diff', '--stat', 'HEAD']),
+    execGitText(checkoutPath, ['diff', 'HEAD']),
+  ])
+
+  const statusShort = (statusShortRaw ?? '').trim()
+  const diffStat = (diffStatRaw ?? '').trim()
+  const shortStat = (shortStatRaw ?? '').trim()
+  const unifiedDiff = (unifiedRaw ?? '').slice(0, MAX_HARVESTED_DIFF_BYTES)
+  if (!statusShort && !diffStat && !unifiedDiff) {
+    return null
+  }
+
+  const parsed = parseGitShortStat(shortStat)
+  const untrackedLines = statusShort
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('?? '))
+  const filesChanged = Math.max(
+    parsed.filesChanged + untrackedLines.length,
+    statusShort ? statusShort.split(/\r?\n/).filter(Boolean).length : 0,
+  )
+
+  return {
+    stat: diffStat || statusShort,
+    statusShort,
+    unifiedDiff,
+    filesChanged,
+    insertions: parsed.insertions,
+    deletions: parsed.deletions,
+  }
+}
+
+/**
+ * Dual-warehouse multimodal artifact bridge between `MetisFileArtifactStore`
+ * (session-scoped files/images) and the Work OS SQLite/CAS `artifacts` ledger.
+ */
+export class WorkArtifactBridge {
+  private readonly options: WorkArtifactBridgeOptions
+  private unsubscribeStore: (() => void) | null = null
+  private disposed = false
+
+  constructor(options: WorkArtifactBridgeOptions) {
+    this.options = options
+    if (options.fileArtifactStore) {
+      this.unsubscribeStore = options.fileArtifactStore.onArtifactSaved((event) => {
+        this.handleFileArtifactSaved(event)
+      })
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.unsubscribeStore?.()
+    this.unsubscribeStore = null
+  }
+
+  private resolveBoundWorkAndRun(sessionId: string): {
+    readonly kernel: WorkKernel
+    readonly workId: WorkId
+    readonly runId: RunId | null
+    readonly roleId: string | null
+  } | null {
+    if (this.disposed) return null
+    const policyBinding = this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    let kernel = this.options.getKernelIfOpen()
+    if (!kernel) {
+      if (!this.options.hasLedgerOnDisk()) return null
+      // If we have a policy registry and this session has no workId, avoid cold-opening SQLite.
+      if (this.options.sessionPolicyRegistry && !policyBinding?.workId) return null
+      kernel = this.options.getKernel()
+    }
+
+    const sub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+    const workId =
+      (sub?.active ? sub.workId : undefined) ??
+      (policyBinding?.workId as WorkId | undefined)
+    if (!workId) return null
+    const work = kernel.getWork(workId)
+    if (!work) return null
+
+    return {
+      kernel,
+      workId,
+      runId: sub?.active ? sub.runId : null,
+      roleId: policyBinding?.roleId ?? null,
+    }
+  }
+
+  private handleFileArtifactSaved(event: MetisFileArtifactSavedEvent): void {
+    if (this.disposed) return
+    const resolved =
+      this.resolveBoundWorkAndRun(event.sessionId) ??
+      (event.originChildSessionId ? this.resolveBoundWorkAndRun(event.originChildSessionId) : null)
+    if (!resolved) return
+
+    try {
+      const mirrored = this.mirrorSingleArtifact(
+        resolved.kernel,
+        event.sessionId,
+        resolved.workId,
+        event.artifact,
+        event.bytes,
+        {
+          runId: resolved.runId,
+          originRoleId: event.originRoleId ?? resolved.roleId,
+          actor: `bridge:metis-file:${event.sessionId}`,
+        },
+      )
+      if (mirrored && this.options.eventBus) {
+        const work = resolved.kernel.getWork(resolved.workId)
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: resolved.workId,
+          runId: mirrored.runId,
+          sessionId: event.sessionId,
+          projectKey: work?.projectKey ?? null,
+          ...(work ? { work } : {}),
+          payload: {
+            reason: 'artifact_mirrored',
+            artifactId: mirrored.id,
+            artifactKind: mirrored.kind,
+            sourceRef: mirrored.sourceRef,
+          },
+        })
+      }
+    } catch {
+      // Best-effort bridge mirroring; never disrupt file store writes.
+    }
+  }
+
+  /**
+   * Idempotently mirror one session artifact into the Work ledger `artifacts` table.
+   * Returns the existing or newly created `Artifact` record (`null` only if Work missing).
+   */
+  mirrorSingleArtifact(
+    kernel: WorkKernel,
+    sessionId: string,
+    workId: WorkId,
+    sessionArtifact: MetisSessionArtifact,
+    rawBytes: Buffer | Uint8Array,
+    opts: MirrorSessionArtifactToWorkOptions = {},
+  ): Artifact | null {
+    const work = kernel.getWork(workId)
+    if (!work) return null
+
+    const bytes = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes)
+    const contentHash = sha256Hex(bytes)
+    const sourceRef = `metis-file:${sessionId}:${sessionArtifact.id}`
+
+    const exactMatch = kernel.findArtifactBySourceRefAndHash(workId, sourceRef, contentHash)
+    if (exactMatch) {
+      return exactMatch
+    }
+
+    const stage: WorkStatus | null = opts.stage ?? work.status
+    const originRoleId =
+      opts.originRoleId ?? sessionArtifact.originRoleId ?? null
+    const binary = isBinaryMimeOrKind(sessionArtifact.kind, sessionArtifact.mimeType)
+    const encoding: ArtifactEncoding = binary ? 'binary' : 'utf8'
+    const workKind = mapSessionArtifactToWorkKind(sessionArtifact, originRoleId, stage)
+    const title =
+      sessionArtifact.title?.trim() ||
+      sessionArtifact.name?.trim() ||
+      sessionArtifact.relativePath
+    const l1Summary =
+      sessionArtifact.summary?.trim() ||
+      `${title} (${sessionArtifact.mimeType}, ${bytes.byteLength} B)`
+
+    return kernel.recordArtifact({
+      workId,
+      runId: opts.runId ?? null,
+      kind: workKind,
+      title,
+      content: binary ? new Uint8Array(bytes) : bytes.toString('utf8'),
+      l1Summary,
+      l2Detail: {
+        sessionId,
+        sessionArtifactId: sessionArtifact.id,
+        relativePath: sessionArtifact.relativePath,
+        mimeType: sessionArtifact.mimeType,
+        byteLength: bytes.byteLength,
+        ...(sessionArtifact.originChildSessionId
+          ? { originChildSessionId: sessionArtifact.originChildSessionId }
+          : {}),
+        ...(originRoleId ? { originRoleId } : {}),
+      },
+      stage,
+      originRoleId,
+      mimeType: sessionArtifact.mimeType,
+      byteLength: bytes.byteLength,
+      encoding,
+      sourceRef,
+      actor: opts.actor ?? `bridge:metis-file:${sessionId}`,
+    })
+  }
+
+  /**
+   * Lazily mirror all artifacts currently stored for `sessionId` in `MetisFileArtifactStore`
+   * into `workId` (idempotent by `(sourceRef, contentHash)`).
+   */
+  async syncSessionArtifactsToWork(
+    kernel: WorkKernel,
+    sessionId: string,
+    workId: WorkId,
+    opts: MirrorSessionArtifactToWorkOptions = {},
+  ): Promise<readonly Artifact[]> {
+    const store = this.options.fileArtifactStore
+    if (!store) return []
+    const items = await store.listArtifacts(sessionId).catch(() => [])
+    if (items.length === 0) return []
+
+    const results: Artifact[] = []
+    for (const item of items) {
+      const read = await store
+        .readArtifact(sessionId, { artifactId: item.id })
+        .catch(() => null)
+      if (!read) continue
+      const bytes =
+        read.encoding === 'base64'
+          ? Buffer.from(read.content, 'base64')
+          : Buffer.from(read.content, 'utf8')
+      const mirrored = this.mirrorSingleArtifact(kernel, sessionId, workId, item, bytes, opts)
+      if (mirrored) results.push(mirrored)
+    }
+    return results
+  }
+
+  /**
+   * Harvest workspace Git diff stats (`diff` artifact) and verification proof summaries
+   * (`proof` artifact) upon execute run completion.
+   */
+  async harvestRunCompletionArtifacts(
+    input: HarvestRunCompletionArtifactsInput,
+  ): Promise<HarvestRunCompletionArtifactsResult> {
+    const { kernel, workId, runId } = input
+    const work = kernel.getWork(workId)
+    if (!work) {
+      return { diffArtifact: null, proofArtifact: null }
+    }
+    const stage = input.stage ?? work.status
+    const actor = input.actor ?? 'system:artifact_bridge'
+    const existing = kernel.listArtifacts({ workId, limit: 200 })
+
+    let diffArtifact: Artifact | null = null
+    if (input.checkoutPath && input.checkoutPath.trim().length > 0) {
+      const collector = this.options.runGitDiff ?? defaultCollectGitDiff
+      const diffData = await collector(input.checkoutPath).catch(() => null)
+      if (diffData && (diffData.filesChanged > 0 || diffData.unifiedDiff.trim().length > 0)) {
+        const diffContent = [
+          diffData.stat ? `# Diff Stat\n${diffData.stat}` : '',
+          diffData.unifiedDiff ? `\n# Unified Diff\n${diffData.unifiedDiff}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+        const contentHash = sha256Hex(diffContent)
+        const sourceRef = `git-diff:${runId}`
+        const dup = existing.find(
+          (a) => a.kind === 'diff' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+        )
+        if (dup) {
+          diffArtifact = dup
+        } else {
+          const l1Summary = `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`
+          diffArtifact = kernel.recordArtifact({
+            workId,
+            runId,
+            kind: 'diff',
+            title: `代码变更摘要 (${diffData.filesChanged} 文件)`,
+            content: diffContent,
+            l1Summary,
+            l2Detail: {
+              filesChanged: diffData.filesChanged,
+              insertions: diffData.insertions,
+              deletions: diffData.deletions,
+              stat: diffData.stat,
+              statusShort: diffData.statusShort,
+            },
+            stage,
+            originRoleId: input.originRoleId ?? null,
+            mimeType: 'text/x-diff',
+            encoding: 'utf8',
+            sourceRef,
+            actor,
+          })
+        }
+      }
+    }
+
+    let proofArtifact: Artifact | null = null
+    // Only harvest real verification proofs from structured tool/command results or explicit report_artifact signals —
+    // NEVER synthesize passing proofs from untrusted free-form assistant prose!
+    const combinedProofs = [...(input.toolProofs ?? [])]
+    if (combinedProofs.length > 0) {
+      const dedupedProofs: Array<{
+        readonly label: string
+        readonly status: 'passed' | 'failed' | 'skipped'
+        readonly summary: string
+      }> = []
+      const seenLabels = new Set<string>()
+      for (const p of combinedProofs) {
+        const key = `${p.label}:${p.status}`
+        if (seenLabels.has(key)) continue
+        seenLabels.add(key)
+        dedupedProofs.push(p)
+      }
+      const proofContent = dedupedProofs
+        .map((p) => `- [${p.status.toUpperCase()}] ${p.label}: ${p.summary}`)
+        .join('\n')
+      const contentHash = sha256Hex(proofContent)
+      const sourceRef = `run-proof:${runId}`
+      const dup = existing.find(
+        (a) => a.kind === 'proof' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+      )
+      if (dup) {
+        proofArtifact = dup
+      } else {
+        const passedCount = dedupedProofs.filter((p) => p.status === 'passed').length
+        const failedCount = dedupedProofs.filter((p) => p.status === 'failed').length
+        proofArtifact = kernel.recordArtifact({
+          workId,
+          runId,
+          kind: 'proof',
+          title: `验证证据 (${passedCount}/${dedupedProofs.length} 通过)`,
+          content: proofContent,
+          l1Summary:
+            failedCount > 0
+              ? `验证完成：${passedCount} 通过，${failedCount} 失败`
+              : `验证通过：${dedupedProofs.map((p) => p.label).join(', ')}`,
+          l2Detail: {
+            testProofs: dedupedProofs,
+            passedCount,
+            failedCount,
+          },
+          stage,
+          originRoleId: input.originRoleId ?? null,
+          mimeType: 'text/markdown',
+          encoding: 'utf8',
+          sourceRef,
+          actor,
+        })
+      }
+    }
+
+    return { diffArtifact, proofArtifact }
+  }
+}

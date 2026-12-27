@@ -1,6 +1,8 @@
 import type {
   WorkEdgeKind,
+  WorkEdgeSource,
   WorkId,
+  WorkLiveExecutionState,
   WorkMountId,
   WorkStatus,
 } from '@metis/protocol'
@@ -21,6 +23,10 @@ export interface WorkDagNodeInput {
   readonly priorityScore?: number
   readonly summary?: string
   readonly updatedAt?: string
+  readonly liveExecutionState?: WorkLiveExecutionState
+  readonly activeLeaseCount?: number
+  readonly liveExecution?: { readonly state: WorkLiveExecutionState } | null
+  readonly activeLeases?: readonly unknown[]
 }
 
 export interface WorkDagEdgeInput {
@@ -28,6 +34,7 @@ export interface WorkDagEdgeInput {
   readonly toId: WorkId
   readonly kind: WorkEdgeKind
   readonly reason?: string
+  readonly source?: WorkEdgeSource
   readonly createdAt?: string
 }
 
@@ -67,6 +74,8 @@ export interface WorkDagPositionedNode {
   readonly isReadyFrontier: boolean
   readonly hasActiveExecution: boolean
   readonly hasBlockingAttention: boolean
+  readonly liveExecutionState?: WorkLiveExecutionState
+  readonly activeLeaseCount?: number
 }
 
 export interface WorkDagPositionedEdge {
@@ -75,6 +84,7 @@ export interface WorkDagPositionedEdge {
   readonly toId: WorkId
   readonly kind: WorkEdgeKind
   readonly reason?: string
+  readonly source?: WorkEdgeSource
   readonly reversedForLayout: boolean
   readonly isCrossCluster: boolean
   readonly path: string
@@ -232,6 +242,7 @@ interface CanonicalEdge {
   readonly toId: WorkId
   readonly kind: WorkEdgeKind
   readonly reason?: string
+  readonly source?: WorkEdgeSource
 }
 
 interface RawEdgeGeometry {
@@ -563,6 +574,7 @@ export function computeWorkDagLayout(input: WorkDagLayoutInput): WorkDagLayoutRe
         toId: edge.toId,
         kind: edge.kind,
         ...(edge.reason !== undefined ? { reason: edge.reason } : {}),
+        ...(edge.source !== undefined ? { source: edge.source } : {}),
       })
     }
   }
@@ -1045,6 +1057,13 @@ export function computeWorkDagLayout(input: WorkDagLayoutInput): WorkDagLayoutRe
     if (!raw) continue
     const x = roundCoord(raw.x + shiftX)
     const y = roundCoord(raw.y + shiftY)
+    const liveExecutionState = raw.work.liveExecutionState ?? raw.work.liveExecution?.state
+    const activeLeaseCount =
+      typeof raw.work.activeLeaseCount === 'number' && Number.isFinite(raw.work.activeLeaseCount)
+        ? Math.max(0, Math.floor(raw.work.activeLeaseCount))
+        : Array.isArray(raw.work.activeLeases)
+          ? raw.work.activeLeases.length
+          : undefined
     const positioned: WorkDagPositionedNode = {
       id: raw.id,
       title: raw.work.title,
@@ -1064,6 +1083,8 @@ export function computeWorkDagLayout(input: WorkDagLayoutInput): WorkDagLayoutRe
         ? activeSet.has(raw.id)
         : raw.work.status === 'active',
       hasBlockingAttention: blockedSet.has(raw.id) || raw.work.status === 'blocked',
+      ...(liveExecutionState !== undefined ? { liveExecutionState } : {}),
+      ...(activeLeaseCount !== undefined ? { activeLeaseCount } : {}),
     }
     positionedNodes.push(positioned)
     nodesById[positioned.id] = positioned
@@ -1092,6 +1113,7 @@ export function computeWorkDagLayout(input: WorkDagLayoutInput): WorkDagLayoutRe
       toId: raw.edge.toId,
       kind: raw.edge.kind,
       ...(raw.edge.reason !== undefined ? { reason: raw.edge.reason } : {}),
+      ...(raw.edge.source !== undefined ? { source: raw.edge.source } : {}),
       reversedForLayout: raw.reversedForLayout,
       isCrossCluster: raw.isCrossCluster,
       path: buildCubicPath(sourcePoint, controlPoint1, controlPoint2, targetPoint),

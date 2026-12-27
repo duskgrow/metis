@@ -64,6 +64,7 @@ import {
 import type { HostSessionOrigin } from "@metis/protocol/runtime";
 import type {
   IpcResult,
+  WorkAutopilotIpcResponse,
   WorkBridgeIpcResponse,
   WorkCoordinatorIpcResponse,
   WorkDigestIpcResponse,
@@ -2946,6 +2947,23 @@ export function buildUnsupportedWorkStream(): WorkStreamIpcResponse {
     reason: "NODE_WORK_UNSUPPORTED",
     events: [],
     latestStreamSeq: 0,
+  };
+}
+
+export function buildUnsupportedWorkAutopilot(): WorkAutopilotIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    autopilot: {
+      enabled: false,
+      paused: false,
+      pausedReason: null,
+      pausedAt: null,
+      activeAutoRuns: 0,
+      maxAutoConcurrency: 0,
+      lastHygieneAt: null,
+      lastSchedulerTickAt: null,
+    },
   };
 }
 

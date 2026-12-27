@@ -241,8 +241,9 @@ describe('FastModel protocol contracts, defaults, and parsers', () => {
 })
 
 describe('Work OS v2 routes & parsers', () => {
-  it('exposes all 31 static work routes and parses new control-plane enums cleanly', () => {
-    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 31)
+  it('exposes all 32 static work routes and parses new control-plane enums cleanly', () => {
+    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 32)
+    assert.equal(METIS_WORK_ROUTES.autopilot, '/api/metis/work/autopilot')
     assert.equal(METIS_WORK_ROUTES.stream, '/api/metis/work/stream')
     assert.equal(METIS_WORK_ROUTES.dispatch, '/api/metis/work/dispatch')
     assert.equal(METIS_WORK_ROUTES.triage, '/api/metis/work/triage')

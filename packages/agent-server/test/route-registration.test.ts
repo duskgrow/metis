@@ -104,14 +104,14 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastModel), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastSlots), ['POST'])
 
-    // Verify all 31 exact static Metis Work OS routes are registered (and zero Chief v1 routes)
+    // Verify all 32 exact static Metis Work OS routes are registered (and zero Chief v1 routes)
     for (const path of Object.values(METIS_WORK_ROUTES)) {
       assert.ok(
         registered.has(path),
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 31)
+    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 32)
     assert.equal(
       [...registered.keys()].some((path) => path.includes('/api/metis/chief')),
       false,
@@ -148,6 +148,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarPromote), ['POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarThreads), ['GET'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.sidecarThread), ['GET', 'DELETE'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.autopilot), ['GET', 'POST'])
     assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
     // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite, work/sidecar, or Phase 2A/2B dirs

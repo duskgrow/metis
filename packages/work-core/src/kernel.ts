@@ -9,9 +9,12 @@ import { LedgerMemoryDriver } from './drivers/memory.ts'
 import { createBuiltinWorkspaceDrivers } from './drivers/workspace.ts'
 import {
   DEFAULT_FORK_GUARD_POLICY,
+  type DecompositionProposalInput,
+  type DecompositionValidationResult,
   enforceForkGuards,
   type ForkGuardPolicy,
   isHumanActor,
+  validateDecompositionProposal,
 } from './guards/fork-bomb.ts'
 import {
   type AnchorReconciliationReport,
@@ -35,7 +38,9 @@ import {
 import {
   type AppendEventInput,
   type CreateArtifactRecordInput,
+  type CreateExecutionLeaseInput,
   type CreateRunRecordInput,
+  type ListExecutionLeasesFilter,
   type ListRunsFilter,
   type ListWorksFilter,
   type ScoredWorkHit,
@@ -69,7 +74,7 @@ import {
   resetInMemoryCapabilityPacks,
   uninstallCapabilityPack,
 } from './packs.ts'
-import { type CasReadResult, WorkStore } from './ledger/store.ts'
+import { type CasBinaryReadResult, type CasReadResult, WorkStore } from './ledger/store.ts'
 import type {
   CompiledBootContext,
   MemoryHit,
@@ -111,6 +116,7 @@ import {
   createSystemClock,
   type DigestSummary,
   type EdgeKind,
+  type ExecutionLease,
   type GlassBoxCard,
   type GlassBoxCardKind,
   type GuardOverride,
@@ -120,6 +126,7 @@ import {
   type IntakeClassifier,
   isActiveWorkStatus,
   isTerminalWorkStatus,
+  type LeaseId,
   type ListSidecarThreadsFilter,
   type MountId,
   type OutboxItem,
@@ -145,9 +152,11 @@ import {
   type UpdateSidecarMessageContentInput,
   type Work,
   type WorkEdge,
+  type WorkEdgeSource,
   type WorkEvent,
   type WorkId,
   WorkKernelError,
+  type WorkspaceCapabilities,
   type WorkspaceDriverKind,
   type WorkspaceMount,
   type WorkStatus,
@@ -579,6 +588,7 @@ export class WorkKernel {
     readonly toId: WorkId
     readonly kind: EdgeKind
     readonly reason?: string
+    readonly source?: WorkEdgeSource
     readonly runId?: RunId
     readonly actor?: string
     readonly override?: GuardOverride
@@ -634,6 +644,7 @@ export class WorkKernel {
         toId: input.toId,
         kind: input.kind,
         reason: input.reason,
+        source: input.source,
       })
 
       // Keep Ready Frontier coherent: a non-terminal blocker moves a 'ready' target to 'blocked'
@@ -651,6 +662,7 @@ export class WorkKernel {
           toId: edge.toId,
           kind: edge.kind,
           reason: edge.reason,
+          source: edge.source,
         },
       })
 
@@ -767,10 +779,19 @@ export class WorkKernel {
     return this.repo.getArtifact(id)
   }
 
+  findArtifactBySourceRefAndHash(
+    workId: WorkId,
+    sourceRef: string,
+    contentHash: string,
+  ): Artifact | null {
+    return this.repo.findArtifactBySourceRefAndHash(workId, sourceRef, contentHash)
+  }
+
   listArtifacts(filter?: {
     readonly workId?: WorkId
     readonly kinds?: readonly Artifact['kind'][]
     readonly freshness?: Artifact['freshness']
+    readonly stage?: WorkStatus
     readonly limit?: number
   }): Artifact[] {
     return this.repo.listArtifacts(filter)
@@ -778,6 +799,17 @@ export class WorkKernel {
 
   readArtifactContent(id: ArtifactId, opts?: { readonly maxBytes?: number }): CasReadResult | null {
     return this.repo.readArtifactContent(id, opts)
+  }
+
+  readArtifactBinary(
+    id: ArtifactId,
+    opts?: { readonly maxBytes?: number },
+  ): CasBinaryReadResult | null {
+    return this.repo.readArtifactBinary(id, opts)
+  }
+
+  validateDecompositionProposal(input: DecompositionProposalInput): DecompositionValidationResult {
+    return validateDecompositionProposal(this.repo, input, this.forkPolicy)
   }
 
   appendEvent(input: AppendEventInput): WorkEvent {
@@ -1189,6 +1221,117 @@ export class WorkKernel {
 
   listWorkspaceMounts(): WorkspaceMount[] {
     return this.repo.listMounts()
+  }
+
+  async getWorkspaceCapabilities(
+    driver: WorkspaceDriverKind,
+    rootPath: string,
+  ): Promise<WorkspaceCapabilities> {
+    const port = this.getWorkspaceDriver(driver)
+    if (typeof port.getCapabilities === 'function') {
+      return await port.getCapabilities(rootPath)
+    }
+    return {
+      driver,
+      supportsIsolatedCheckout: false,
+      isolationKind: 'none',
+      supportsBranchRef: false,
+      supportsDiff: false,
+      supportsPublishReview: false,
+      supportsConcurrentWriteLeases: false,
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Execution Leases (Schema v4)
+  // --------------------------------------------------------------------------
+
+  createLease(input: CreateExecutionLeaseInput & { readonly actor?: string }): ExecutionLease {
+    const actor = input.actor ?? 'kernel'
+    return this.store.transaction(() => {
+      const lease = this.repo.createLease(input)
+      this.repo.appendEvent({
+        workId: lease.workId,
+        runId: lease.runId,
+        actor,
+        type: 'lease.created',
+        payload: {
+          leaseId: lease.id,
+          mountId: lease.mountId,
+          checkoutPath: lease.checkoutPath,
+          isolationKind: lease.isolationKind,
+          access: lease.access,
+          baseRef: lease.baseRef,
+          refName: lease.refName,
+        },
+      })
+      return lease
+    })
+  }
+
+  getLease(id: LeaseId): ExecutionLease | null {
+    return this.repo.getLease(id)
+  }
+
+  listLeases(filter?: ListExecutionLeasesFilter): ExecutionLease[] {
+    return this.repo.listLeases(filter)
+  }
+
+  findActiveWriteLeaseForWork(workId: WorkId, mountId?: MountId): ExecutionLease | null {
+    return this.repo.findActiveWriteLeaseForWork(workId, mountId)
+  }
+
+  releaseLease(
+    id: LeaseId,
+    opts: { readonly actor?: string; readonly metadata?: Readonly<Record<string, unknown>> } = {},
+  ): ExecutionLease {
+    const actor = opts.actor ?? 'kernel'
+    return this.store.transaction(() => {
+      const lease = this.repo.releaseLease(id, { metadata: opts.metadata })
+      this.repo.appendEvent({
+        workId: lease.workId,
+        runId: lease.runId,
+        actor,
+        type: 'lease.released',
+        payload: {
+          leaseId: lease.id,
+          mountId: lease.mountId,
+          checkoutPath: lease.checkoutPath,
+          releasedAt: lease.releasedAt,
+        },
+      })
+      return lease
+    })
+  }
+
+  markLeaseOrphaned(
+    id: LeaseId,
+    opts: {
+      readonly actor?: string
+      readonly reason?: string
+      readonly metadata?: Readonly<Record<string, unknown>>
+    } = {},
+  ): ExecutionLease {
+    const actor = opts.actor ?? 'kernel:hygiene'
+    return this.store.transaction(() => {
+      const lease = this.repo.markLeaseOrphaned(id, {
+        reason: opts.reason,
+        metadata: opts.metadata,
+      })
+      this.repo.appendEvent({
+        workId: lease.workId,
+        runId: lease.runId,
+        actor,
+        type: 'lease.orphaned',
+        payload: {
+          leaseId: lease.id,
+          mountId: lease.mountId,
+          checkoutPath: lease.checkoutPath,
+          reason: opts.reason ?? null,
+        },
+      })
+      return lease
+    })
   }
 
   // --------------------------------------------------------------------------

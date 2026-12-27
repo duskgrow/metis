@@ -1,0 +1,99 @@
+# 0016. Metis Work OS v2：自驱引擎、VCS 无关执行租约、多模态产物桥与宏观/微观工作台重构
+
+- 状态：已接受（Accepted；在 [ADR 0012](./0012-metis-work-os-kernel.md) 与 [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md) 基础上的增量演进）
+- 日期：2026-12-27
+
+## 背景
+
+[ADR 0012](./0012-metis-work-os-kernel.md) 确立了零依赖 Work OS 微内核与 8 态 DAG 状态机，[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md) 落地了渐进披露侧栏、图谱控制面、统一宿主写/事件总线与三级算力门控。但在多项目持续推进与自治执行的真实场景下，系统仍暴露出五类结构性缺口：
+
+1. **会话生命周期与 Work 阶段脱节**：底层智能体会话停机、发起权限/提问审批、缺少预期产出、连续报错或被用户弃用时，缺乏统一的宿主级事件反应器将实时运行态映射回 Work 状态机；交互式审批若直接污染 DAG `blocked` 态会破坏依赖拓扑，而助手末轮提问若被误判为「已完成待验收」则会向人类投递虚假验收卡。
+2. **逻辑仓库挂载与临时隔离检出混为一谈**：此前 `works.workspace_mount_id` 直接绑定某次创建的 Git Worktree 路径，导致只读角色（`planner` / `explorer` / `reviewer`）容易误建冗余 Worktree、多运行共享或复用逻辑仓库困难、且界面与服务端将「隔离执行能力」硬编码耦合于 Git 概念，不利于未来按需插拔其他 VCS 隔离驱动。
+3. **双产物仓割裂与纯文本 CAS 局限**：会话级文件/图片产物落在 `MetisFileArtifactStore`（`$METIS_HOME/artifacts/<session-slug>/`），与 Work 账本 CAS（`$METIS_HOME/work/artifacts/`）各自为政；Work CAS 仅提供 UTF-8 读取，无法二进制安全地承载图片等非文本多模态产物，也不记录产出所属阶段（`stage`）与来源角色（`origin_role_id`）。
+4. **依赖连边高度依赖手工维护且拆解护栏单向偏斜**：依赖图缺乏机器自发闭环（规划拆解物化、入库语义依赖、同仓文件热点防冲突串行、运行期前置阻塞发现、取代边自迁移与 1 键误阻塞豁免）；防拆分护栏此前仅有上限防线，缺少「过胖单卡」反向提醒与面向子任务的快速通道生命周期。
+5. **全局工作台盒中套盒且微观态分散**：Desktop `WorkLedgerView` 同时维护冗余的 `WorkL3Drawer` 与层层嵌套的玻璃箱卡片，且缺少面向多事项扫描的紧凑列表/状态看板与统一阶段自适应微观抽屉，未能通过 `/api/metis/work/stream` 形成实时低噪的宏观/微观双栏闭环。
+
+本决策在**完整保留 [ADR 0012](./0012-metis-work-os-kernel.md) 零依赖微内核边界与 [ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md) 统一控制面基线**的前提下，以增量 Schema v4 迁移与组件复用优先原则落地 Metis Work OS v2。
+
+### 范围边界与非目标（Non-Goals）
+
+- **VCS 隔离边界仅适配 `null` / `folder` / `git`**：本次建立 VCS 无关的 `WorkspaceCapabilities` 与 `ExecutionLease` 契约，但仅实现 `null`、`folder` 与 `git`（`git_worktree`）驱动；`svn_rbt` 仅保留类型边界，不实现 SVN 驱动。
+- **不引入第三方运行时或图谱依赖**：`@metis/work-core` 继续保持零运行依赖（由 `pnpm run verify:contract` 门禁守护），所有增量迁移、二进制安全 CAS、双向拆解护栏与前端宏观/微观工作台均在既有技术栈内自包含实现。
+
+## 决策
+
+### 1. 保持 8 态 DAG 状态机 + 正交 `liveExecution` / `stopReason` + 6 路自驱反应器
+
+不破坏既有的 8 态工作流状态机（`shaping → ready → active / blocked → review → done / superseded / composted`），引入与 DAG 状态正交的实时运行投影 **`WorkLiveExecution`**（`idle | queued | running | discussing | waiting_human | needs_input | auditing | awaiting_human | paused | stalled | failed`）与结构化停机原因 **`WorkStopReason`**（`completed | ready_for_review | needs_input | waiting_approval | stalled | user_paused | error | quota_exceeded | blocked_external | superseded | composted`）：
+
+- **硬不变量（审批/提问不污染 DAG 阻塞态）**：会话进入 `approval` 或 `question` 时，仅将 `liveExecution` 置为 `waiting_human`（`stopReason: 'waiting_approval'`）并广播 `decision_queue_updated`，绝不把 `work.status` 篡改为 `blocked`。
+- **被动 `SessionEventBus` 驱动的 `WorkLifecycleReactor`（6 类停机分流）**：订阅宿主 `SessionEventBus`（逐会话串行化队列 + 事件游标水位防重复计次），在绑定会话停机回到 `idle` 时精确分流 6 类路径：
+  1. **显式阻塞/安灯**（`andon.raised` / 阻塞型 `signal.report_blocker`）→ `Run('paused', 'blocked_external')`、`Work('active' → 'blocked')`、`liveExecution = 'stalled'`；
+  2. **显式人工输入请求**（`signal.needs_input`）→ `Run('paused', 'needs_input')`、`liveExecution = 'needs_input'`；
+  3. **用户主动暂停/取消**（`turn_cancelled` / `user_cancelled`）→ `Run('paused', 'user_paused')`、`liveExecution = 'paused'`；
+  4. **助手末轮隐式提问**（未发 `stage_ready` 且末条助手回复命中提问线索）→ `Run('paused', 'needs_input')`、`liveExecution = 'needs_input'`，严禁误判进入 `review`；
+  5. **`shaping` 阶段收敛**：收到 `signal.stage_ready` 时推进至目标态（`ready` 或 `active`），否则保留 `shaping` / `discussing`；
+  6. **`active` 执行期产出校验**：依据 `works.expected_outputs_json`（路径做 canonical 沙箱 containment 校验，防止绝对路径/穿越/符号链接逃逸）与新鲜 `artifacts` 核验预期产出——缺项时至多自动追问补齐 1 次（`DEFAULT_MAX_AUTO_NUDGES = 1`），仍缺失则标记 `paused` / `stalled`；齐备后自动采集 Git Diff 与真实结构化工具/信号验证证据（严禁从自由文本臆造通过结论），推进 `active → review`。
+- **错误熔断与弃用强停回收**：执行出错时区分 `quota_exceeded` 与 `error`，连续失败达阈值（`DEFAULT_MAX_CONSECUTIVE_ERRORS = 3`）触发 L3 安灯并自动挂起为 `blocked`；事项执行 `compost` 或 `supersede` 弃用时，按「子会话优先、主会话随后」顺序强停并归档绑定会话、解除 `workContext` 绑定，并同步回收全部活跃 `ExecutionLease`。
+- **独立只读 `reviewer` 去重与限次自动返工**：进入 `review` 后按 `snapshotKey = ${execRunId}:${diffHash}:${refName}` 校验是否已有同一快照的独立 `reviewer` 有效复核产物（必须满足 `originRoleId === 'reviewer'`、独立 `runId` 且 `reviewerSessionId !== workerSessionId`），避免重复审计；复核结论解析器采用否定语境感知且 fail-closed（`approved | changes_requested | ambiguous`，模糊结论强制交由 `awaiting_human`）；判定 `changes_requested` 时在 `DEFAULT_MAX_AUTO_REWORK = 2` 上限内自动回流执行会话或重新派发返工，达上限记录 `friction.recorded` 并交还人类决策。
+- **Autopilot 前沿调度与周期 Hygiene 心跳**：单飞串行化 `runAutopilotTick()` 仅对 `status === 'ready'` 且 `autonomy === 'auto'` 的前沿事项在并发上限（`DEFAULT_MAX_AUTO_CONCURRENCY = 2`）内自动派发，受审阅背压阀（默认 `8`）与同仓文件热点串行守卫双重约束，上游解锁后以 `1,500 ms` 防抖触发级联调度；后台每 `15 min` 运行被动 Hygiene 心跳（若磁盘尚无账本则跳过，严禁冷启动创建空库）；通过新增静态路由 `GET / POST /api/metis/work/autopilot` 暴露状态与一键暂停/恢复总闸。
+
+### 2. VCS 无关 `WorkspaceMount` 与 `ExecutionLease` 1:N 隔离抽象
+
+将「稳定逻辑工作区」与「易逝物理检出目录」彻底解耦为 **1:N** 关系：
+
+- **扩展 `WorkspacePort` 窄接口**：新增可选方法 `getCapabilities(rootPath)`、`acquireLease(opts)` 与 `releaseLease(lease, opts)`，以统一能力矩阵 `WorkspaceCapabilities`（`supportsIsolatedCheckout`、`isolationKind: 'none' | 'git_worktree' | 'vcs_checkout' | 'copy_on_write'`、`supportsBranchRef`、`supportsDiff`、`supportsPublishReview`、`supportsConcurrentWriteLeases`）屏蔽底层 VCS 差异。
+- **逻辑挂载锚定不变**：`works.workspace_mount_id` 永久指向稳定逻辑仓库或文件夹根路径，不再被临时 Worktree 路径覆写；每次运行通过宿主 `WorkLeaseCoordinator`（`packages/agent-server/src/work-leases.ts`）按角色权限申请或复用 `ExecutionLease`（前缀 `lse_`）：
+  - **`read_only` 租约**（`planner` / `explorer` / `reviewer`）：直接复用该事项当前 intact 的活跃写租约检出路径或回落至逻辑根目录，**绝不派发冗余隔离 Worktree**；
+  - **`read_write` 租约**：优先复用同一事项已存在的健康活跃写租约；仅在显式请求 `isolation: 'isolated'` 或 `isolation: 'auto'` 且能力声明 `supportsIsolatedCheckout === true`（当前仅 `git` 驱动返回 `git_worktree`）时经 `WorkspaceGitService` 创建托管 Worktree；`null` 与 `folder` 均返回 `supportsIsolatedCheckout: false`，非 Git 目录请求强制隔离时诚实返回 `ERR_WORKSPACE_OP_UNSUPPORTED`；
+  - **安全回收策略**：事项终结或弃用时释放全部活跃租约，对无其他事项共享的**干净**托管 Worktree 仅经 `workspaceGitService.removeWorktree` 清理（严禁原始 `rmSync`）；对存在未提交/未追踪改动的**脏目录**绝不强删，完整保留磁盘改动并追加诚实的 `lease.cleanup_skipped_dirty` 审计事件。
+
+### 3. 统一多模态产物桥与 Schema v4 单跳增量迁移
+
+- **Schema v4（`SCHEMA_VERSION = 4`）单跳增量演进**：全新库执行 `v1 → v3 → v4`，存量 v3 库单跳无损升级至 v4，同时将未来版本只读预检升级为 `MAX(version) > 4` 抛出 `ERR_SCHEMA_TOO_NEW`：
+  1. 新增 `execution_leases` 表（按 `(work_id, status)` 与 `(mount_id, status)` 建索引）；
+  2. 增量扩列：`runs` 增加 `lease_id`、`stop_reason`、`stage`；`works` 增加 `expected_outputs_json`、`sizing_tier`（`atomic | milestone | epic`）；`work_edges` 增加 `source`（`human | planner | intake | hotspot | runtime | supersede | system`，默认 `'human'`）；
+  3. 重建 `artifacts`（并同步重建 `artifacts_fts`）：扩展 `kind` 新增 `'review'` 与 `'media'`，增加 `stage`、`origin_role_id`、`mime_type`、`byte_length`、`encoding`（`utf8 | base64 | binary`）、`source_ref` 及 `(work_id, stage)` / `(work_id, source_ref, content_hash)` 索引。
+- **二进制安全 CAS 与 SVG 纵深防护**：在 `@metis/work-core` 新增 `readCasBlobBinary`，支持非 UTF-8 二进制载荷（图片、PDF 等）按原字节读写并以 Base64 经协议回传；对 `image/svg+xml` 强制优先判定为 UTF-8 文本，绝不作为不受控二进制或危险内联 HTML 渲染。
+- **双产物仓自动镜像（`WorkArtifactBridge`）**：监听 `MetisFileArtifactStore.onArtifactSaved` 并在回合结束时执行幂等兜底同步，将绑定事项的主会话与委派子会话产物按 `(workId, sourceRef, contentHash)` 去重镜像入 Work 账本（`review` 类型严格限定仅允许 `originRoleId === 'reviewer'` 产出），并在执行完成时自动收割 Git Diff（`diff`）与真实结构化验证证据（`proof`）。
+
+### 4. 机器自发依赖引擎、双向拆解护栏与子任务快速通道
+
+在 5 条内核护栏与 6 类机器触发器之间建立可审计、可一键纠偏的自发依赖闭环（`packages/work-core/src/guards/fork-bomb.ts`、`packages/agent-server/src/work-auto-deps.ts`）：
+
+- **扩展 `work_signal` 动词且守住 `< 2 KiB` MCP 预算**：在既有 4 动词结构不变的前提下，为 `work_signal` 增补 5 个结构化信号操作（`stage_ready`、`needs_input`、`propose_split`、`report_blocker`、`report_artifact`，合计 10 个 `op`）。实测 `@metis/work-core` `JSON.stringify({ tools })` 完整 4 动词 **`1,726 B`（`1.69 KiB`）**、只读 3 动词 **`1,292 B`（`1.26 KiB`）**；ACP shim 裸数组精确对应 **`1,716 B`** / **`1,282 B`**，仍严格低于 `2,048 B`（`2 KiB`）目标与 `2,560 B` 硬上限。
+- **6 类机器自发依赖触发器（全部写入 `work_edges.source` 溯源）**：
+  1. **S1 规划 DAG 物化（`source: 'planner'`）**：规划角色通过 `work_signal(propose_split)` 落盘经双向校验的 `traits.splitProposal`，人类经 `action: 'materialize_split'` 单事务物化父子 `parent_of` 与兄弟 `blocks` 边并将父 Epic 切入协调态（`active`）；
+  2. **S2 入库语义依赖（`source: 'intake'`）**：CAS 守护（仅 `status === 'shaping'` 且 `revision` 匹配）的异步分类器识别 `depends_on`——置信度 `>= 0.85` 且无环时自动连 `blocks` 边，置信度 `[0.60, 0.85)` 时连非阻塞 `relates_to` 边并给出分拣提案，绝不冻结已在 `active` 推进的事项；
+  3. **S3 0-Token 同仓文件热点串行（`source: 'hotspot'`）**：写任务派发前零 Token 提取 `anchors`、`expectedOutputs`、`livingSpec`/`summary` 与活跃检出 `git status --porcelain` 中的工作区相对路径；与同逻辑挂载下任一 `active` 事项存在 `>= 1` 重叠文件（且未在 `ignoredBlockers`、非祖先关系、无环）时自动加 `blocks` 边串行等待；
+  4. **S4 运行期前置阻塞（`source: 'runtime'`）**：`work_signal(report_blocker)` 关联既有 `blockerWorkId` 或原子派生前置 `ready` 事项（遵守 `maxAutoDepth = 1` 与单 Run 配额），阻塞当前事项并触发前沿调度；
+  5. **S4b 非阻塞跟进发现（`source: 'runtime'`）**：`work_signal(report_blocker, { nonBlocking: true })` 派生 `shaping` 新事项并以 `discovered_from` 弱边关联（单 Run 上限 `3`），不打断当前执行；
+  6. **S5/S6 取代自迁移、弃用防僵尸与 1 键误阻塞豁免**：`supersedeWork` 单事务将非终态下游 `blocks` 边由 `old → B` 自动迁移为 `new → B`（`source: 'supersede'`，避环去重并解锁新就绪项）；`compost` 经 `notifyDownstreamOnCompost` 向受阻下游写入 `compostedBlockerNotice` 防静默僵尸阻塞；人类通过 `action: 'override_block'` 1 键移除误阻塞边、写入 `traits.ignoredBlockers` 防止 S2/S3/S4 重复添加、记录 `friction.recorded` 供双环演进学习，并在无其余阻塞时即时解锁回 `ready`。
+- **5 条内核护栏与双向拆解边界**：
+  - 保留防环、单 `Run` 派生配额（`3`）、全局就绪前沿上限（`12`）与原子粒度门，并将深度与扇出细化为**人工/机器双限**（人类 `maxDepth = 3` / `maxActiveChildren = 8`，机器自动拆解收紧至 **`maxAutoDepth = 1`** / **`maxAutoChildrenPerParent = 5`**）；
+  - `validateDecompositionProposal` 同时守住**下界（防过度拆分）**（拒绝空提案、微动作、缺合法 `boundaryReason`（`cross_workspace | independent_deliverable | external_gate | multi_milestone`）、缺 `expectedOutputs`、超深/超扇出与提案内成环）与**上界（防单卡过胖）**（跨子系统、可并行切片 `>= 2` 或预计文件数 `> 10` 时发出 `WARN_OVERSIZED_SINGLE_CARD`）；
+  - **子任务快速通道（Fast-Track）与父级自动汇总**：物化的 `plannedChild` 跳过 `shaping` 直入 `ready` 或 `blocked`；完成执行并通过独立机器审查或真实测试证明（且低/中风险、可逆、无高危确认摩擦）后由反应器自动推进 `review → done`、释放干净租约、解锁下游，并在所有子任务进入终态时自动将父 Epic 汇总推入 `review`；同时在入库侧提供 0-Token L0 智能标题提炼（超 `48` 字符或多句/多行时提取首句作标题并保留全文入 `livingSpec`，尊重用户锁定的规范）。
+
+### 5. 可扩展宏观/微观桌面工作台（组件复用优先，退役 `WorkL3Drawer`）
+
+在既有 Desktop 组件体系上原位演进，消除盒中套盒与冗余抽屉：
+
+- **实时事件流接入与 Autopilot 总闸**：`WorkLedgerView` 接入 `GET /api/metis/work/stream`（`useWorkStream`），顶栏提供 `Autopilot` 暂停/恢复状态胶囊与 **`列表 | 看板 | 图谱 | 透镜`** 四视图切换（默认着陆高密可扫视的 `列表`，支持按需切换 6 列冷热分层 `看板`——`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`——以及交互式 SVG DAG `图谱` 与三套用户态 `透镜`）。
+- **统一微观右侧抽屉（`WorkStageDrawer`）与退役 `WorkL3Drawer`**：将 `WorkGlassCard.tsx` 重构并收敛为单一阶段自适应右侧抽屉 **`WorkStageDrawer`**，彻底退役旧 `WorkL3Drawer` 与盒中套盒卡片：
+  - 顶部统一呈现 **5 步主线步进器**（`立项 shaping → 就绪 ready → 执行 active → 验收 review → 完成 done`）与 **3 旁路/终态**（`阻塞 blocked` / `已替换 superseded` / `已放弃 composted`）标识，叠加 `liveExecution` 实时态与 `ExecutionLease` 隔离微标；
+  - 按阶段动态呈现当前动作、内联 `PendingEnvelopeCard`、拆解提案一键物化（`materialize_split`）、误阻塞 1 键忽略（`override_block`）、分阶段多模态产物预览（安全 Data URL 图片预览）与自然中文盲区提示（`cards.ts` 仅在 `review`/`blocked` 检查验收与验证盲区，消除构想期伪告警）。
+- **随手唤起、事项主页与侧栏的能力对齐**：
+  - `QuickSummonBar` 的 `记一笔` 补齐图片附件支持（乐观落盘后自动以 `kind: 'media'`、`encoding: 'base64'` 存入该事项 CAS）；`派后台` 严格以 `supportsIsolatedCheckout` 门控隔离环境开关并发送 VCS 无关的 `isolation: 'isolated' | 'in_place'`；
+  - `WorkItemHomeView` 展示分阶段多模态产物、活跃/已释放 `execution_leases` 与带 `source` 溯源标注的依赖边；
+  - `Sidebar` 在展开工作区下完整保留可折叠的 **`隔离环境`** 分组（托管与外部 Worktree）与 `活跃事项`、`独立对话` 共存。
+
+## 影响与权衡
+
+- **正面收益**：
+  - 完整打通「会话实时事件 → 6 路停机分流 → 多模态产物同步 → 独立只读审查与限次返工 → 机器自发依赖与前沿自动推进 → 宏观/微观实时工作台」自驱闭环，同时保持人工拍板与 1 键纠偏的最终主权；
+  - 逻辑工作区挂载与 1:N `ExecutionLease` 解耦消除了只读角色误建 Worktree 与路径污染，并为未来扩展其他 VCS 隔离驱动预留零破坏边界；
+  - 双向拆解护栏与子任务快速通道在防止「无限拆分爆炸」与「巨无霸单卡」之间取得可量化平衡，全链路仍将 4 动词 MCP 预算稳控在 `1.7 KiB` 级别。
+- **代价与约束**：
+  - `WorkLifecycleReactor`、`WorkLeaseCoordinator`、`WorkArtifactBridge` 与 `work-auto-deps` 引入了更丰富的宿主机内协作状态（会话事件游标、审计去重快照、单飞调度锁），需依赖高覆盖率的确定性注入时钟/定时器单测锁死并发与边界条件；
+  - Schema v4 迁移重建 `artifacts` 表以放宽 `kind` 约束并补充多模态列，在包含大量历史制品的账本首次打开时会执行一次事务内迁移与 FTS5 重建（存量低版本进程打开 v4 库时由 `ERR_SCHEMA_TOO_NEW` fail-closed 保护）；
+  - 本期不实现 SVN/Review Board 驱动，非 Git 普通目录仅支持原地读写租约（`isolationKind: 'none'`），若需隔离检出仍须在后续阶段按 `WorkspacePort` 契约插拔对应驱动。

@@ -9,6 +9,7 @@ import {
   type WorkDagEdgeInput,
   type WorkDagNodeInput,
   type WorkEdgeKind,
+  type WorkEdgeSource,
   type WorkId,
 } from '../dist/index.js'
 
@@ -30,12 +31,14 @@ function makeEdge(
   toId: WorkId,
   kind: WorkEdgeKind = 'blocks',
   reason?: string,
+  source?: WorkEdgeSource,
 ): WorkDagEdgeInput {
   return {
     fromId,
     toId,
     kind,
     ...(reason !== undefined ? { reason } : {}),
+    ...(source !== undefined ? { source } : {}),
   }
 }
 
@@ -411,5 +414,60 @@ describe('work-dag-layout', () => {
     assert.equal(fallbackActive.nodesById.wrk_idle_active?.hasActiveExecution, true)
     assert.equal(fallbackActive.nodesById.wrk_running_active?.hasActiveExecution, true)
     assert.equal(fallbackActive.nodesById.wrk_running_ready?.hasActiveExecution, false)
+  })
+
+  it('preserves edge provenance source and node liveExecutionState / activeLeaseCount through layout and neighborhood extraction', () => {
+    const works: WorkDagNodeInput[] = [
+      makeWork('wrk_plan', {
+        status: 'active',
+        liveExecutionState: 'running',
+        activeLeaseCount: 2,
+      }),
+      makeWork('wrk_dto', {
+        status: 'review',
+        liveExecution: { state: 'auditing' },
+        activeLeases: [{ id: 'lse_1' }],
+      }),
+      makeWork('wrk_plain', {
+        status: 'ready',
+      }),
+    ]
+    const edges: WorkDagEdgeInput[] = [
+      makeEdge('wrk_plan', 'wrk_dto', 'blocks', 'Planner DAG', 'planner'),
+      makeEdge('wrk_dto', 'wrk_plain', 'blocks', 'Hotspot serialization', 'hotspot'),
+      makeEdge('wrk_plan', 'wrk_plain', 'discovered_from', 'Runtime finding'),
+    ]
+
+    const layout = computeWorkDagLayout({ works, edges, direction: 'LR' })
+
+    const planNode = layout.nodesById.wrk_plan
+    assert.equal(planNode?.liveExecutionState, 'running')
+    assert.equal(planNode?.activeLeaseCount, 2)
+
+    const dtoNode = layout.nodesById.wrk_dto
+    assert.equal(dtoNode?.liveExecutionState, 'auditing')
+    assert.equal(dtoNode?.activeLeaseCount, 1)
+
+    const plainNode = layout.nodesById.wrk_plain
+    assert.equal('liveExecutionState' in (plainNode ?? {}), false)
+    assert.equal('activeLeaseCount' in (plainNode ?? {}), false)
+
+    const plannerEdge = layout.edges.find((e) => e.fromId === 'wrk_plan' && e.toId === 'wrk_dto')
+    assert.equal(plannerEdge?.source, 'planner')
+    const hotspotEdge = layout.edges.find((e) => e.fromId === 'wrk_dto' && e.toId === 'wrk_plain')
+    assert.equal(hotspotEdge?.source, 'hotspot')
+    const plainEdge = layout.edges.find((e) => e.fromId === 'wrk_plan' && e.toId === 'wrk_plain')
+    assert.equal('source' in (plainEdge ?? {}), false)
+
+    const hood = extractWorkNeighborhoodSubgraph(works, edges, 'wrk_dto')
+    assert.equal(hood.found, true)
+    assert.equal(
+      hood.edges.find((e) => e.fromId === 'wrk_plan' && e.toId === 'wrk_dto')?.source,
+      'planner',
+    )
+    assert.equal(
+      hood.edges.find((e) => e.fromId === 'wrk_dto' && e.toId === 'wrk_plain')?.source,
+      'hotspot',
+    )
   })
 })

@@ -13,19 +13,24 @@ import type {
   ReviewPublishOpts,
   ReviewRef,
   ReviewSyncResult,
+  WorkspaceAcquireLeaseOpts,
   WorkspaceAcquireOpts,
   WorkspaceDiff,
   WorkspaceHandle,
   WorkspacePort,
+  WorkspaceReleaseLeaseOpts,
   WorkspaceSnapshot,
 } from '../ports/index.ts'
 import {
   type Clock,
   createNodeProcessRunner,
   createSystemClock,
+  type ExecutionLease,
   type IdGen,
+  type LeaseId,
   type ProcessRunner,
   WorkKernelError,
+  type WorkspaceCapabilities,
   type WorkspaceDriverKind,
 } from '../types.ts'
 
@@ -208,6 +213,18 @@ export class NullWorkspaceDriver implements WorkspacePort {
     this.idGen = deps.idGen
   }
 
+  getCapabilities(_rootPath: string): WorkspaceCapabilities {
+    return {
+      driver: 'null',
+      supportsIsolatedCheckout: false,
+      isolationKind: 'none',
+      supportsBranchRef: false,
+      supportsDiff: false,
+      supportsPublishReview: false,
+      supportsConcurrentWriteLeases: false,
+    }
+  }
+
   async acquire(opts: WorkspaceAcquireOpts): Promise<WorkspaceHandle> {
     return {
       mountId: opts.mountId,
@@ -218,6 +235,28 @@ export class NullWorkspaceDriver implements WorkspacePort {
       isolated: false,
       metadata: { mode: 'zero_workspace' },
     }
+  }
+
+  async acquireLease(opts: WorkspaceAcquireLeaseOpts): Promise<ExecutionLease> {
+    return {
+      id: this.idGen.next('lse') as LeaseId,
+      mountId: opts.mountId,
+      workId: opts.workId,
+      runId: opts.runId ?? null,
+      checkoutPath: '',
+      isolationKind: 'none',
+      access: opts.access ?? 'read_write',
+      status: 'active',
+      baseRef: null,
+      refName: null,
+      metadata: { mode: 'zero_workspace' },
+      createdAt: this.clock.nowIso(),
+      releasedAt: null,
+    }
+  }
+
+  async releaseLease(_lease: ExecutionLease, _opts?: WorkspaceReleaseLeaseOpts): Promise<void> {
+    // Zero-workspace lease has no filesystem checkout to reclaim.
   }
 
   async snapshot(handle: WorkspaceHandle, label: string): Promise<WorkspaceSnapshot> {
@@ -283,6 +322,18 @@ export class FolderWorkspaceDriver implements WorkspacePort {
     this.idGen = deps.idGen
   }
 
+  getCapabilities(_rootPath: string): WorkspaceCapabilities {
+    return {
+      driver: 'folder',
+      supportsIsolatedCheckout: false,
+      isolationKind: 'none',
+      supportsBranchRef: false,
+      supportsDiff: false,
+      supportsPublishReview: false,
+      supportsConcurrentWriteLeases: false,
+    }
+  }
+
   async acquire(opts: WorkspaceAcquireOpts): Promise<WorkspaceHandle> {
     const canonicalRoot = assertExistingDirectory(opts.rootPath, 'folder')
     const { treeHash, fileCount } = digestDirectoryShallow(canonicalRoot)
@@ -295,6 +346,36 @@ export class FolderWorkspaceDriver implements WorkspacePort {
       isolated: false,
       metadata: { fileCount, treeHash },
     }
+  }
+
+  async acquireLease(opts: WorkspaceAcquireLeaseOpts): Promise<ExecutionLease> {
+    if (opts.isolation === 'isolated') {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_OP_UNSUPPORTED',
+        'FolderWorkspaceDriver does not support isolated checkout leases',
+        { driver: 'folder', rootPath: opts.rootPath },
+      )
+    }
+    const canonicalRoot = assertExistingDirectory(opts.rootPath, 'folder')
+    return {
+      id: this.idGen.next('lse') as LeaseId,
+      mountId: opts.mountId,
+      workId: opts.workId,
+      runId: opts.runId ?? null,
+      checkoutPath: canonicalRoot,
+      isolationKind: 'none',
+      access: opts.access ?? 'read_write',
+      status: 'active',
+      baseRef: null,
+      refName: null,
+      metadata: { mode: 'in_place_folder' },
+      createdAt: this.clock.nowIso(),
+      releasedAt: null,
+    }
+  }
+
+  async releaseLease(_lease: ExecutionLease, _opts?: WorkspaceReleaseLeaseOpts): Promise<void> {
+    // Plain folder in-place leases do not own a separate checkout directory.
   }
 
   async snapshot(handle: WorkspaceHandle, label: string): Promise<WorkspaceSnapshot> {
@@ -430,20 +511,43 @@ function readGitHeadFallback(gitMarkerPath: string): GitMetadata {
   return { branch: 'HEAD', head: headRaw || 'unborn', isWorktree }
 }
 
+export interface GitLeaseHooks {
+  readonly acquireLease?: (opts: WorkspaceAcquireLeaseOpts) => Promise<ExecutionLease>
+  readonly releaseLease?: (
+    lease: ExecutionLease,
+    opts?: WorkspaceReleaseLeaseOpts,
+  ) => Promise<void>
+}
+
 export class GitMountDriver implements WorkspacePort {
   readonly driver: WorkspaceDriverKind = 'git'
   private readonly clock: Clock
   private readonly idGen: IdGen
   private readonly runner: ProcessRunner
+  private readonly leaseHooks: GitLeaseHooks | undefined
 
   constructor(deps: {
     readonly clock?: Clock
     readonly idGen: IdGen
     readonly runner?: ProcessRunner
+    readonly leaseHooks?: GitLeaseHooks
   }) {
     this.clock = deps.clock ?? createSystemClock()
     this.idGen = deps.idGen
     this.runner = deps.runner ?? createNodeProcessRunner()
+    this.leaseHooks = deps.leaseHooks
+  }
+
+  getCapabilities(_rootPath: string): WorkspaceCapabilities {
+    return {
+      driver: 'git',
+      supportsIsolatedCheckout: true,
+      isolationKind: 'git_worktree',
+      supportsBranchRef: true,
+      supportsDiff: true,
+      supportsPublishReview: false,
+      supportsConcurrentWriteLeases: true,
+    }
   }
 
   private async inspectGitMetadata(canonicalRoot: string): Promise<GitMetadata> {
@@ -489,6 +593,55 @@ export class GitMountDriver implements WorkspacePort {
         isWorktree: meta.isWorktree,
       },
     }
+  }
+
+  async acquireLease(opts: WorkspaceAcquireLeaseOpts): Promise<ExecutionLease> {
+    if (this.leaseHooks?.acquireLease) {
+      return this.leaseHooks.acquireLease(opts)
+    }
+    if (opts.isolation === 'isolated') {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_OP_UNSUPPORTED',
+        'GitMountDriver isolated git_worktree lease requires injected leaseHooks',
+        { driver: 'git', rootPath: opts.rootPath },
+      )
+    }
+    const canonicalRoot = assertExistingDirectory(opts.rootPath, 'git')
+    const meta = await this.inspectGitMetadata(canonicalRoot)
+    return {
+      id: this.idGen.next('lse') as LeaseId,
+      mountId: opts.mountId,
+      workId: opts.workId,
+      runId: opts.runId ?? null,
+      checkoutPath: canonicalRoot,
+      isolationKind: meta.isWorktree ? 'git_worktree' : 'none',
+      access: opts.access ?? 'read_write',
+      status: 'active',
+      baseRef: opts.baseRef ?? meta.head,
+      refName: opts.refName ?? meta.branch,
+      metadata: {
+        branch: meta.branch,
+        head: meta.head,
+        isWorktree: meta.isWorktree,
+      },
+      createdAt: this.clock.nowIso(),
+      releasedAt: null,
+    }
+  }
+
+  async releaseLease(lease: ExecutionLease, opts?: WorkspaceReleaseLeaseOpts): Promise<void> {
+    if (this.leaseHooks?.releaseLease) {
+      await this.leaseHooks.releaseLease(lease, opts)
+      return
+    }
+    if (lease.isolationKind === 'none') {
+      return
+    }
+    throw new WorkKernelError(
+      'ERR_WORKSPACE_OP_UNSUPPORTED',
+      `GitMountDriver releaseLease for '${lease.isolationKind}' requires injected leaseHooks`,
+      { driver: 'git', leaseId: lease.id, isolationKind: lease.isolationKind },
+    )
   }
 
   async snapshot(handle: WorkspaceHandle, label: string): Promise<WorkspaceSnapshot> {
@@ -568,10 +721,19 @@ export function createBuiltinWorkspaceDrivers(deps: {
   readonly clock?: Clock
   readonly idGen: IdGen
   readonly runner?: ProcessRunner
+  readonly gitLeaseHooks?: GitLeaseHooks
 }): ReadonlyMap<WorkspaceDriverKind, WorkspacePort> {
   const map = new Map<WorkspaceDriverKind, WorkspacePort>()
   map.set('null', new NullWorkspaceDriver(deps))
   map.set('folder', new FolderWorkspaceDriver(deps))
-  map.set('git', new GitMountDriver(deps))
+  map.set(
+    'git',
+    new GitMountDriver({
+      clock: deps.clock,
+      idGen: deps.idGen,
+      runner: deps.runner,
+      leaseHooks: deps.gitLeaseHooks,
+    }),
+  )
   return map
 }

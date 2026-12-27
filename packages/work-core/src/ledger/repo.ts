@@ -2,6 +2,7 @@ import type { SQLInputValue } from 'node:sqlite'
 import {
   buildFtsMatchQuery,
   canUseFtsTrigram,
+  type CasBinaryReadResult,
   type CasReadResult,
   escapeLikeTerm,
   SHA256_HEX_RE,
@@ -11,6 +12,7 @@ import {
 import {
   type AppendSidecarMessageInput,
   type Artifact,
+  type ArtifactEncoding,
   type ArtifactFreshness,
   type ArtifactId,
   type ArtifactKind,
@@ -19,8 +21,10 @@ import {
   type CreateSidecarThreadInput,
   type EdgeKind,
   type EventId,
+  type ExecutionLease,
   type IdGen,
   isActiveWorkStatus,
+  type LeaseId,
   type ListSidecarThreadsFilter,
   MAX_SIDECAR_MESSAGES_PER_THREAD,
   MAX_UNPROMOTED_SIDECAR_THREADS,
@@ -50,12 +54,22 @@ import {
   WORK_STATUSES,
   type WorkCadence,
   type WorkEdge,
+  type WorkEdgeSource,
   type WorkEvent,
+  type WorkExpectedOutput,
   type WorkId,
   WorkKernelError,
+  type WorkSizingTier,
+  WORKSPACE_ISOLATION_KINDS,
+  WORKSPACE_LEASE_ACCESS_MODES,
+  WORKSPACE_LEASE_STATUSES,
   type WorkspaceDriverKind,
+  type WorkspaceIsolationKind,
+  type WorkspaceLeaseAccess,
+  type WorkspaceLeaseStatus,
   type WorkspaceMount,
   type WorkStatus,
+  type WorkStopReason,
 } from '../types.ts'
 
 export interface CreateWorkRecordInput {
@@ -72,6 +86,8 @@ export interface CreateWorkRecordInput {
   readonly acceptance?: readonly string[]
   readonly anchors?: readonly RealityAnchor[]
   readonly traits?: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutput[]
+  readonly sizingTier?: WorkSizingTier | null
   readonly priorityScore?: number
   readonly ttlAt?: string | null
 }
@@ -90,6 +106,8 @@ export interface UpdateWorkRecordInput {
   readonly acceptance?: readonly string[]
   readonly anchors?: readonly RealityAnchor[]
   readonly traits?: Readonly<Record<string, unknown>>
+  readonly expectedOutputs?: readonly WorkExpectedOutput[]
+  readonly sizingTier?: WorkSizingTier | null
   readonly priorityScore?: number
   readonly ttlAt?: string | null
   readonly expectedRevision?: number
@@ -148,6 +166,9 @@ export interface CreateRunRecordInput {
   readonly executorId: string
   readonly status?: RunStatus
   readonly summary?: string
+  readonly leaseId?: LeaseId | null
+  readonly stopReason?: WorkStopReason | null
+  readonly stage?: WorkStatus | null
 }
 
 export interface UpdateRunRecordInput {
@@ -157,6 +178,9 @@ export interface UpdateRunRecordInput {
   readonly spawnsUsed?: number
   readonly contextWatermark?: number
   readonly summary?: string
+  readonly leaseId?: LeaseId | null
+  readonly stopReason?: WorkStopReason | null
+  readonly stage?: WorkStatus | null
   readonly endedAt?: string | null
 }
 
@@ -171,6 +195,35 @@ export interface CreateArtifactRecordInput {
   readonly freshness?: ArtifactFreshness
   readonly l1Summary?: string
   readonly l2Detail?: Readonly<Record<string, unknown>>
+  readonly stage?: WorkStatus | null
+  readonly originRoleId?: string | null
+  readonly mimeType?: string | null
+  readonly byteLength?: number | null
+  readonly encoding?: ArtifactEncoding | null
+  readonly sourceRef?: string | null
+}
+
+export interface CreateExecutionLeaseInput {
+  readonly mountId: MountId
+  readonly workId: WorkId
+  readonly runId?: RunId | null
+  readonly checkoutPath: string
+  readonly isolationKind: WorkspaceIsolationKind
+  readonly access?: WorkspaceLeaseAccess
+  readonly status?: WorkspaceLeaseStatus
+  readonly baseRef?: string | null
+  readonly refName?: string | null
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+export interface ListExecutionLeasesFilter {
+  readonly workId?: WorkId
+  readonly mountId?: MountId
+  readonly runId?: RunId | null
+  readonly status?: WorkspaceLeaseStatus
+  readonly statuses?: readonly WorkspaceLeaseStatus[]
+  readonly access?: WorkspaceLeaseAccess
+  readonly limit?: number
 }
 
 export interface AppendEventInput {
@@ -233,6 +286,46 @@ function mapMountRow(row: Record<string, unknown>): WorkspaceMount {
   }
 }
 
+function mapExecutionLeaseRow(row: Record<string, unknown>): ExecutionLease {
+  return {
+    id: String(row.id) as LeaseId,
+    mountId: String(row.mount_id) as MountId,
+    workId: String(row.work_id) as WorkId,
+    runId: row.run_id === null || row.run_id === undefined ? null : (String(row.run_id) as RunId),
+    checkoutPath: String(row.checkout_path),
+    isolationKind: String(row.isolation_kind) as WorkspaceIsolationKind,
+    access: String(row.access) as WorkspaceLeaseAccess,
+    status: String(row.status) as WorkspaceLeaseStatus,
+    baseRef: row.base_ref === null || row.base_ref === undefined ? null : String(row.base_ref),
+    refName: row.ref_name === null || row.ref_name === undefined ? null : String(row.ref_name),
+    metadata: parseJsonObject(row.metadata_json),
+    createdAt: String(row.created_at),
+    releasedAt:
+      row.released_at === null || row.released_at === undefined ? null : String(row.released_at),
+  }
+}
+
+function parseExpectedOutputs(raw: unknown): readonly WorkExpectedOutput[] {
+  const arr = parseJsonArray<unknown>(raw)
+  const out: WorkExpectedOutput[] = []
+  for (const item of arr) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      out.push({ title: item.trim() })
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      if (typeof obj.title === 'string' && obj.title.trim().length > 0) {
+        out.push({
+          title: obj.title,
+          ...(typeof obj.kind === 'string' ? { kind: obj.kind } : {}),
+          ...(typeof obj.path === 'string' ? { path: obj.path } : {}),
+          ...(typeof obj.verification === 'string' ? { verification: obj.verification } : {}),
+        })
+      }
+    }
+  }
+  return out
+}
+
 function mapWorkRow(row: Record<string, unknown>): Work {
   return {
     id: String(row.id) as WorkId,
@@ -253,6 +346,11 @@ function mapWorkRow(row: Record<string, unknown>): Work {
     acceptance: parseJsonArray<string>(row.acceptance_json),
     anchors: parseJsonArray<RealityAnchor>(row.anchors_json),
     traits: parseJsonObject(row.traits_json),
+    expectedOutputs: parseExpectedOutputs(row.expected_outputs_json),
+    sizingTier:
+      row.sizing_tier === null || row.sizing_tier === undefined
+        ? null
+        : (String(row.sizing_tier) as WorkSizingTier),
     priorityScore: Number(row.priority_score ?? 50),
     ttlAt: row.ttl_at === null || row.ttl_at === undefined ? null : String(row.ttl_at),
     revision: Number(row.revision ?? 1),
@@ -267,6 +365,10 @@ function mapEdgeRow(row: Record<string, unknown>): WorkEdge {
     toId: String(row.to_id) as WorkId,
     kind: String(row.kind) as EdgeKind,
     reason: String(row.reason ?? ''),
+    source:
+      typeof row.source === 'string' && row.source.length > 0
+        ? (row.source as WorkEdgeSource)
+        : 'human',
     createdAt: String(row.created_at),
   }
 }
@@ -283,6 +385,14 @@ function mapRunRow(row: Record<string, unknown>): Run {
     spawnsUsed: Number(row.spawns_used ?? 0),
     contextWatermark: Number(row.context_watermark ?? 0),
     summary: String(row.summary ?? ''),
+    leaseId:
+      row.lease_id === null || row.lease_id === undefined ? null : (String(row.lease_id) as LeaseId),
+    stopReason:
+      row.stop_reason === null || row.stop_reason === undefined
+        ? null
+        : (String(row.stop_reason) as WorkStopReason),
+    stage:
+      row.stage === null || row.stage === undefined ? null : (String(row.stage) as WorkStatus),
     startedAt: String(row.started_at),
     endedAt: row.ended_at === null || row.ended_at === undefined ? null : String(row.ended_at),
   }
@@ -300,6 +410,22 @@ function mapArtifactRow(row: Record<string, unknown>): Artifact {
     freshness: String(row.freshness) as ArtifactFreshness,
     l1Summary: String(row.l1_summary ?? ''),
     l2Detail: parseJsonObject(row.l2_detail_json),
+    stage:
+      row.stage === null || row.stage === undefined ? null : (String(row.stage) as WorkStatus),
+    originRoleId:
+      row.origin_role_id === null || row.origin_role_id === undefined
+        ? null
+        : String(row.origin_role_id),
+    mimeType:
+      row.mime_type === null || row.mime_type === undefined ? null : String(row.mime_type),
+    byteLength:
+      row.byte_length === null || row.byte_length === undefined ? null : Number(row.byte_length),
+    encoding:
+      row.encoding === null || row.encoding === undefined
+        ? null
+        : (String(row.encoding) as ArtifactEncoding),
+    sourceRef:
+      row.source_ref === null || row.source_ref === undefined ? null : String(row.source_ref),
     createdAt: String(row.created_at),
   }
 }
@@ -491,6 +617,191 @@ export class WorkRepo {
   }
 
   // --------------------------------------------------------------------------
+  // Execution Leases (Schema v4, 1:N Workspace Isolation Leases)
+  // --------------------------------------------------------------------------
+
+  createLease(input: CreateExecutionLeaseInput): ExecutionLease {
+    const checkoutPath = typeof input.checkoutPath === 'string' ? input.checkoutPath.trim() : ''
+    if (checkoutPath.length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Execution lease checkoutPath must not be empty')
+    }
+    if (!(WORKSPACE_ISOLATION_KINDS as readonly string[]).includes(input.isolationKind)) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Invalid isolationKind '${String(input.isolationKind)}'`,
+      )
+    }
+    const access: WorkspaceLeaseAccess = input.access ?? 'read_write'
+    if (!(WORKSPACE_LEASE_ACCESS_MODES as readonly string[]).includes(access)) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid lease access '${String(access)}'`)
+    }
+    const status: WorkspaceLeaseStatus = input.status ?? 'active'
+    if (!(WORKSPACE_LEASE_STATUSES as readonly string[]).includes(status)) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid lease status '${String(status)}'`)
+    }
+
+    return this.store.transaction(() => {
+      if (!this.getMount(input.mountId)) {
+        throw new WorkKernelError('ERR_NOT_FOUND', `Workspace mount not found: ${input.mountId}`, {
+          mountId: input.mountId,
+        })
+      }
+      this.requireWork(input.workId)
+      if (input.runId !== undefined && input.runId !== null) {
+        this.requireRun(input.runId)
+      }
+
+      const id = this.idGen.next('lse') as LeaseId
+      const now = this.store.clock.nowIso()
+      const releasedAt = status === 'released' ? now : null
+      this.store.run(
+        `INSERT INTO execution_leases (
+          id, mount_id, work_id, run_id, checkout_path, isolation_kind,
+          access, status, base_ref, ref_name, metadata_json, created_at, released_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          input.mountId,
+          input.workId,
+          input.runId ?? null,
+          checkoutPath,
+          input.isolationKind,
+          access,
+          status,
+          input.baseRef ?? null,
+          input.refName ?? null,
+          JSON.stringify(input.metadata ?? {}),
+          now,
+          releasedAt,
+        ],
+      )
+      return this.getLease(id)!
+    })
+  }
+
+  getLease(id: LeaseId): ExecutionLease | null {
+    const row = this.store.get('SELECT * FROM execution_leases WHERE id = ?', [id])
+    return row ? mapExecutionLeaseRow(row) : null
+  }
+
+  requireLease(id: LeaseId): ExecutionLease {
+    const lease = this.getLease(id)
+    if (!lease) {
+      throw new WorkKernelError('ERR_NOT_FOUND', `Execution lease not found: ${id}`, {
+        leaseId: id,
+      })
+    }
+    return lease
+  }
+
+  listLeases(filter: ListExecutionLeasesFilter = {}): ExecutionLease[] {
+    const clauses: string[] = []
+    const params: SQLInputValue[] = []
+    if (filter.workId !== undefined) {
+      clauses.push('work_id = ?')
+      params.push(filter.workId)
+    }
+    if (filter.mountId !== undefined) {
+      clauses.push('mount_id = ?')
+      params.push(filter.mountId)
+    }
+    if (filter.runId !== undefined) {
+      if (filter.runId === null) {
+        clauses.push('run_id IS NULL')
+      } else {
+        clauses.push('run_id = ?')
+        params.push(filter.runId)
+      }
+    }
+    if (filter.status !== undefined) {
+      clauses.push('status = ?')
+      params.push(filter.status)
+    }
+    if (filter.statuses && filter.statuses.length > 0) {
+      clauses.push(`status IN (${filter.statuses.map(() => '?').join(', ')})`)
+      params.push(...filter.statuses)
+    }
+    if (filter.access !== undefined) {
+      clauses.push('access = ?')
+      params.push(filter.access)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const limitSql = filter.limit !== undefined ? 'LIMIT ?' : ''
+    if (filter.limit !== undefined) {
+      params.push(filter.limit)
+    }
+    return this.store
+      .all(
+        `SELECT * FROM execution_leases ${where} ORDER BY created_at DESC, id DESC ${limitSql}`,
+        params,
+      )
+      .map(mapExecutionLeaseRow)
+  }
+
+  findActiveWriteLeaseForWork(workId: WorkId, mountId?: MountId): ExecutionLease | null {
+    const row = mountId
+      ? this.store.get(
+          `SELECT * FROM execution_leases
+           WHERE work_id = ? AND mount_id = ? AND status = 'active' AND access = 'read_write'
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [workId, mountId],
+        )
+      : this.store.get(
+          `SELECT * FROM execution_leases
+           WHERE work_id = ? AND status = 'active' AND access = 'read_write'
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [workId],
+        )
+    return row ? mapExecutionLeaseRow(row) : null
+  }
+
+  releaseLease(
+    id: LeaseId,
+    opts?: { readonly metadata?: Readonly<Record<string, unknown>> },
+  ): ExecutionLease {
+    return this.store.transaction(() => {
+      const current = this.requireLease(id)
+      const now = this.store.clock.nowIso()
+      const nextMetadata = opts?.metadata
+        ? { ...current.metadata, ...opts.metadata }
+        : current.metadata
+      const releasedAt = current.releasedAt ?? now
+      this.store.run(
+        `UPDATE execution_leases
+         SET status = 'released', released_at = ?, metadata_json = ?
+         WHERE id = ?`,
+        [releasedAt, JSON.stringify(nextMetadata), id],
+      )
+      return this.requireLease(id)
+    })
+  }
+
+  markLeaseOrphaned(
+    id: LeaseId,
+    opts?: { readonly reason?: string; readonly metadata?: Readonly<Record<string, unknown>> },
+  ): ExecutionLease {
+    return this.store.transaction(() => {
+      const current = this.requireLease(id)
+      const nextMetadata: Record<string, unknown> = {
+        ...current.metadata,
+        ...(opts?.metadata ?? {}),
+      }
+      if (opts?.reason !== undefined) {
+        nextMetadata.orphanReason = opts.reason
+      }
+      this.store.run(
+        `UPDATE execution_leases
+         SET status = 'orphaned', metadata_json = ?
+         WHERE id = ?`,
+        [JSON.stringify(nextMetadata), id],
+      )
+      return this.requireLease(id)
+    })
+  }
+
+  // --------------------------------------------------------------------------
   // Works
   // --------------------------------------------------------------------------
 
@@ -506,9 +817,9 @@ export class WorkRepo {
       `INSERT INTO works (
         id, title, summary, living_spec, status, cadence, cadence_state_json,
         autonomy, prototype_mode, workspace_mount_id, project_key,
-        acceptance_json, anchors_json, traits_json, priority_score,
-        ttl_at, revision, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        acceptance_json, anchors_json, traits_json, expected_outputs_json, sizing_tier,
+        priority_score, ttl_at, revision, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       [
         id,
         title,
@@ -524,6 +835,8 @@ export class WorkRepo {
         JSON.stringify(input.acceptance ?? []),
         JSON.stringify(input.anchors ?? []),
         JSON.stringify(input.traits ?? {}),
+        JSON.stringify(input.expectedOutputs ?? []),
+        input.sizingTier ?? null,
         input.priorityScore ?? 50.0,
         input.ttlAt ?? null,
         now,
@@ -620,6 +933,8 @@ export class WorkRepo {
           acceptance_json = ?,
           anchors_json = ?,
           traits_json = ?,
+          expected_outputs_json = ?,
+          sizing_tier = ?,
           priority_score = ?,
           ttl_at = ?,
           revision = revision + 1,
@@ -639,6 +954,8 @@ export class WorkRepo {
           JSON.stringify(patch.acceptance ?? current.acceptance),
           JSON.stringify(patch.anchors ?? current.anchors),
           JSON.stringify(patch.traits ?? current.traits),
+          JSON.stringify(patch.expectedOutputs ?? current.expectedOutputs),
+          patch.sizingTier !== undefined ? patch.sizingTier : current.sizingTier,
           patch.priorityScore ?? current.priorityScore,
           patch.ttlAt !== undefined ? patch.ttlAt : current.ttlAt,
           now,
@@ -843,6 +1160,7 @@ export class WorkRepo {
     readonly toId: WorkId
     readonly kind: EdgeKind
     readonly reason?: string
+    readonly source?: WorkEdgeSource
   }): WorkEdge {
     if (input.fromId === input.toId) {
       throw new WorkKernelError('ERR_INVALID_INPUT', `Self-loop edge is forbidden on ${input.fromId}`)
@@ -867,10 +1185,19 @@ export class WorkRepo {
         [input.fromId, input.toId, input.kind],
       )
       if (existing) {
-        if (input.reason !== undefined && input.reason !== String(existing.reason ?? '')) {
+        const nextReason =
+          input.reason !== undefined ? input.reason : String(existing.reason ?? '')
+        const nextSource =
+          input.source !== undefined
+            ? input.source
+            : String(existing.source ?? 'human')
+        if (
+          nextReason !== String(existing.reason ?? '') ||
+          nextSource !== String(existing.source ?? 'human')
+        ) {
           this.store.run(
-            'UPDATE work_edges SET reason = ? WHERE from_id = ? AND to_id = ? AND kind = ?',
-            [input.reason, input.fromId, input.toId, input.kind],
+            'UPDATE work_edges SET reason = ?, source = ? WHERE from_id = ? AND to_id = ? AND kind = ?',
+            [nextReason, nextSource, input.fromId, input.toId, input.kind],
           )
           return mapEdgeRow(
             this.store.get(
@@ -884,9 +1211,9 @@ export class WorkRepo {
 
       const now = this.store.clock.nowIso()
       this.store.run(
-        `INSERT INTO work_edges (from_id, to_id, kind, reason, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        [input.fromId, input.toId, input.kind, input.reason ?? '', now],
+        `INSERT INTO work_edges (from_id, to_id, kind, reason, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [input.fromId, input.toId, input.kind, input.reason ?? '', input.source ?? 'human', now],
       )
       return mapEdgeRow(
         this.store.get(
@@ -1063,8 +1390,8 @@ export class WorkRepo {
       `INSERT INTO runs (
         id, work_id, kind, executor_id, status,
         inputs_delivered, inputs_read, spawns_used, context_watermark,
-        summary, started_at, ended_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.0, ?, ?, NULL)`,
+        summary, lease_id, stop_reason, stage, started_at, ended_at
+      ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.0, ?, ?, ?, ?, ?, NULL)`,
       [
         id,
         input.workId ?? null,
@@ -1072,6 +1399,9 @@ export class WorkRepo {
         input.executorId,
         input.status ?? 'queued',
         input.summary ?? '',
+        input.leaseId ?? null,
+        input.stopReason ?? null,
+        input.stage ?? null,
         now,
       ],
     )
@@ -1149,6 +1479,9 @@ export class WorkRepo {
           spawns_used = ?,
           context_watermark = ?,
           summary = ?,
+          lease_id = ?,
+          stop_reason = ?,
+          stage = ?,
           ended_at = ?
         WHERE id = ?`,
         [
@@ -1158,6 +1491,9 @@ export class WorkRepo {
           patch.spawnsUsed ?? current.spawnsUsed,
           patch.contextWatermark ?? current.contextWatermark,
           patch.summary ?? current.summary,
+          patch.leaseId !== undefined ? patch.leaseId : current.leaseId,
+          patch.stopReason !== undefined ? patch.stopReason : current.stopReason,
+          patch.stage !== undefined ? patch.stage : current.stage,
           endedAt,
           id,
         ],
@@ -1223,12 +1559,28 @@ export class WorkRepo {
       }
 
       let contentHash = input.contentHash
+      let computedByteLength: number | null = input.byteLength ?? null
+      let computedEncoding: ArtifactEncoding | null = input.encoding ?? null
       if (input.content !== undefined) {
-        contentHash = this.store.writeCasBlob(input.content).contentHash
+        const writeRes = this.store.writeCasBlob(input.content)
+        contentHash = writeRes.contentHash
+        if (computedByteLength === null) {
+          computedByteLength = writeRes.byteLength
+        }
+        if (computedEncoding === null) {
+          computedEncoding = typeof input.content === 'string' ? 'utf8' : 'binary'
+        }
       } else if (!contentHash) {
-        contentHash = this.store.writeCasBlob(
+        const writeRes = this.store.writeCasBlob(
           input.l1Summary ?? JSON.stringify(input.l2Detail ?? {}),
-        ).contentHash
+        )
+        contentHash = writeRes.contentHash
+        if (computedByteLength === null) {
+          computedByteLength = writeRes.byteLength
+        }
+        if (computedEncoding === null) {
+          computedEncoding = 'utf8'
+        }
       }
 
       const id = this.idGen.next('art') as ArtifactId
@@ -1236,8 +1588,9 @@ export class WorkRepo {
       this.store.run(
         `INSERT INTO artifacts (
           id, work_id, run_id, kind, title, content_hash,
-          dep_anchors_json, freshness, l1_summary, l2_detail_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          dep_anchors_json, freshness, l1_summary, l2_detail_json,
+          stage, origin_role_id, mime_type, byte_length, encoding, source_ref, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           input.workId,
@@ -1249,6 +1602,12 @@ export class WorkRepo {
           input.freshness ?? 'fresh',
           input.l1Summary ?? '',
           JSON.stringify(input.l2Detail ?? {}),
+          input.stage ?? null,
+          input.originRoleId ?? null,
+          input.mimeType ?? null,
+          computedByteLength,
+          computedEncoding,
+          input.sourceRef ?? null,
           now,
         ],
       )
@@ -1261,11 +1620,27 @@ export class WorkRepo {
     return row ? mapArtifactRow(row) : null
   }
 
+  findArtifactBySourceRefAndHash(
+    workId: WorkId,
+    sourceRef: string,
+    contentHash: string,
+  ): Artifact | null {
+    const row = this.store.get(
+      `SELECT * FROM artifacts
+       WHERE work_id = ? AND source_ref = ? AND content_hash = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [workId, sourceRef, contentHash],
+    )
+    return row ? mapArtifactRow(row) : null
+  }
+
   listArtifacts(
     filter: {
       readonly workId?: WorkId
       readonly kinds?: readonly ArtifactKind[]
       readonly freshness?: ArtifactFreshness
+      readonly stage?: WorkStatus
       readonly limit?: number
     } = {},
   ): Artifact[] {
@@ -1282,6 +1657,10 @@ export class WorkRepo {
     if (filter.freshness !== undefined) {
       clauses.push('freshness = ?')
       params.push(filter.freshness)
+    }
+    if (filter.stage !== undefined) {
+      clauses.push('stage = ?')
+      params.push(filter.stage)
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     const limitSql = filter.limit !== undefined ? 'LIMIT ?' : ''
@@ -1305,6 +1684,15 @@ export class WorkRepo {
     const artifact = this.getArtifact(id)
     if (!artifact) return null
     return this.store.readCasBlob(artifact.contentHash, opts)
+  }
+
+  readArtifactBinary(
+    id: ArtifactId,
+    opts?: { readonly maxBytes?: number },
+  ): CasBinaryReadResult | null {
+    const artifact = this.getArtifact(id)
+    if (!artifact) return null
+    return this.store.readCasBlobBinary(artifact.contentHash, opts)
   }
 
   searchArtifacts(query: string, opts: SearchArtifactsOptions = {}): ScoredArtifactHit[] {

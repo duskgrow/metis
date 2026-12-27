@@ -15,7 +15,6 @@ import {
   selectUnifiedDecisionQueue,
   truncateWorkbenchNavStackTo,
   type GraphViewportMemory,
-  type WorkbenchLedgerTab,
   type WorkbenchNavStop,
 } from "@metis/client-core";
 import { useMetisBridge } from "./bridge/context";
@@ -137,6 +136,7 @@ import {
 } from "./components/UndoToast";
 import {
   WorkLedgerView,
+  type LedgerTab,
   type WorkInspectorTarget,
   type WorkLedgerAskRequest,
 } from "./components/WorkLedgerView";
@@ -192,11 +192,9 @@ interface ShellProps {
   setCanvasMode: (
     next: CanvasMode | ((prev: CanvasMode) => CanvasMode),
   ) => void;
-  ledgerTab: WorkbenchLedgerTab;
+  ledgerTab: LedgerTab;
   setLedgerTab: (
-    next:
-      | WorkbenchLedgerTab
-      | ((prev: WorkbenchLedgerTab) => WorkbenchLedgerTab),
+    next: LedgerTab | ((prev: LedgerTab) => LedgerTab),
   ) => void;
   graphViewport: GraphViewportMemory;
   setGraphViewport: (
@@ -420,6 +418,8 @@ function DesktopWorkspace({
     message: string;
     tone: "info" | "warn";
     testId?: string;
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<WorkId | null>(null);
   const [selectedWorkHostId, setSelectedWorkHostId] = useState<string | null>(
@@ -436,6 +436,7 @@ function DesktopWorkspace({
     readonly project?: string;
   } | null>(null);
   const [quickCaptureFocusNonce, setQuickCaptureFocusNonce] = useState(0);
+  const [workExternalRefreshNonce, setWorkExternalRefreshNonce] = useState(0);
   const [quickSummonMode, setQuickSummonMode] = useState<
     QuickSummonMode | undefined
   >(undefined);
@@ -477,7 +478,7 @@ function DesktopWorkspace({
   navStackRef.current = navStack;
   const graphViewportRef = useRef<GraphViewportMemory>(graphViewport);
   graphViewportRef.current = graphViewport;
-  const ledgerTabRef = useRef<WorkbenchLedgerTab>(ledgerTab);
+  const ledgerTabRef = useRef<LedgerTab>(ledgerTab);
   ledgerTabRef.current = ledgerTab;
   const canvasModeRef = useRef<CanvasMode>(canvasMode);
   canvasModeRef.current = canvasMode;
@@ -2893,6 +2894,7 @@ function DesktopWorkspace({
                   graphHighlightLabel={graphHighlightLabel}
                   onClearGraphHighlight={() => setGraphHighlightLabel(null)}
                   quickCaptureFocusNonce={quickCaptureFocusNonce}
+                  externalRefreshNonce={workExternalRefreshNonce}
                   onSelectWorkId={handleSelectWorkId}
                   onBackFromWork={handleBackToOverview}
                   onFocusProjectInGraph={(projectKey) =>
@@ -3417,6 +3419,20 @@ function DesktopWorkspace({
             >
               {worktreeNotice.message}
             </span>
+            {worktreeNotice.actionLabel && worktreeNotice.onAction && (
+              <button
+                type="button"
+                className="wt-notice-toast-action"
+                onClick={() => {
+                  const fn = worktreeNotice.onAction;
+                  setWorktreeNotice(null);
+                  fn?.();
+                }}
+                data-testid="work-notice-jump-action"
+              >
+                {worktreeNotice.actionLabel}
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn icon-btn-sm wt-notice-toast-close"
@@ -3458,12 +3474,14 @@ function DesktopWorkspace({
             void bridge.loadWorkDigest?.(nodeId);
             void bridge.loadWorkBridge?.(nodeId);
           }
+          setWorkExternalRefreshNonce((n) => n + 1);
         }}
         onCaptureUndone={({ nodeId }) => {
           if (nodeId) {
             void bridge.loadWorkDigest?.(nodeId);
             void bridge.loadWorkBridge?.(nodeId);
           }
+          setWorkExternalRefreshNonce((n) => n + 1);
         }}
         onCaptureUndoError={({ error }) => {
           setWorktreeNotice({
@@ -3484,10 +3502,14 @@ function DesktopWorkspace({
             void bridge.loadWorkDigest?.(nodeId);
             void bridge.loadWorkBridge?.(nodeId);
           }
+          setWorkExternalRefreshNonce((n) => n + 1);
           setWorktreeNotice({
             id: ++worktreeNoticeSeqRef.current,
             tone: "info",
             message: `已派发后台任务「${response.work.title}」`,
+            testId: "work-dispatch-notice",
+            actionLabel: "查看事项",
+            onAction: () => handleSelectWorkId(response.work.id, nodeId),
           });
         }}
         onSubmitAsk={handleQuickSummonAsk}
@@ -3529,7 +3551,7 @@ export function App() {
   const composerRef = useRef<HTMLElement | null>(null);
   const summonReturnFocusRef = useRef<HTMLElement | null>(null);
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("work_ledger");
-  const [ledgerTab, setLedgerTab] = useState<WorkbenchLedgerTab>("graph");
+  const [ledgerTab, setLedgerTab] = useState<LedgerTab>("list");
   const [graphViewport, setGraphViewport] = useState<GraphViewportMemory>(() =>
     createDefaultGraphViewportMemory(),
   );
@@ -3682,7 +3704,7 @@ export function App() {
   }, []);
   const nodePeekOpen =
     canvasMode === "work_ledger" &&
-    ledgerTab === "graph" &&
+    (ledgerTab === "list" || ledgerTab === "board" || ledgerTab === "graph") &&
     graphViewport.selectedNodeId !== null;
   const onFocusRegion = useCallback((region: FocusRegionId) => {
     if (region === "composer") {

@@ -1,7 +1,9 @@
 # 0015. Metis Chief v2 与 Work OS 控制面重构（渐进披露侧栏、图谱优先四层工作台、会话解耦审阅与三级算力门控）
 
-- 状态：已接受（Accepted；取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)）
+- 状态：已接受（Accepted；取代 [ADR 0014](./0014-metis-unified-chief-architecture.md)；后续增量演进见 [ADR 0016](./0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)）
 - 日期：2026-12-26
+
+> **增量演进说明**：本决策确立的统一宿主写/事件总线、隔离便签问答、三级算力门控、`(hostId, cwd)` 会话解耦审阅与 5 角色体系持续生效；在此基础上的 Schema v4 增量演进、VCS 无关 `ExecutionLease`、多模态产物桥、Session-to-Work 自驱反应器、机器自发依赖引擎与宏观/微观桌面工作台（`列表 | 看板 | 图谱 | 透镜` + `WorkStageDrawer`）记录于 [ADR 0016](./0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)。
 
 ## 背景
 

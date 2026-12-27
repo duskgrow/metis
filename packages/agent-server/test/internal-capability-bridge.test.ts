@@ -1403,10 +1403,10 @@ test('Phase 2C: schema byte budgets for all 4 capability MCP servers and real st
 
 test('Phase 1 P1-C: 3-scope metis-work bridge enforcement (work.read/work.signal/work.mutate), extraEnv, and exact shim byte budgets', async (t) => {
   // 1. Exact shim byte budgets vs @metis/work-core (exact 10 B delta for `{"tools":}`)
-  assert.equal(getWorkMcpToolsByteSize('execute'), 1_644)
-  assert.equal(getWorkMcpToolsByteSize('ask'), 1_210)
-  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_634)
-  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_200)
+  assert.equal(getWorkMcpToolsByteSize('execute'), 1_726)
+  assert.equal(getWorkMcpToolsByteSize('ask'), 1_292)
+  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'execute'), 1_716)
+  assert.equal(getCapabilityMcpToolsByteSize('metis-work', 'ask'), 1_282)
   assert.equal(
     getWorkMcpToolsByteSize('execute') - getCapabilityMcpToolsByteSize('metis-work', 'execute'),
     10,

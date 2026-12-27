@@ -47,6 +47,8 @@ type WorkBridgeMethods = Pick<
   | "mutateWorkPack"
   | "getWorkStream"
   | "dispatchWork"
+  | "getWorkAutopilot"
+  | "updateWorkAutopilot"
   | "triageWork"
   | "listSidecarThreads"
   | "getSidecarThread"
@@ -854,6 +856,53 @@ export function createElectronWorkActions(
         return { ok: false, ...formatWorkFailure(res, "派发后台任务失败") };
       }
       actionOpts?.onWorkDispatched?.(nodeId, res.data);
+      return { ok: true, data: res.data };
+    },
+
+    async getWorkAutopilot(nodeId) {
+      if (!api.work?.autopilotGet) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() => api.work!.autopilotGet!({ nodeId }));
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "获取自驱调度状态失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          autopilot: res.data.autopilot,
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async updateWorkAutopilot(nodeId, req) {
+      if (!api.work?.autopilotUpdate) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持自驱调度控制",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.autopilotUpdate!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "更新自驱调度状态失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          autopilot: res.data.autopilot,
+          updatedAtMs: now(),
+        });
+      }
       return { ok: true, data: res.data };
     },
 

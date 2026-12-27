@@ -999,7 +999,7 @@ test("P2-D: WorkInteractiveDag renders SVG clusters/edges/readyFrontier, highlig
   }
 });
 
-test("P2-D: WorkLedgerView defaults to Graph-First L0, opens L1 In-Place Node Peek with zero viewport displacement, dismisses via Esc, and auto-collapses empty Decision Rail", async () => {
+test("P2-D: WorkLedgerView defaults to scalable List view, switches 1-click to Graph, opens unified WorkStageDrawer with zero viewport displacement, and dismisses via Esc", async () => {
   const { win, restore } = installMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -1039,7 +1039,21 @@ test("P2-D: WorkLedgerView defaults to Graph-First L0, opens L1 In-Place Node Pe
       await Promise.resolve();
     });
 
-    // Default tab is Graph-First L0
+    // Default tab is scalable List view; 1-click switches to Graph
+    assert.equal(
+      container
+        .querySelector('[data-testid="ledger-tab-list"]')!
+        .getAttribute("aria-selected"),
+      "true",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="ledger-list-view"]'),
+      "L0 must render Macro List view by default",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="ledger-tab-graph"]')!.click();
+      await Promise.resolve();
+    });
     assert.equal(
       container
         .querySelector('[data-testid="ledger-tab-graph"]')!
@@ -1047,13 +1061,9 @@ test("P2-D: WorkLedgerView defaults to Graph-First L0, opens L1 In-Place Node Pe
       "true",
     );
     const dag = container.querySelector('[data-testid="work-interactive-dag"]')!;
-    assert.ok(dag, "L0 must render WorkInteractiveDag by default");
-    assert.ok(
-      container.querySelector('[data-testid="ledger-decision-rail"]'),
-      "Decision Rail must appear when pending decisions exist",
-    );
+    assert.ok(dag, "Graph tab must render WorkInteractiveDag");
 
-    // Zoom in first, then click a node -> L1 peek opens with ZERO viewport displacement
+    // Zoom in first, then click a node -> unified WorkStageDrawer opens with ZERO viewport displacement
     await act(async () => {
       container.querySelector('button[aria-label="放大图谱"]')!.click();
     });
@@ -1067,33 +1077,33 @@ test("P2-D: WorkLedgerView defaults to Graph-First L0, opens L1 In-Place Node Pe
       firstNode.click();
     });
 
-    const peek = container.querySelector('[data-testid="work-graph-node-peek"]');
-    assert.ok(peek, "single-click must open L1 In-Place Node Peek");
+    const drawer = container.querySelector('[data-testid="work-stage-drawer"]');
+    assert.ok(drawer, "single-click must open unified Right Micro Stage Drawer");
     assert.equal(dag.getAttribute("data-dag-zoom"), zoomBefore);
     assert.equal(dag.getAttribute("data-dag-pan-x"), panXBefore);
     assert.equal(dag.getAttribute("data-dag-pan-y"), panYBefore);
 
-    // Clicking '查看文件与 Diff' in L1 peek triggers sessionless Inspector
-    const peekInspectorBtn = peek!.querySelector(
-      '[data-testid="work-peek-open-inspector"]',
+    // Clicking '查看文件与 Diff' in WorkStageDrawer triggers sessionless Inspector
+    const drawerInspectorBtn = drawer!.querySelector(
+      '[data-testid="work-stage-open-inspector"]',
     );
-    if (peekInspectorBtn && !peekInspectorBtn.disabled) {
+    if (drawerInspectorBtn && !drawerInspectorBtn.disabled) {
       await act(async () => {
-        peekInspectorBtn.click();
+        drawerInspectorBtn.click();
       });
       assert.equal(openedInspectorTargets.length, 1);
     }
 
-    // Pressing Esc dismisses L1 peek cleanly without changing viewport
+    // Pressing Esc dismisses WorkStageDrawer cleanly without changing viewport
     await act(async () => {
       win.dispatchEvent(
         new MiniEvent("keydown", { bubbles: true, key: "Escape" }),
       );
     });
     assert.equal(
-      Boolean(container.querySelector('[data-testid="work-graph-node-peek"]')),
+      Boolean(container.querySelector('[data-testid="work-stage-drawer"]')),
       false,
-      "Esc must close L1 In-Place Node Peek",
+      "Esc must close unified WorkStageDrawer",
     );
     assert.equal(dag.getAttribute("data-dag-zoom"), zoomBefore);
 
@@ -1106,64 +1116,6 @@ test("P2-D: WorkLedgerView defaults to Graph-First L0, opens L1 In-Place Node Pe
       container.querySelector('[data-testid="work-graph-source-toggle"]')!.click();
     });
     assert.ok(container.querySelector('[data-testid="work-interactive-dag"]'));
-
-    // Auto-collapsing Decision Rail: when 0 pending & 0 shaping works exist, rail collapses to quiet pill
-    const localState = snap.workByNode!.local!;
-    const quietSnap: DesktopSnapshot = {
-      ...snap,
-      pendingApprovalsBySession: {},
-      pendingQuestionsBySession: {},
-      sessions: snap.sessions.map((s) => ({ ...s, status: "idle" })),
-      workByNode: {
-        local: {
-          ...localState,
-          works: (localState.works ?? []).filter((w) => w.status !== "shaping"),
-          bridge: {
-            ...localState.bridge!,
-            pendingInteractions: [],
-            connectedClusters: localState.bridge!.connectedClusters.map((c) => ({
-              ...c,
-              nodes: c.nodes.filter((n) => n.work.status !== "shaping"),
-            })),
-            standaloneWorks: localState.bridge!.standaloneWorks.filter(
-              (n) => n.work.status !== "shaping",
-            ),
-          },
-        },
-      },
-    };
-    await act(async () => {
-      root.render(
-        React.createElement(
-          KeyboardProvider,
-          null,
-          React.createElement(
-            MetisBridgeContext.Provider,
-            {
-              value: {
-                bridge: mockBridge,
-                snapshot: quietSnap,
-                theme: "dark",
-                setTheme: () => {},
-              },
-            },
-            React.createElement(WorkLedgerView, {
-              snapshot: quietSnap,
-              selectedWorkId: null,
-              onSelectWorkId: () => {},
-              onSelectSession: () => {},
-            }),
-          ),
-        ),
-      );
-    });
-    assert.equal(
-      Boolean(container.querySelector('[data-testid="ledger-decision-rail"]')),
-      false,
-      "Decision Rail must auto-collapse when no pending decisions or shaping triage items exist",
-    );
-    const quietPill = container.querySelector('[data-testid="ledger-quiet-pill"]');
-    assert.ok(quietPill && quietPill.textContent.includes("无待拍板项"));
   } finally {
     await act(async () => {
       root.unmount();
@@ -1272,9 +1224,17 @@ test("P2-D: Full App L0 -> L2 (1-hop neighborhood + sessionless Inspector) -> L3
       await Promise.resolve();
     });
 
-    // 1. Starts on L0 Graph Overview; adjust zoom & project filter
+    // 1. Starts on L0 Overview (List default); switch to Graph tab & adjust zoom
+    assert.ok(
+      container.querySelector('[data-testid="ledger-list-view"]'),
+      "App must start on L0 Macro List view",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="ledger-tab-graph"]')!.click();
+      await Promise.resolve();
+    });
     const dag = container.querySelector('[data-testid="work-interactive-dag"]')!;
-    assert.ok(dag, "App must start on L0 interactive DAG");
+    assert.ok(dag, "Graph tab must render interactive DAG");
     await act(async () => {
       container.querySelector('button[aria-label="放大图谱"]')!.click();
     });
@@ -1532,8 +1492,46 @@ test("P2 review regressions: DAG drag-pan/click/wheel (P1 #1), Esc overlay guard
               },
             },
             React.createElement(WorkLedgerView, {
-              snapshot: idleActiveSnap,
+              snapshot: {
+                ...idleActiveSnap,
+                workByNode: {
+                  local: {
+                    ...idleActiveSnap.workByNode!.local!,
+                    works: (idleActiveSnap.workByNode!.local!.works ?? []).map(
+                      (w) => ({
+                        ...w,
+                        liveExecution: w.liveExecution
+                          ? { ...w.liveExecution, state: "idle" as const }
+                          : null,
+                      }),
+                    ),
+                    bridge: idleActiveSnap.workByNode!.local!.bridge
+                      ? {
+                          ...idleActiveSnap.workByNode!.local!.bridge,
+                          connectedClusters:
+                            idleActiveSnap.workByNode!.local!.bridge.connectedClusters.map(
+                              (c) => ({
+                                ...c,
+                                nodes: c.nodes.map((n) => ({
+                                  ...n,
+                                  work: { ...n.work, liveExecution: null },
+                                })),
+                              }),
+                            ),
+                          standaloneWorks:
+                            idleActiveSnap.workByNode!.local!.bridge.standaloneWorks.map(
+                              (n) => ({
+                                ...n,
+                                work: { ...n.work, liveExecution: null },
+                              }),
+                            ),
+                        }
+                      : undefined,
+                  },
+                },
+              },
               selectedWorkId: null,
+              ledgerTab: "graph",
               onSelectWorkId: () => {},
               onSelectSession: () => {},
             }),
@@ -1555,20 +1553,17 @@ test("P2 review regressions: DAG drag-pan/click/wheel (P1 #1), Esc overlay guard
       "idle active-status Work must not falsely pulse as active execution",
     );
 
-    // Open L1 Peek
+    // Open unified WorkStageDrawer
     await act(async () => {
       desktopNode.click();
     });
     assert.ok(
-      container.querySelector('[data-testid="work-graph-node-peek"]'),
-      "expected L1 Peek to open",
+      container.querySelector('[data-testid="work-stage-drawer"]'),
+      "expected unified WorkStageDrawer to open",
     );
 
-    // P1 #2: While .work-drawer-backdrop or .work-modal-backdrop is mounted, Esc must NOT close L1 Peek
-    for (const overlayClass of [
-      "work-drawer-backdrop",
-      "work-modal-backdrop",
-    ]) {
+    // P1 #2: While .work-modal-backdrop is mounted, Esc must NOT close WorkStageDrawer
+    for (const overlayClass of ["work-modal-backdrop"]) {
       const overlay = win.document.createElement("div");
       overlay.className = overlayClass;
       win.document.body.appendChild(overlay);
@@ -1578,22 +1573,22 @@ test("P2 review regressions: DAG drag-pan/click/wheel (P1 #1), Esc overlay guard
         );
       });
       assert.ok(
-        container.querySelector('[data-testid="work-graph-node-peek"]'),
-        `Esc must NOT dismiss L1 Peek while .${overlayClass} is open`,
+        container.querySelector('[data-testid="work-stage-drawer"]'),
+        `Esc must NOT dismiss WorkStageDrawer while .${overlayClass} is open`,
       );
       win.document.body.removeChild(overlay);
     }
 
-    // Once foreground overlay is gone, Esc dismisses L1 Peek
+    // Once foreground overlay is gone, Esc dismisses WorkStageDrawer
     await act(async () => {
       win.dispatchEvent(
         new MiniEvent("keydown", { bubbles: true, key: "Escape" }),
       );
     });
     assert.equal(
-      container.querySelector('[data-testid="work-graph-node-peek"]'),
+      container.querySelector('[data-testid="work-stage-drawer"]'),
       null,
-      "Esc must close L1 Peek once foreground overlays are closed",
+      "Esc must close WorkStageDrawer once foreground overlays are closed",
     );
   } finally {
     await act(async () => {
@@ -1947,8 +1942,16 @@ test("P2 review regressions: Multi-host Work routing under hostScope === 'all' (
       await Promise.resolve();
     });
     assert.ok(
-      container.querySelector('[data-testid="work-interactive-dag"]'),
+      container.querySelector('[data-testid="work-ledger-view"]'),
       "Mod+[ outside text input must pop back to L0",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="ledger-tab-graph"]')!.click();
+      await Promise.resolve();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="work-interactive-dag"]'),
+      "Graph tab must render interactive DAG after returning to L0",
     );
 
     // P2 #1: Adjust L0 zoom, leave via g s, return via g m -> newer L0 zoom must be preserved

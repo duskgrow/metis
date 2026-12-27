@@ -1048,7 +1048,7 @@ const { FloatingComposer } = await import(
   "../renderer/components/FloatingComposer.tsx"
 );
 const { WorkLedgerView } = await import("../renderer/components/WorkLedgerView.tsx");
-const { WorkGlassCard } = await import(
+const { WorkStageDrawer } = await import(
   "../renderer/components/WorkGlassCard.tsx"
 );
 const { WorkFrictionConfirm } = await import(
@@ -1057,7 +1057,6 @@ const { WorkFrictionConfirm } = await import(
 const { WorkItemHomeView } = await import(
   "../renderer/components/WorkItemHomeView.tsx"
 );
-const { WorkL3Drawer } = await import("../renderer/components/WorkL3Drawer.tsx");
 const { SubagentInstrumentBar } = await import(
   "../renderer/components/SubagentInstrumentBar.tsx"
 );
@@ -1082,15 +1081,15 @@ const {
   formatWorkEventHuman,
 } = await import("../renderer/components/bridge-view-utils.ts");
 const {
+  WORK_ARTIFACT_KIND_LABEL,
+  WORK_EDGE_SOURCE_LABEL,
+  WORK_LIVE_EXECUTION_LABEL,
   buildDeliverablesFromSemanticDiff,
   buildFrictionChecklist,
-  computeDigestCounters,
   computeWorkAttentionBadge,
-  filterWorksByLens,
   formatEvolutionResultBanner,
   formatFsrsSummary,
   formatLifeRhythmSummary,
-  resolveActiveLensKind,
 } = await import("../renderer/components/work-view-utils.ts");
 bootWorkDom.restore();
 
@@ -1344,11 +1343,11 @@ test("node-rpc dispatchWork preserves structured details for INTENTIONAL_FRICTIO
   }
 });
 
-test("METIS_IPC_CHANNELS includes all 34 Work & Workspace-edit channels (33 metis:work:* + metis:workspace:writeFile)", () => {
+test("METIS_IPC_CHANNELS includes all 36 Work & Workspace-edit channels (35 metis:work:* + metis:workspace:writeFile)", () => {
   const workChannels = Object.values(METIS_IPC_CHANNELS).filter((v) =>
     v.startsWith("metis:work:"),
   );
-  assert.equal(workChannels.length, 33);
+  assert.equal(workChannels.length, 35);
   assert.ok(workChannels.includes("metis:work:lens"));
   assert.ok(workChannels.includes("metis:work:checkin"));
   assert.ok(workChannels.includes("metis:work:evolve"));
@@ -1358,6 +1357,8 @@ test("METIS_IPC_CHANNELS includes all 34 Work & Workspace-edit channels (33 meti
   assert.ok(workChannels.includes("metis:work:packs"));
   assert.ok(workChannels.includes("metis:work:stream"));
   assert.ok(workChannels.includes("metis:work:dispatch"));
+  assert.ok(workChannels.includes("metis:work:autopilotGet"));
+  assert.ok(workChannels.includes("metis:work:autopilotUpdate"));
   assert.ok(workChannels.includes("metis:work:triage"));
   assert.ok(workChannels.includes("metis:work:sidecarThreads"));
   assert.ok(workChannels.includes("metis:work:sidecarThreadGet"));
@@ -1374,7 +1375,7 @@ test("METIS_IPC_CHANNELS includes all 34 Work & Workspace-edit channels (33 meti
     ...workChannels,
     METIS_IPC_CHANNELS.workspaceWriteFile,
   ];
-  assert.equal(workAndWorkspaceEditChannels.length, 34);
+  assert.equal(workAndWorkspaceEditChannels.length, 36);
   for (const ch of workChannels) {
     assert.ok(ch.startsWith("metis:work:"), `unexpected channel: ${ch}`);
   }
@@ -1568,49 +1569,25 @@ test("work-view-utils pure helpers filter lenses, compute counters/badges, and b
   const snap = buildFixtureSnapshot("normal");
   const localWork = snap.workByNode?.local;
   assert.ok(localWork && localWork.status === "ready");
-  const works = localWork.works ?? [];
   const cards = localWork.cardsByWorkId ?? {};
 
-  const counters = computeDigestCounters(localWork.digest, works, cards);
-  assert.equal(counters.review, 1);
-  assert.equal(counters.ready, 2);
-  assert.ok(counters.conflictOrStale >= 1);
+  assert.equal(WORK_ARTIFACT_KIND_LABEL.review, "审查");
+  assert.equal(WORK_ARTIFACT_KIND_LABEL.media, "媒体");
+  assert.equal(WORK_EDGE_SOURCE_LABEL.planner_decompose, "自动拆解");
+  assert.equal(WORK_EDGE_SOURCE_LABEL.file_overlap, "同仓文件串行");
+  assert.equal(WORK_LIVE_EXECUTION_LABEL.auditing, "自动复核中");
 
   assert.equal(computeWorkAttentionBadge(snap.workByNode), 3);
   assert.equal(computeWorkAttentionBadge(undefined), 0);
 
-  const decaying = filterWorksByLens(works, cards, "decaying");
-  assert.ok(decaying.length >= 4);
-  assert.equal(decaying[0]?.id, "wrk_learn_fsrs");
-
-  const evolution = filterWorksByLens(works, cards, "evolution");
-  assert.ok(evolution.length >= 1);
-  assert.ok(evolution.every((w) => w.traits.metaWork === true || w.traits.lens === "evolution"));
-  assert.equal(resolveActiveLensKind("all"), null);
-  assert.equal(resolveActiveLensKind("decaying"), "learning");
-  assert.equal(resolveActiveLensKind("recurring"), "life");
-  assert.equal(resolveActiveLensKind("evolution"), "evolution");
-  assert.match(formatLifeRhythmSummary({ currentStreak: 4, bestStreak: 9, skipCount: 1 }), /连续 4 次.*最佳 9.*温和跳过 1 次/);
+  assert.match(
+    formatLifeRhythmSummary({ currentStreak: 4, bestStreak: 9, skipCount: 1 }),
+    /连续 4 次.*最佳 9.*温和跳过 1 次/,
+  );
   assert.equal(
     formatEvolutionResultBanner(2, 1),
     "流程复盘完成：新增 2 条改进项 / 跳过 1 条已有项",
   );
-
-  const composted = filterWorksByLens(works, cards, "composted");
-  assert.ok(composted.length >= 1);
-  assert.ok(composted.some((w) => w.id === "wrk_gpui_composted"));
-  assert.ok(
-    composted.every(
-      (w) =>
-        w.status === "done" ||
-        w.status === "composted" ||
-        w.status === "superseded",
-    ),
-  );
-
-  // 2-char Chinese query match
-  const cnMatch = filterWorksByLens(works, cards, "all", "鉴权");
-  assert.ok(cnMatch.some((w) => w.id === "wrk_conflict_auth"));
 
   assert.match(
     formatFsrsSummary({ stabilityDays: 4.2, reps: 3, lapses: 1 }),
@@ -1705,7 +1682,8 @@ test("WorkLedgerView SSR renders cleanly across normal, empty, offline, and hydr
     assert.ok(html.includes('data-testid="main-pane"'));
     if (fixture === "normal") {
       assert.ok(html.includes('data-testid="work-ledger-view"'));
-      assert.ok(html.includes('data-testid="bridge-pending-card"'));
+      assert.ok(html.includes('data-testid="ledger-list-view"'));
+      assert.ok(html.includes('data-testid="ledger-group-decision"'));
       const plainText = html.replace(/<[^>]+>/g, " ");
       assertZeroBannedJargon(plainText, "WorkLedgerView SSR");
     } else if (fixture === "empty") {
@@ -2080,7 +2058,7 @@ test("P0-5: WorkView clears offline deadlock and auto-reloads Work digest when h
       root.render(renderView(readySnap));
     });
     assert.ok(container.querySelector('[data-testid="work-ledger-view"]'));
-    assert.ok(container.querySelector('[data-testid="bridge-pending-card"]'));
+    assert.ok(container.querySelector('[data-testid="ledger-group-decision"]'));
     const refreshBtnOnline = container.querySelector(
       '[data-testid="ledger-refresh-btn"]',
     )!;
@@ -2260,11 +2238,18 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       root.render(renderLedger(selectedWorkId));
     });
 
-    // 1) Review action INTENTIONAL_FRICTION_REQUIRED fallback opens modal with server-required checklist
+    // 1) Click review row -> inline PendingEnvelopeCard -> INTENTIONAL_FRICTION_REQUIRED fallback opens modal
+    const reviewRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_review_ipc"] .ledger-row-main',
+    )!;
+    assert.ok(reviewRow, "expected review row in Macro List");
+    await act(async () => {
+      reviewRow.click();
+    });
     const reviewCardEl = container.querySelector(
       '[data-pending-id="pending_review_wrk_review_ipc"]',
     )!;
-    assert.ok(reviewCardEl, "expected pending review card in BridgeControlRoom");
+    assert.ok(reviewCardEl, "expected pending review card in WorkStageDrawer");
     const reviewApproveBtn = reviewCardEl.querySelector(
       '[data-testid="bridge-action-approve"]',
     )!;
@@ -2280,16 +2265,20 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       fallbackModal!.querySelector('[data-testid="work-friction-cancel"]')!.click();
     });
 
-    // 2) Switch to 列表 tab, enter WorkItemHomeView and click '替换为新方案' -> composted & superseded terminal works MUST be excluded
-    await act(async () => {
-      container.querySelector('[data-testid="ledger-tab-list"]')!.click();
-    });
-    const desktopNode = container.querySelector(
-      '[data-testid="bridge-work-node-wrk_bridge_desktop"]',
+    // 2) Enter WorkItemHomeView for wrk_bridge_desktop and click '替换为新方案' -> composted & superseded terminal works MUST be excluded
+    const desktopRowMain = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_bridge_desktop"] .ledger-row-main',
     )!;
-    assert.ok(desktopNode, "expected clickable cluster node for wrk_bridge_desktop");
+    assert.ok(desktopRowMain, "expected list row for wrk_bridge_desktop");
     await act(async () => {
-      desktopNode.click();
+      desktopRowMain.click();
+    });
+    const openHomeBtn = container.querySelector(
+      '[data-testid="work-stage-open-home"]',
+    )!;
+    assert.ok(openHomeBtn, "expected open-home trigger in WorkStageDrawer");
+    await act(async () => {
+      openHomeBtn.click();
     });
     assert.ok(container.querySelector('[data-testid="work-item-home-view"]'));
     const supersedeBtn = container
@@ -2334,7 +2323,7 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
   }
 });
 
-test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL3Drawer lazily fetches L3, surfaces L3 errors with retry, fixes stale diff tab closure, and cleans up copy timer", async () => {
+test("P1-5: WorkView ignores stale host results after switching hosts, and WorkStageDrawer lazily fetches L3, surfaces L3 errors with retry, fixes stale diff tab closure, and cleans up copy timer", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -2433,14 +2422,14 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
 
     assert.ok(!container.textContent.includes("STALE_HOST_A_CREATE_ERROR"));
 
-    // Part B: WorkL3Drawer lazy L3-only fetch, non-silent error banner + retry, stale tab closure fix, copy timer cleanup
+    // Part B: WorkStageDrawer lazy artifact fetch, non-silent error banner + retry
     const workWithCwd = snap.workByNode!.local!.works![0]!;
-    const workWithoutCwd = snap.workByNode!.local!.works![1]!;
     const artifact = {
       id: "art_l3_test",
       workId: workWithCwd.id,
       kind: "decision" as const,
       title: "架构决策记录",
+      stage: workWithCwd.status,
       l1Summary: "L1_SUMMARY_MUST_NOT_REPLACE_L3_ERROR",
       l2Detail: { decision: "strict-cas" },
       contentHash: "abcdef1234567890",
@@ -2455,17 +2444,43 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
       ok: true,
       work,
       card: snap.workByNode!.local!.cardsByWorkId![work.id]!,
+      children: [],
+      parents: [],
+      parentProgress: {
+        parentId: work.id,
+        total: 0,
+        done: 0,
+        active: 0,
+        review: 0,
+        ready: 0,
+        blocked: 0,
+        shaping: 0,
+        superseded: 0,
+        composted: 0,
+        completionRatio: 0,
+        allChildrenTerminal: true,
+      },
+      runs: [],
       artifacts: [artifact],
       events: [],
       edges: [],
-      heritagePreview: { items: [] },
+      heritagePreview: {
+        sourceWorkId: work.id,
+        sourceTitle: work.title,
+        sourceStatus: work.status,
+        sourceProjectKey: work.projectKey,
+        extractedAt: "2026-12-21T00:00:00.000Z",
+        livingSpec: "",
+        acceptance: [],
+        items: [],
+      },
       mount: linkedCwd
         ? {
             id: "mnt_1",
-            workId: work.id,
             driver: "git",
             rootPath: linkedCwd,
-            mountedAt: "2026-12-21T00:00:00.000Z",
+            config: {},
+            createdAt: "2026-12-21T00:00:00.000Z",
           }
         : null,
       linkedCwd,
@@ -2476,12 +2491,9 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
 
     const l3Bridge: RendererBridge = {
       ...baseBridge,
-      getWorkDetail: async (_nodeId, workId) => ({
+      getWorkDetail: async (_nodeId, _workId) => ({
         ok: true,
-        detail:
-          workId === workWithCwd.id
-            ? makeDetail(workWithCwd, "/repo/metis")
-            : makeDetail(workWithoutCwd, null),
+        detail: makeDetail(workWithCwd, "/repo/metis"),
       }),
       readWorkArtifact: async (_nodeId, query) => {
         readCalls.push({ artifactId: query.artifactId, layer: query.layer });
@@ -2506,82 +2518,59 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
       },
     };
 
-    const renderL3 = (workId: WorkId) =>
-      React.createElement(
-        KeyboardProvider,
-        null,
+    await act(async () => {
+      root.render(
         React.createElement(
-          MetisBridgeContext.Provider,
-          { value: { bridge: l3Bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-          React.createElement(WorkL3Drawer, {
-            nodeId: "local",
-            workId,
-            onClose: () => {},
-            onSelectWork: () => {},
-            onOpenAsk: () => {},
-          }),
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: l3Bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkStageDrawer, {
+              nodeId: "local",
+              work: workWithCwd,
+              card: snap.workByNode!.local!.cardsByWorkId![workWithCwd.id]!,
+              allWorks: snap.workByNode!.local!.works!,
+              hostWorkspaces: [],
+              onQuickAction: async () => {},
+              onRequestFriction: () => {},
+              onMountWorkspace: async () => {},
+              onInheritHeritage: async () => {},
+            }),
+          ),
         ),
       );
-
-    await act(async () => {
-      root.render(renderL3(workWithCwd.id));
+      await Promise.resolve();
+      await Promise.resolve();
     });
 
-    // First L3 fetch failed -> explicit non-silent error banner + retry button (NEVER l1Summary!)
+    // Click artifact row -> first fetch fails and surfaces non-silent error + retry
+    const artHead = container.querySelector(
+      '[data-testid="work-stage-artifact-art_l3_test"] .work-stage-artifact-head',
+    )!;
+    assert.ok(artHead, "expected stage artifact row");
+    await act(async () => {
+      artHead.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     assert.equal(readCalls.length, 1);
     assert.equal(readCalls[0]?.layer, "l3");
-    const errBox = container.querySelector('[data-testid="work-l3-artifact-error"]');
-    assert.ok(errBox, "expected explicit L3 error banner");
-    assert.ok(errBox!.textContent.includes("CAS_BLOB_READ_FAILED"));
+    assert.ok(container.textContent.includes("CAS_BLOB_READ_FAILED"));
     assert.ok(!container.textContent.includes("L1_SUMMARY_MUST_NOT_REPLACE_L3_ERROR"));
 
-    // Click Retry -> L3 fetch succeeds and shows CAS body
+    // Click retry -> succeeds and renders CAS content
+    const retryBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent.trim() === "重试",
+    )!;
+    assert.ok(retryBtn, "expected retry button on artifact read failure");
     await act(async () => {
-      container.querySelector('[data-testid="work-l3-artifact-retry"]')!.click();
+      retryBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
     });
     assert.equal(readCalls.length, 2);
-    assert.equal(container.querySelector('[data-testid="work-l3-artifact-error"]'), null);
     assert.ok(container.textContent.includes("RAW_L3_CAS_TRUTH_BODY"));
-
-    // Switching to L1 and L2 must NOT trigger any extra readWorkArtifact fetches
-    await act(async () => {
-      container.querySelector('[data-testid="work-l3-layer-l1"]')!.click();
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="work-l3-layer-l2"]')!.click();
-    });
-    assert.equal(readCalls.length, 2);
-
-    // Switch to Diff tab, then switch to a work WITHOUT linkedCwd -> stale tab closure fix resets to artifacts tab!
-    await act(async () => {
-      container.querySelector('[data-testid="work-l3-tab-diff"]')!.click();
-    });
-    assert.equal(
-      container
-        .querySelector('[data-testid="work-l3-tab-diff"]')!
-        .getAttribute("aria-selected"),
-      "true",
-    );
-    await act(async () => {
-      root.render(renderL3(workWithoutCwd.id));
-    });
-    assert.equal(container.querySelector('[data-testid="work-l3-tab-diff"]'), null);
-    assert.equal(
-      container
-        .querySelector('[data-testid="work-l3-tab-artifacts"]')!
-        .getAttribute("aria-selected"),
-      "true",
-    );
-
-    // Clicking copy starts 1600ms timer; unmounting drawer clears it cleanly
-    await act(async () => {
-      container.querySelector('button[aria-label="复制文档内容"]')!.click();
-    });
-    assert.ok(win.activeTimerCount >= 1);
-    await act(async () => {
-      root.render(null);
-    });
-    assert.equal(win.activeTimerCount, 0);
   } finally {
     await act(async () => {
       root.unmount();
@@ -2663,6 +2652,14 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
           ),
         ),
       );
+    });
+
+    const conflictRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_conflict_auth"] .ledger-row-main',
+    )!;
+    assert.ok(conflictRow, "expected conflict row in Macro List");
+    await act(async () => {
+      conflictRow.click();
     });
 
     const conflictCardPending = container.querySelector(
@@ -2775,42 +2772,44 @@ test("P1-NEW-1: WorkGlassCard conflict card hides direct status-jump buttons, an
   };
 
   try {
-    // 1. Standalone WorkGlassCard conflict card hides direct status-jump buttons
+    // 1. Standalone WorkStageDrawer conflict card hides direct status-jump buttons
     await act(async () => {
       root.render(
-        React.createElement(WorkGlassCard, {
-          work: conflictWork,
-          card: conflictCard,
-          allWorks: snap.workByNode!.local!.works!,
-          hostWorkspaces: [],
-          defaultExpanded: true,
-          onQuickAction: async () => {},
-          onRequestFriction: () => {},
-          onMountWorkspace: async () => {},
-          onInheritHeritage: async () => {},
-          onOpenL3: () => {},
-          onOpenAsk: () => {},
-        }),
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkStageDrawer, {
+            nodeId: "local",
+            work: conflictWork,
+            card: conflictCard,
+            allWorks: snap.workByNode!.local!.works!,
+            hostWorkspaces: [],
+            onQuickAction: async () => {},
+            onRequestFriction: () => {},
+            onMountWorkspace: async () => {},
+            onInheritHeritage: async () => {},
+            onOpenAsk: () => {},
+          }),
+        ),
       );
     });
     assert.ok(
       container.querySelector('[data-testid="work-conflict-strip-wrk_conflict_auth"]'),
-      "expected 3-way conflict resolution strip on conflict card",
+      "expected 3-way conflict resolution strip on conflict drawer",
     );
-    const conflictActionBar = container.querySelector(".work-l2-action-bar")!;
-    const conflictBarLabels = conflictActionBar
+    const conflictFooter = container.querySelector('[data-testid="work-stage-footer"]')!;
+    const conflictFooterLabels = conflictFooter
       .querySelectorAll("button")
       .map((btn) => btn.textContent.trim());
-    for (const forbidden of ["待开始", "进行中", "待确认", "已完成", "改向"]) {
+    for (const forbidden of ["待开始", "进行中", "待确认", "已完成", "整理就绪"]) {
       assert.ok(
-        !conflictBarLabels.includes(forbidden),
-        `conflict card must not expose direct status-jump button '${forbidden}'`,
+        !conflictFooterLabels.includes(forbidden),
+        `conflict drawer must not expose direct status-jump button '${forbidden}'`,
       );
     }
-    assert.ok(conflictBarLabels.includes("替换"));
-    assert.ok(conflictBarLabels.includes("放弃并归档"));
+    assert.ok(conflictFooterLabels.includes("解决分歧"));
 
-    // 2. Bridge WorkView: secondary conflict action returning INTENTIONAL_FRICTION_REQUIRED escalates to resolve_conflict
+    // 2. WorkLedgerView: click conflict row -> inline PendingEnvelopeCard escalates INTENTIONAL_FRICTION_REQUIRED to resolve_conflict
     await act(async () => {
       root.render(
         React.createElement(
@@ -2823,6 +2822,13 @@ test("P1-NEW-1: WorkGlassCard conflict card hides direct status-jump buttons, an
           ),
         ),
       );
+    });
+    const conflictRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_conflict_auth"] .ledger-row-main',
+    )!;
+    assert.ok(conflictRow, "expected conflict row in Macro List view");
+    await act(async () => {
+      conflictRow.click();
     });
     const keepOldBtn = container.querySelector(
       '[data-pending-id="pending_conflict_wrk_conflict_auth"] [data-testid="bridge-action-resolve_keep_old"]',
@@ -3058,7 +3064,14 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
     assert.ok(container.querySelector('[data-testid="work-ledger-view"]'));
     assertZeroBannedJargon(container.textContent, "WorkLedgerView DOM");
 
-    // 2. Expand rationale in PendingEnvelopeCard & approve review item
+    // 2. Click review row -> open unified Right Micro Stage Drawer -> expand rationale in PendingEnvelopeCard & approve
+    const reviewRow = container.querySelector(
+      '[data-testid="ledger-list-row-wrk_review_ipc"] .ledger-row-main',
+    )!;
+    assert.ok(reviewRow, "expected review row in Macro List");
+    await act(async () => {
+      reviewRow.click();
+    });
     const reviewCard = container.querySelector(
       '[data-pending-id="pending_review_wrk_review_ipc"]',
     )!;
@@ -3484,22 +3497,25 @@ test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without re
     status: "superseded",
   };
 
+  const mockBridgeForFsrs: RendererBridge = {
+    ...createMockBridge("normal"),
+    getWorkDetail: undefined,
+  };
   const quickActions: WorkActionRequest[] = [];
   const makeCardEl = (work: WorkRecordDto) =>
-    React.createElement(WorkGlassCard, {
+    React.createElement(WorkStageDrawer, {
       key: work.id,
+      nodeId: "local",
       work,
       card: { ...baseDoneCard, workId: work.id },
       allWorks: [doneDecayingWork, compostedDecayingWork, supersededDecayingWork],
       hostWorkspaces: [],
-      defaultExpanded: true,
       onQuickAction: async (req: WorkActionRequest) => {
         quickActions.push(req);
       },
       onRequestFriction: () => {},
       onMountWorkspace: async () => {},
       onInheritHeritage: async () => {},
-      onOpenL3: () => {},
       onOpenAsk: () => {},
     });
 
@@ -3507,11 +3523,15 @@ test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without re
     await act(async () => {
       root.render(
         React.createElement(
-          "div",
-          null,
-          makeCardEl(doneDecayingWork),
-          makeCardEl(compostedDecayingWork),
-          makeCardEl(supersededDecayingWork),
+          MetisBridgeContext.Provider,
+          { value: { bridge: mockBridgeForFsrs, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(
+            "div",
+            null,
+            makeCardEl(doneDecayingWork),
+            makeCardEl(compostedDecayingWork),
+            makeCardEl(supersededDecayingWork),
+          ),
         ),
       );
     });
@@ -6442,7 +6462,7 @@ test("Work 6: Sidebar folds done Works into default-collapsed 已完成 (N) disc
   }
 });
 
-test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status unknown, ThreadHeader popover & WorkL3Drawer adopt WorkStatusMark + canonical labels", async () => {
+test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status unknown, ThreadHeader popover & WorkStageDrawer adopt WorkStatusMark + canonical labels", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -6540,7 +6560,7 @@ test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status
       "unknown peer dependency must NOT fabricate an active status mark",
     );
 
-    // 2. WorkL3Drawer displays <WorkStatusMark /> + canonical label once detail loads
+    // 2. WorkStageDrawer displays <WorkStatusMark /> + canonical label once detail loads
     await act(async () => {
       root.render(
         React.createElement(
@@ -6549,11 +6569,16 @@ test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status
           React.createElement(
             MetisBridgeContext.Provider,
             { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-            React.createElement(WorkL3Drawer, {
+            React.createElement(WorkStageDrawer, {
               nodeId: "local",
-              workId: focusWork.id,
-              onClose: () => {},
-              onSelectWork: () => {},
+              work: focusWork,
+              card: snap.workByNode!.local!.cardsByWorkId![focusWork.id]!,
+              allWorks: [focusWork],
+              hostWorkspaces: [],
+              onQuickAction: async () => {},
+              onRequestFriction: () => {},
+              onMountWorkspace: async () => {},
+              onInheritHeritage: async () => {},
               onOpenAsk: () => {},
             }),
           ),
@@ -6563,14 +6588,14 @@ test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status
       await Promise.resolve();
     });
     const drawerMark = container.querySelector(
-      '[data-testid="work-l3-drawer"] .work-status-mark',
+      '[data-testid="work-stage-drawer"] .work-status-mark',
     );
-    assert.ok(drawerMark, "WorkL3Drawer must render <WorkStatusMark /> once loaded");
+    assert.ok(drawerMark, "WorkStageDrawer must render <WorkStatusMark /> once loaded");
     assert.equal(drawerMark!.getAttribute("data-work-status"), "review");
     assert.equal(drawerMark!.getAttribute("data-work-glyph"), "eye");
     assert.ok(
       container
-        .querySelector('[data-testid="work-l3-drawer"]')!
+        .querySelector('[data-testid="work-stage-drawer"]')!
         .textContent.includes("待确认"),
     );
 

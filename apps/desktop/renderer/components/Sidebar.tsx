@@ -6084,80 +6084,191 @@ export function Sidebar({
                       )}
 
                       {wsWorkRows.length > 0 ? (
-                        unboundWorktreeSessionsCount > 0 && (
-                          <div
-                            className="sidebar-unbound-section"
-                            data-testid={`sidebar-unbound-sessions-${ws.project}`}
-                          >
-                            <button
-                              type="button"
-                              className="sidebar-unbound-head"
-                              aria-expanded={!isUnboundCollapsed}
-                              onClick={() =>
-                                toggleNodeCollapsed(unboundNodeKey)
-                              }
-                            >
-                              {isUnboundCollapsed ? (
-                                <ChevronRight size={11} aria-hidden="true" />
-                              ) : (
-                                <ChevronDown size={11} aria-hidden="true" />
-                              )}
-                              <span>独立对话</span>
-                              <span className="sidebar-unbound-count tnum">
-                                {unboundWorktreeSessionsCount}
-                              </span>
-                            </button>
-                            {!isUnboundCollapsed &&
-                              (ws.isThreeLevel ? (
-                                <div className="tree-children" role="group">
-                                  {ws.worktrees.map((wt) => {
-                                    const wtUnbound = wt.sessions.filter(
-                                      (s) => !claimedBoundSessionIds.has(s.id),
-                                    );
-                                    if (wtUnbound.length === 0 && !wt.draft) {
-                                      return null;
-                                    }
-                                    return (
-                                      <div
-                                        key={wt.nodeId}
-                                        className="tree-wt-sessions"
-                                      >
-                                        {wt.draft &&
-                                          renderRow(wt.draft, false, true)}
-                                        {wtUnbound.map((s) =>
-                                          renderSessionWithSubagents(
-                                            s,
-                                            true,
-                                            true,
-                                          ),
-                                        )}
-                                      </div>
-                                    );
-                                  })}
-                                  {ws.pendingWorktreeDraft &&
-                                    renderRow(
-                                      ws.pendingWorktreeDraft,
-                                      false,
-                                      true,
-                                    )}
-                                </div>
-                              ) : (
-                                <div className="ws-flat-sessions">
-                                  {ws.pendingWorktreeDraft &&
-                                    renderRow(
-                                      ws.pendingWorktreeDraft,
-                                      false,
-                                      true,
-                                    )}
-                                  {ws.flatDraft &&
-                                    renderRow(ws.flatDraft, false, false)}
-                                  {unboundFlatSessions.map((s) =>
-                                    renderSessionWithSubagents(s, true, false),
+                        <>
+                          {ws.isThreeLevel && (() => {
+                            const isolatedWorktrees = ws.worktrees.filter(
+                              (wt) => !wt.worktree.isMain,
+                            );
+                            if (isolatedWorktrees.length === 0) return null;
+                            const isolatedNodeKey = `${ws.nodeId}:isolated`;
+                            const isIsolatedCollapsed =
+                              collapsedNodes.has(isolatedNodeKey);
+                            return (
+                              <div
+                                className="sidebar-unbound-section sidebar-isolated-section"
+                                data-testid={`sidebar-ws-isolated-${ws.project}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="sidebar-unbound-head"
+                                  aria-expanded={!isIsolatedCollapsed}
+                                  onClick={() =>
+                                    toggleNodeCollapsed(isolatedNodeKey)
+                                  }
+                                >
+                                  {isIsolatedCollapsed ? (
+                                    <ChevronRight size={11} aria-hidden="true" />
+                                  ) : (
+                                    <ChevronDown size={11} aria-hidden="true" />
                                   )}
-                                </div>
-                              ))}
-                          </div>
-                        )
+                                  <GitFork size={11} aria-hidden="true" />
+                                  <span>隔离环境</span>
+                                  <span className="sidebar-unbound-count tnum">
+                                    {isolatedWorktrees.length}
+                                  </span>
+                                </button>
+                                {!isIsolatedCollapsed && (
+                                  <div className="tree-children" role="group">
+                                    {isolatedWorktrees.map((wt) => {
+                                      const wtCtx = buildWorktreeContext(ws, wt);
+                                      const isWtActive =
+                                        isWorkspaceOnlyActive &&
+                                        doesActiveWorkspaceMatchWorktree(
+                                          snapshot.activeWorkspace,
+                                          ws,
+                                          wt,
+                                        );
+                                      const isExternal = !wt.worktree.isManaged;
+                                      return (
+                                        <div
+                                          key={wt.nodeId}
+                                          className={`wt-tree-row${isWtActive ? " active" : ""}`}
+                                          role="button"
+                                          tabIndex={0}
+                                          data-tree-node-id={wt.nodeId}
+                                          data-tree-node-kind="worktree"
+                                          data-worktree-managed={
+                                            wt.worktree.isManaged
+                                              ? "true"
+                                              : undefined
+                                          }
+                                          title={wt.worktree.path || wt.label}
+                                          onClick={() => {
+                                            setFocusedTreeNodeId(wt.nodeId);
+                                            if (wtCtx) {
+                                              handleSelectWorkspace(wtCtx);
+                                            }
+                                          }}
+                                          onContextMenu={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            openWorktreeRowMenu(
+                                              ws,
+                                              wt,
+                                              e.clientX,
+                                              e.clientY,
+                                            );
+                                          }}
+                                        >
+                                          <span
+                                            className={`wt-tree-icon${
+                                              wt.worktree.isManaged
+                                                ? " is-managed"
+                                                : " is-external"
+                                            }`}
+                                            aria-hidden="true"
+                                          >
+                                            <GitFork size={12} />
+                                          </span>
+                                          <span className="wt-tree-label mono">
+                                            {wt.label}
+                                          </span>
+                                          {isExternal && (
+                                            <span
+                                              className="wt-external-tag"
+                                              title={`外部 Worktree · ${wt.worktree.path}`}
+                                            >
+                                              外部
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          {unboundWorktreeSessionsCount > 0 && (
+                            <div
+                              className="sidebar-unbound-section"
+                              data-testid={`sidebar-unbound-sessions-${ws.project}`}
+                            >
+                              <button
+                                type="button"
+                                className="sidebar-unbound-head"
+                                aria-expanded={!isUnboundCollapsed}
+                                onClick={() =>
+                                  toggleNodeCollapsed(unboundNodeKey)
+                                }
+                              >
+                                {isUnboundCollapsed ? (
+                                  <ChevronRight size={11} aria-hidden="true" />
+                                ) : (
+                                  <ChevronDown size={11} aria-hidden="true" />
+                                )}
+                                <span>独立对话</span>
+                                <span className="sidebar-unbound-count tnum">
+                                  {unboundWorktreeSessionsCount}
+                                </span>
+                              </button>
+                              {!isUnboundCollapsed &&
+                                (ws.isThreeLevel ? (
+                                  <div className="tree-children" role="group">
+                                    {ws.worktrees.map((wt) => {
+                                      const wtUnbound = wt.sessions.filter(
+                                        (s) =>
+                                          !claimedBoundSessionIds.has(s.id),
+                                      );
+                                      if (wtUnbound.length === 0 && !wt.draft) {
+                                        return null;
+                                      }
+                                      return (
+                                        <div
+                                          key={wt.nodeId}
+                                          className="tree-wt-sessions"
+                                        >
+                                          {wt.draft &&
+                                            renderRow(wt.draft, false, true)}
+                                          {wtUnbound.map((s) =>
+                                            renderSessionWithSubagents(
+                                              s,
+                                              true,
+                                              true,
+                                            ),
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                    {ws.pendingWorktreeDraft &&
+                                      renderRow(
+                                        ws.pendingWorktreeDraft,
+                                        false,
+                                        true,
+                                      )}
+                                  </div>
+                                ) : (
+                                  <div className="ws-flat-sessions">
+                                    {ws.pendingWorktreeDraft &&
+                                      renderRow(
+                                        ws.pendingWorktreeDraft,
+                                        false,
+                                        true,
+                                      )}
+                                    {ws.flatDraft &&
+                                      renderRow(ws.flatDraft, false, false)}
+                                    {unboundFlatSessions.map((s) =>
+                                      renderSessionWithSubagents(
+                                        s,
+                                        true,
+                                        false,
+                                      ),
+                                    )}
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                        </>
                       ) : ws.isThreeLevel ? (
                         <div className="tree-children" role="group">
                           {ws.worktrees.map((wt) => {

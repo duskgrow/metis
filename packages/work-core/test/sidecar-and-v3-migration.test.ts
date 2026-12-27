@@ -105,7 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_chief_rollovers_thread_created
 `
 
 describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
-  it('initializes fresh DB directly via v0 -> v1 -> v3 with sidecar tables/indexes and zero chief_* objects', (t) => {
+  it('initializes fresh DB directly via v0 -> v1 -> v3 -> v4 with sidecar & lease tables/indexes and zero chief_* objects', (t) => {
     const cleanup = createLifoCleanup(t)
     const dataDir = createTempDir(cleanup)
     const kernel = createWorkKernel({
@@ -115,25 +115,28 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     })
     cleanup.add(() => kernel.close())
 
-    assert.equal(SCHEMA_VERSION, 3)
-    assert.equal(kernel.getSchemaVersion(), 3)
+    assert.equal(SCHEMA_VERSION, 4)
+    assert.equal(kernel.getSchemaVersion(), 4)
 
     const versions = kernel.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 3])
+    assert.deepEqual(versions, [1, 3, 4])
 
     const tables = kernel.store
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
       .map((r) => r.name)
     assert.ok(tables.includes('sidecar_threads'))
     assert.ok(tables.includes('sidecar_messages'))
+    assert.ok(tables.includes('execution_leases'))
 
     const indexes = kernel.store
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC")
       .map((r) => r.name)
     assert.ok(indexes.includes('idx_sidecar_threads_updated'))
     assert.ok(indexes.includes('idx_sidecar_messages_thread_seq'))
+    assert.ok(indexes.includes('idx_execution_leases_work_status'))
+    assert.ok(indexes.includes('idx_execution_leases_mount_status'))
 
     const chiefObjects = kernel.store.all<{ type: string; name: string }>(
       "SELECT type, name FROM sqlite_master WHERE LOWER(name) LIKE '%chief%'",
@@ -165,11 +168,11 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     })
     cleanup.add(() => kernel.close())
 
-    assert.equal(kernel.getSchemaVersion(), 3)
+    assert.equal(kernel.getSchemaVersion(), 4)
     const versions = kernel.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 3])
+    assert.deepEqual(versions, [1, 3, 4])
 
     const preserved = kernel.getWork('wrk_legacy_v1')
     assert.ok(preserved)
@@ -227,11 +230,11 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
       idGen: createSequentialIdGen(),
     })
 
-    assert.equal(kernel1.getSchemaVersion(), 3)
+    assert.equal(kernel1.getSchemaVersion(), 4)
     const versions = kernel1.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 2, 3])
+    assert.deepEqual(versions, [1, 2, 3, 4])
 
     // Zero chief_* objects anywhere in sqlite_master (tables, triggers, indexes, FTS5 shadows)
     const chiefObjects = kernel1.store.all<{ type: string; name: string }>(
@@ -248,29 +251,29 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     assert.equal(thread.messageCount, 0)
     kernel1.close()
 
-    // Reopening already-migrated v3 DB is idempotent
+    // Reopening already-migrated v4 DB is idempotent
     const kernel2 = createWorkKernel({
       dataDir,
       clock: createTestClock('2026-12-26T02:00:00.000Z'),
       idGen: createSequentialIdGen(),
     })
     cleanup.add(() => kernel2.close())
-    assert.equal(kernel2.getSchemaVersion(), 3)
+    assert.equal(kernel2.getSchemaVersion(), 4)
     assert.equal(kernel2.listSidecarThreads().length, 1)
     assert.equal(kernel2.listSidecarThreads()[0]?.id, thread.id)
   })
 
-  it('rejects future schema v4 DB in read-only preflight (both checkpointed and uncheckpointed WAL) without mutating disk', (t) => {
+  it('rejects future schema v5 DB in read-only preflight (both checkpointed and uncheckpointed WAL) without mutating disk', (t) => {
     const cleanup = createLifoCleanup(t)
 
-    // Case 1: Checkpointed WAL-mode DB at MAX(version) = 4
+    // Case 1: Checkpointed WAL-mode DB at MAX(version) = 5
     const dataDir1 = createTempDir(cleanup)
     const dbPath1 = join(dataDir1, 'ledger.sqlite')
     const seed1 = new DatabaseSync(dbPath1)
     seed1.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2030-01-01T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2030-01-01T00:00:00.000Z');
     `)
     seed1.close()
 
@@ -291,7 +294,7 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     assert.equal(existsSync(`${dbPath1}-shm`), false)
     assert.equal(statSync(dbPath1).mtimeMs, beforeMtimeMs)
 
-    // Case 2: Main DB at v3 with uncheckpointed v4 residing in active non-empty -wal
+    // Case 2: Main DB at v4 with uncheckpointed v5 residing in active non-empty -wal
     const dataDir2 = createTempDir(cleanup)
     const dbPath2 = join(dataDir2, 'ledger.sqlite')
     const writer = new DatabaseSync(dbPath2)
@@ -300,9 +303,9 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
       PRAGMA journal_mode = WAL;
       PRAGMA wal_autocheckpoint = 0;
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-12-26T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-12-26T00:00:00.000Z');
       PRAGMA wal_checkpoint(TRUNCATE);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2030-01-01T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2030-01-01T00:00:00.000Z');
     `)
     assert.ok(existsSync(`${dbPath2}-wal`) && statSync(`${dbPath2}-wal`).size > 0)
 

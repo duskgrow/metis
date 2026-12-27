@@ -2,51 +2,17 @@ import type {
   TurnDeliverable,
   WorkActionType,
   WorkArtifactKind,
+  WorkAutonomyLevel,
   WorkCadence,
-  WorkDigestResponse,
   WorkFrictionClusterKind,
   WorkGlassBoxCardDto,
   WorkHostSnapshotState,
-  WorkLensKind,
+  WorkIsolationKind,
+  WorkLiveExecutionState,
   WorkRecordDto,
   WorkRiskLevel,
   WorkStatus,
 } from "../bridge/types";
-
-export type WorkLensFilter =
-  | "all"
-  | "attention"
-  | "ready"
-  | "once"
-  | "decaying"
-  | "recurring"
-  | "evolution"
-  | "composted";
-
-export interface WorkLensTabDef {
-  readonly id: WorkLensFilter;
-  readonly label: string;
-}
-
-export const WORK_LENS_TABS: readonly WorkLensTabDef[] = [
-  { id: "all", label: "全部" },
-  { id: "attention", label: "待确认/分歧" },
-  { id: "ready", label: "待开始" },
-  { id: "once", label: "工程/项目" },
-  { id: "decaying", label: "学习" },
-  { id: "recurring", label: "周期习惯" },
-  { id: "evolution", label: "流程改进" },
-  { id: "composted", label: "已归档" },
-];
-
-export function resolveActiveLensKind(
-  lens: WorkLensFilter,
-): WorkLensKind | null {
-  if (lens === "decaying") return "learning";
-  if (lens === "recurring") return "life";
-  if (lens === "evolution") return "evolution";
-  return null;
-}
 
 export function isEvolutionMetaWork(work: WorkRecordDto): boolean {
   return work.traits.metaWork === true || work.traits.lens === "evolution";
@@ -124,6 +90,25 @@ export const WORK_STATUS_VALUES: readonly WorkStatus[] = [
   "composted",
 ];
 
+/** Canonical 5-step mainline stages matching the 8-state machine. */
+export const WORK_MAINLINE_STAGES = [
+  "shaping",
+  "ready",
+  "active",
+  "review",
+  "done",
+] as const;
+
+export type WorkMainlineStage = (typeof WORK_MAINLINE_STAGES)[number];
+
+export const WORK_STAGE_SHORT_LABEL: Readonly<Record<WorkMainlineStage, string>> = {
+  shaping: "立项",
+  ready: "就绪",
+  active: "执行",
+  review: "验收",
+  done: "完成",
+};
+
 /** Canonical Chinese Work status labels (single source of truth across Desktop). */
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
   shaping: "构想",
@@ -169,6 +154,12 @@ export const WORK_CADENCE_LABEL: Readonly<Record<WorkCadence, string>> = {
   recurring: "周期节律",
 };
 
+export const WORK_AUTONOMY_LABEL: Readonly<Record<WorkAutonomyLevel, string>> = {
+  off: "手动",
+  observe: "观察",
+  auto: "自动推进",
+};
+
 export const WORK_RISK_LABEL: Readonly<Record<WorkRiskLevel, string>> = {
   low: "低风险",
   medium: "中风险",
@@ -184,154 +175,143 @@ export const WORK_ARTIFACT_KIND_LABEL: Readonly<Record<WorkArtifactKind, string>
   proof: "证明",
   digest: "摘要",
   note: "笔记",
+  review: "审查",
+  media: "媒体",
 };
 
-export interface WorkGlanceCounters {
-  readonly review: number;
-  readonly ready: number;
-  readonly activeOrShaping: number;
-  readonly conflictOrStale: number;
-  readonly backpressured: boolean;
-  readonly pendingReviews: number;
-  readonly maxPendingReviews: number;
+/** Provenance labels for both protocol WorkEdgeSource values and machine-rule aliases. */
+export const WORK_EDGE_SOURCE_LABEL: Readonly<Record<string, string>> = {
+  human: "人工建立",
+  planner: "自动拆解",
+  planner_decompose: "自动拆解",
+  intake: "入库推断",
+  intake_infer: "入库推断",
+  hotspot: "同仓文件串行",
+  file_overlap: "同仓文件串行",
+  runtime: "运行期发现",
+  runtime_discovery: "运行期发现",
+  discovered_from: "衍生发现",
+  supersede: "方案替代",
+  anchor_reconcile: "依据核对",
+  system: "系统自动",
+};
+
+export function formatWorkEdgeSourceLabel(
+  source: string | undefined | null,
+): string {
+  if (!source) return "";
+  const key = source.trim().toLowerCase();
+  return WORK_EDGE_SOURCE_LABEL[key] ?? source;
 }
 
-export function computeDigestCounters(
-  digest: WorkDigestResponse | undefined,
-  works: readonly WorkRecordDto[],
-  cardsByWorkId: Readonly<Record<string, WorkGlassBoxCardDto>>,
-): WorkGlanceCounters {
-  if (digest) {
-    const conflictIds = new Set(digest.conflictCards.map((c) => c.workId));
-    for (const staleId of digest.staleWorkIds) conflictIds.add(staleId);
-    return {
-      review: digest.counts.review,
-      ready: digest.counts.ready,
-      activeOrShaping: digest.counts.active + digest.counts.shaping,
-      conflictOrStale: Math.max(conflictIds.size, digest.counts.blocked),
-      backpressured: digest.backpressure.backpressured,
-      pendingReviews: digest.backpressure.pendingReviews,
-      maxPendingReviews: digest.backpressure.maxPendingReviews,
-    };
+export const WORK_LIVE_EXECUTION_LABEL: Readonly<
+  Record<WorkLiveExecutionState, string>
+> = {
+  idle: "空闲",
+  queued: "排队中",
+  running: "推进中",
+  discussing: "讨论中",
+  waiting_human: "等待人工",
+  needs_input: "等待补充",
+  auditing: "自动复核中",
+  awaiting_human: "待验收",
+  paused: "已暂停",
+  stalled: "执行停滞",
+  failed: "执行失败",
+};
+
+/** Binary media preview byte budget aligned with backend `MAX_BINARY_ARTIFACT_READ_BYTES`. */
+export const MEDIA_ARTIFACT_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+
+export const WORK_ISOLATION_LABEL: Readonly<Record<WorkIsolationKind, string>> = {
+  none: "原地目录",
+  git_worktree: "隔离 Worktree",
+  vcs_checkout: "隔离检出",
+  copy_on_write: "写时复制隔离",
+};
+
+export const WORK_RUN_STATUS_LABEL: Readonly<Record<string, string>> = {
+  queued: "排队中",
+  running: "运行中",
+  paused: "已暂停",
+  parked: "已挂起",
+  completed: "已完成",
+  failed: "执行失败",
+  cancelled: "已取消",
+  rotated: "已交接",
+};
+
+export function formatWorkRunStatusLabel(
+  status: string | undefined | null,
+): string {
+  if (!status) return "";
+  const key = status.trim().toLowerCase();
+  return WORK_RUN_STATUS_LABEL[key] ?? status;
+}
+
+export const WORK_ROLE_LABEL: Readonly<Record<string, string>> = {
+  orchestrator: "编排主管",
+  planner: "方案规划",
+  worker: "执行代理",
+  explorer: "只读探索",
+  reviewer: "独立复核",
+  "image-gen": "图像生成",
+};
+
+export function formatWorkRoleLabel(
+  roleId: string | undefined | null,
+): string {
+  if (!roleId) return "";
+  const key = roleId.trim().toLowerCase();
+  return WORK_ROLE_LABEL[key] ?? roleId;
+}
+
+export function formatWorkExecutorLabel(
+  executorId: string | undefined | null,
+): string {
+  if (!executorId) return "后台执行器";
+  const trimmed = executorId.trim();
+  if (!trimmed) return "后台执行器";
+  const lower = trimmed.toLowerCase();
+  if (WORK_ROLE_LABEL[lower]) return WORK_ROLE_LABEL[lower]!;
+  if (
+    lower.startsWith("ses_") ||
+    lower.startsWith("s-") ||
+    lower.startsWith("acp-") ||
+    lower.startsWith("acp:")
+  ) {
+    return "关联执行会话";
   }
-  let review = 0;
-  let ready = 0;
-  let activeOrShaping = 0;
-  let conflictOrStale = 0;
-  for (const w of works) {
-    if (w.status === "review") review += 1;
-    else if (w.status === "ready") ready += 1;
-    else if (w.status === "active" || w.status === "shaping") activeOrShaping += 1;
-    const isConflict = cardsByWorkId[w.id]?.kind === "conflict";
-    if (w.status === "blocked" || w.traits.stale === true || isConflict) {
-      conflictOrStale += 1;
-    }
+  if (lower.includes("dsh")) return "本地执行引擎";
+  if (lower.includes("acp")) return "ACP 外部代理";
+  if (lower.includes("hygiene")) return "周期巡检引擎";
+  if (lower.includes("router") || lower.includes("autopilot")) {
+    return "自动调度引擎";
   }
-  return {
-    review,
-    ready,
-    activeOrShaping,
-    conflictOrStale,
-    backpressured: review >= 6,
-    pendingReviews: review,
-    maxPendingReviews: 6,
-  };
+  return "后台执行器";
 }
 
 export function isWorkTerminal(status: WorkStatus): boolean {
   return status === "done" || status === "superseded" || status === "composted";
 }
 
-function workAttentionRank(
-  work: WorkRecordDto,
-  card: WorkGlassBoxCardDto | undefined,
-): number {
-  if (card?.kind === "conflict" || card?.attentionLevel === "L3") return 0;
-  if (work.status === "review" || card?.kind === "review") return 1;
-  if (work.status === "blocked") return 2;
-  if (work.status === "active") return 3;
-  if (work.status === "ready") return 4;
-  if (work.status === "shaping") return 5;
-  if (work.status === "done") return 6;
-  if (work.status === "composted") return 7;
-  return 8;
-}
-
-export function filterWorksByLens(
-  works: readonly WorkRecordDto[],
-  cardsByWorkId: Readonly<Record<string, WorkGlassBoxCardDto>>,
-  lens: WorkLensFilter,
-  query = "",
-): WorkRecordDto[] {
-  const needle = query.trim().toLowerCase();
-  const filtered = works.filter((w) => {
-    const card = cardsByWorkId[w.id];
-    const isConflict = card?.kind === "conflict";
-    const isStale = w.traits.stale === true;
-
-    let matchLens = true;
-    switch (lens) {
-      case "all":
-        matchLens = !isWorkTerminal(w.status);
-        break;
-      case "attention":
-        matchLens =
-          w.status === "review" ||
-          w.status === "blocked" ||
-          isConflict ||
-          isStale;
-        break;
-      case "ready":
-        matchLens = w.status === "ready";
-        break;
-      case "once":
-        matchLens = w.cadence === "once" && !isWorkTerminal(w.status);
-        break;
-      case "decaying":
-        matchLens = w.cadence === "decaying" && w.status !== "composted" && w.status !== "superseded";
-        break;
-      case "recurring":
-        matchLens = w.cadence === "recurring" && w.status !== "composted" && w.status !== "superseded";
-        break;
-      case "evolution":
-        matchLens =
-          isEvolutionMetaWork(w) &&
-          w.status !== "composted" &&
-          w.status !== "superseded";
-        break;
-      case "composted":
-        matchLens = isWorkTerminal(w.status);
-        break;
-    }
-
-    if (!matchLens) return false;
-    if (!needle) return true;
-
-    const hay = [
-      w.id,
-      w.title,
-      w.summary,
-      w.livingSpec,
-      w.projectKey ?? "",
-      card?.l1.deltaLine ?? "",
-      card?.l2.rationale ?? "",
-    ]
-      .join(" ")
-      .toLowerCase();
-    return hay.includes(needle);
-  });
-
-  return filtered.sort((a, b) => {
-    const rankDiff =
-      workAttentionRank(a, cardsByWorkId[a.id]) -
-      workAttentionRank(b, cardsByWorkId[b.id]);
-    if (rankDiff !== 0) return rankDiff;
-    if (lens === "ready") {
-      const scoreDiff = b.priorityScore - a.priorityScore;
-      if (scoreDiff !== 0) return scoreDiff;
-    }
-    return b.updatedAt.localeCompare(a.updatedAt);
-  });
+export function resolveMainlineStageIndex(status: WorkStatus): number {
+  switch (status) {
+    case "shaping":
+      return 0;
+    case "ready":
+      return 1;
+    case "active":
+    case "blocked":
+      return 2;
+    case "review":
+      return 3;
+    case "done":
+      return 4;
+    case "superseded":
+    case "composted":
+      return -1;
+  }
 }
 
 export function computeWorkAttentionBadge(
@@ -405,6 +385,7 @@ export function buildFrictionChecklist(
   const cardChecklist = card?.l1.actions.find(
     (a) =>
       (action === "approve" && a.id === "approve") ||
+      (action === "redirect" && a.id === "redirect") ||
       (action === "compost" && a.id === "compost") ||
       (action === "supersede" && a.id === "supersede") ||
       (action === "resolve_conflict" && a.primary === true),

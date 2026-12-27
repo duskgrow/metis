@@ -1155,7 +1155,7 @@ export function selectLiveActivityStrip(
 
 export const MAX_WORKBENCH_NAV_STACK = 32
 
-export type WorkbenchLedgerTab = 'graph' | 'list' | 'lenses'
+export type WorkbenchLedgerTab = 'graph' | 'list' | 'board' | 'lenses'
 
 export interface GraphViewportMemory {
   readonly panX: number

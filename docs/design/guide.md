@@ -10,7 +10,7 @@
 2. **按频次分层，杜绝双层套娃**：常驻外框（顶栏、侧栏、全局底栏）严格只承载高频定位、切换与实时信号；低频配置与节点清理收纳至二级入口；节点全健康时保持静默，不以 `2/3` 计数制造视觉噪音，杜绝外壳与内嵌页双层套娃。
 3. **信息丰沛，表达克制**：优先使用紧凑视觉符号、状态圆点、微胶囊芯片、遵守 `prefers-reduced-motion` 的克制微动效，以及锚定在触发源附近的详情弹层，拒绝文字墙与机械化状态标签。
 4. **键盘优先，多端语义一致**：
-    - **Metis Desktop**：宽屏主力工作台，基于 8 大焦点区、渐进披露侧栏与图谱优先四层工作台、侧栏聚焦不激活、输入法安全的 9 层 `Esc`、单一 `CommandRegistry`（统一驱动 `Mod+K` / 顶栏提示 / `?` / 动态和弦键位图）与终端 PTY 透传实现全键盘流畅操控。
+    - **Metis Desktop**：宽屏主力工作台，基于 8 大焦点区、渐进披露侧栏与宏观/微观 Work OS 工作台、侧栏聚焦不激活、输入法安全的 9 层 `Esc`、单一 `CommandRegistry`（统一驱动 `Mod+K` / 顶栏提示 / `?` / 动态和弦键位图）与终端 PTY 透传实现全键盘流畅操控。
     - **Metis TUI**：零鼠标依赖，流式输出不跳屏、快捷键直观可发现、弱网断线诚实可见。
     - **Metis Mobile**：单手竖屏高频操作，默认进入节点总览与待审批收件箱，不硬塞桌面多栏结构。
 5. **语义令牌唯一事实源、4K 缩放与一键主题**：颜色、层次背景、边框、圆角与间距统一通过 OKLCH `--metis-*` 浅/深双套语义令牌（TUI 使用集中主题表）定义，同时提供持久化 4K 缩放（`Ctrl/Cmd +/-/0`）与底栏一键主题切换。
@@ -83,7 +83,7 @@ Desktop 阶段二全面收敛为 **单层原生桌面工作台**（底层宿主�
     - **会话延迟创建（Draft Session）**：新建会话（`+`、工作区/Worktree 节点 `+` 或快捷键 `n`）先进入前端草稿态、不落盘；不渲染顶部独立虚线草稿框，而是将草稿行（带 `草稿` 微标）自然内嵌至所属工作区/Worktree 节点下（`按项目`）或融入当前列表（`按状态`），切走其他会话后自动消失；草稿行纳入键盘游标与 `Enter` 聚焦输入区，屏蔽右键菜单、悬停操作、Peek、重命名、拖拽及归档/分叉等持久态操作；草稿态支持自由切换工作区、模型、思考强度与权限模式，并可按 `cwd` 浏览工作区文件与工作树 `Diff`；首次发送消息时原子创建后端会话（ACP 外部引擎直建，不留空壳）；
     - **默认 1 层折叠的工作区目录树与逐事项会话折叠开关**：
         - **静息默认 1 层折叠**：`按项目` 视图下各已注册工作区默认以单行折叠态呈现（原始大小写项目名 + 远端主机微标 + 仅在存在运行/待拍板项时亮起的边缘状态点 + 右键/`···` `WorkspaceGroupMenu` + 悬停快捷新建对话），仅自动跟随展开当前活跃会话/活跃事项所属工作区；支持折叠态记忆与 `Alt+Click` 同级批量折叠；`按状态` 保留四级扁平收件箱（`待处理 / 运行中 / 待查看 / 近期活跃`，各组内按最新活跃时间倒序）；
-        - **逐事项绑定会话默认折叠与已完成/未绑定单行收纳**：展开工作区后，`活跃事项` 行统一使用 12px `<WorkStatusMark />` 与含状态的 `title`/`aria-label`（`标题 · 状态`）；每条绑定了会话的 `Work` 左侧均提供**独立折叠开关**，`.sidebar-work-sessions` 默认保持折叠（行尾以紧凑数字提示绑定会话数，仅当其中会话被选中或处于阻塞待处理态时自动展开；单击事项标题进入 L2 `WorkItemHomeView`，单击折叠箭头仅原地展开/收起绑定会话）；各工作区下的 **`已完成 (N)`** 以及列表末尾条件出现的 **`未绑定目录 (M)`** 均严格收敛为默认折叠的单行入口（0 条隐藏，选中其下条目或命中搜索筛选时自动展开）；
+        - **逐事项绑定会话默认折叠、保留隔离环境与已完成/未绑定单行收纳**：展开工作区后，`活跃事项` 行统一使用 12px `<WorkStatusMark />` 与含状态的 `title`/`aria-label`（`标题 · 状态`）；每条绑定了会话的 `Work` 左侧均提供**独立折叠开关**，`.sidebar-work-sessions` 默认保持折叠（行尾以紧凑数字提示绑定会话数，仅当其中会话被选中或处于阻塞待处理态时自动展开；单击事项标题进入 L2 `WorkItemHomeView`，单击折叠箭头仅原地展开/收起绑定会话）；若仓库存在托管或外部非主仓 Worktree，同级完整保留可折叠的 **`隔离环境`** 分组（`sidebar-ws-isolated-*`，按 `托管 / 外部` 清晰标注并共用工作树右键菜单）与 **`独立对话`** 共存；各工作区下的 **`已完成 (N)`** 以及列表末尾条件出现的 **`未绑定目录 (M)`** 均严格收敛为默认折叠的单行入口（0 条隐藏，选中其下条目或命中搜索筛选时自动展开）；
         - **无嵌套项目总控室联动**：当主画布位于 L0 `全局总览`（`canvasMode === "work_ledger"`）时，单击侧栏工作区行直接在全局图谱中聚焦/切换该项目子图，绝不跳入第二套重叠的「项目总控室」画布；当位于 L2/L3（`work_item` / `session`）时，折叠箭头（`▸/▾`）与行主体解耦，单击工作区行原地展开/折叠目录并更新 `activeWorkspace` 上下文（0 会话工作区进入简洁 Workspace 落地画布）；工作区/Worktree 行悬停操作与右键菜单均提供「浏览文件」「查看 Git Diff」与「在全局图谱中查看」直达入口；
         - 工作区节点支持悬停 `···` 与右键共用的分组菜单执行「浏览文件」「查看 Git Diff」与「从列表移除」（去删除化文案，明示仅取消 Metis 注册记录、不删除硬盘文件），移除按三态边界保护——存在运行/待处理会话时阻断并引导跳转、存在活跃空闲会话时弹二次确认（移除并归档空闲会话）、无活跃会话时直接移除并弹出 5 秒撤销 Toast（路径已失效时隐藏撤销）；Worktree 节点支持新建会话、浏览文件、查看 Git Diff、打开目录及按归属规则发起安全清理/移除；
     - **已归档轻入口与独立主视图（`ArchiveView`）**：
@@ -194,19 +194,21 @@ Desktop 阶段二全面收敛为 **单层原生桌面工作台**（底层宿主�
 - **条件第 3 标签 `文档`（`ArtifactsPane`，0 产物零噪音）**：仅当当前会话存在 ≥1 份产物文档（或显式激活时）在 `InspectorPane` 出现第 3 标签 `文档`（附计数微标与未读圆点），切回 0 产物会话或产物清零时自动复位至 `变更` 不留死标签；只读支持 Markdown（含可点击文件路径内联跳转至 `文件` 面板与 `pele` Mermaid SVG）、纯文本与经白名单 MIME（PNG / JPEG / WebP / GIF / SVG）及严格 Base64 校验封装的 `<img src="data:...">` 安全图片预览（严禁 `dangerouslySetInnerHTML`）；支持修订热更新保持滚动位置与短暂「已更新」轻脉冲、主机离线时优先回显本地有界缓存并禁用刷新、整篇/划词引用至输入区与复制（全链路仅呈现会话内相对路径，绝不暴露宿主绝对路径或 `driverSessionId`）；
 - 支持拖动调宽与一键进入**全宽代码审查模式**，支持在 Diff 行内累计多条批注并一次性批量发回给 Agent；面板内支持全键盘驱动（`InspectorPane` `{`/`}` 或 `Alt+[`/`Alt+]` 与 `tablist` 方向键在可见标签间切换、`[` 开关当前视图导航抽屉、`FilesView` `j/k/h/l/Enter` 文件树导航、`DiffView` `]f`/`[f` 切换变更文件、`ArtifactsPane` `j/k` 切换文档与 `Esc` 关闭浮层抽屉或返回主画布）。
 
-### 5.7 图谱优先四层工作台（L0–L3）、非模态随手唤起与便签问答
+### 5.7 宏观/微观 Work OS 工作台（L0–L3）、非模态随手唤起与便签问答
 
-遵循 [ADR 0015](../decisions/0015-metis-chief-v2-work-os-control-plane.md)，`CanvasMode` 严格收敛为 `"work_ledger" | "work_item" | "session" | "archive"` 四态（绝不新建嵌套项目总控室），围绕「图谱优先四层渐进披露 + 非模态随手唤起 + 视口安全便签问答」组织跨项目工作流：
+遵循 [ADR 0015](../decisions/0015-metis-chief-v2-work-os-control-plane.md) 与 [ADR 0016](../decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)，`CanvasMode` 严格收敛为 `"work_ledger" | "work_item" | "session" | "archive"` 四态（绝不新建嵌套项目总控室），严格遵循**组件复用优先**原则，围绕「实时宏观/微观双栏工作台 + 非模态随手唤起 + 视口安全便签问答」组织跨项目工作流：
 
-- **图谱优先四层渐进披露（L0 → L1 → L2 → L3）与 `workbenchNavStack` 视口记忆**：
-    - **L0 全局图谱总览（`WorkLedgerView` 默认启动画布，默认 `"graph"` 页签）**：内置零第三方图谱依赖的原生交互式 SVG 分层 DAG 画布（`<WorkInteractiveDag />` + 纯 TypeScript 确定性分层布局与项目聚簇框），高亮当前可立即推进事项、运行中状态脉冲（受 `prefers-reduced-motion` 保护）与差异化语义边，悬停或键盘聚焦节点时实时高亮完整上下游因果链并柔化无关背景，支持 `0.35x–2.0x` 平移缩放、复位与一键切回 `<MermaidDiagram>`「源码 / 导出」视图；右侧并列复用 `<PendingEnvelopeCard />` 的待拍板与收件箱分拣栏（无待办与分拣提案时自动收起将 100% 宽度让渡给图谱）；顶栏保留 `图谱 | 列表 | 透镜` 切换，`WorkLensPanel` 支持将学习衰减、周期习惯或流程摩擦命中集合联动高亮至图谱节点；
-    - **L1 原地节点速览（`work-graph-node-peek`）**：单击图谱节点零跳变展开锚定速览卡（不重置图谱平移缩放视口），复用 `<WorkGlassCard />`、`<PendingEnvelopeCard />` 与同源 `SubagentInstrumentBar` 活跃运行条，固定提供 `展开详情 (↵)`、`查看文件与 Diff`（原地打开 `(hostId, effectiveWorkCwd)` 解耦 `InspectorPane`）与 `接管会话` 三项直达动作，按 `Esc` 或点击画布空白即时收起；
-    - **L2 事项聚焦主页（`WorkItemHomeView`）**：双击节点或点击 `展开详情` 进入，承载可在线编辑并人工锁定的活规范、验收清单、产出文档、复用 `<WorkInteractiveDag mode="neighborhood" />` 的 1 跳交互式邻域子图（点击邻居节点横向跳转并自动压栈），以及无需会话即可打开的 `(hostId, effectiveWorkCwd)` `InspectorPane` 审阅入口；
+- **宏观左栏（`WorkLedgerView`，接入 `/api/metis/work/stream` 实时流）与统一微观右栏（`WorkStageDrawer`）**：
+    - **L0 宏观视图（`列表 | 看板 | 图谱 | 透镜` + `Autopilot` 总闸）**：`WorkLedgerView` 订阅 `GET /api/metis/work/stream` 实时接收账本、运行与决策队列增量，顶栏呈现 `Autopilot` 一键暂停/恢复状态胶囊与四视图切换——默认着陆高密紧凑可扫视的 **`列表`**（每行附 5 步微进度条与 `liveExecution` 实时状态），可切换为 6 列冷热分层 **`看板`**（`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`，冷列可折叠以释放主干宽度）、零第三方图谱依赖的原生交互式 SVG 分层 DAG **`图谱`**（`<WorkInteractiveDag />` + 确定性分层布局、项目聚簇框、悬停因果上下游高亮、`0.35x–2.0x` 平移缩放与 `<MermaidDiagram>` 源码/导出切换），以及三套用户态 **`透镜`**（`WorkLensPanel` 支持将命中集合联动高亮至图谱节点）；
+    - **L1 统一微观右侧抽屉（`WorkStageDrawer`，退役 `WorkL3Drawer` 与盒中套盒卡片）**：在列表、看板或图谱中选中任意事项（图谱视图零跳变以浮层形态展开且不重置视口坐标），右侧统一呈现复用改造自 `WorkGlassCard.tsx` 的单一阶段自适应抽屉 **`WorkStageDrawer`**，彻底退役冗余 `WorkL3Drawer` 与多层嵌套卡片盒：
+        - 顶部统一呈现 **5 步主线步进器**（`立项 shaping → 就绪 ready → 执行 active → 验收 review → 完成 done`）与 **3 旁路/终态**（`阻塞 blocked` / `已替换 superseded` / `已放弃 composted`）标识，清晰叠现正交 `liveExecution` 实时态与 `ExecutionLease` 隔离微标；
+        - 按事项阶段自适应聚合内联 `<PendingEnvelopeCard />`、拆解提案一键物化（`materialize_split`）、误阻塞 1 键忽略（`override_block`）、分阶段多模态产物预览（图片经 `buildSafeImageDataUrl` 安全渲染）、自然中文显缝盲区与 `展开详情 (↵)` / `查看文件与 Diff`（原地打开 `(hostId, effectiveWorkCwd)` 解耦 `InspectorPane`） / `接管会话` 直达动作，按 `Esc` 或点击画布空白即时收起；
+    - **L2 事项聚焦主页（`WorkItemHomeView`）**：双击或点击 `展开详情` 进入，承载可在线编辑并人工锁定的活规范、验收清单、分阶段多模态产出文档、活跃/已释放 `execution_leases` 隔离状态、带 `source` 溯源标注的 1 跳交互式邻域子图（`<WorkInteractiveDag mode="neighborhood" />`，点击邻居横向跳转并自动压栈），以及无需会话即可打开的 `(hostId, effectiveWorkCwd)` `InspectorPane` 审阅入口；
     - **L3 深度执行会话与 `workbenchNavStack`**：进入 `ConversationPane` 后通过 `ThreadHeader` 四层面包屑串联全链路，配合有界（上限 `32` 帧）的 `workbenchNavStack`（`Mod+[` / `Ctrl+O` / 面包屑点击 / `g m`）在返回 L0 时精确还原下钻前的 `{ panX, panY, zoom, projectFilter, selectedNodeId }`；
 - **非模态随手唤起（`QuickSummonBar`，`Mod+J`）与硬化 `UndoToast`**：
     - 顶部居中悬浮（`position: fixed; top: 52px; width: min(640px, calc(100vw - 32px)); z-index: 60`），零全屏遮罩、**绝不挤压或关闭右侧 `InspectorPane`**；严格保留标准 `Tab` / `Shift+Tab` 在模式栏、主输入框与 `[节点 ▾]` / `[工作区 ▾]` / `[角色 ▾]` / `[视野 ×]` 胶囊间的无障碍焦点遍历；
-    - 通过 `Mod+1/2/3`（`quick-summon` 域内）、模式栏 `←/→`、行首 `! ` / `? ` 前缀或提交修饰键切换三类微意图：**`记一笔`**（`< 1 s` 乐观落盘并归还原焦点，展示 5 秒通用 `UndoToast`——具备 IME 组合态守卫、严格平台修饰键校验、`<input>`/`<textarea>`/`.cm-editor`/`.xterm` 聚焦时自动让出 `Mod+Z` 且隐藏键帽、以及 `clientRequestId` 在途排队撤销）、**`派后台`**（目标节点 `offline` 时硬性禁用提交并给出切换在线节点或转为记一笔的恢复动作，提交走单次原子 `/work/dispatch`，零幽灵会话）、**`随便问`**（可开关被动视野胶囊，移交便签面板）；`L1-Decision` 开启时停顿 `350 ms` 仅非阻塞高亮建议工作区胶囊，绝不篡改用户所选模式；
-    - **图片附件复用设计输入区媒体管线**：支持粘贴、拖拽或输入框旁图片按钮选择图片（`PNG / JPEG / WebP / GIF`），沿用 `FloatingComposer` 的 `prepareMediaAttachmentsFromFiles` 校验与安全预览数据 URL（单条上限 `4` 张 / 单张 `3 MB` / 总量 `4 MB`），以缩略图托盘展示并支持移除与灯箱预览；`派后台` 将图片作为初始提示附件随 `/work/dispatch` 转发给目标会话，`随便问` 将图片随 `/sidecar/ask` 移交便签问答；`记一笔` 保持纯文字并在附带图片时禁用提交、提示切换至 `派后台` 或 `随便问`；收起时图片随 `60 s` 草稿一并保留；
+    - 通过 `Mod+1/2/3`（`quick-summon` 域内）、模式栏 `←/→`、行首 `! ` / `? ` 前缀或提交修饰键切换三类微意图：**`记一笔`**（`< 1 s` 乐观落盘并归还原焦点，展示 5 秒通用 `UndoToast`——具备 IME 组合态守卫、严格平台修饰键校验、`<input>`/`<textarea>`/`.cm-editor`/`.xterm` 聚焦时自动让出 `Mod+Z` 且隐藏键帽、以及 `clientRequestId` 在途排队撤销）、**`派后台`**（目标节点 `offline` 时硬性禁用提交并给出切换在线节点或转为记一笔的恢复动作；隔离环境开关严格按工作区能力 `supportsIsolatedCheckout` 门控显隐——仅在支持的 Git 仓库显现，普通目录自动隐藏——并向原子 `/work/dispatch` 发送 VCS 无关 `isolation: 'isolated' | 'in_place'`，零幽灵会话）、**`随便问`**（可开关被动视野胶囊，移交便签面板）；`L1-Decision` 开启时停顿 `350 ms` 仅非阻塞高亮建议工作区胶囊，绝不篡改用户所选模式；
+    - **全模式统一复用主输入区图片附件管线**：支持粘贴、拖拽或输入框旁图片按钮选择图片（`PNG / JPEG / WebP / GIF`），沿用 `FloatingComposer` 的 `prepareMediaAttachmentsFromFiles` 校验与安全预览数据 URL（单条上限 `4` 张 / 单张 `3 MB` / 总量 `4 MB`），以缩略图托盘展示并支持移除与灯箱预览；`记一笔` 落盘后自动将所附图片经 `add_artifact` 以 `kind: 'media'`、`encoding: 'base64'` 存入该事项二进制安全 CAS，`派后台` 将图片作为初始提示附件随 `/work/dispatch` 转发给目标会话，`随便问` 将图片随 `/sidecar/ask` 移交便签问答；收起时图片随 `60 s` 草稿一并保留；
 - **视口安全可停靠便签问答（`SidecarAskPane`，`Mod+Shift+J`）**：
     - 独立焦点区 `sidecar-ask`，底部停靠高度严格钳制在 `clamp(180px, userHeight, min(320px, 38vh))`；
     - 当窗口高度 **`< 840 px`**（含 `960×720` 窄矮视口）时，自动与 `TerminalDock` 共享底栏停靠槽并以标签页互斥切换（`终端` | `便签问答`，切换时仅隐藏 DOM 不销毁底层 PTY 实例），保证主画布恒有充足阅读高度；支持最近 `30` 条便签历史切换、生成中 `停止` 与一键 `转为事项`；

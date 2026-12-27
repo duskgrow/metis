@@ -42,6 +42,9 @@ import {
   type SidecarViewportHintDto,
   PROMPT_IMAGE_ATTACHMENT_LIMITS,
   parseMetisPromptImageAttachments,
+  parseWorkSizingTier,
+  type WorkExpectedOutputDto,
+  type WorkSizingTier,
 } from '@metis/protocol'
 import type {
   Clock,
@@ -177,7 +180,7 @@ export interface FastIntakeClassifyInput {
 }
 
 export interface FastIntakeClassifyResult {
-  readonly decision: 'distinct' | 'duplicate' | 'contradicts'
+  readonly decision: 'distinct' | 'duplicate' | 'contradicts' | 'depends_on'
   readonly candidateWorkId: WorkId | null
   readonly confidence: number
   readonly summary: string
@@ -185,6 +188,10 @@ export interface FastIntakeClassifyResult {
   readonly reason?: string
   readonly latencyMs?: number
   readonly proposedOptions?: readonly string[]
+  readonly suggestedTitle?: string
+  readonly suggestedProjectKey?: string | null
+  readonly suggestedSizingTier?: WorkSizingTier
+  readonly suggestedExpectedOutputs?: readonly WorkExpectedOutputDto[]
 }
 
 export interface FastAskHistoryMessage {
@@ -1610,11 +1617,13 @@ function buildClassifyIntakeMessages(
   const systemPrompt = [
     'You are Metis L1-Decision IntakeClassifier.',
     'Compare the candidate work item against the Stage-1 existing matches and return ONLY a single compact JSON object:',
-    '{ "decision": "distinct" | "duplicate" | "contradicts", "candidateWorkId": string | null, "confidence": number (0..1), "summary": string, "proposedOptions": string[] }',
+    '{ "decision": "distinct" | "duplicate" | "contradicts" | "depends_on", "candidateWorkId": string | null, "confidence": number (0..1), "summary": string, "proposedOptions": string[], "suggestedTitle"?: string, "suggestedProjectKey"?: string | null, "suggestedSizingTier"?: "atomic" | "milestone" | "epic", "suggestedExpectedOutputs"?: Array<{ "kind"?: string, "title": string, "path"?: string }> }',
     'Rules:',
-    '- decision MUST be one of "distinct", "duplicate", or "contradicts".',
-    '- For "duplicate" or "contradicts", candidateWorkId MUST be one of the exact "id" values from matches.',
+    '- decision MUST be one of "distinct", "duplicate", "contradicts", or "depends_on".',
+    '- Use "depends_on" ONLY when an existing match is a prerequisite that must be completed before the candidate work item.',
+    '- For "duplicate", "contradicts", or "depends_on", candidateWorkId MUST be one of the exact "id" values from matches.',
     '- For "distinct", set candidateWorkId to null.',
+    '- Optionally provide concise shaping hints (suggestedTitle <= 48 chars, suggestedProjectKey, suggestedSizingTier, suggestedExpectedOutputs).',
     '- When uncertain, prefer "distinct". Never output markdown fences or prose outside the JSON object.',
   ].join('\n')
 
@@ -1641,6 +1650,64 @@ function buildClassifyIntakeMessages(
   ]
 }
 
+function parseBoundedShapingHints(obj: Record<string, unknown>): {
+  readonly suggestedTitle?: string
+  readonly suggestedProjectKey?: string | null
+  readonly suggestedSizingTier?: WorkSizingTier
+  readonly suggestedExpectedOutputs?: readonly WorkExpectedOutputDto[]
+} {
+  const suggestedTitle =
+    typeof obj.suggestedTitle === 'string' && obj.suggestedTitle.trim().length > 0
+      ? obj.suggestedTitle.trim().slice(0, 80)
+      : undefined
+
+  let suggestedProjectKey: string | null | undefined
+  if (obj.suggestedProjectKey === null) {
+    suggestedProjectKey = null
+  } else if (
+    typeof obj.suggestedProjectKey === 'string' &&
+    obj.suggestedProjectKey.trim().length > 0
+  ) {
+    suggestedProjectKey = obj.suggestedProjectKey.trim().slice(0, 80)
+  }
+
+  const suggestedSizingTier = parseWorkSizingTier(obj.suggestedSizingTier)
+
+  let suggestedExpectedOutputs: WorkExpectedOutputDto[] | undefined
+  if (Array.isArray(obj.suggestedExpectedOutputs)) {
+    const parsed: WorkExpectedOutputDto[] = []
+    for (const item of obj.suggestedExpectedOutputs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const title = typeof rec.title === 'string' ? rec.title.trim() : ''
+      if (!title) continue
+      const kind = typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind.trim().slice(0, 40) : undefined
+      const path = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim().slice(0, 200) : undefined
+      const verification =
+        typeof rec.verification === 'string' && rec.verification.trim()
+          ? rec.verification.trim().slice(0, 200)
+          : undefined
+      parsed.push({
+        ...(kind ? { kind } : {}),
+        title: title.slice(0, 120),
+        ...(path ? { path } : {}),
+        ...(verification ? { verification } : {}),
+      })
+      if (parsed.length >= 5) break
+    }
+    if (parsed.length > 0) {
+      suggestedExpectedOutputs = parsed
+    }
+  }
+
+  return {
+    ...(suggestedTitle ? { suggestedTitle } : {}),
+    ...(suggestedProjectKey !== undefined ? { suggestedProjectKey } : {}),
+    ...(suggestedSizingTier ? { suggestedSizingTier } : {}),
+    ...(suggestedExpectedOutputs ? { suggestedExpectedOutputs } : {}),
+  }
+}
+
 function parseBoundedIntakeResult(
   raw: unknown,
   matches: readonly IntakeMatchSummary[],
@@ -1649,10 +1716,16 @@ function parseBoundedIntakeResult(
   const obj = raw as Record<string, unknown>
 
   const decision = obj.decision
-  if (decision !== 'distinct' && decision !== 'duplicate' && decision !== 'contradicts') {
+  if (
+    decision !== 'distinct' &&
+    decision !== 'duplicate' &&
+    decision !== 'contradicts' &&
+    decision !== 'depends_on'
+  ) {
     return null
   }
 
+  const shapingHints = parseBoundedShapingHints(obj)
   const rawSummary =
     typeof obj.summary === 'string' && obj.summary.trim().length > 0
       ? obj.summary
@@ -1675,6 +1748,7 @@ function parseBoundedIntakeResult(
       candidateWorkId: null,
       confidence,
       summary: (rawSummary.trim() || 'Distinct work item').slice(0, 400),
+      ...shapingHints,
     }
   }
 
@@ -1684,7 +1758,9 @@ function parseBoundedIntakeResult(
       ? obj.candidateWorkId.trim()
       : typeof obj.targetWorkId === 'string' && obj.targetWorkId.trim().length > 0
         ? obj.targetWorkId.trim()
-        : null
+        : typeof obj.prerequisiteWorkId === 'string' && obj.prerequisiteWorkId.trim().length > 0
+          ? obj.prerequisiteWorkId.trim()
+          : null
 
   if (!rawWorkId || !matchIds.has(rawWorkId)) {
     return null
@@ -1703,7 +1779,11 @@ function parseBoundedIntakeResult(
     : undefined
 
   const defaultSummary =
-    decision === 'duplicate' ? 'Possible duplicate of existing work item' : 'Possible conflict with existing work item'
+    decision === 'duplicate'
+      ? 'Possible duplicate of existing work item'
+      : decision === 'depends_on'
+        ? 'Depends on prerequisite existing work item'
+        : 'Possible conflict with existing work item'
 
   return {
     decision,
@@ -1711,6 +1791,7 @@ function parseBoundedIntakeResult(
     confidence,
     summary: (rawSummary.trim() || defaultSummary).slice(0, 400),
     ...(proposedOptions && proposedOptions.length > 0 ? { proposedOptions } : {}),
+    ...shapingHints,
   }
 }
 

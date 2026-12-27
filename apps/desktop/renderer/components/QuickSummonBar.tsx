@@ -118,6 +118,8 @@ interface WorkspaceOption {
   readonly cwd: string
   readonly label: string
   readonly isWorktree: boolean
+  readonly isGitRepo: boolean
+  readonly supportsIsolatedCheckout: boolean
   readonly branch?: string
 }
 
@@ -245,12 +247,15 @@ function buildWorkspacesForHost(
   }
 
   for (const entry of host.workspaceEntries ?? []) {
+    const isGit = entry.isGitRepo === true
     addOption({
       key: `${host.id}::${entry.cwd}`,
       project: entry.project,
       cwd: entry.cwd,
       label: entry.project,
       isWorktree: false,
+      isGitRepo: isGit,
+      supportsIsolatedCheckout: isGit,
     })
   }
 
@@ -276,6 +281,8 @@ function buildWorkspacesForHost(
             ? fallbackProject
             : `${fallbackProject}${branchLabel ? ` (${branchLabel})` : ' (Worktree)'}`,
           isWorktree: !wt.isMain,
+          isGitRepo: true,
+          supportsIsolatedCheckout: true,
           ...(branchLabel ? { branch: branchLabel } : {}),
         })
       }
@@ -283,12 +290,19 @@ function buildWorkspacesForHost(
   }
 
   if (activeWorkspace && activeWorkspace.hostId === host.id && activeWorkspace.cwd) {
+    const matchedEntry = (host.workspaceEntries ?? []).find(
+      (entry) => entry.cwd === activeWorkspace.cwd,
+    )
+    const isGit =
+      matchedEntry?.isGitRepo === true || Boolean(activeWorkspace.worktreePath)
     addOption({
       key: `${host.id}::${activeWorkspace.cwd}`,
       project: activeWorkspace.project,
       cwd: activeWorkspace.cwd,
       label: activeWorkspace.project,
       isWorktree: Boolean(activeWorkspace.worktreePath),
+      isGitRepo: isGit,
+      supportsIsolatedCheckout: isGit,
     })
   }
 
@@ -364,6 +378,7 @@ export function QuickSummonBar({
   const [selectedRoleId, setSelectedRoleId] =
     useState<WorkDispatchRoleId>('orchestrator')
   const [createWorktree, setCreateWorktree] = useState<boolean>(false)
+  const [planFirst, setPlanFirst] = useState<boolean>(false)
   const [internalIncludeViewport, setInternalIncludeViewport] =
     useState<boolean>(true)
   const [slotSuggestion, setSlotSuggestion] =
@@ -579,6 +594,13 @@ export function QuickSummonBar({
     }
   }, [workspaceOptions, selectedCwd])
 
+  // Reset isolated checkout toggle when switching to a workspace without isolation capability.
+  useEffect(() => {
+    if (createWorktree && !effectiveWorkspace?.supportsIsolatedCheckout) {
+      setCreateWorktree(false)
+    }
+  }, [createWorktree, effectiveWorkspace?.supportsIsolatedCheckout])
+
   // Optional non-blocking debounced slot suggestion (never overrides user-selected mode).
   useEffect(() => {
     if (!open || !fastDecisionEnabled || !bridge.suggestFastSlots) {
@@ -684,15 +706,10 @@ export function QuickSummonBar({
       setImageError(null)
 
       if (targetMode === 'capture') {
-        if (imageAttachments.length > 0) {
-          setInlineError(
-            '「记一笔」仅支持纯文字；请切换到「派后台」或「随便问」发送图片。',
-          )
-          return
-        }
         const clientRequestId = nextRequestId()
         const targetNodeId = effectiveNodeId || activeNodeId
         const projectKey = selectedProjectKey || null
+        const captureImages = toPromptAttachments()
         const shortTitle =
           trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed
 
@@ -736,7 +753,10 @@ export function QuickSummonBar({
 
         onEmitUndoToast?.({
           id: clientRequestId,
-          label: `已记入「${shortTitle}」`,
+          label:
+            captureImages.length > 0
+              ? `已记入「${shortTitle}」（含 ${captureImages.length} 张图）`
+              : `已记入「${shortTitle}」`,
           actionLabel: '撤销',
           testId: 'capture-undo-toast',
           onUndo: () => {
@@ -750,6 +770,7 @@ export function QuickSummonBar({
         closedAtMsRef.current = null
         setText('')
         setSlotSuggestion(null)
+        clearImageAttachments()
         onClose()
         restorePriorFocus()
 
@@ -764,19 +785,60 @@ export function QuickSummonBar({
             })
             .then(async (res) => {
               if (res?.ok && res.result?.work) {
+                const createdWork = res.result.work
                 const undone = await undoController.resolveCreated(
                   clientRequestId,
                   {
-                    workId: res.result.work.id,
+                    workId: createdWork.id,
                     nodeId: targetNodeId,
                   },
                 )
                 if (!undone) {
+                  let failedImageCount = 0
+                  if (captureImages.length > 0) {
+                    if (!bridge.performWorkAction) {
+                      failedImageCount = captureImages.length
+                    } else {
+                      for (let i = 0; i < captureImages.length; i += 1) {
+                        const img = captureImages[i]!
+                        try {
+                          const attRes = await bridge.performWorkAction(
+                            targetNodeId,
+                            {
+                              workId: createdWork.id,
+                              action: 'add_artifact',
+                              artifact: {
+                                kind: 'media',
+                                title: img.name || `附件图片 ${i + 1}`,
+                                content: img.data,
+                                encoding: 'base64',
+                                mimeType: img.mediaType,
+                                stage: 'shaping',
+                                l1Summary: `随手记图片附件 (${img.mediaType})`,
+                              },
+                            },
+                          )
+                          if (!attRes?.ok) {
+                            failedImageCount += 1
+                          }
+                        } catch {
+                          failedImageCount += 1
+                        }
+                      }
+                    }
+                  }
                   onCaptured?.({
                     clientRequestId,
                     nodeId: targetNodeId,
-                    work: res.result.work,
+                    work: createdWork,
                   })
+                  if (failedImageCount > 0) {
+                    onCaptureError?.({
+                      clientRequestId,
+                      nodeId: targetNodeId,
+                      error: `事项已创建，但 ${failedImageCount} 张图片附件保存失败`,
+                    })
+                  }
                 }
               } else {
                 undoController.rejectPending(clientRequestId)
@@ -819,16 +881,23 @@ export function QuickSummonBar({
         try {
           const clientRequestId = nextRequestId()
           const promptAttachments = toPromptAttachments()
+          const useIsolated = Boolean(
+            createWorktree && effectiveWorkspace?.supportsIsolatedCheckout,
+          )
           const res = await bridge.dispatchWork(effectiveNodeId, {
             title: trimmed.length > 72 ? trimmed.slice(0, 72) : trimmed,
             prompt: trimmed,
             projectKey: effectiveWorkspace?.project ?? selectedProjectKey ?? null,
             cwd: effectiveCwd,
             roleId: selectedRoleId,
+            isolation: useIsolated ? 'isolated' : 'in_place',
+            ...(planFirst ? { planFirst: true } : {}),
             ...(promptAttachments.length > 0
               ? { attachments: promptAttachments }
               : {}),
-            ...(createWorktree ? { createWorktree: true } : {}),
+            ...(useIsolated && effectiveWorkspace?.isGitRepo
+              ? { createWorktree: true }
+              : {}),
             clientRequestId,
           })
           if (!res?.ok || !res.data) {
@@ -910,8 +979,11 @@ export function QuickSummonBar({
       isSelectedNodeOffline,
       effectiveCwd,
       effectiveWorkspace?.project,
+      effectiveWorkspace?.isGitRepo,
+      effectiveWorkspace?.supportsIsolatedCheckout,
       selectedRoleId,
       createWorktree,
+      planFirst,
       onDispatched,
       includeViewport,
       viewportHint,
@@ -1143,11 +1215,9 @@ export function QuickSummonBar({
 
   const activeMeta = MODE_META[mode]
   const dispatchBlocked = mode === 'dispatch' && isSelectedNodeOffline
-  const imageModeBlocked = mode === 'capture' && imageAttachments.length > 0
   const submitDisabled =
     submitting ||
     imageBusy ||
-    imageModeBlocked ||
     text.trim().length === 0 ||
     dispatchBlocked ||
     (mode === 'dispatch' && !effectiveCwd)
@@ -1155,8 +1225,6 @@ export function QuickSummonBar({
   const dispatchShortcutLabel = formatBinding('mod+enter', resolvedIsMac)
   const askShortcutLabel = formatBinding('alt+enter', resolvedIsMac)
   const viewportShortcutLabel = formatBinding('mod+shift+c', resolvedIsMac)
-  const dispatchModeShortcutLabel = formatBinding('mod+2', resolvedIsMac)
-  const askModeShortcutLabel = formatBinding('mod+3', resolvedIsMac)
 
   return (
     <div
@@ -1272,23 +1340,6 @@ export function QuickSummonBar({
         {...(submitting ? {} : { onRemove: removeImageAttachment })}
         testId="quick-summon-image-tray"
       />
-
-      {imageModeBlocked && (
-        <div
-          className="qs-image-mode-hint"
-          role="status"
-          data-testid="quick-summon-image-mode-hint"
-        >
-          <AlertTriangle size={12} aria-hidden="true" />
-          <span>
-            「记一笔」仅支持纯文字；请切换到「派后台」（
-            <kbd className="qs-kbd mono">{dispatchModeShortcutLabel}</kbd>
-            ）或「随便问」（
-            <kbd className="qs-kbd mono">{askModeShortcutLabel}</kbd>
-            ）发送图片。
-          </span>
-        </div>
-      )}
 
       <div className="qs-context-bar" data-testid="quick-summon-context-bar">
         {mode === 'capture' && (
@@ -1416,7 +1467,7 @@ export function QuickSummonBar({
               </select>
             </label>
 
-            {effectiveWorkspace && (
+            {effectiveWorkspace?.supportsIsolatedCheckout && (
               <button
                 type="button"
                 className={`qs-pill qs-toggle-pill${
@@ -1427,9 +1478,24 @@ export function QuickSummonBar({
                 onClick={() => setCreateWorktree((v) => !v)}
               >
                 <GitBranch size={11} aria-hidden="true" />
-                <span>新建隔离分支</span>
+                <span>
+                  {effectiveWorkspace.isGitRepo ? '新建隔离分支' : '隔离执行副本'}
+                </span>
               </button>
             )}
+
+            <button
+              type="button"
+              className={`qs-pill qs-toggle-pill${
+                planFirst ? ' is-active' : ''
+              }`}
+              data-testid="quick-summon-plan-first-toggle"
+              aria-pressed={planFirst}
+              onClick={() => setPlanFirst((v) => !v)}
+            >
+              <Sparkles size={11} aria-hidden="true" />
+              <span>先立项出方案</span>
+            </button>
 
             {suggestedWorkspaceMatch && (
               <button

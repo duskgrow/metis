@@ -4225,7 +4225,7 @@ test('Input image helpers reuse the composer media pipeline and validate persist
   }
 })
 
-test('QuickSummonBar accepts image file selection, blocks capture mode with a switch hint, and forwards images on dispatch/ask', async () => {
+test('QuickSummonBar accepts image attachments in capture (media artifact), dispatch, and ask modes, plus capability-gated isolation & planFirst', async () => {
   const dom = installMiniDom()
   const { createRoot } = await import('react-dom/client')
   const container = dom.document.createElement('div')
@@ -4233,8 +4233,24 @@ test('QuickSummonBar accepts image file selection, blocks capture mode with a sw
   const root = createRoot(container as unknown as HTMLElement)
 
   const dispatchCalls: Array<{ nodeId: string; req: WorkDispatchRequest }> = []
+  const captureActionCalls: Array<{ nodeId: string; req: unknown }> = []
   const askPayloads: unknown[] = []
   const bridge = createStubBridge({
+    createWork: async (_nodeId, req) => ({
+      ok: true,
+      result: {
+        ok: true,
+        outcome: 'created',
+        work: makeWorkRecord('wrk_cap_img_1', req.title, req.projectKey ?? null),
+        card: {} as never,
+        verdict: { decision: 'distinct', reason: 'fast_capture' },
+        stage1Matches: [],
+      },
+    }),
+    performWorkAction: async (nodeId, req) => {
+      captureActionCalls.push({ nodeId, req })
+      return { ok: true }
+    },
     dispatchWork: async (nodeId, req) => {
       dispatchCalls.push({ nodeId, req })
       return {
@@ -4343,23 +4359,50 @@ test('QuickSummonBar accepts image file selection, blocks capture mode with a sw
     assert.equal(bar.getAttribute('data-mode'), 'capture')
     assert.equal(
       submitBtn.disabled,
-      true,
-      'capture mode must block submitting with images attached',
+      false,
+      'capture mode now allows submitting with image attachments as media artifacts',
     )
-    const modeHint = container.querySelector(
-      '[data-testid="quick-summon-image-mode-hint"]',
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-image-mode-hint"]'),
+      null,
+      'capture mode no longer shows image block hint',
     )
-    assert.ok(modeHint, 'capture mode must explain how to send images')
 
-    // Switch to dispatch: image stays attached and is forwarded to dispatchWork.
+    // Submit in capture mode -> creates work and attaches media artifact
+    await act(async () => {
+      submitBtn.click()
+      await flushMicrotasks(15)
+    })
+    assert.equal(captureActionCalls.length, 1)
+    assert.equal((captureActionCalls[0]!.req as { action: string }).action, 'add_artifact')
+    assert.equal(
+      (captureActionCalls[0]!.req as { artifact: { kind: string } }).artifact.kind,
+      'media',
+    )
+
+    // Re-attach image and switch to dispatch: verify isolation toggle is hidden on non-git folder & planFirst forwards cleanly
+    await selectImage(pngFile)
     input = container.querySelector('[data-testid="quick-summon-input"]')!
     await act(async () => {
+      setInputValue(input, '按截图修复问题')
       dispatchKey(input, { key: '2', ctrlKey: true })
     })
     assert.equal(
       container.querySelector('[data-testid="quick-summon-bar"]')!.getAttribute('data-mode'),
       'dispatch',
     )
+    assert.equal(
+      container.querySelector('[data-testid="quick-summon-worktree-toggle"]'),
+      null,
+      'non-git folder workspace must hide isolated checkout toggle',
+    )
+    const planFirstBtn = container.querySelector(
+      '[data-testid="quick-summon-plan-first-toggle"]',
+    )!
+    assert.ok(planFirstBtn, 'dispatch mode must expose planFirst toggle')
+    await act(async () => {
+      planFirstBtn.click()
+    })
     submitBtn = container.querySelector(
       '[data-testid="quick-summon-submit-btn"]',
     )!
@@ -4372,6 +4415,8 @@ test('QuickSummonBar accepts image file selection, blocks capture mode with a sw
     const sent = dispatchCalls[0]!
     assert.equal(sent.nodeId, 'local')
     assert.equal(sent.req.prompt, '按截图修复问题')
+    assert.equal(sent.req.isolation, 'in_place')
+    assert.equal(sent.req.planFirst, true)
     assert.deepEqual(sent.req.attachments, [
       {
         type: 'image',
@@ -4551,6 +4596,117 @@ test('SidecarAskPane forwards pendingAsk image attachments and renders persisted
     assert.ok(
       pane.textContent?.includes('图中是一个单像素点。'),
       'assistant answer should render after streamed completion',
+    )
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    dom.restore()
+  }
+})
+
+test('P1-5: QuickSummonBar capture mode surfaces honest onCaptureError when image attachment persistence fails', async () => {
+  const dom = installMiniDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.document.createElement('div')
+  dom.document.body.appendChild(container)
+  const root = createRoot(container as unknown as HTMLElement)
+
+  const captureErrors: Array<{ error: string }> = []
+  const capturedWorks: WorkRecordDto[] = []
+  const bridge = createStubBridge({
+    createWork: async (_nodeId, req) => ({
+      ok: true,
+      result: {
+        ok: true,
+        outcome: 'created',
+        work: makeWorkRecord('wrk_cap_fail_img', req.title, req.projectKey ?? null),
+        card: {} as never,
+        verdict: { decision: 'distinct', reason: 'fast_capture' },
+        stage1Matches: [],
+      },
+    }),
+    performWorkAction: async () => ({
+      ok: false,
+      error: 'storage quota exceeded',
+    }),
+  })
+
+  const hosts: HostNode[] = [
+    makeHost('local', '本机工作站', 'online', [
+      { project: 'metis', cwd: '/repo/metis' },
+    ]),
+  ]
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(QuickSummonBar, {
+          open: true,
+          bridge,
+          hosts,
+          activeNodeId: 'local',
+          activeWorkspace: {
+            hostId: 'local',
+            project: 'metis',
+            cwd: '/repo/metis',
+          },
+          onClose: () => {},
+          onCaptured: ({ work }) => {
+            capturedWorks.push(work)
+          },
+          onCaptureError: ({ error }) => {
+            captureErrors.push({ error })
+          },
+        }),
+      )
+      await flushMicrotasks(6)
+    })
+
+    // Attach 1 PNG image
+    const attachInput = container.querySelector(
+      '[data-testid="quick-summon-attach-image-btn-input"]',
+    )!
+    const pngFile = new File(
+      [Buffer.from(INPUT_IMAGE_PNG_BASE64, 'base64')],
+      'fail.png',
+      { type: 'image/png' },
+    )
+    await act(async () => {
+      ;(attachInput as unknown as { files: File[] }).files = [pngFile]
+      attachInput.dispatchEvent(
+        new MiniEvent('change', { bubbles: true, cancelable: true }),
+      )
+      await flushMicrotasks(10)
+      await new Promise((r) => setTimeout(r, 0))
+      await flushMicrotasks(10)
+    })
+
+    // Type title and submit in capture mode
+    const input = container.querySelector('[data-testid="quick-summon-input"]')!
+    await act(async () => {
+      setInputValue(input, '带失败图片的随手记')
+      await flushMicrotasks(4)
+    })
+    const submitBtn = container.querySelector(
+      '[data-testid="quick-summon-submit-btn"]',
+    )!
+    await act(async () => {
+      submitBtn.click()
+      await flushMicrotasks(12)
+      await new Promise((r) => setTimeout(r, 0))
+      await flushMicrotasks(12)
+    })
+
+    assert.equal(capturedWorks.length, 1, 'created work must still invoke onCaptured')
+    assert.equal(
+      captureErrors.length,
+      1,
+      'failed add_artifact must invoke onCaptureError instead of silently dropping image',
+    )
+    assert.ok(
+      captureErrors[0]!.error.includes('1 张图片附件保存失败'),
+      `expected honest attachment failure message, got: ${captureErrors[0]!.error}`,
     )
   } finally {
     await act(async () => {

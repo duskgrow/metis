@@ -2,7 +2,7 @@
 
 **Metis Work OS** 是内建在 Metis 多主机套件（Desktop、TUI、Mobile、Server、Hub）中的旗舰级共享能力，统一承接软件工程（Code）、项目规划（Project）、人生管理（Life）与持续学习（Learning）四类长期工作推进。它并非独立分发的产品或外部二进制，而是通过唯一 CLI 入口 `metis work`、极轻本地 MCP 服务与 `/api/metis/work/*` 服务端接口无缝融入 Metis 全端体验。
 
-相关核心架构决策详见 [ADR 0006（单一状态根）](./decisions/0006-single-state-root-metis-home.md)、[ADR 0008（多引擎 ACP 运行时）](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011（统一宿主运行时契约）](./decisions/0011-unified-host-runtime-and-event-contract.md)、[ADR 0012（Metis Work OS 微内核架构）](./decisions/0012-metis-work-os-kernel.md)、[ADR 0013（三层角色编排）](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md) 与 [ADR 0015（Chief v2 与 Work OS 控制面重构）](./decisions/0015-metis-chief-v2-work-os-control-plane.md)。
+相关核心架构决策详见 [ADR 0006（单一状态根）](./decisions/0006-single-state-root-metis-home.md)、[ADR 0008（多引擎 ACP 运行时）](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011（统一宿主运行时契约）](./decisions/0011-unified-host-runtime-and-event-contract.md)、[ADR 0012（Metis Work OS 微内核架构）](./decisions/0012-metis-work-os-kernel.md)、[ADR 0013（三层角色编排）](./decisions/0013-three-tier-role-orchestration-and-incremental-overrides.md)、[ADR 0015（Chief v2 与 Work OS 控制面重构）](./decisions/0015-metis-chief-v2-work-os-control-plane.md) 与 [ADR 0016（Work OS v2 自驱引擎与宏观/微观工作台）](./decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)。
 
 ---
 
@@ -28,14 +28,17 @@ Metis 底层组合的 DeepSeek Harness 运行时与各外部智能体引擎已�
 
 ```text
 $METIS_HOME/work/
-├── ledger.sqlite               # 单一薄真相账本（SQLite Schema v3，WAL + FTS5 trigram）
+├── ledger.sqlite               # 单一薄真相账本（SQLite Schema v4，WAL + FTS5 trigram）
 ├── packs.json                  # 内置能力包安装状态（默认仅启用 code_workspace）
-├── artifacts/<sha256[0..2]>/<sha256>  # 不可变内容寻址制品仓（CAS）
+├── artifacts/<sha256[0..2]>/<sha256>  # 不可变二进制安全内容寻址制品仓（CAS）
 ├── sidecar/                    # engine_reuse 瞬态只读便签问答隔离目录（0o700，零工具硬沙箱）
 └── scratch/                    # 零工作区正式 Work Run（shaping / learning / life）执行隔离目录
 ```
 
-- **写事务、Schema v3 单跳纯净演进与跨版本保护**：外层写操作采用 `BEGIN IMMEDIATE`，嵌套调用自动升级为 `SAVEPOINT`；打开既有数据库前先执行只读 `schema_migrations` 预检（`?immutable=1` + 必要时 WAL 感知检查），当磁盘库 `MAX(version) > 3` 时零副作用抛出 `ERR_SCHEMA_TOO_NEW`，防止低版本进程误打开并破坏高版本 WAL。**Schema v3（`SCHEMA_VERSION = 3`）** 在单事务内彻底清理已退役的旧 `chief_*` 表与触发器，并新增与核心账本正交隔离的有界便签问答表 `sidecar_threads`（未转化为事项的便签线程上限 `30` 条自动 FIFO 淘汰，通过 `promoted_work_id REFERENCES works(id) ON DELETE SET NULL` 保留转化溯源）与 `sidecar_messages`（单线程上限 `60` 条自动裁剪并在同一事务内重算校准 `message_count`），全新库直接执行 `v1 → v3`、存量 v1/v2 库单跳升级至纯净 v3（详见 [ADR 0015](./decisions/0015-metis-chief-v2-work-os-control-plane.md)）。
+- **写事务、Schema v4 单跳增量演进与跨版本保护**：外层写操作采用 `BEGIN IMMEDIATE`，嵌套调用自动升级为 `SAVEPOINT`；打开既有数据库前先执行只读 `schema_migrations` 预检（`?immutable=1` + 必要时 WAL 感知检查），当磁盘库 `MAX(version) > 4` 时零副作用抛出 `ERR_SCHEMA_TOO_NEW`，防止低版本进程误打开并破坏高版本 WAL。在 [ADR 0015](./decisions/0015-metis-chief-v2-work-os-control-plane.md) 确立的 Schema v3（含 `sidecar_threads`（未转化上限 `30` 条 FIFO 淘汰，`promoted_work_id REFERENCES works(id) ON DELETE SET NULL`）与 `sidecar_messages`（单线程上限 `60` 条自动裁剪并校准 `message_count`））之上，**Schema v4（`SCHEMA_VERSION = 4`）** 执行单跳增量迁移（新库执行 `v1 → v3 → v4`，详见 [ADR 0016](./decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)）：
+  - 新增 `execution_leases` 表（按 `(work_id, status)` 与 `(mount_id, status)` 建索引），支撑逻辑 `workspace_mounts` 与物理检出目录的 1:N 隔离租约管理；
+  - 重建 `artifacts` 表与 `artifacts_fts`：扩展 `kind` 新增 `'review'` 与 `'media'`，增补 `stage`、`origin_role_id`、`mime_type`、`byte_length`、`encoding`（`utf8 | base64 | binary`）、`source_ref` 及 `(work_id, stage)` / `(work_id, source_ref, content_hash)` 索引，并配合 `readCasBlobBinary` 实现二进制安全 CAS 读写（对 `image/svg+xml` 优先强制作为 UTF-8 文本处理）；
+  - 增量扩列：`runs` 增加 `lease_id`、`stop_reason`、`stage`；`works` 增加 `expected_outputs_json`、`sizing_tier`（`atomic | milestone | epic`）；`work_edges` 增加 `source`（`human | planner | intake | hotspot | runtime | supersede | system`，默认 `'human'`）。
 - **中英文全量召回**：全文检索对 `>= 3` 字符词元走 FTS5 `trigram` + BM25 排序，对 `< 3` 字符短词（例如中文二字词 `"学习"`、`"内存"`）自动回退参数化转义 `LIKE` 检索，避免 trigram 短词静默漏召。
 
 ### 2.2 `@metis/work-core` 零依赖隔离边界
@@ -48,14 +51,15 @@ $METIS_HOME/work/
 
 ### 3.1 Ledger（单一薄真相账本）
 
-- **4 个正交核心对象**：
-  - `Work`（`wrk_`）：持久工作意图、验收准则（`acceptance`）、现实锚点（`anchors`）、活规范（`livingSpec`）、可选延迟挂载工作区（`workspaceMountId`）与扩展属性（`traits`）。
-  - `Run`（`run_`）：易逝执行尝试（`execute` / `ask` / `audit` / `router` / `hygiene`），记录执行器标识、上下文水位与未读输入偏移。
-  - `Artifact`（`art_`）：指向 CAS 不可变载荷的结构化制品（`diff` / `decision` / `lesson` / `spec` / `proof` / `digest` / `note`），自带 `l1Summary`、`l2Detail`、依赖锚点（`depAnchors`）与新鲜度（`fresh` / `stale` / `superseded`）。
+- **4 个正交核心对象 + 1:N 执行租约**：
+  - `Work`（`wrk_`）：持久工作意图、验收准则（`acceptance`）、预期产出（`expectedOutputs`）、体量分级（`sizingTier`：`atomic | milestone | epic`）、现实锚点（`anchors`）、活规范（`livingSpec`）、稳定逻辑工作区挂载（`workspaceMountId`）与扩展属性（`traits`）。
+  - `Run`（`run_`）：易逝执行尝试（`execute` / `ask` / `audit` / `router` / `hygiene`），记录执行器标识、绑定租约（`leaseId`）、所属阶段（`stage`）、停机原因（`stopReason`）、上下文水位与未读输入偏移。
+  - `ExecutionLease`（`lse_`）：挂接在逻辑 `WorkspaceMount` 下的 1:N 物理执行租约（`isolationKind`: `none | git_worktree | vcs_checkout | copy_on_write`、`access`: `read_only | read_write`、`status`: `active | released | orphaned`、`checkoutPath` / `baseRef` / `refName`）。
+  - `Artifact`（`art_`）：指向二进制安全 CAS 不可变载荷的结构化与多模态制品（`diff` / `decision` / `lesson` / `spec` / `proof` / `digest` / `note` / `review` / `media`），自带 `l1Summary`、`l2Detail`、`stage`、`originRoleId`、`mimeType` / `byteLength` / `encoding` / `sourceRef`、依赖锚点（`depAnchors`）与新鲜度（`fresh` / `stale` / `superseded`）。
   - `Event`（`evt_`）：数据库触发器硬保障只追加、不可改删的全局因果事件日志。
-- **4 条骨干边 + 2 条弱溯源边**：`parent_of`、`blocks`（强防环 DAG）、`supersedes`、`contradicts`，以及弱关联边 `discovered_from`、`relates_to`。
+- **4 条骨干边 + 2 条弱溯源边（全部带 `source` 溯源）**：`parent_of`、`blocks`（强防环 DAG）、`supersedes`、`contradicts`，以及弱关联边 `discovered_from`、`relates_to`；每条边显式标注 `source`（`human | planner | intake | hotspot | runtime | supersede | system`）。
 - **一等节律字段 `cadence`**：`once`（一次性交付）、`recurring`（生活与运维周期稳态）、`decaying`（学习与知识保鲜 FSRS v4.5 遗忘曲线），四域业务属性全部放在 `traits` 与用户态 Lens 中，不污染内核表结构。
-- **8 态状态机**：`shaping → ready → active / blocked → review → done / superseded / composted`。上游终结后自动解锁满足全部前置条件的下游 `blocked` 工作。
+- **8 态状态机 + 正交 `liveExecution` / `stopReason`**：DAG 主状态维持 `shaping → ready → active / blocked → review → done / superseded / composted`（5 步主线 + 3 旁路/终态），上游终结后自动解锁满足全部前置条件的下游 `blocked` 工作；实时运行态通过正交 `WorkLiveExecution`（`idle | queued | running | discussing | waiting_human | needs_input | auditing | awaiting_human | paused | stalled | failed`）与 `WorkStopReason` 表达，确保交互式权限审批/提问停留在 `waiting_human` 而不污染 DAG `blocked` 状态。
 
 ### 3.2 Router & Scheduler（确定性调度与全员短窗接力）
 
@@ -64,18 +68,33 @@ $METIS_HOME/work/
   - **L1（`FastDecisionPort` 快语义层，`< 300–800 ms`，可选）**：拆分为独立可配（支持 `sharedProfile` 单配共享）的双槽——`L1-Decision` 默认 `off`（支持 `off | local | fast_cloud | engine_reuse`，仅产出有界 JSON 槽位建议与入库后异步分拣提案，硬超时自动降级 L0）、`L1-Ask` 默认 `engine_reuse`（支持 `engine_reuse | fast_cloud | local | off`，服务隔离便签问答）；配置落盘于 `$METIS_HOME/host/fast-model.json`（`0o600`，零明文密钥），OpenAI 兼容 HTTP/SSE 路径强制 `redirect: 'error'` 与 DNS/IP/宿主端口 SSRF 防护，`engine_reuse` 强制落于 `$METIS_HOME/work/sidecar` 并施加 `origin: 'sidecar'` 零工具只读硬沙箱与 `finally` 物理销毁；
   - **L2（深编排执行层）**：由内置 DSH 与外部 ACP 多引擎承接 Worktree 隔离的深度工程执行与审查（5 个内置角色：`orchestrator` / `planner` / `worker` / `explorer` / `reviewer`，内核 `resolveRoleForWorkKind('router' | 'coordinator' | 'classifier')` fail-closed 收敛至只读 `explorer`）。
 - **全员状态重建短窗接力**：`router`、`worker`（`execute`）与只读 `qa`（`ask`）均不在长会话中无限压缩历史，而是在上下文触及低水位时落盘结构化产物与状态，开启全新空窗并由确定性编译器从 SQLite 拼装约 `2.8–4.0 KiB` 启动快照（含失败尝试、制品 L1 指针与按需召回指针）。
+- **Session-to-Work 自驱反应器（`WorkLifecycleReactor`）、独立 `reviewer` 复核与 Autopilot 前沿调度（[ADR 0016](./decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)）**：
+  - **6 类停机分流**：被动订阅宿主 `SessionEventBus`（逐会话串行队列 + 事件游标水位），会话停机回 `idle` 时按确定性优先级分流——① 显式阻塞/安灯（`blocked_external` → `blocked` / `stalled`）；② 显式 `needs_input` 信号（`paused` / `needs_input`）；③ 用户暂停/取消（`paused` / `user_paused`）；④ 助手末轮隐式提问线索（`paused` / `needs_input`，绝不误判为 `review`）；⑤ `shaping` 阶段收敛（`stage_ready` → `ready`/`active`，否则维持 `discussing`）；⑥ `active` 产出校验（对 `expectedOutputs` 相对路径执行 canonical containment 校验并比对新鲜产物——缺项至多自动追问 `1` 次，仍缺失则 `stalled`；齐备则自动收割 Git Diff 与真实结构化工具/信号验证证据并推进 `active → review`）。会话出错区分 `quota_exceeded` 与 `error`，连续失败达 `3` 次自动触发 L3 安灯并转为 `blocked`；事项弃用（`compost` / `supersede`）时强停子会话与主会话并回收全部活跃租约。
+  - **独立只读 `reviewer` 去重与限次返工**：进入 `review` 后按 `snapshotKey`（`${execRunId}:${diffHash}:${refName}`）查重复用已有有效机器复核（强制核验 `originRoleId === 'reviewer'`、独立 `runId` 与 `reviewerSessionId !== workerSessionId`），避免重复审计；否定语境感知且 fail-closed 的结论解析器（`approved | changes_requested | ambiguous`）在命中 `changes_requested` 时于 `maxAutoRework = 2` 上限内自动回流执行会话或重新派发返工，达上限记录 `friction.recorded` 并交还人类验收；模糊结论一律路由至 `awaiting_human`。
+  - **Autopilot 前沿调度与周期 Hygiene 心跳**：单飞串行 `runAutopilotTick()` 对 `ready` 且 `autonomy === 'auto'` 的前沿事项在 `maxAutoConcurrency = 2` 上限内自动派发（受审阅背压与同仓文件热点串行约束，上游解锁后 `1,500 ms` 防抖级联推进）；后台每 `15 min` 执行被动 Hygiene 心跳（磁盘无账本时跳过，不冷建空库），并通过 `GET / POST /api/metis/work/autopilot` 提供全局暂停/恢复总闸。
 - **机械去权与隔离槽**：
   - `ask` / `audit` / `hygiene` 强制关闭工作区写权并从 MCP 工具面机械裁除 `work_mutate`；
   - 内置 `N+1` 并发槽位（保留独立人类优先槽），确保人类就地追问永不被后台任务饿死；
   - 线程订阅直通（`subscriptions`）、越界回流（`handback`）与事务型幂等 `Outbox` 保障消息零丢失。
 
-### 3.3 Guards & Hygiene（图谱卫生与双环演化）
+### 3.3 Guards & Hygiene（双向拆解护栏、机器自发依赖引擎与双环演化）
 
-- **防无限拆分 4 硬限**：最大父子深度 `3`、单父节点活跃子节点扇出 `8`、单 `Run` 派生配额 `3`、全局就绪前沿上限 `12`，辅以「动作 ≠ Work」原子粒度门；人类显式 `override` 在同一写事务中记录审计与 `FrictionEvent`。
-- **入库查重、速记分离（`fast_capture`）与非破坏 CAS 分拣**：
-  - 标准入库路径先经 0-Token 跨项目 FTS5 Top-5 粗筛，再经可注入语义分类器给出三元裁决（`distinct` / `duplicate` / `contradicts`）；
+- **5 条内核护栏与双向拆解边界**：
+  - **防无限拆分护栏（人工/机器双限）**：最大父子深度（人工 `3` / 机器自动拆解 **`maxAutoDepth = 1`**）、单父节点活跃子节点扇出（人工 `8` / 机器 **`maxAutoChildrenPerParent = 5`**）、单 `Run` 派生配额 `3`、全局就绪前沿上限 `12`，辅以防环检查与「动作 ≠ Work」原子粒度门；人类显式 `override` 在同一写事务中记录审计与 `FrictionEvent`；
+  - **双向拆解校验器（`validateDecompositionProposal`）**：下界拒绝空提案、微动作、缺失合法 `boundaryReason`（`cross_workspace | independent_deliverable | external_gate | multi_milestone`）、缺失 `expectedOutputs`、超深/超扇出与提案内成环；上界在跨子系统、可并行切片 `>= 2` 或预计文件数 `> 10`（`maxSingleCardFiles = 10`）时发出 `WARN_OVERSIZED_SINGLE_CARD` 提示；
+  - **子任务快速通道（Fast-Track）与父级汇总**：经 `materialize_split` 物化的 `plannedChild` 跳过 `shaping` 直入 `ready` 或 `blocked`；执行通过独立机器审查或真实测试证明（且低/中风险、可逆、无确认摩擦）后由反应器自动推入 `done`、释放干净租约、解锁下游，所有子任务进入终态时自动将父 Epic 汇总至 `review`。
+- **机器自发依赖引擎（6 类触发器，全量写入 `work_edges.source`）**：
+  1. **S1 规划 DAG 物化（`planner`）**：`work_signal(propose_split)` 落盘 `traits.splitProposal`，人工确认 `action: 'materialize_split'` 后单事务物化子任务、`parent_of` 与兄弟 `blocks` 边并将父项切入协调态；
+  2. **S2 入库语义依赖（`intake`）**：CAS 守护（仅 `shaping` 且 `revision` 匹配）的异步分类器识别 `depends_on`——置信度 `>= 0.85` 无环时自动连 `blocks` 边，置信度 `[0.60, 0.85)` 时连非阻塞 `relates_to` 边并附分拣提案；
+  3. **S3 0-Token 同仓文件热点串行（`hotspot`）**：派发前零 Token 比对候选与同逻辑挂载下 `active` 事项的 `anchors`、`expectedOutputs`、`livingSpec`/`summary` 及活跃检出 `git status --porcelain` 相对路径，存在 `>= 1` 重叠文件（且未在 `ignoredBlockers`、非祖先、无环）即加 `blocks` 边自动串行防冲突；
+  4. **S4 运行期前置阻塞（`runtime`）**：`work_signal(report_blocker)` 关联既有阻塞项或原子派生 `ready` 前置项（受 `maxAutoDepth = 1` 与单 Run 配额约束），挂起当前项并调度前置项；
+  5. **S4b 非阻塞发现（`runtime`）**：`work_signal(report_blocker, { nonBlocking: true })` 派生 `shaping` 新事项并以 `discovered_from` 弱边关联（单 Run 上限 `3`），不阻塞当前运行；
+  6. **S5/S6 取代自迁移、弃用防僵尸与 1 键误阻塞豁免**：`supersedeWork` 单事务将非终态下游 `blocks` 边自 `old → B` 自动迁移至 `new → B`（`source: 'supersede'`，避环去重）；`compost` 向受阻下游写入 `compostedBlockerNotice` 防僵尸阻塞；人类通过 `action: 'override_block'` 1 键移除误阻塞边、写入 `traits.ignoredBlockers` 防止重复添加、记录 `friction.recorded` 供双环学习并在无剩余阻塞时即时解锁回 `ready`。
+- **L0 智能标题提炼、入库查重、速记分离（`fast_capture`）与非破坏 CAS 分拣**：
+  - 0-Token `extractSmartIntakeTitle` 在原始输入超 `48` 字符或含多行/多句时提取精炼首句作 `title` 并将完整原文保留于 `livingSpec`（尊重已锁定规范）；
+  - 标准入库路径先经 0-Token 跨项目 FTS5 Top-5 粗筛，再经可注入语义分类器给出裁决（`distinct` / `duplicate` / `contradicts` / `depends_on`）；
   - **`fast_capture` 速记路径（Capture ≠ Dispatch）**：随手速记显式携带 `intakeMode: 'fast_capture'` 并启用 `skipDedup: true` 跳过同步查重阻塞，在 `< 1 s` 内乐观落盘为 `status = 'shaping'` 且零后台重型会话扇出；若在 `15 s` 宽限窗内由已认证 `owner` 发起撤销（`skipFrictionWithinUndoGrace: true`、`status === 'shaping'` 且 `0` 条关联 `Run`），服务端绑定 `actor = 'human:owner_undo'` 免清单归档为 `composted`；
-  - **异步 CAS 非破坏分拣**：`L1-Decision` 开启时在入库后异步执行 `IntakeClassifier`（硬超时 `1,200 ms`），仅在目标事项仍为 `status === 'shaping'` 且 `expectedRevision` 匹配的 CAS 条件下写入 `traits.intakeTriage` 非破坏提案（`suggested_conflict` / `suggested_merge` 附 `relates_to` 弱边 / `triaged`）交由人工经 `POST /api/metis/work/triage` 拍板；**绝不凭模型置信度自动冻结已处于 `active` 推进中的既有事项与运行中 `Run`**，已被宽限窗撤销归档的条目则因 CAS 失配静默丢弃。
+  - **异步 CAS 非破坏分拣**：`L1-Decision` 开启时在入库后异步执行 `IntakeClassifier`（硬超时 `1,200 ms`），仅在目标事项仍为 `status === 'shaping'` 且 `expectedRevision` 匹配的 CAS 条件下写入 `traits.intakeTriage` 非破坏提案（`suggested_conflict` / `suggested_merge` 附 `relates_to` 弱边 / `triaged` / `depends_on` 依赖识别）交由人工经 `POST /api/metis/work/triage` 拍板；**绝不凭模型置信度自动冻结已处于 `active` 推进中的既有事项与运行中 `Run`**，已被宽限窗撤销归档的条目则因 CAS 失配静默丢弃。
 - **现实对账、堆肥与遗产继承**：
   - `reconcileAnchors` 定期校验文件哈希、文件存在性、关联 `Work`/`Artifact` 与外部锚点，将漂移条目与依赖制品传递标为 `stale`，或对已满足锚点自动标记 `auto_resolved`；
   - `TTL` 到期闲置条目自动进入 `composted` 并取消其活跃运行与订阅；
@@ -86,7 +105,7 @@ $METIS_HOME/work/
 - **四级节律与审阅背压**：支持 `L0` 静默、`L1` 主动拉取、`L2` 定时 Digest、`L3` 限量安灯；当待人工审阅数量达到阈值（默认 `8`）时，审阅背压阀自动暂停上游 `execute` 派发，空闲算力转入只读审计或图谱保鲜。
 - **玻璃箱三层渐进披露**：
   - **L1 速览**：徽标、标题、单行增量摘要、风险与可逆性、置信度与一键动作；
-  - **L2 0ms 本地展开**：依据说明、被否决备选与权衡、语义变更块、验证回执与显缝盲区（`seamfulBlindspots`）；
+  - **L2 0ms 本地展开**：依据说明、被否决备选与权衡、语义变更块、验证回执与自然中文显缝盲区（`seamfulBlindspots`：仅在 `review`/`blocked` 态检查缺失验收准则与自动化验证产物，避免构想期伪告警；过期产物与锚点漂移随时提示）；
   - **L3 原始真相穿透**：按需拉取有界 CAS 制品原文、不可变 `Event` 轨迹与工作区真实 Diff；
   - **防误触确认摩擦（`intentionalFriction`）**：高危不可逆决策以及 `compost`、`supersede`、`resolve_conflict` 等破坏性动作均由服务端强制校验显式确认（`frictionAck` / 完整检查清单），未确认直接返回 HTTP `400`（`INTENTIONAL_FRICTION_REQUIRED`）。
 
@@ -97,8 +116,9 @@ $METIS_HOME/work/
 微内核通过三条窄契约接口与宿主基础设施解耦：
 
 1. **`ExecutorPort`（`start / deliver / stop`）**：在 `@metis/agent-server` 中由 `MetisHostExecutorDriver` 适配统一的 `MetisHostRuntime`，无差别驱动内置 DSH 与外部 ACP 引擎（[ADR 0008](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011](./decisions/0011-unified-host-runtime-and-event-contract.md)）。
-2. **`WorkspacePort`（延迟 `mount`：`acquire / snapshot / diff / publishReview / syncReview / apply / rollback`）**：创建 `Work` 时不绑定目录，执行前按需挂载。内核内置 `null`（零工作区）、`folder`（普通目录）与最小 `git`（只读元数据与 diff）驱动；服务端挂载入口复用内核路径边界校验，严格拒绝 `\0`、文件系统根目录 `/`、`$METIS_HOME` 与账本 `dataDir`（及其祖先/子目录）。
-3. **`ChannelPort` + 可选 `MemoryPort`**：`ChannelPort` 对接多端卡片渲染与事件输入，内核内置零依赖 `WebhookChannelDriver`（强制 HTTPS / 可选环回白名单与 SSRF IPv4/IPv6 校验、有界紧凑 JSON 载荷、HMAC-SHA256 双向签名校验，支持 `quick_capture` / `approval_reply` / `thread_reply` 入站信号）；`MemoryPort` 默认由 `LedgerMemoryDriver` 直查账本 FTS5 与 1-hop 图邻域（按需过滤 `stale`/`superseded`）。
+2. **`WorkspacePort`（延迟 `mount` 与 VCS 无关 1:N 租约：`getCapabilities / acquire / acquireLease / releaseLease / snapshot / diff / publishReview / syncReview / apply / rollback`）**：创建 `Work` 时不绑定目录，执行前按需挂载稳定逻辑工作区（`works.workspace_mount_id` 永不被临时 Worktree 路径覆写）。当前实现 `null`（零工作区）、`folder`（普通目录，`supportsIsolatedCheckout: false`）与 `git`（`isolationKind: 'git_worktree'`，`supportsIsolatedCheckout: true`）三类驱动（`svn_rbt` 仅保留类型边界）；宿主 `WorkLeaseCoordinator` 统一按角色签发/复用 `ExecutionLease`（`read_only` 复用活跃写检出或逻辑根目录、不派冗余 Worktree；`read_write` 优先复用活跃写租约，终结时仅经 `removeWorktree` 清理干净托管目录，脏目录无损保留并记录 `lease.cleanup_skipped_dirty`）。服务端挂载入口复用内核路径边界校验，严格拒绝 `\0`、文件系统根目录 `/`、`$METIS_HOME` 与账本 `dataDir`（及其祖先/子目录）。
+3. **统一多模态产物桥（`WorkArtifactBridge`）**：监听 `MetisFileArtifactStore.onArtifactSaved` 并在回合结束执行幂等兜底同步，将绑定事项的主/子会话文件与图片产物按 `(workId, sourceRef, contentHash)` 去重镜像入 Work 二进制安全 CAS（`review` 类型限定仅 `originRoleId === 'reviewer'` 可产出），并在执行完成时自动收割 Git Diff 与真实结构化验证证据。
+4. **`ChannelPort` + 可选 `MemoryPort`**：`ChannelPort` 对接多端卡片渲染与事件输入，内核内置零依赖 `WebhookChannelDriver`（强制 HTTPS / 可选环回白名单与 SSRF IPv4/IPv6 校验、有界紧凑 JSON 载荷、HMAC-SHA256 双向签名校验，支持 `quick_capture` / `approval_reply` / `thread_reply` 入站信号）；`MemoryPort` 默认由 `LedgerMemoryDriver` 直查账本 FTS5 与 1-hop 图邻域（按需过滤 `stale`/`superseded`）。
 
 ### 3 粒度能力桥、双轨 `metis-work` 写总线与 4 处直写旁路闭合
 
@@ -106,7 +126,7 @@ $METIS_HOME/work/
 
 - `work_query`（`work.read`）：读取单个工作、列表、就绪前沿、图谱、Digest、运行状态与订阅；
 - `work_recall`（`work.read`）：按需链式召回（记忆检索、制品 L1/L2/L3 分层读取、`Event` 与 `Run` 回查）；
-- `work_signal`（`work.signal`）：记录人类动作、摩擦信号、安灯升级与遗忘曲线复习评分；
+- `work_signal`（`work.signal`）：发射 10 类结构化信号——`human_action`、`friction`、`andon`、`review_rating`、`ack_read`，以及自驱引擎新增的 `stage_ready`、`needs_input`、`propose_split`、`report_blocker`、`report_artifact`；
 - `work_mutate`（`work.mutate`）：创建/更新/状态流转、连边、取代、堆肥、继承、记录制品、挂载工作区与回流交接。
 
 通过三粒度拆分，仅具备 `work.read` + `work.signal` 的 `planner` / `worker` / `explorer` / `reviewer` 角色可正常上报进度与阻塞信号，而未授权的 `work_mutate` 在工具暴露层与能力桥层双重机械拦截；`origin === 'sidecar'` 会话强制零工具硬沙箱。
@@ -116,19 +136,19 @@ $METIS_HOME/work/
   2. **`work-executor-driver` 移除直连规格**：删除后台 Work Run 的 `@metis/work-core/mcp-stdio` 规格注入，统一经宿主能力总线写入；
   3. **`mcp-catalog` 仅做预算元数据展示**：`resolveServerSpecs` 不再返回直连 SQLite 的 `mcp-stdio` 规格；
   4. **`acp-service` 强制剥离并挂载零依赖 Shim**：无条件剥离外部传入的裸 `metis-work` 规格，对具备 `work.read | work.signal | work.mutate` 任一权限的非 `sidecar` 会话经 `InternalCapabilityBridge` 挂载 `metis-capability-mcp-shim --server metis-work`，无 `work.mutate` 权限的角色严格 fail-closed 降级为只读 3 动词模式（`'ask'`）。
-- **逐字节同构与预算锁**：`@metis/work-core` `JSON.stringify({ tools })` 完整 4 动词仅 **`1,644 B`（`1.61 KiB`）**、只读 3 动词仅 **`1,210 B`（`1.18 KiB`）**；ACP shim 裸 `tools` 数组精确对应 **`1,634 B`** / **`1,200 B`**（单测硬锁逐字节同构且 `<= 2.5 KiB`），在宿主 `12 KiB` 跨引擎 MCP 总预算下为业务 MCP 保留超过 86% 空间。
+- **逐字节同构与预算锁**：`@metis/work-core` `JSON.stringify({ tools })` 完整 4 动词仅 **`1,726 B`（`1.69 KiB`）**、只读 3 动词仅 **`1,292 B`（`1.26 KiB`）**；ACP shim 裸 `tools` 数组精确对应 **`1,716 B`** / **`1,282 B`**（单测硬锁逐字节同构、低于 `2 KiB` 目标且 `<= 2.5 KiB` 硬上限），在宿主 `12 KiB` 跨引擎 MCP 总预算下为业务 MCP 保留超过 85% 空间。
 - **实时事件总线与便签流物理隔离**：所有账本事务提交后统一经宿主单一 `WorkKernel` 发布至 `512` 槽环形缓冲 `WorkHostEventBus`（`GET /api/metis/work/stream` 长轮询推送低频状态与决策事件）；Sidecar Ask 的高频流式增量严禁进入 `WorkHostEventBus`，由独立 `SidecarStreamHub`（`>= 50 ms` 块合并，`GET /api/metis/work/sidecar/events`）隔离承载。
 
 ---
 
-## 5. 服务端 HTTP 契约、统一 CLI 与图谱优先四层工作台
+## 5. 服务端 HTTP 契约、统一 CLI 与宏观/微观工作台
 
 ### 5.1 同构协议与精确路径 HTTP API
 
 - **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）与 `@metis/protocol/fast-model`（`packages/protocol/src/fast-model.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，由 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 与 `createMetisRuntimeClient(transport)`，复用 `RuntimeJsonTransport`。
-- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，首次打开既有账本时惰性执行 `reconcileStaleRunsOnOpen` 将重启残留的 `pending:dispatch` 与崩溃孤儿 `running` `Run` 收敛为 `failed` 并将无活跃运行的 `active` 事项安全回退至 `ready`，宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库）；全部 **31 条 `METIS_WORK_ROUTES`** 与 **2 条 `METIS_RUNTIME_ROUTES` 快模型路由**均强制 `owner` 鉴权与 `Cache-Control: no-store`。
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，首次打开既有账本时惰性执行 `reconcileStaleRunsOnOpen` 将重启残留的 `pending:dispatch` 与崩溃孤儿 `running` `Run` 收敛为 `failed` 并将无活跃运行的 `active` 事项安全回退至 `ready`，宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库）；全部 **32 条 `METIS_WORK_ROUTES`** 与 **2 条 `METIS_RUNTIME_ROUTES` 快模型路由**均强制 `owner` 鉴权与 `Cache-Control: no-store`。
 
-#### A. Work OS 账本与便签路由（`METIS_WORK_ROUTES`，31 条）
+#### A. Work OS 账本、自驱引擎与便签路由（`METIS_WORK_ROUTES`，32 条）
 
 | 方法与精确路径 | 职责 |
 | --- | --- |
@@ -141,13 +161,13 @@ $METIS_HOME/work/
 | `POST /api/metis/work/items` | 创建工作项（支持零工作区立项；携带 `intakeMode: 'fast_capture'` 时显式 `skipDedup: true` 乐观落盘 `shaping` 并在启用 `L1-Decision` 时异步触发 CAS 非破坏分拣） |
 | `GET /api/metis/work/item` | 按 `?id=wrk_...` 返回完整详情（含父子进度、边、产出文档、运行、事件、可复用经验预览与挂载信息） |
 | `POST /api/metis/work/item/update` | 更新字段、活规范（支持 `lockSpec` 用户锁定保护，防止助手覆盖用户编辑）、关联空间、验收条件或状态变更（支持乐观锁 `expectedRevision`） |
-| `POST /api/metis/work/action` | 执行一键决策与内核动作（`approve`/`redirect`/`defer`/`takeover`/`reopen`/`transition`/`supersede`/`compost`/`inherit`/`review_rating`/`resolve_conflict`/`add_artifact`），服务端强制高危操作清单确认校验；认证 `owner` 在 `15 s` 宽限窗内对 `shaping` 且 `0` 运行的新建事项传入 `skipFrictionWithinUndoGrace: true` 时免清单撤销 |
+| `POST /api/metis/work/action` | 执行一键决策与内核动作（`approve`/`redirect`/`defer`/`takeover`/`reopen`/`transition`/`supersede`/`compost`/`inherit`/`review_rating`/`resolve_conflict`/`add_artifact`/`override_block`/`materialize_split`/`reawaken`），服务端强制高危操作清单确认校验；`compost`/`supersede` 联动强停主/子会话与回收活跃租约；认证 `owner` 在 `15 s` 宽限窗内对 `shaping` 且 `0` 运行的新建事项传入 `skipFrictionWithinUndoGrace: true` 时免清单撤销 |
 | `GET /api/metis/work/graph` | 返回跨项目节点、有向边、待开始队列与已转义无 HTML 标签的 Mermaid 源码 |
 | `POST /api/metis/work/edges` | 增删工作边（执行 DAG 环路检查与防拆分护栏） |
-| `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取文档元数据及有界原文 |
+| `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取文档/多模态产物元数据及二进制安全 CAS 载荷（文本 UTF-8、非 SVG 二进制 Base64） |
 | `GET /api/metis/work/events` | 读取不可变原始因果事件日志 |
 | `GET /api/metis/work/stream` | 按 `afterSeq` 与 `waitMs` 长轮询 `WorkHostEventBus`（`512` 槽环形缓冲）中的低频账本与决策增量事件 |
-| `POST /api/metis/work/dispatch` | **原子后台派发（Side-Dispatch）**：6 步规范路径校验已注册工作区或可选创建托管 Worktree，在单事务内完成工作区挂载 + `Work('active')` + `Run('running')` + 拉起绑定后台执行会话（角色限定 `orchestrator` / `planner` / `explorer`），可选有界图片附件（`attachments`，上限 4 张 / 单张 3 MB / 总量 4 MB）随初始会话提示一并转发，中途失败自动清理回滚 |
+| `POST /api/metis/work/dispatch` | **原子后台派发（Side-Dispatch）**：6 步规范路径校验已注册工作区并经 `WorkLeaseCoordinator` 按 VCS 无关 `isolation`（`auto \| isolated \| in_place`）获取或复用 `ExecutionLease`（逻辑挂载固定指向主仓/目录），在单事务内完成逻辑挂载 + `Work('active')` + `Run('running')` + 拉起绑定后台执行会话（角色限定 `orchestrator` / `planner` / `explorer`），可选有界图片附件（`attachments`，上限 4 张 / 单张 3 MB / 总量 4 MB）随初始会话提示一并转发，中途失败自动清理回滚 |
 | `POST /api/metis/work/triage` | 人工裁决收件箱分拣提案（采纳/忽略 `suggested_conflict`、`suggested_merge` 或项目归属，带 `expectedRevision` CAS 保护） |
 | `POST /api/metis/work/ask` | 发起事项级就地只读追问 `Run`（立即返回同步 `recallHits` 与只读 `bootContext`；无可用执行器时诚实返回 HTTP `503 EXECUTOR_UNAVAILABLE`） |
 | `GET /api/metis/work/ask/status` | 轮询事项级只读追问 `Run` 状态、渐进/最终回答与关联事件 |
@@ -164,6 +184,7 @@ $METIS_HOME/work/
 | `POST /api/metis/work/sidecar/cancel` | 经 `AbortController.abort('user_cancelled')` 即时中止生成中的便签问答轮次 |
 | `GET /api/metis/work/sidecar/events` | 长轮询独立 `SidecarStreamHub`（`>= 50 ms` 块合并推送 `delta` / `completed` / `cancelled` / `error`），零挤占账本事件总线 |
 | `POST /api/metis/work/sidecar/promote` | 单事务将便签问答线程原子沉淀为正式 `Work` + CAS `note` `Artifact` 并写回 `sidecar_threads.promoted_work_id` |
+| `GET / POST /api/metis/work/autopilot` | 查询 Autopilot 调度状态（启停、暂停原因、活跃自动运行数/并发上限、最近巡检与调度时间戳），或一键暂停/恢复全局自动前沿调度 |
 
 #### B. L1 快模型运行时路由（`METIS_RUNTIME_ROUTES` 新增 2 条）
 
@@ -175,15 +196,15 @@ $METIS_HOME/work/
 - **工作区文件原地自修改（`PUT /api/metis/workspace-file`）**：桌面端文件面板支持直接编辑并保存工作区文本文件；服务端复用路径逃逸、符号链接 containment 与 `.git/` 禁写校验，强制 `2 MiB` UTF-8 硬上限与二进制拒写（Desktop 原地编辑器另设 `1 MiB` 软上限以保持流畅编辑体验），支持 `expectedMtimeMs` / `expectedSha256` 并发冲突保护（外部磁盘变更时返回 HTTP `409 FILE_CONFLICT`），保存后原子替换并立即刷新改动对比视图。
 - **明确的 404 与老节点降级隔离**：缺失的 Work / Artifact / Run / Edge / Sidecar 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持新路由」与「目标条目不存在」；老节点不支持 `fast-model` 或 `sidecar` 路由时，桌面端诚实显示「暂不支持」提示态而不死循环重试。
 
-### 5.2 统一 `metis work` CLI 与图谱优先四层工作台
+### 5.2 统一 `metis work` CLI 与宏观/微观工作台
 
 - **无头主机友好的唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work 能力（`apps/server/src/cli.ts`）。宿主启动时在 `$METIS_HOME/host/server.json` 记录监听 `host`/`port` 并维护 `0o600` 本机专属 Ed25519 凭证 `$METIS_HOME/host/cli-device.json`；CLI 通过进程存活探测 + `<= 500 ms` `/metis/health` 探针确认宿主在线后，统一经签名 HTTP 接口写入并触发 `WorkHostEventBus` 实时广播（在线鉴权或业务报错直接透传失败，绝不静默旁路直写），仅在宿主离线或运行 `metis work mcp` 时回退直连 `$METIS_HOME/work/ledger.sqlite`。
-- **图谱优先四层渐进披露（L0 → L1 → L2 → L3）与视口记忆返回栈**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌、低噪分层与渐进披露原则（详见 [ADR 0015](./decisions/0015-metis-chief-v2-work-os-control-plane.md)）：
-  1. **L0 全局图谱总览（`WorkLedgerView` 默认启动画布，默认 `"graph"` 页签）**：默认着陆在零第三方图谱依赖的原生交互式 SVG 分层 DAG 画布（`<WorkInteractiveDag />` + `packages/client-core/src/work-dag-layout.ts` 确定性分层布局、同项目聚簇框、悬停因果上下游高亮与平滑平移缩放，工具栏支持一键切回 `<MermaidDiagram>` 源码/导出），右侧搭配复用 `<PendingEnvelopeCard />` 的可折叠待拍板与收件箱分拣栏（无待办时自动让宽），顶栏保留 `图谱 | 列表 | 透镜` 切换（`WorkLensPanel` 支持将命中事项直接高亮至图谱节点）；
-  2. **L1 原地节点速览（In-Place Node Peek）**：单击图谱节点零视口位移浮现速览抽屉卡，直接复用 `<WorkGlassCard />`、`<PendingEnvelopeCard />` 与活跃运行条，提供 `展开详情`、`查看文件与 Diff`（直接按 `(hostId, effectiveWorkCwd)` 打开解耦 `InspectorPane`）与 `接管会话` 三项直达动作；
-  3. **L2 事项聚焦主页（`WorkItemHomeView`）**：双击节点或点击 `展开详情` 进入，集中呈现可原地编辑并支持「保存并锁定」的活规范（锁定后助手无法覆盖）、延迟关联本地目录、复用 `<WorkInteractiveDag mode="neighborhood" />` 的 1 跳交互式邻域子图（支持横向跳转并压入返回栈）、绑定对话与产出文档，以及无需创建会话即可打开的 `(hostId, effectiveWorkCwd)` 代码/Diff 审阅面板；
+- **可扩展宏观/微观双栏工作台与四层下钻（L0–L3）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌、组件复用优先与渐进披露原则（详见 [ADR 0015](./decisions/0015-metis-chief-v2-work-os-control-plane.md) 与 [ADR 0016](./decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)）：
+  1. **L0 宏观工作台（`WorkLedgerView`，接入 `/api/metis/work/stream` 实时流与 `Autopilot` 总闸）**：顶栏提供 **`列表 | 看板 | 图谱 | 透镜`** 切换——默认着陆紧凑可扫视的 **`列表`**（附 5 步微进度条与 `liveExecution` 实时态），一键切至 6 列冷热分层 **`看板`**（`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`）、零第三方依赖的原生交互式 SVG 分层 DAG **`图谱`**（`<WorkInteractiveDag />` + 同项目聚簇框 + 上下游因果高亮 + `<MermaidDiagram>` 导出）以及三套用户态 **`透镜`**；
+  2. **L1 统一微观右侧抽屉（`WorkStageDrawer`）**：在列表、看板或图谱中选中任意事项，右侧展开复用改造自 `WorkGlassCard.tsx` 的统一阶段自适应抽屉（全面退役盒中套盒卡片与冗余 `WorkL3Drawer`）——顶部以 **5 步主线步进器（`立项 → 就绪 → 执行 → 验收 → 完成`）+ 3 旁路/终态（`阻塞` / `已替换` / `已放弃`）** 呈现当前进度，内联聚合 `PendingEnvelopeCard`、拆解提案物化（`materialize_split`）、误阻塞 1 键忽略（`override_block`）、`ExecutionLease` 隔离微标、分阶段多模态产物预览与 `展开详情` / `查看文件与 Diff` / `接管会话` 直达动作；
+  3. **L2 事项聚焦主页（`WorkItemHomeView`）**：点击 `展开详情` 或双击进入，集中呈现可原地编辑并支持「保存并锁定」的活规范、延迟关联本地目录、活跃/已释放 `execution_leases` 状态、带 `source` 溯源标注的 1 跳交互式邻域子图（`<WorkInteractiveDag mode="neighborhood" />`）、绑定对话与分阶段多模态产出文档，以及无需创建会话即可打开的 `(hostId, effectiveWorkCwd)` 代码/Diff 审阅面板；
   4. **L3 深度执行会话与透明子代理（`ConversationPane` + `ThreadHeader` + `SubagentInstrumentBar`）**：顶栏呈现四层可点击返回面包屑（`全局总览 › <项目> › <事项> › <会话 ▾>`），配合 `workbenchNavStack`（上限 `32` 帧，`Mod+[` / `Ctrl+O` / `g m`）精确还原 L0 图谱 `{ panX, panY, zoom, projectFilter, selectedNodeId }`；新建绑定对话按事项状态预选 5 内置角色之一（`shaping` → `planner`、`review` → `reviewer`、其余 → `orchestrator`）；子代理经 `agent_spawn(work_id)` 自动继承父级 `workId` 并在 `SubagentInstrumentBar` 全程透明可钻取。
-- **非模态随手唤起（`Mod+J`）与可停靠便签问答（`Mod+Shift+J`）**：任意画布按 `Mod+J` 唤起无遮罩顶部悬浮 `QuickSummonBar`（绝不关闭 `InspectorPane`），支持 `记一笔`（`fast_capture` 乐观落盘 + 5 秒硬化 `UndoToast`）、`派后台`（原子 `POST /api/metis/work/dispatch`，零幽灵会话，离线节点硬守卫）与 `随便问`（移交视口安全的 `SidecarAskPane`，支持 `停止`、最近 30 条便签切换与一键 `转为事项`）；随手唤起与便签问答均复用主输入区的图片附件管线，支持粘贴、拖拽或图片按钮添加图片并随对应接口转发（`记一笔` 保持纯文字并提示切换模式）。
+- **非模态随手唤起（`Mod+J`）与可停靠便签问答（`Mod+Shift+J`）**：任意画布按 `Mod+J` 唤起无遮罩顶部悬浮 `QuickSummonBar`（绝不关闭 `InspectorPane`），支持 `记一笔`（`fast_capture` 乐观落盘 + 5 秒硬化 `UndoToast`，支持附带图片并自动存为该事项 CAS `media` 产物）、`派后台`（原子 `POST /api/metis/work/dispatch`，按工作区 `supportsIsolatedCheckout` 能力门控隔离环境开关并传递 VCS 无关 `isolation`，零幽灵会话，离线节点硬守卫）与 `随便问`（移交视口安全的 `SidecarAskPane`，支持 `停止`、最近 30 条便签切换与一键 `转为事项`）；三类意图均复用主输入区的图片附件管线。
 - **内置能力包（按需启停，未来插件化）**：支持从事项账本或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
   - 关闭**代码工作区**后，侧栏与工作台自动隐藏「文件」「变更」面板标签与底部「终端」入口（保留「文档/产物」视图），适配纯知识整理或非编程工作流；
   - 开启**间隔复习**或**周期习惯**后，对应事项主页即时呈现复习评分条（忘了 / 有点难 / 记住了 / 很熟）或每日打卡条（今天完成 / 今天跳过），保持主界面零冗余噪音。

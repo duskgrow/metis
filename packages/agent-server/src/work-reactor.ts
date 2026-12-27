@@ -1,0 +1,2811 @@
+import { existsSync } from 'node:fs'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import type {
+  HostSessionSummary,
+  WorkAutopilotStatusDto,
+  WorkHygieneResponse,
+  WorkLiveExecutionDto,
+  WorkLiveExecutionState,
+  WorkStopReason,
+} from '@metis/protocol'
+import {
+  type Artifact,
+  canonicalizePathWithAncestors,
+  type Clock,
+  createSystemClock,
+  isTerminalWorkStatus,
+  METIS_SESSION_CHANNEL_ID,
+  type Run,
+  type RunId,
+  type Work,
+  type WorkEvent,
+  type WorkId,
+  type WorkKernel,
+  type WorkStatus,
+} from '@metis/work-core'
+import type { MetisRoleRegistry } from './roles.ts'
+import type { SessionEventBus } from './session-event-bus.ts'
+import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
+import type { WorkArtifactBridge } from './work-artifact-bridge.ts'
+import {
+  detectAndSerializeFileOverlap,
+  listGitCheckoutModifiedFiles,
+} from './work-auto-deps.ts'
+import type { WorkHostEventBus } from './work-event-bus.ts'
+import type { MetisHostRuntimeLike } from './work-executor-driver.ts'
+import type { WorkLeaseCoordinator } from './work-leases.ts'
+
+export const DEFAULT_MAX_AUTO_REWORK = 2
+export const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3
+export const DEFAULT_MAX_AUTO_NUDGES = 1
+export const DEFAULT_MAX_AUTO_CONCURRENCY = 2
+export const DEFAULT_HYGIENE_INTERVAL_MS = 15 * 60 * 1000
+export const DEFAULT_CASCADE_DELAY_MS = 1_500
+
+export interface ReactorHostRuntimeLike extends MetisHostRuntimeLike {
+  listSessions?(): Promise<{ readonly sessions?: readonly HostSessionSummary[] }>
+  getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
+}
+
+export interface ReactorTimerFunctions {
+  readonly setTimeout: (fn: () => void, ms: number) => unknown
+  readonly clearTimeout: (handle: unknown) => void
+  readonly setInterval: (fn: () => void, ms: number) => unknown
+  readonly clearInterval: (handle: unknown) => void
+}
+
+export interface WorkLifecycleReactorOptions {
+  readonly getKernelIfOpen: () => WorkKernel | null
+  readonly getKernel: () => WorkKernel
+  readonly hasLedgerOnDisk: () => boolean
+  readonly eventBus: WorkHostEventBus
+  readonly sessionEventBus?: SessionEventBus
+  readonly hostRuntime?: ReactorHostRuntimeLike
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  readonly roleRegistry?: MetisRoleRegistry
+  readonly leaseCoordinator: WorkLeaseCoordinator
+  readonly artifactBridge: WorkArtifactBridge
+  readonly buildWorkContextForSession: (workId: WorkId) => string | null
+  readonly dispatchWorkForAutopilot: (work: Work) => Promise<void>
+  readonly runHygienePass: (actor?: string) => Promise<WorkHygieneResponse>
+  readonly fallbackCwd?: string
+  readonly clock?: Clock
+  readonly maxAutoRework?: number
+  readonly maxConsecutiveErrors?: number
+  readonly maxAutoNudges?: number
+  readonly maxAutoConcurrency?: number
+  readonly hygieneIntervalMs?: number
+  readonly cascadeDelayMs?: number
+  readonly autoReviewEnabled?: boolean
+  readonly listActiveCheckoutFiles?: (
+    work: Work,
+    checkoutPath: string,
+  ) => Promise<readonly string[]> | readonly string[]
+  readonly timers?: Partial<ReactorTimerFunctions>
+}
+
+interface PendingAuditMeta {
+  readonly workId: WorkId
+  readonly reviewedRunId: RunId | null
+  readonly snapshotKey: string
+  readonly leaseId: string | null
+  readonly sessionId: string
+}
+
+interface SessionEventCursor {
+  readonly lastSeq: number | null
+  readonly count: number
+  readonly lastFingerprint: string | null
+}
+
+const MAX_TRACKED_REACTOR_MAP_ENTRIES = 500
+const READ_ONLY_ROLE_IDS = new Set(['reviewer', 'explorer', 'planner'])
+
+const QUOTA_ERROR_RE = /\b(quota|rate[\s_-]?limit|too many requests|429|cooldown|credit|insufficient_quota)\b/i
+const QUESTION_CUE_RE =
+  /([?？]\s*$|请确认|请选择|请提供|请问|需要你|你希望|是否需要|能否确认|could you (?:confirm|clarify|choose|provide)|please (?:confirm|clarify|choose|let me know)|which option|would you like me to)/i
+const NEGATED_BLOCKER_RE =
+  /(?:无阻塞项?|没有阻塞项?|未发现阻塞项?|零阻断|0\s*个?阻断|0\s*个?阻塞项?|\b(?:0|no|zero)\s+blockers?\b|\bno\s+blocking\s+issues?\b)/giu
+const NEGATED_OKAY_RE =
+  /(?:\b(?:not\s+(?:okay|approved|lgtm|pass(?:ed)?)|cannot\s+approve|do\s+not\s+approve|failed\s+to\s+pass)\b|未通过|审查不通过|不通过)/giu
+const REVIEW_CHANGES_RE = /\b(CHANGES_REQUESTED|REQUEST_CHANGES|BLOCKER|REJECTED)\b|需要修改|阻塞项|阻断项/i
+const REVIEW_OKAY_RE = /\b(OKAY|APPROVED|LGTM|PASS(?:ED)?)\b|审查通过|无阻塞/i
+
+export type ParsedReviewVerdict = 'approved' | 'changes_requested' | 'ambiguous'
+
+function unrefTimer(handle: unknown): void {
+  if (typeof handle === 'object' && handle !== null && 'unref' in handle) {
+    const fn = (handle as { readonly unref?: () => void }).unref
+    if (typeof fn === 'function') fn.call(handle)
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function extractTextFromSessionEvent(ev: unknown): string {
+  if (!isRecord(ev)) return ''
+  const parts: string[] = []
+  for (const key of ['text', 'content', 'message', 'error', 'summary', 'delta']) {
+    const v = ev[key]
+    if (typeof v === 'string' && v.trim().length > 0) {
+      parts.push(v.trim())
+    }
+  }
+  if (isRecord(ev.payload)) {
+    for (const key of ['text', 'content', 'message', 'error']) {
+      const v = ev.payload[key]
+      if (typeof v === 'string' && v.trim().length > 0) {
+        parts.push(v.trim())
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+function getEventKind(ev: unknown): string {
+  if (!isRecord(ev)) return ''
+  const raw = ev.kind ?? ev.type
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+}
+
+function isAssistantMessageEvent(ev: unknown): boolean {
+  const kind = getEventKind(ev)
+  if (kind === 'assistant_message' || kind === 'assistant_text' || kind === 'message') {
+    if (kind === 'message' && isRecord(ev) && ev.role && ev.role !== 'assistant') return false
+    return true
+  }
+  return false
+}
+
+function isCancelledSessionEvent(ev: unknown): boolean {
+  const kind = getEventKind(ev)
+  if (kind === 'turn_cancelled' || kind === 'cancelled' || kind === 'aborted') return true
+  if (isRecord(ev) && ev.stopReason === 'cancelled') return true
+  if (isRecord(ev) && ev.reason === 'user_cancelled') return true
+  return false
+}
+
+/**
+ * Fail-closed, negation-aware review verdict parser:
+ * 1. Strips negated blocker phrases (`无阻塞项`, `0 阻断`, `0 blockers`, `no blockers`,
+ *    `zero blockers`, `没有阻塞`) BEFORE checking `REVIEW_CHANGES_RE`.
+ * 2. Strips negated approval phrases (`not approved`, `未通过`) BEFORE checking `REVIEW_OKAY_RE`.
+ * 3. Returns `'changes_requested'` if blocker/change cues remain (or negated approval matched).
+ * 4. Returns `'approved'` ONLY when explicit approval cues match cleanly.
+ * 5. Otherwise fails CLOSED by returning `'ambiguous'` (routed to human `awaiting_human`).
+ */
+export function parseReviewVerdict(text: string): ParsedReviewVerdict {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return 'ambiguous'
+  const sanitizedForChanges = trimmed.replace(NEGATED_BLOCKER_RE, ' ')
+  const sanitizedForOkay = trimmed.replace(NEGATED_OKAY_RE, ' ')
+  if (REVIEW_CHANGES_RE.test(sanitizedForChanges)) return 'changes_requested'
+  if (NEGATED_OKAY_RE.test(trimmed)) return 'changes_requested'
+  if (REVIEW_OKAY_RE.test(sanitizedForOkay)) return 'approved'
+  return 'ambiguous'
+}
+
+function resolveWorkerSessionIdForRun(run: Run | null): string | null {
+  if (!run) return null
+  if (run.executorId.startsWith('session:')) {
+    return run.executorId.slice('session:'.length).trim() || null
+  }
+  if (run.executorId.startsWith('delegation:')) {
+    const parts = run.executorId.split(':')
+    return parts.slice(2).join(':').trim() || null
+  }
+  return null
+}
+
+function isValidIndependentMachineReview(
+  art: Artifact,
+  opts: {
+    readonly resolvedExecRunId: RunId | null
+    readonly workerSessionId: string | null
+    readonly snapshotKey: string
+  },
+): boolean {
+  if (art.kind !== 'review' || art.freshness !== 'fresh') return false
+  if (art.originRoleId !== 'reviewer') return false
+  if (!art.runId || art.runId === opts.resolvedExecRunId) return false
+  const reviewerSessionId =
+    typeof art.l2Detail.reviewerSessionId === 'string'
+      ? art.l2Detail.reviewerSessionId.trim()
+      : ''
+  if (reviewerSessionId.length === 0) return false
+  if (opts.workerSessionId !== null && reviewerSessionId === opts.workerSessionId) return false
+  return art.l2Detail.snapshotKey === opts.snapshotKey
+}
+
+/**
+ * Resolve `rawOutputPath` strictly within `checkoutPath` (rejecting absolute paths,
+ * NUL bytes, `..` traversal, and symlinks pointing outside `checkoutPath`).
+ */
+export function resolveContainedCheckoutPath(
+  checkoutPath: string | null,
+  rawOutputPath: string,
+): string | null {
+  if (!checkoutPath || checkoutPath.trim().length === 0) return null
+  const trimmed = rawOutputPath.trim()
+  if (trimmed.length === 0 || trimmed.includes('\0') || checkoutPath.includes('\0')) {
+    return null
+  }
+  if (
+    isAbsolute(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed)
+  ) {
+    return null
+  }
+
+  try {
+    const canonicalRoot = canonicalizePathWithAncestors(resolve(checkoutPath))
+    const lexicalCandidate = resolve(canonicalRoot, trimmed)
+    const lexicalRel = relative(canonicalRoot, lexicalCandidate)
+    if (
+      lexicalRel === '' ||
+      lexicalRel === '..' ||
+      lexicalRel.startsWith(`..${sep}`) ||
+      isAbsolute(lexicalRel)
+    ) {
+      return null
+    }
+
+    const canonicalCandidate = canonicalizePathWithAncestors(lexicalCandidate)
+    const canonicalRel = relative(canonicalRoot, canonicalCandidate)
+    if (
+      canonicalRel === '' ||
+      canonicalRel === '..' ||
+      canonicalRel.startsWith(`..${sep}`) ||
+      isAbsolute(canonicalRel)
+    ) {
+      return null
+    }
+    return canonicalCandidate
+  } catch {
+    return null
+  }
+}
+
+function getNumericEventSeq(ev: unknown): number | null {
+  if (!isRecord(ev)) return null
+  if (typeof ev.seq === 'number' && Number.isFinite(ev.seq)) return ev.seq
+  return null
+}
+
+function safeEventFingerprint(ev: unknown): string | null {
+  if (ev === undefined) return null
+  try {
+    return JSON.stringify(ev)
+  } catch {
+    return null
+  }
+}
+
+function sliceNewSessionEvents(
+  events: readonly unknown[],
+  cursor: SessionEventCursor | undefined,
+): readonly unknown[] {
+  if (!cursor || events.length === 0) return events
+  if (cursor.lastSeq !== null) {
+    const hasAnySeq = events.some((ev) => getNumericEventSeq(ev) !== null)
+    if (hasAnySeq) {
+      return events.filter((ev) => {
+        const s = getNumericEventSeq(ev)
+        return s !== null && s > cursor.lastSeq!
+      })
+    }
+  }
+  if (cursor.count > 0 && events.length >= cursor.count) {
+    const fpAtBoundary = safeEventFingerprint(events[cursor.count - 1])
+    if (fpAtBoundary !== null && fpAtBoundary === cursor.lastFingerprint) {
+      return events.slice(cursor.count)
+    }
+  }
+  return events
+}
+
+function buildSessionEventCursor(events: readonly unknown[]): SessionEventCursor {
+  let maxSeq: number | null = null
+  for (const ev of events) {
+    const s = getNumericEventSeq(ev)
+    if (s !== null && (maxSeq === null || s > maxSeq)) {
+      maxSeq = s
+    }
+  }
+  return {
+    lastSeq: maxSeq,
+    count: events.length,
+    lastFingerprint: events.length > 0 ? safeEventFingerprint(events[events.length - 1]) : null,
+  }
+}
+
+function extractStructuredProofs(
+  sessionEvents: readonly unknown[],
+  workEvents: readonly WorkEvent[],
+): ReadonlyArray<{
+  readonly label: string
+  readonly status: 'passed' | 'failed' | 'skipped'
+  readonly summary: string
+}> {
+  const proofs: Array<{
+    readonly label: string
+    readonly status: 'passed' | 'failed' | 'skipped'
+    readonly summary: string
+  }> = []
+
+  // 1. Real tool / command execution results from session events
+  for (const ev of sessionEvents) {
+    if (!isRecord(ev)) continue
+    const kind = getEventKind(ev)
+    if (
+      kind !== 'tool_result' &&
+      kind !== 'command_result' &&
+      kind !== 'exec_result' &&
+      kind !== 'tool_call_completed'
+    ) {
+      continue
+    }
+    const payload = isRecord(ev.payload) ? ev.payload : ev
+    const exitCode =
+      typeof payload.exitCode === 'number'
+        ? payload.exitCode
+        : typeof ev.exitCode === 'number'
+          ? ev.exitCode
+          : undefined
+    const rawStatus =
+      typeof payload.status === 'string'
+        ? payload.status.trim().toLowerCase()
+        : typeof ev.status === 'string'
+          ? ev.status.trim().toLowerCase()
+          : ''
+    let status: 'passed' | 'failed' | 'skipped' | null = null
+    if (exitCode !== undefined) {
+      status = exitCode === 0 ? 'passed' : 'failed'
+    } else if (rawStatus === 'passed' || rawStatus === 'ok' || rawStatus === 'succeeded') {
+      status = 'passed'
+    } else if (rawStatus === 'failed' || rawStatus === 'error') {
+      status = 'failed'
+    } else if (rawStatus === 'skipped') {
+      status = 'skipped'
+    }
+    if (!status) continue
+
+    const label =
+      (typeof payload.label === 'string' && payload.label.trim()) ||
+      (typeof payload.command === 'string' && payload.command.trim().slice(0, 80)) ||
+      (typeof payload.toolName === 'string' && payload.toolName.trim()) ||
+      (typeof ev.command === 'string' && ev.command.trim().slice(0, 80)) ||
+      (typeof ev.toolName === 'string' && ev.toolName.trim()) ||
+      'command'
+    const summary =
+      (typeof payload.summary === 'string' && payload.summary.trim().slice(0, 200)) ||
+      (typeof ev.summary === 'string' && ev.summary.trim().slice(0, 200)) ||
+      (exitCode !== undefined ? `${label} (exit ${exitCode})` : `${label}: ${status}`)
+    proofs.push({ label, status, summary })
+  }
+
+  // 2. Explicit structured `work_signal(op: 'report_artifact', payload: { kind: 'proof', ... })`
+  for (const ev of workEvents) {
+    if (ev.type !== 'signal.report_artifact') continue
+    const artKind = typeof ev.payload.kind === 'string' ? ev.payload.kind.trim().toLowerCase() : ''
+    if (artKind !== 'proof') continue
+    const rawVerdict =
+      typeof ev.payload.verdict === 'string' ? ev.payload.verdict.trim().toLowerCase() : ''
+    const status: 'passed' | 'failed' | 'skipped' =
+      rawVerdict === 'failed' || rawVerdict === 'error'
+        ? 'failed'
+        : rawVerdict === 'skipped'
+          ? 'skipped'
+          : 'passed'
+    const label =
+      (typeof ev.payload.title === 'string' && ev.payload.title.trim()) || 'reported_proof'
+    const summary =
+      (typeof ev.payload.summary === 'string' && ev.payload.summary.trim().slice(0, 200)) ||
+      `${label}: ${status}`
+    proofs.push({ label, status, summary })
+  }
+
+  return proofs
+}
+
+function pruneMapCapacity<K, V>(map: Map<K, V>, maxSize = MAX_TRACKED_REACTOR_MAP_ENTRIES): void {
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey === undefined) break
+    map.delete(oldestKey)
+  }
+}
+
+/**
+ * Passive SessionEventBus-driven Work OS v2 Lifecycle Reactor, independent
+ * read-only machine reviewer, fast-track sub-work & parent rollup coordinator,
+ * autopilot frontier scheduler, and periodic hygiene heartbeat.
+ */
+export class WorkLifecycleReactor {
+  private readonly options: WorkLifecycleReactorOptions
+  private readonly clock: Clock
+  private readonly maxAutoRework: number
+  private readonly maxConsecutiveErrors: number
+  private readonly maxAutoNudges: number
+  private readonly maxAutoConcurrency: number
+  private readonly cascadeDelayMs: number
+  private readonly autoReviewEnabled: boolean
+  private readonly timers: ReactorTimerFunctions
+
+  private unsubscribeSessionBus: (() => void) | null = null
+  private hygieneTimer: unknown = null
+  private frontierTimer: unknown = null
+  private disposed = false
+
+  private autopilotPaused = false
+  private autopilotPausedReason: string | null = null
+  private autopilotPausedAt: string | null = null
+  private lastHygieneAt: string | null = null
+  private lastSchedulerTickAt: string | null = null
+  private readonly inFlightAutopilotWorkIds = new Set<WorkId>()
+  private autopilotTickInFlight: Promise<readonly WorkId[]> | null = null
+  private autopilotRescheduleRequested = false
+
+  private readonly sessionQueues = new Map<string, Promise<void>>()
+  private readonly lastSessionState = new Map<string, string>()
+  private readonly liveExecutionByWorkId = new Map<WorkId, WorkLiveExecutionDto>()
+  private readonly nudgeCountByRunId = new Map<string, number>()
+  private readonly auditMetaByRunId = new Map<RunId, PendingAuditMeta>()
+  private readonly auditLaunchInFlight = new Set<WorkId>()
+  private readonly lastHandledWorkEventSeqByRunId = new Map<RunId, number>()
+  private readonly lastHandledWorkEventSeqByWorkId = new Map<WorkId, number>()
+  private readonly sessionEventCursorBySessionId = new Map<string, SessionEventCursor>()
+
+  constructor(options: WorkLifecycleReactorOptions) {
+    this.options = options
+    this.clock = options.clock ?? createSystemClock()
+    this.maxAutoRework = Math.max(0, options.maxAutoRework ?? DEFAULT_MAX_AUTO_REWORK)
+    this.maxConsecutiveErrors = Math.max(
+      1,
+      options.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS,
+    )
+    this.maxAutoNudges = Math.max(0, options.maxAutoNudges ?? DEFAULT_MAX_AUTO_NUDGES)
+    this.maxAutoConcurrency = Math.max(
+      1,
+      options.maxAutoConcurrency ?? DEFAULT_MAX_AUTO_CONCURRENCY,
+    )
+    this.cascadeDelayMs = Math.max(0, options.cascadeDelayMs ?? DEFAULT_CASCADE_DELAY_MS)
+    this.autoReviewEnabled = options.autoReviewEnabled !== false
+    this.timers = {
+      setTimeout:
+        options.timers?.setTimeout ?? ((fn, ms) => globalThis.setTimeout(fn, ms)),
+      clearTimeout:
+        options.timers?.clearTimeout ??
+        ((handle) => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>)),
+      setInterval:
+        options.timers?.setInterval ?? ((fn, ms) => globalThis.setInterval(fn, ms)),
+      clearInterval:
+        options.timers?.clearInterval ??
+        ((handle) =>
+          globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>)),
+    }
+
+    if (options.sessionEventBus) {
+      this.unsubscribeSessionBus = options.sessionEventBus.subscribe((sessionId) => {
+        this.enqueueSessionInspection(sessionId)
+      })
+    }
+
+    const hygieneMs = options.hygieneIntervalMs ?? DEFAULT_HYGIENE_INTERVAL_MS
+    if (hygieneMs > 0) {
+      this.hygieneTimer = this.timers.setInterval(() => {
+        void this.runHygieneHeartbeatNow().catch(() => {})
+      }, hygieneMs)
+      unrefTimer(this.hygieneTimer)
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.unsubscribeSessionBus?.()
+    this.unsubscribeSessionBus = null
+    if (this.hygieneTimer !== null) {
+      this.timers.clearInterval(this.hygieneTimer)
+      this.hygieneTimer = null
+    }
+    if (this.frontierTimer !== null) {
+      this.timers.clearTimeout(this.frontierTimer)
+      this.frontierTimer = null
+    }
+    this.sessionQueues.clear()
+    this.lastSessionState.clear()
+    this.liveExecutionByWorkId.clear()
+    this.nudgeCountByRunId.clear()
+    this.auditMetaByRunId.clear()
+    this.auditLaunchInFlight.clear()
+    this.inFlightAutopilotWorkIds.clear()
+    this.lastHandledWorkEventSeqByRunId.clear()
+    this.lastHandledWorkEventSeqByWorkId.clear()
+    this.sessionEventCursorBySessionId.clear()
+    this.autopilotTickInFlight = null
+    this.autopilotRescheduleRequested = false
+  }
+
+  // -------------------------------------------------------------------------
+  // Autopilot Status & Controls
+  // -------------------------------------------------------------------------
+
+  getAutopilotStatus(): WorkAutopilotStatusDto {
+    const kernel = this.options.getKernelIfOpen()
+    let activeAutoRuns = this.inFlightAutopilotWorkIds.size
+    if (kernel) {
+      const runningRuns = kernel.listRuns({ statuses: ['running'], limit: 100 })
+      const autoWorkIds = new Set<WorkId>(this.inFlightAutopilotWorkIds)
+      for (const run of runningRuns) {
+        if (!run.workId || run.kind !== 'execute') continue
+        const work = kernel.getWork(run.workId)
+        if (work && work.autonomy === 'auto') {
+          autoWorkIds.add(work.id)
+        }
+      }
+      activeAutoRuns = autoWorkIds.size
+    }
+
+    return {
+      enabled: Boolean(this.options.hostRuntime),
+      paused: this.autopilotPaused,
+      pausedReason: this.autopilotPausedReason,
+      pausedAt: this.autopilotPausedAt,
+      activeAutoRuns,
+      maxAutoConcurrency: this.maxAutoConcurrency,
+      lastHygieneAt: this.lastHygieneAt,
+      lastSchedulerTickAt: this.lastSchedulerTickAt,
+    }
+  }
+
+  setAutopilotPaused(
+    paused: boolean,
+    opts: { readonly reason?: string; readonly actor?: string } = {},
+  ): WorkAutopilotStatusDto {
+    this.autopilotPaused = paused
+    if (paused) {
+      this.autopilotPausedReason = opts.reason?.trim() || null
+      this.autopilotPausedAt = this.clock.nowIso()
+      this.autopilotRescheduleRequested = false
+      if (this.frontierTimer !== null) {
+        this.timers.clearTimeout(this.frontierTimer)
+        this.frontierTimer = null
+      }
+    } else {
+      this.autopilotPausedReason = null
+      this.autopilotPausedAt = null
+    }
+
+    const status = this.getAutopilotStatus()
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      payload: {
+        reason: paused ? 'autopilot_paused' : 'autopilot_resumed',
+        actor: opts.actor ?? 'human',
+        autopilot: status,
+      },
+    })
+
+    if (!paused) {
+      this.scheduleFrontierTick(0)
+    }
+    return status
+  }
+
+  /**
+   * Schedule a debounced Autopilot frontier scheduling tick (default 1.5s after
+   * `unlockDownstreamWorks` or hygiene reawakening).
+   */
+  scheduleFrontierTick(delayMs: number = this.cascadeDelayMs): void {
+    if (this.disposed || this.autopilotPaused) return
+    if (this.frontierTimer !== null) {
+      this.timers.clearTimeout(this.frontierTimer)
+      this.frontierTimer = null
+    }
+    const clamped = Math.max(0, Math.floor(delayMs))
+    this.frontierTimer = this.timers.setTimeout(() => {
+      this.frontierTimer = null
+      void this.runAutopilotTick().catch(() => {})
+    }, clamped)
+    unrefTimer(this.frontierTimer)
+  }
+
+  /** Alias for `scheduleFrontierTick` used by M3 autonomous dependency triggers. */
+  scheduleAutopilotFrontier(delayMs: number = this.cascadeDelayMs): void {
+    this.scheduleFrontierTick(delayMs)
+  }
+
+  /**
+   * Execute one Autopilot frontier scheduling tick (single-flight serialized):
+   * picks highest-priority `ready` works with `autonomy === 'auto'` while slots
+   * are available and review backpressure is not tripped.
+   */
+  async runAutopilotTick(): Promise<readonly WorkId[]> {
+    if (this.disposed || this.autopilotPaused) return []
+    if (!this.options.hostRuntime) return []
+    if (this.autopilotTickInFlight) {
+      this.autopilotRescheduleRequested = true
+      return this.autopilotTickInFlight
+    }
+
+    const task = this.executeAutopilotTick().finally(() => {
+      if (this.autopilotTickInFlight === task) {
+        this.autopilotTickInFlight = null
+      }
+      if (this.autopilotRescheduleRequested && !this.disposed && !this.autopilotPaused) {
+        this.autopilotRescheduleRequested = false
+        this.scheduleFrontierTick(0)
+      }
+    })
+    this.autopilotTickInFlight = task
+    return task
+  }
+
+  private async executeAutopilotTick(): Promise<readonly WorkId[]> {
+    if (this.disposed || this.autopilotPaused) return []
+    if (!this.options.hostRuntime) return []
+    const kernel = this.resolveOpenKernelPassive()
+    if (!kernel) return []
+
+    this.lastSchedulerTickAt = this.clock.nowIso()
+
+    const backpressure = kernel.isReviewBackpressured()
+    if (backpressure.backpressured) {
+      return []
+    }
+
+    const dispatched: WorkId[] = []
+    const frontier = kernel.getReadyFrontier({ limit: 30 })
+    for (const entry of frontier) {
+      if (this.disposed || this.autopilotPaused) break
+      const statusNow = this.getAutopilotStatus()
+      if (statusNow.activeAutoRuns >= this.maxAutoConcurrency) break
+
+      const work = kernel.getWork(entry.work.id)
+      if (!work || work.status !== 'ready' || work.autonomy !== 'auto') continue
+      if (this.inFlightAutopilotWorkIds.has(work.id)) continue
+      const existingRunning = kernel.listRuns({
+        workId: work.id,
+        statuses: ['running', 'queued'],
+        limit: 5,
+      })
+      if (existingRunning.length > 0) continue
+
+      // Reserve slot BEFORE any async overlap detection so concurrent ticks/probes never double-dispatch.
+      this.inFlightAutopilotWorkIds.add(work.id)
+      try {
+        // S3 · 0-Token Workspace File-Overlap Serialization before launching concurrent writes.
+        if (work.workspaceMountId) {
+          const mount = kernel.repo.getMount(work.workspaceMountId)
+          if (mount && mount.driver !== 'null') {
+            const checkoutFileLister =
+              this.options.listActiveCheckoutFiles ??
+              (mount.driver === 'git'
+                ? (_w: Work, checkoutPath: string) => listGitCheckoutModifiedFiles(checkoutPath)
+                : undefined)
+            const overlap = await detectAndSerializeFileOverlap({
+              kernel,
+              candidateWork: work,
+              mountId: work.workspaceMountId,
+              workspaceRoot: mount.rootPath,
+              eventBus: this.options.eventBus,
+              listActiveCheckoutFiles: checkoutFileLister,
+              actor: 'system:autopilot',
+            }).catch(() => ({ serialized: false as const, overlappingPaths: [] as const }))
+            if (overlap.serialized) {
+              continue
+            }
+          }
+        }
+
+        await this.options.dispatchWorkForAutopilot(work)
+        dispatched.push(work.id)
+      } catch {
+        // Isolate single-item dispatch errors so other ready works can still proceed.
+      } finally {
+        this.inFlightAutopilotWorkIds.delete(work.id)
+      }
+    }
+    return dispatched
+  }
+
+  /**
+   * Run one periodic hygiene pass (`reconcileAnchors`, `evaluateCadences`,
+   * `runTtlCompost`) without cold-opening an absent ledger.
+   */
+  async runHygieneHeartbeatNow(): Promise<WorkHygieneResponse | null> {
+    if (this.disposed) return null
+    if (!this.options.getKernelIfOpen() && !this.options.hasLedgerOnDisk()) {
+      return null
+    }
+    const report = await this.options.runHygienePass('system:hygiene')
+    this.lastHygieneAt = this.clock.nowIso()
+
+    let shouldScheduleAutopilot = false
+    for (const reawakened of report.cadences.reawakenedWorks) {
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: reawakened.id,
+        projectKey: reawakened.projectKey,
+        work: reawakened,
+        payload: { reason: 'cadence_reawakened' },
+      })
+      if (reawakened.autonomy === 'auto' && reawakened.status === 'ready') {
+        shouldScheduleAutopilot = true
+      }
+    }
+    for (const composted of report.composted) {
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: composted.work.id,
+        projectKey: composted.work.projectKey,
+        work: composted.work,
+        payload: { reason: 'ttl_composted' },
+      })
+    }
+
+    if (shouldScheduleAutopilot) {
+      this.scheduleFrontierTick()
+    }
+    return report
+  }
+
+  // -------------------------------------------------------------------------
+  // Live Execution Projection
+  // -------------------------------------------------------------------------
+
+  /**
+   * Derive current `WorkLiveExecutionDto` for `workId` combining in-memory
+   * reactor state, SQLite runs, and optional live session summaries.
+   */
+  computeLiveExecution(
+    kernel: WorkKernel,
+    work: Work,
+    liveSessionById?: ReadonlyMap<string, HostSessionSummary>,
+  ): WorkLiveExecutionDto {
+    const tracked = this.liveExecutionByWorkId.get(work.id)
+    const runs = kernel.listRuns({ workId: work.id, limit: 10 })
+    const latestRun = runs[0] ?? null
+    const runningRun = runs.find((r) => r.status === 'running') ?? null
+    const boundSessions = kernel.getWorkSessions(work.id)
+    const primarySessionId = boundSessions[0] ?? tracked?.sessionId ?? null
+    const liveSess =
+      primarySessionId && liveSessionById ? liveSessionById.get(primarySessionId) : undefined
+
+    const roleId =
+      (primarySessionId
+        ? this.options.sessionPolicyRegistry?.getSessionBinding(primarySessionId)?.roleId
+        : undefined) ??
+      tracked?.roleId ??
+      (latestRun?.kind === 'audit' ? 'reviewer' : null)
+
+    if (isTerminalWorkStatus(work.status)) {
+      return {
+        state: 'idle',
+        runId: latestRun?.id ?? null,
+        sessionId: primarySessionId,
+        roleId,
+        stage: work.status,
+        stopReason:
+          latestRun?.stopReason ??
+          (work.status === 'composted'
+            ? 'composted'
+            : work.status === 'superseded'
+              ? 'superseded'
+              : 'completed'),
+        summary: latestRun?.summary ?? null,
+        updatedAt: latestRun?.endedAt ?? work.updatedAt,
+      }
+    }
+
+    // Check live session approval/question first (never corrupts DAG `blocked`!).
+    if (
+      liveSess &&
+      !liveSess.archived &&
+      (liveSess.state === 'approval' ||
+        liveSess.state === 'question' ||
+        (liveSess.pendingPermissions?.length ?? 0) > 0 ||
+        (liveSess.pendingQuestions?.length ?? 0) > 0)
+    ) {
+      return {
+        state: 'waiting_human',
+        runId: runningRun?.id ?? latestRun?.id ?? null,
+        sessionId: liveSess.sessionId,
+        roleId,
+        stage: work.status,
+        stopReason: 'waiting_approval',
+        summary: tracked?.summary ?? '等待人类授权或回复',
+        updatedAt: tracked?.updatedAt ?? work.updatedAt,
+      }
+    }
+
+    if (runningRun) {
+      if (
+        tracked &&
+        tracked.state === 'waiting_human' &&
+        (tracked.runId === runningRun.id ||
+          (tracked.sessionId !== null && tracked.sessionId === primarySessionId))
+      ) {
+        return tracked
+      }
+      const state: WorkLiveExecutionState =
+        runningRun.kind === 'audit'
+          ? 'auditing'
+          : work.status === 'shaping'
+            ? 'discussing'
+            : 'running'
+      return {
+        state,
+        runId: runningRun.id,
+        sessionId: primarySessionId,
+        roleId,
+        stage: runningRun.stage ?? work.status,
+        stopReason: null,
+        summary: runningRun.summary || tracked?.summary || null,
+        updatedAt: tracked?.updatedAt ?? runningRun.startedAt,
+      }
+    }
+
+    if (tracked && tracked.stage === work.status) {
+      return tracked
+    }
+
+    if (work.status === 'review') {
+      return {
+        state: 'awaiting_human',
+        runId: latestRun?.id ?? null,
+        sessionId: primarySessionId,
+        roleId,
+        stage: 'review',
+        stopReason: latestRun?.stopReason ?? 'ready_for_review',
+        summary: latestRun?.summary ?? null,
+        updatedAt: latestRun?.endedAt ?? work.updatedAt,
+      }
+    }
+
+    if (latestRun) {
+      const state: WorkLiveExecutionState =
+        latestRun.status === 'failed'
+          ? 'failed'
+          : latestRun.stopReason === 'needs_input'
+            ? 'needs_input'
+            : latestRun.stopReason === 'stalled' || latestRun.stopReason === 'blocked_external'
+              ? 'stalled'
+              : latestRun.stopReason === 'user_paused' || latestRun.status === 'paused'
+                ? 'paused'
+                : latestRun.status === 'queued'
+                  ? 'queued'
+                  : work.status === 'shaping'
+                    ? 'discussing'
+                    : 'idle'
+      return {
+        state,
+        runId: latestRun.id,
+        sessionId: primarySessionId,
+        roleId,
+        stage: latestRun.stage ?? work.status,
+        stopReason: latestRun.stopReason ?? null,
+        summary: latestRun.summary || null,
+        updatedAt: latestRun.endedAt ?? latestRun.startedAt,
+      }
+    }
+
+    return {
+      state: work.status === 'shaping' ? 'discussing' : 'idle',
+      runId: null,
+      sessionId: primarySessionId,
+      roleId,
+      stage: work.status,
+      stopReason: null,
+      summary: null,
+      updatedAt: work.updatedAt,
+    }
+  }
+
+  /** Clear cached live execution state when a Work is terminated/settled externally. */
+  clearWorkLiveState(workId: WorkId): void {
+    const tracked = this.liveExecutionByWorkId.get(workId)
+    if (tracked?.sessionId) {
+      this.lastSessionState.delete(tracked.sessionId)
+      this.sessionEventCursorBySessionId.delete(tracked.sessionId)
+    }
+    if (tracked?.runId) {
+      this.nudgeCountByRunId.delete(tracked.runId)
+      this.lastHandledWorkEventSeqByRunId.delete(tracked.runId)
+    }
+    this.liveExecutionByWorkId.delete(workId)
+    this.auditLaunchInFlight.delete(workId)
+    this.lastHandledWorkEventSeqByWorkId.delete(workId)
+  }
+
+  private pruneSessionTracking(sessionId: string): void {
+    this.lastSessionState.delete(sessionId)
+    this.sessionEventCursorBySessionId.delete(sessionId)
+  }
+
+  private pruneSettledRunTracking(runId: RunId): void {
+    this.nudgeCountByRunId.delete(runId)
+    this.lastHandledWorkEventSeqByRunId.delete(runId)
+  }
+
+  private setLiveExecution(workId: WorkId, live: WorkLiveExecutionDto): void {
+    this.liveExecutionByWorkId.set(workId, live)
+    pruneMapCapacity(this.liveExecutionByWorkId)
+  }
+
+  // -------------------------------------------------------------------------
+  // SessionEventBus Passive Reactor
+  // -------------------------------------------------------------------------
+
+  private resolveOpenKernelPassive(): WorkKernel | null {
+    if (this.disposed) return null
+    const existing = this.options.getKernelIfOpen()
+    if (existing) return existing
+    if (!this.options.hasLedgerOnDisk()) return null
+    return this.options.getKernel()
+  }
+
+  private enqueueSessionInspection(sessionId: string): void {
+    if (this.disposed) return
+    const key = sessionId.trim()
+    if (!key) return
+
+    // Zero cold-start guard before even queuing an async inspection.
+    if (!this.options.getKernelIfOpen()) {
+      if (!this.options.hasLedgerOnDisk()) return
+      if (this.options.sessionPolicyRegistry) {
+        const binding = this.options.sessionPolicyRegistry.getSessionBinding(key)
+        if (!binding?.workId) return
+      }
+    }
+
+    const prev = this.sessionQueues.get(key) ?? Promise.resolve()
+    const next = prev
+      .catch(() => {})
+      .then(() => this.processSessionChange(key))
+      .catch(() => {
+        // Isolate reactor failures from SessionEventBus.
+      })
+      .finally(() => {
+        if (this.sessionQueues.get(key) === next) {
+          this.sessionQueues.delete(key)
+        }
+      })
+    this.sessionQueues.set(key, next)
+  }
+
+  /**
+   * Inspect a bound session's current live state and synchronize Work OS runs,
+   * stopReason, status transitions, machine review, and parent rollup.
+   */
+  async processSessionChange(sessionId: string): Promise<void> {
+    if (this.disposed || !this.options.hostRuntime) return
+    const kernel = this.resolveOpenKernelPassive()
+    if (!kernel) return
+
+    const sub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+    const policyBinding = this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    const workId =
+      (sub?.active ? sub.workId : undefined) ??
+      (policyBinding?.workId as WorkId | undefined)
+    if (!workId) return
+
+    const work = kernel.getWork(workId)
+    if (!work || isTerminalWorkStatus(work.status)) {
+      this.pruneSessionTracking(sessionId)
+      if (work) this.liveExecutionByWorkId.delete(work.id)
+      return
+    }
+
+    const summary = await this.inspectSessionSummary(sessionId)
+    if (!summary || summary.archived || this.disposed) {
+      if (summary?.archived) {
+        this.pruneSessionTracking(sessionId)
+      }
+      return
+    }
+
+    const roleId = policyBinding?.roleId ?? null
+    const prevState = this.lastSessionState.get(sessionId)
+    this.lastSessionState.set(sessionId, summary.state)
+    pruneMapCapacity(this.lastSessionState)
+
+    const activeRun = this.findRunForSession(kernel, work.id, sessionId, sub?.runId ?? null)
+
+    if (summary.state === 'running') {
+      await this.handleSessionRunning(kernel, work, sessionId, roleId, activeRun, prevState)
+      return
+    }
+
+    if (summary.state === 'approval' || summary.state === 'question') {
+      this.handleSessionWaitingHuman(work, sessionId, roleId, activeRun, summary.state)
+      return
+    }
+
+    if (summary.state === 'error') {
+      await this.handleSessionError(kernel, work, sessionId, roleId, activeRun, prevState)
+      return
+    }
+
+    if (summary.state === 'idle') {
+      await this.handleSessionIdle(kernel, work, sessionId, roleId, activeRun, prevState)
+    }
+  }
+
+  private async inspectSessionSummary(sessionId: string): Promise<HostSessionSummary | null> {
+    const rt = this.options.hostRuntime
+    if (!rt) return null
+    if (typeof rt.getSessionSummary === 'function') {
+      return rt.getSessionSummary(sessionId).catch(() => null)
+    }
+    if (typeof rt.listSessions === 'function') {
+      const listed = await rt.listSessions().catch(() => ({ sessions: [] }))
+      return listed.sessions?.find((s) => s.sessionId === sessionId) ?? null
+    }
+    return null
+  }
+
+  private findRunForSession(
+    kernel: WorkKernel,
+    workId: WorkId,
+    sessionId: string,
+    subRunId: RunId | null,
+  ): Run | null {
+    if (subRunId) {
+      const subRun = kernel.getRun(subRunId)
+      if (subRun && subRun.workId === workId) return subRun
+    }
+    const runs = kernel.listRuns({ workId, limit: 20 })
+    const exact = runs.find(
+      (r) =>
+        r.executorId === `session:${sessionId}` ||
+        r.executorId === `audit:reviewer:${sessionId}` ||
+        (r.executorId.startsWith('delegation:') && r.executorId.endsWith(`:${sessionId}`)),
+    )
+    return exact ?? null
+  }
+
+  private async handleSessionRunning(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    roleId: string | null,
+    existingRun: Run | null,
+    prevState: string | undefined,
+  ): Promise<void> {
+    let run = existingRun
+    let updatedWork = work
+
+    const isAudit = run?.kind === 'audit' || roleId === 'reviewer'
+    const isAsk = run?.kind === 'ask' || roleId === 'explorer'
+
+    if (!run || run.status !== 'running') {
+      if (run && run.status === 'paused') {
+        run = kernel.updateRun(run.id, {
+          status: 'running',
+          stopReason: null,
+          stage: work.status,
+          endedAt: null,
+        })
+      } else {
+        const activeLease = kernel.findActiveWriteLeaseForWork(work.id)
+        run = kernel.startRun({
+          workId: work.id,
+          kind: isAudit ? 'audit' : isAsk ? 'ask' : 'execute',
+          executorId: isAudit ? `audit:reviewer:${sessionId}` : `session:${sessionId}`,
+          status: 'running',
+          leaseId: activeLease?.id ?? null,
+          stage: work.status,
+          summary: `running:${roleId ?? 'session'}`,
+        })
+        kernel.bindSessionToWork(sessionId, work.id, {
+          runId: run.id,
+          mode: isAudit || isAsk ? 'ask_only' : 'direct',
+          actor: 'system:reactor',
+        })
+      }
+    }
+
+    if (work.status === 'ready' && !isAudit && !isAsk) {
+      updatedWork = kernel.transitionWork(work.id, 'active', {
+        reason: 'session_running',
+        actor: 'system:reactor',
+      }).work
+      run = kernel.updateRun(run.id, { stage: 'active' })
+    }
+
+    const liveState: WorkLiveExecutionState = isAudit
+      ? 'auditing'
+      : updatedWork.status === 'shaping'
+        ? 'discussing'
+        : 'running'
+
+    const live: WorkLiveExecutionDto = {
+      state: liveState,
+      runId: run.id,
+      sessionId,
+      roleId,
+      stage: updatedWork.status,
+      stopReason: null,
+      summary: run.summary || null,
+      updatedAt: this.clock.nowIso(),
+    }
+    this.setLiveExecution(updatedWork.id, live)
+
+    if (prevState !== 'running' || updatedWork.status !== work.status) {
+      this.options.eventBus.publish({
+        kind: 'run_updated',
+        workId: updatedWork.id,
+        runId: run.id,
+        sessionId,
+        projectKey: updatedWork.projectKey,
+        payload: { status: 'running', liveExecution: live },
+      })
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: updatedWork.id,
+        runId: run.id,
+        sessionId,
+        projectKey: updatedWork.projectKey,
+        work: updatedWork,
+        payload: { reason: 'session_running', liveExecution: live },
+      })
+    }
+  }
+
+  private handleSessionWaitingHuman(
+    work: Work,
+    sessionId: string,
+    roleId: string | null,
+    activeRun: Run | null,
+    sessionState: 'approval' | 'question',
+  ): void {
+    // Hard invariant: waiting on interactive approval/question NEVER mutates DAG `work.status` to `blocked`!
+    const live: WorkLiveExecutionDto = {
+      state: 'waiting_human',
+      runId: activeRun?.id ?? null,
+      sessionId,
+      roleId,
+      stage: work.status,
+      stopReason: 'waiting_approval',
+      summary:
+        sessionState === 'approval' ? '等待人类授权工具操作' : '等待人类回答交互提问',
+      updatedAt: this.clock.nowIso(),
+    }
+    this.liveExecutionByWorkId.set(work.id, live)
+
+    this.options.eventBus.publish({
+      kind: 'run_updated',
+      workId: work.id,
+      runId: activeRun?.id ?? null,
+      sessionId,
+      projectKey: work.projectKey,
+      payload: {
+        kind: 'pending_changed',
+        sessionState,
+        liveExecution: live,
+      },
+    })
+    this.options.eventBus.publish({
+      kind: 'decision_queue_updated',
+      workId: work.id,
+      runId: activeRun?.id ?? null,
+      sessionId,
+      projectKey: work.projectKey,
+      payload: {
+        kind: 'pending_changed',
+        sessionState,
+        liveExecution: live,
+      },
+    })
+  }
+
+  private async handleSessionError(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    roleId: string | null,
+    activeRun: Run | null,
+    prevState: string | undefined,
+  ): Promise<void> {
+    // Avoid double-counting if we already processed this exact error state and the run is already failed.
+    if (prevState === 'error' && (!activeRun || activeRun.status === 'failed')) {
+      return
+    }
+
+    const recentEvents = await this.fetchRecentSessionEvents(sessionId)
+    const turnErrorEvents = sliceNewSessionEvents(
+      recentEvents,
+      this.sessionEventCursorBySessionId.get(sessionId),
+    )
+    this.sessionEventCursorBySessionId.set(sessionId, buildSessionEventCursor(recentEvents))
+    pruneMapCapacity(this.sessionEventCursorBySessionId)
+    const effectiveEvents = turnErrorEvents.length > 0 ? turnErrorEvents : recentEvents
+    const combinedText = effectiveEvents.map(extractTextFromSessionEvent).join('\n')
+    const stopReason: WorkStopReason = QUOTA_ERROR_RE.test(combinedText)
+      ? 'quota_exceeded'
+      : 'error'
+    const errSummary =
+      combinedText.trim().slice(0, 300) ||
+      (stopReason === 'quota_exceeded' ? 'Model quota exceeded' : 'Session execution error')
+
+    let failedRun = activeRun
+    if (failedRun && failedRun.status !== 'failed') {
+      failedRun = kernel.updateRun(failedRun.id, {
+        status: 'failed',
+        stopReason,
+        stage: work.status,
+        summary: errSummary,
+      })
+    } else if (!failedRun) {
+      failedRun = kernel.startRun({
+        workId: work.id,
+        kind: roleId === 'reviewer' ? 'audit' : 'execute',
+        executorId: roleId === 'reviewer' ? `audit:reviewer:${sessionId}` : `session:${sessionId}`,
+        status: 'failed',
+        stopReason,
+        stage: work.status,
+        summary: errSummary,
+      })
+    }
+    this.pruneSettledRunTracking(failedRun.id)
+
+    // If this was an audit run failing, release its read-only lease and leave work in review for human.
+    if (failedRun.kind === 'audit') {
+      const auditMeta = this.auditMetaByRunId.get(failedRun.id)
+      this.auditMetaByRunId.delete(failedRun.id)
+      if (auditMeta?.leaseId) {
+        try {
+          kernel.releaseLease(auditMeta.leaseId as never, {
+            actor: 'system:reviewer',
+            metadata: { reason: 'audit_run_failed' },
+          })
+        } catch {
+          // Best-effort lease release.
+        }
+      }
+      this.pruneSessionTracking(sessionId)
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: failedRun.id,
+        sessionId,
+        roleId: 'reviewer',
+        stage: work.status,
+        stopReason,
+        summary: `自动审查失败：${errSummary}`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.liveExecutionByWorkId.set(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'run_updated',
+        workId: work.id,
+        runId: failedRun.id,
+        sessionId,
+        projectKey: work.projectKey,
+        payload: { status: 'failed', stopReason, liveExecution: live },
+      })
+      return
+    }
+
+    const prevCount =
+      typeof work.traits.consecutiveErrorCount === 'number' &&
+      Number.isFinite(work.traits.consecutiveErrorCount)
+        ? work.traits.consecutiveErrorCount
+        : 0
+    const nextCount = prevCount + 1
+
+    let updatedWork = kernel.updateWork(work.id, {
+      mergeTraits: {
+        consecutiveErrorCount: nextCount,
+        lastErrorStopReason: stopReason,
+      },
+      actor: 'system:reactor',
+    })
+
+    if (nextCount >= this.maxConsecutiveErrors) {
+      kernel.store.transaction(() => {
+        const andonEv = kernel.appendEvent({
+          workId: updatedWork.id,
+          runId: failedRun!.id,
+          actor: 'system:reactor',
+          type: 'andon.raised',
+          payload: {
+            summary: `连续 ${nextCount} 次执行失败（${stopReason}），已自动挂起等待人工介入`,
+            severity: 'high',
+            consecutiveErrorCount: nextCount,
+            stopReason,
+          },
+        })
+        kernel.repo.enqueueOutbox({
+          eventSeq: andonEv.seq,
+          target: 'attention:L3',
+          payload: {
+            kind: 'andon',
+            workId: updatedWork.id,
+            runId: failedRun!.id,
+            summary: `连续 ${nextCount} 次执行失败`,
+          },
+        })
+        if (updatedWork.status === 'active') {
+          updatedWork = kernel.transitionWork(updatedWork.id, 'blocked', {
+            reason: `consecutive_run_failures:${nextCount}`,
+            actor: 'system:reactor',
+          }).work
+        }
+      })
+    }
+
+    const live: WorkLiveExecutionDto = {
+      state: 'failed',
+      runId: failedRun.id,
+      sessionId,
+      roleId,
+      stage: updatedWork.status,
+      stopReason,
+      summary: errSummary,
+      updatedAt: this.clock.nowIso(),
+    }
+    this.setLiveExecution(updatedWork.id, live)
+
+    this.options.eventBus.publish({
+      kind: 'run_updated',
+      workId: updatedWork.id,
+      runId: failedRun.id,
+      sessionId,
+      projectKey: updatedWork.projectKey,
+      payload: {
+        status: 'failed',
+        stopReason,
+        consecutiveErrorCount: nextCount,
+        liveExecution: live,
+      },
+    })
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      workId: updatedWork.id,
+      runId: failedRun.id,
+      sessionId,
+      projectKey: updatedWork.projectKey,
+      work: updatedWork,
+      payload: {
+        reason: nextCount >= this.maxConsecutiveErrors ? 'andon_consecutive_errors' : 'run_failed',
+        stopReason,
+        liveExecution: live,
+      },
+    })
+    if (nextCount >= this.maxConsecutiveErrors) {
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: updatedWork.id,
+        runId: failedRun.id,
+        sessionId,
+        projectKey: updatedWork.projectKey,
+        payload: { reason: 'andon_consecutive_errors', consecutiveErrorCount: nextCount },
+      })
+    }
+  }
+
+  private async handleSessionIdle(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    roleId: string | null,
+    activeRun: Run | null,
+    prevState: string | undefined,
+  ): Promise<void> {
+    // Only settle when there is an active `running` run or we transitioned from `running` -> `idle`.
+    if (!activeRun || activeRun.status !== 'running') {
+      if (prevState !== 'running') return
+      return
+    }
+
+    // Mirror any session file artifacts into Work ledger before evaluating outputs.
+    await this.options.artifactBridge
+      .syncSessionArtifactsToWork(kernel, sessionId, work.id, {
+        runId: activeRun.id,
+        stage: work.status,
+        originRoleId: roleId,
+      })
+      .catch(() => {})
+
+    // Case A: Independent read-only machine audit completed.
+    if (activeRun.kind === 'audit') {
+      await this.handleAuditRunCompleted(kernel, work, sessionId, activeRun)
+      return
+    }
+
+    // Case B: Primary execute / shaping / ask turn completed -> classify exact stopReason.
+    const rawWorkEvents = kernel.listEvents({ workId: work.id, order: 'desc', limit: 30 })
+    const prevRunHandledSeq = this.lastHandledWorkEventSeqByRunId.get(activeRun.id) ?? 0
+    const prevWorkHandledSeq = this.lastHandledWorkEventSeqByWorkId.get(work.id) ?? 0
+    const minSeqWatermark = Math.max(prevRunHandledSeq, prevWorkHandledSeq)
+    const recentWorkEvents = rawWorkEvents.filter((ev) => {
+      if (ev.seq <= minSeqWatermark) return false
+      if (ev.runId !== null) return ev.runId === activeRun.id
+      return ev.ts >= activeRun.startedAt
+    })
+    const maxObservedWorkSeq = rawWorkEvents.reduce((max, ev) => Math.max(max, ev.seq), minSeqWatermark)
+    const advanceTurnWatermarks = (allSessionEvents: readonly unknown[]): void => {
+      this.lastHandledWorkEventSeqByRunId.set(activeRun.id, maxObservedWorkSeq)
+      this.lastHandledWorkEventSeqByWorkId.set(work.id, maxObservedWorkSeq)
+      this.sessionEventCursorBySessionId.set(sessionId, buildSessionEventCursor(allSessionEvents))
+      pruneMapCapacity(this.lastHandledWorkEventSeqByRunId)
+      pruneMapCapacity(this.lastHandledWorkEventSeqByWorkId)
+      pruneMapCapacity(this.sessionEventCursorBySessionId)
+    }
+
+    const allSessionEvents = await this.fetchRecentSessionEvents(sessionId)
+    const sessionEvents = sliceNewSessionEvents(
+      allSessionEvents,
+      this.sessionEventCursorBySessionId.get(sessionId),
+    )
+
+    const blockerSignal = recentWorkEvents.find(
+      (ev) =>
+        ev.type === 'andon.raised' ||
+        (ev.type === 'signal.report_blocker' && ev.payload.nonBlocking !== true),
+    )
+    const needsInputSignal = recentWorkEvents.find((ev) => ev.type === 'signal.needs_input')
+    const stageReadySignal = recentWorkEvents.find((ev) => ev.type === 'signal.stage_ready')
+
+    const assistantMessages = sessionEvents
+      .filter(isAssistantMessageEvent)
+      .map(extractTextFromSessionEvent)
+      .filter((t) => t.length > 0)
+    const lastAssistantText = assistantMessages[assistantMessages.length - 1] ?? ''
+    const wasCancelled = sessionEvents.some(isCancelledSessionEvent)
+
+    // 1. Explicit blocker / andon
+    if (blockerSignal) {
+      advanceTurnWatermarks(allSessionEvents)
+      const reason =
+        (typeof blockerSignal.payload.summary === 'string' && blockerSignal.payload.summary) ||
+        'Blocked by external dependency'
+      kernel.updateRun(activeRun.id, {
+        status: 'paused',
+        stopReason: 'blocked_external',
+        stage: work.status,
+        summary: reason,
+      })
+      let updatedWork = work
+      if (work.status === 'active') {
+        updatedWork = kernel.transitionWork(work.id, 'blocked', {
+          reason,
+          actor: 'system:reactor',
+        }).work
+      }
+      const live: WorkLiveExecutionDto = {
+        state: 'stalled',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: updatedWork.status,
+        stopReason: 'blocked_external',
+        summary: reason,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWork.id, live)
+      this.publishRunAndWork(updatedWork, activeRun.id, sessionId, 'paused', 'blocked_external', live, true)
+      return
+    }
+
+    // 2. Explicit needs_input signal
+    if (needsInputSignal) {
+      advanceTurnWatermarks(allSessionEvents)
+      const question =
+        (typeof needsInputSignal.payload.summary === 'string' && needsInputSignal.payload.summary) ||
+        '需要你补充信息'
+      kernel.updateRun(activeRun.id, {
+        status: 'paused',
+        stopReason: 'needs_input',
+        stage: work.status,
+        summary: question,
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'needs_input',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: work.status,
+        stopReason: 'needs_input',
+        summary: question,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      return
+    }
+
+    // 3. User paused / cancelled
+    if (wasCancelled) {
+      advanceTurnWatermarks(allSessionEvents)
+      kernel.updateRun(activeRun.id, {
+        status: 'paused',
+        stopReason: 'user_paused',
+        stage: work.status,
+        summary: 'Paused by user',
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'paused',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: work.status,
+        stopReason: 'user_paused',
+        summary: '用户已暂停',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'user_paused', live, false)
+      return
+    }
+
+    // 4. Implicit question in last assistant turn (NEVER misclassify as `review`!)
+    if (!stageReadySignal && lastAssistantText.length > 0 && QUESTION_CUE_RE.test(lastAssistantText)) {
+      advanceTurnWatermarks(allSessionEvents)
+      const summaryText = lastAssistantText.slice(0, 240)
+      kernel.updateRun(activeRun.id, {
+        status: 'paused',
+        stopReason: 'needs_input',
+        stage: work.status,
+        summary: summaryText,
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'needs_input',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: work.status,
+        stopReason: 'needs_input',
+        summary: summaryText,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      return
+    }
+
+    // 5. Shaping stage handling
+    if (work.status === 'shaping') {
+      advanceTurnWatermarks(allSessionEvents)
+      this.pruneSettledRunTracking(activeRun.id)
+      if (stageReadySignal) {
+        const requestedStage =
+          typeof stageReadySignal.payload.targetStage === 'string'
+            ? stageReadySignal.payload.targetStage.trim().toLowerCase()
+            : 'ready'
+        const targetStatus: WorkStatus =
+          requestedStage === 'active' || requestedStage === 'ready' ? requestedStage : 'ready'
+        kernel.updateRun(activeRun.id, {
+          status: 'completed',
+          stopReason: 'completed',
+          stage: targetStatus,
+          summary:
+            (typeof stageReadySignal.payload.summary === 'string' &&
+              stageReadySignal.payload.summary) ||
+            'Shaping ready',
+        })
+        const updatedWork = kernel.transitionWork(work.id, targetStatus, {
+          reason: 'stage_ready',
+          actor: 'system:reactor',
+        }).work
+        const live: WorkLiveExecutionDto = {
+          state: 'idle',
+          runId: activeRun.id,
+          sessionId,
+          roleId,
+          stage: updatedWork.status,
+          stopReason: 'completed',
+          summary: '规划已完成，等待执行',
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(updatedWork.id, live)
+        this.publishRunAndWork(updatedWork, activeRun.id, sessionId, 'completed', 'completed', live, false)
+        if (updatedWork.status === 'ready' && updatedWork.autonomy === 'auto') {
+          this.scheduleFrontierTick()
+        }
+        return
+      }
+
+      kernel.updateRun(activeRun.id, {
+        status: 'completed',
+        stopReason: 'completed',
+        stage: 'shaping',
+        summary: lastAssistantText.slice(0, 240) || 'Shaping turn completed',
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'discussing',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: 'shaping',
+        stopReason: 'completed',
+        summary: lastAssistantText.slice(0, 200) || null,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+      return
+    }
+
+    // 6. Active execute work: verify expectedOutputs (bounded 1 auto-nudge, else stalled)
+    if (work.status === 'active' && activeRun.kind === 'execute') {
+      const checkoutPath = this.resolveCheckoutPathForRun(kernel, work, activeRun)
+      const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
+      if (missingOutputs.length > 0) {
+        const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
+        if (
+          nudgesUsed < this.maxAutoNudges &&
+          work.autonomy !== 'off' &&
+          this.options.hostRuntime?.sendPrompt
+        ) {
+          advanceTurnWatermarks(allSessionEvents)
+          this.nudgeCountByRunId.set(activeRun.id, nudgesUsed + 1)
+          pruneMapCapacity(this.nudgeCountByRunId)
+          const missingList = missingOutputs
+            .map((o) => `- ${o.title}${o.path ? ` (${o.path})` : ''}`)
+            .join('\n')
+          kernel.appendEvent({
+            workId: work.id,
+            runId: activeRun.id,
+            actor: 'system:reactor',
+            type: 'run.auto_nudged',
+            payload: {
+              nudgeCount: nudgesUsed + 1,
+              missingOutputs: missingOutputs.map((o) => o.title),
+            },
+          })
+          try {
+            await this.options.hostRuntime.sendPrompt({
+              sessionId,
+              text: `以下预期产出尚未完成，请补齐后再提交验收（若需人类输入请调用 work_signal(needs_input)）：\n${missingList}`,
+              mode: 'send',
+            })
+            return
+          } catch (nudgeErr) {
+            const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
+            const summary = `自动补齐提示发送失败：${errMsg.slice(0, 200)}`
+            kernel.updateRun(activeRun.id, {
+              status: 'failed',
+              stopReason: 'error',
+              stage: 'active',
+              summary,
+            })
+            this.pruneSettledRunTracking(activeRun.id)
+            const live: WorkLiveExecutionDto = {
+              state: 'failed',
+              runId: activeRun.id,
+              sessionId,
+              roleId,
+              stage: 'active',
+              stopReason: 'error',
+              summary,
+              updatedAt: this.clock.nowIso(),
+            }
+            this.setLiveExecution(work.id, live)
+            this.publishRunAndWork(work, activeRun.id, sessionId, 'failed', 'error', live, true)
+            return
+          }
+        }
+
+        advanceTurnWatermarks(allSessionEvents)
+        const missingSummary = `缺少预期产出：${missingOutputs.map((o) => o.title).join('、')}`
+        kernel.updateRun(activeRun.id, {
+          status: 'paused',
+          stopReason: 'stalled',
+          stage: 'active',
+          summary: missingSummary,
+        })
+        const live: WorkLiveExecutionDto = {
+          state: 'stalled',
+          runId: activeRun.id,
+          sessionId,
+          roleId,
+          stage: 'active',
+          stopReason: 'stalled',
+          summary: missingSummary,
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(work.id, live)
+        this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'stalled', live, true)
+        return
+      }
+
+      // Outputs satisfied -> harvest Git diff & real structured verification proofs, transition active -> review!
+      advanceTurnWatermarks(allSessionEvents)
+      this.pruneSettledRunTracking(activeRun.id)
+      const structuredProofs = extractStructuredProofs(sessionEvents, recentWorkEvents)
+      await this.options.artifactBridge
+        .harvestRunCompletionArtifacts({
+          kernel,
+          workId: work.id,
+          runId: activeRun.id,
+          checkoutPath,
+          stage: 'active',
+          originRoleId: roleId,
+          toolProofs: structuredProofs,
+          actor: 'system:reactor',
+        })
+        .catch(() => {})
+
+      let updatedWork = work
+      if (Number(work.traits.consecutiveErrorCount ?? 0) > 0) {
+        updatedWork = kernel.updateWork(work.id, {
+          mergeTraits: { consecutiveErrorCount: 0 },
+          actor: 'system:reactor',
+        })
+      }
+
+      kernel.updateRun(activeRun.id, {
+        status: 'completed',
+        stopReason: 'ready_for_review',
+        stage: 'review',
+        summary:
+          (typeof stageReadySignal?.payload.summary === 'string' &&
+            stageReadySignal.payload.summary) ||
+          lastAssistantText.slice(0, 240) ||
+          'Ready for review',
+      })
+
+      updatedWork = kernel.transitionWork(updatedWork.id, 'review', {
+        reason: stageReadySignal ? 'signal_stage_ready' : 'run_ready_for_review',
+        actor: 'system:reactor',
+      }).work
+
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: 'review',
+        stopReason: 'ready_for_review',
+        summary: '执行完成，进入验收阶段',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWork.id, live)
+      this.publishRunAndWork(
+        updatedWork,
+        activeRun.id,
+        sessionId,
+        'completed',
+        'ready_for_review',
+        live,
+        true,
+      )
+
+      // Trigger independent read-only machine review / fast-track rollup.
+      await this.evaluateWorkInReview(kernel, updatedWork.id, activeRun.id)
+      return
+    }
+
+    // Fallback (ask run or other status)
+    advanceTurnWatermarks(allSessionEvents)
+    this.pruneSettledRunTracking(activeRun.id)
+    kernel.updateRun(activeRun.id, {
+      status: 'completed',
+      stopReason: 'completed',
+      stage: work.status,
+      summary: lastAssistantText.slice(0, 240) || 'Completed',
+    })
+    const live: WorkLiveExecutionDto = {
+      state: 'idle',
+      runId: activeRun.id,
+      sessionId,
+      roleId,
+      stage: work.status,
+      stopReason: 'completed',
+      summary: lastAssistantText.slice(0, 200) || null,
+      updatedAt: this.clock.nowIso(),
+    }
+    this.setLiveExecution(work.id, live)
+    this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+  }
+
+  private resolveCheckoutPathForRun(
+    kernel: WorkKernel,
+    work: Work,
+    run: Run,
+  ): string | null {
+    if (run.leaseId) {
+      const lease = kernel.getLease(run.leaseId)
+      if (lease && lease.checkoutPath.trim().length > 0) {
+        return lease.checkoutPath
+      }
+    }
+    const activeWrite = kernel.findActiveWriteLeaseForWork(work.id)
+    if (activeWrite && activeWrite.checkoutPath.trim().length > 0) {
+      return activeWrite.checkoutPath
+    }
+    if (work.workspaceMountId) {
+      const mount = kernel.repo.getMount(work.workspaceMountId)
+      if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
+        return mount.rootPath
+      }
+    }
+    return null
+  }
+
+  private findMissingExpectedOutputs(
+    kernel: WorkKernel,
+    work: Work,
+    checkoutPath: string | null,
+  ): readonly { readonly kind?: string; readonly title: string; readonly path?: string }[] {
+    if (!work.expectedOutputs || work.expectedOutputs.length === 0) return []
+    const artifacts = kernel.listArtifacts({ workId: work.id, limit: 200 })
+    const missing: Array<{ readonly kind?: string; readonly title: string; readonly path?: string }> =
+      []
+
+    for (const expected of work.expectedOutputs) {
+      let satisfied = false
+      if (expected.path && expected.path.trim().length > 0) {
+        const containedPath = resolveContainedCheckoutPath(checkoutPath, expected.path)
+        if (containedPath && existsSync(containedPath)) {
+          satisfied = true
+        }
+      }
+      if (!satisfied) {
+        const normTitle = expected.title.trim().toLowerCase()
+        const normPath = expected.path?.trim().toLowerCase()
+        const normKind = expected.kind?.trim().toLowerCase()
+        satisfied = artifacts.some((art) => {
+          if (art.freshness !== 'fresh') return false
+          if (normPath) {
+            const rel =
+              typeof art.l2Detail.relativePath === 'string'
+                ? art.l2Detail.relativePath.toLowerCase()
+                : ''
+            if (rel === normPath || rel.endsWith(`/${normPath}`) || art.title.toLowerCase().includes(normPath)) {
+              return true
+            }
+          }
+          if (normTitle && art.title.toLowerCase().includes(normTitle)) return true
+          if (normKind && art.kind === normKind) return true
+          return false
+        })
+      }
+      if (!satisfied) {
+        missing.push(expected)
+      }
+    }
+    return missing
+  }
+
+  private async fetchRecentSessionEvents(sessionId: string): Promise<readonly unknown[]> {
+    if (!this.options.hostRuntime?.getSessionEvents) return []
+    try {
+      const res = await this.options.hostRuntime.getSessionEvents({
+        sessionId,
+        limit: 25,
+        waitMs: 0,
+      })
+      return Array.isArray(res.events) ? res.events : []
+    } catch {
+      return []
+    }
+  }
+
+  private publishRunAndWork(
+    work: Work,
+    runId: RunId,
+    sessionId: string,
+    runStatus: string,
+    stopReason: WorkStopReason,
+    live: WorkLiveExecutionDto,
+    notifyDecisionQueue: boolean,
+  ): void {
+    this.options.eventBus.publish({
+      kind: 'run_updated',
+      workId: work.id,
+      runId,
+      sessionId,
+      projectKey: work.projectKey,
+      payload: { status: runStatus, stopReason, liveExecution: live },
+    })
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      workId: work.id,
+      runId,
+      sessionId,
+      projectKey: work.projectKey,
+      work,
+      payload: { stopReason, liveExecution: live },
+    })
+    if (notifyDecisionQueue) {
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: work.id,
+        runId,
+        sessionId,
+        projectKey: work.projectKey,
+        payload: { stopReason, liveExecution: live },
+      })
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Independent Read-Only Machine Review, Bounded Auto-Rework & Fast-Track
+  // -------------------------------------------------------------------------
+
+  private computeReviewSnapshotKey(
+    kernel: WorkKernel,
+    workId: WorkId,
+    latestExecuteRunId: RunId | null,
+  ): string {
+    const artifacts = kernel.listArtifacts({ workId, kinds: ['diff'], limit: 5 })
+    const latestDiffHash = artifacts[0]?.contentHash ?? 'nodiff'
+    const activeWrite = kernel.findActiveWriteLeaseForWork(workId)
+    const refPart = activeWrite?.refName ?? 'inplace'
+    return `${latestExecuteRunId ?? 'norun'}:${latestDiffHash}:${refPart}`
+  }
+
+  /**
+   * Evaluate a Work that has entered `'review'`:
+   * 1. Reuses any existing fresh `review` artifact matching the latest execution snapshot (0 duplicate audits).
+   * 2. Launches an independent read-only `reviewer` audit run if missing and auto-review is enabled.
+   * 3. Handles bounded auto-rework (`<= maxAutoRework`, default 2) on `changes_requested`.
+   * 4. Fast-tracks eligible `plannedChild` works to `done` and rolls up parent Epics to `review`.
+   */
+  async evaluateWorkInReview(
+    kernel: WorkKernel,
+    workId: WorkId,
+    latestExecuteRunId: RunId | null = null,
+  ): Promise<void> {
+    if (this.disposed) return
+    const work = kernel.getWork(workId)
+    if (!work || work.status !== 'review') return
+
+    const resolvedExecRun =
+      (latestExecuteRunId ? kernel.getRun(latestExecuteRunId) : null) ??
+      kernel.listRuns({ workId, kind: 'execute', limit: 1 })[0] ??
+      null
+    const resolvedExecRunId = resolvedExecRun?.id ?? latestExecuteRunId ?? null
+    const workerSessionId = resolveWorkerSessionIdForRun(resolvedExecRun)
+    const snapshotKey = this.computeReviewSnapshotKey(kernel, workId, resolvedExecRunId)
+
+    const existingReviews = kernel.listArtifacts({
+      workId,
+      kinds: ['review'],
+      freshness: 'fresh',
+      limit: 20,
+    })
+    const matchingReview = existingReviews.find((art) =>
+      isValidIndependentMachineReview(art, {
+        resolvedExecRunId,
+        workerSessionId,
+        snapshotKey,
+      }),
+    )
+
+    if (matchingReview) {
+      const rawStoredVerdict =
+        typeof matchingReview.l2Detail.verdict === 'string'
+          ? matchingReview.l2Detail.verdict.trim().toLowerCase()
+          : ''
+      const verdict: ParsedReviewVerdict =
+        rawStoredVerdict === 'approved' || rawStoredVerdict === 'okay'
+          ? 'approved'
+          : rawStoredVerdict === 'changes_requested' || rawStoredVerdict === 'rejected'
+            ? 'changes_requested'
+            : rawStoredVerdict === 'ambiguous'
+              ? 'ambiguous'
+              : parseReviewVerdict(matchingReview.l1Summary)
+
+      if (verdict === 'changes_requested') {
+        await this.handleReviewChangesRequested(kernel, work, matchingReview)
+        return
+      }
+
+      if (verdict === 'ambiguous') {
+        const live: WorkLiveExecutionDto = {
+          state: 'awaiting_human',
+          runId: resolvedExecRunId,
+          sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+          roleId: 'reviewer',
+          stage: 'review',
+          stopReason: 'ready_for_review',
+          summary: matchingReview.l1Summary || '机器审查结论不明确，请人工验收',
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(work.id, live)
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: work.id,
+          projectKey: work.projectKey,
+          work,
+          payload: {
+            reason: 'review_ambiguous_awaiting_human',
+            reviewArtifactId: matchingReview.id,
+            liveExecution: live,
+          },
+        })
+        this.options.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: work.id,
+          projectKey: work.projectKey,
+          payload: {
+            reason: 'review_ambiguous_awaiting_human',
+            reviewArtifactId: matchingReview.id,
+            liveExecution: live,
+          },
+        })
+        return
+      }
+
+      const fastTracked = await this.tryFastTrackAndParentRollup(kernel, work.id)
+      if (!fastTracked) {
+        const live: WorkLiveExecutionDto = {
+          state: 'awaiting_human',
+          runId: resolvedExecRunId,
+          sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+          roleId: 'reviewer',
+          stage: 'review',
+          stopReason: 'ready_for_review',
+          summary: matchingReview.l1Summary || '机器审查通过，等待人工验收',
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(work.id, live)
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: work.id,
+          projectKey: work.projectKey,
+          work,
+          payload: { reason: 'review_reused_approved', reviewArtifactId: matchingReview.id, liveExecution: live },
+        })
+      }
+      return
+    }
+
+    // Check if an eligible planned child already has passing proof & auto-review is disabled.
+    if (!this.autoReviewEnabled || !this.options.hostRuntime) {
+      await this.tryFastTrackAndParentRollup(kernel, work.id)
+      return
+    }
+
+    // Prevent concurrent duplicate audit runs for the same Work.
+    if (this.auditLaunchInFlight.has(workId)) return
+    const runningAudit = kernel.listRuns({
+      workId,
+      kind: 'audit',
+      statuses: ['running', 'queued'],
+      limit: 5,
+    })
+    if (runningAudit.length > 0) return
+
+    this.auditLaunchInFlight.add(workId)
+    try {
+      await this.launchIndependentReviewerAudit(kernel, work, resolvedExecRunId, snapshotKey)
+    } finally {
+      this.auditLaunchInFlight.delete(workId)
+    }
+  }
+
+  private async launchIndependentReviewerAudit(
+    kernel: WorkKernel,
+    work: Work,
+    reviewedRunId: RunId | null,
+    snapshotKey: string,
+  ): Promise<void> {
+    const hostRuntime = this.options.hostRuntime
+    if (!hostRuntime) return
+
+    const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
+    let leaseId: string | null = null
+    let auditCwd = this.options.fallbackCwd ?? process.cwd()
+
+    if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
+      const acquired = await this.options.leaseCoordinator.acquireLeaseForRun({
+        kernel,
+        workId: work.id,
+        mount,
+        access: 'read_only',
+        actor: 'system:reviewer',
+      })
+      leaseId = acquired.lease.id
+      auditCwd = acquired.lease.checkoutPath || mount.rootPath
+    }
+
+    const workContext = this.options.buildWorkContextForSession(work.id) ?? undefined
+    let createdSessionId: string | null = null
+    let auditRun: Run | null = null
+    try {
+      const created = await hostRuntime.createSession({
+        cwd: auditCwd,
+        roleId: 'reviewer',
+        title: `[审查] ${work.title}`,
+        ...(workContext ? { workContext } : {}),
+      })
+      createdSessionId = created.sessionId
+
+      auditRun = kernel.store.transaction(() => {
+        const started = kernel.startRun({
+          workId: work.id,
+          kind: 'audit',
+          executorId: `audit:reviewer:${createdSessionId!}`,
+          status: 'running',
+          leaseId: leaseId as never,
+          stage: 'review',
+          summary: 'Independent read-only machine review',
+        })
+        kernel.bindSessionToWork(createdSessionId!, work.id, {
+          runId: started.id,
+          mode: 'ask_only',
+          actor: 'system:reviewer',
+        })
+        return started
+      })
+
+      this.auditMetaByRunId.set(auditRun.id, {
+        workId: work.id,
+        reviewedRunId,
+        snapshotKey,
+        leaseId,
+        sessionId: createdSessionId,
+      })
+
+      const live: WorkLiveExecutionDto = {
+        state: 'auditing',
+        runId: auditRun.id,
+        sessionId: createdSessionId,
+        roleId: 'reviewer',
+        stage: 'review',
+        stopReason: null,
+        summary: '独立只读 reviewer 正在审查产出',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'run_updated',
+        workId: work.id,
+        runId: auditRun.id,
+        sessionId: createdSessionId,
+        projectKey: work.projectKey,
+        payload: { status: 'running', kind: 'audit', liveExecution: live },
+      })
+
+      const prompt = [
+        `请以独立只读审查者（reviewer）身份审查事项 ${work.id}「${work.title}」的当前产出与变更。`,
+        '检查正确性、边界条件、验收标准与证据完整性。',
+        '请明确给出结论：无阻塞项请包含 OKAY，存在必须修复的阻塞问题请包含 CHANGES_REQUESTED 并列出简明修复要点（也可调用 work_signal(report_artifact) 上报 verdict）。',
+      ].join('\n')
+
+      await hostRuntime.sendPrompt({
+        sessionId: createdSessionId,
+        text: prompt,
+        mode: 'send',
+      })
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      if (auditRun) {
+        this.auditMetaByRunId.delete(auditRun.id)
+        this.pruneSettledRunTracking(auditRun.id)
+        try {
+          kernel.updateRun(auditRun.id, {
+            status: 'failed',
+            stopReason: 'error',
+            stage: 'review',
+            summary: `audit_launch_failed: ${errMsg.slice(0, 240)}`,
+          })
+        } catch {
+          // Best-effort run fail.
+        }
+      }
+      if (leaseId) {
+        try {
+          kernel.releaseLease(leaseId as never, {
+            actor: 'system:reviewer',
+            metadata: { reason: 'audit_launch_failed' },
+          })
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      if (createdSessionId) {
+        try {
+          kernel.unbindSessionFromWork(createdSessionId, { actor: 'system:reviewer' })
+        } catch {
+          // Best-effort cleanup.
+        }
+        if (typeof hostRuntime.archiveSession === 'function') {
+          await hostRuntime
+            .archiveSession({ sessionId: createdSessionId, stopActivity: true })
+            .catch(() => {})
+        }
+        this.pruneSessionTracking(createdSessionId)
+      }
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: auditRun?.id ?? reviewedRunId,
+        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        roleId: 'reviewer',
+        stage: 'review',
+        stopReason: 'error',
+        summary: `自动审查启动失败，已转为人工验收：${errMsg.slice(0, 200)}`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      if (auditRun) {
+        this.options.eventBus.publish({
+          kind: 'run_updated',
+          workId: work.id,
+          runId: auditRun.id,
+          sessionId: createdSessionId,
+          projectKey: work.projectKey,
+          payload: { status: 'failed', kind: 'audit', stopReason: 'error', liveExecution: live },
+        })
+      }
+    }
+  }
+
+  private async handleAuditRunCompleted(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    auditRun: Run,
+  ): Promise<void> {
+    const meta = this.auditMetaByRunId.get(auditRun.id)
+    this.auditMetaByRunId.delete(auditRun.id)
+    this.pruneSettledRunTracking(auditRun.id)
+
+    const recentWorkEvents = kernel
+      .listEvents({ workId: work.id, order: 'desc', limit: 20 })
+      .filter((ev) => (ev.runId !== null ? ev.runId === auditRun.id : ev.ts >= auditRun.startedAt))
+    const reportArtifactEvent = recentWorkEvents.find(
+      (ev) => ev.type === 'signal.report_artifact',
+    )
+    const sessionEvents = await this.fetchRecentSessionEvents(sessionId)
+    const assistantText = sessionEvents
+      .filter(isAssistantMessageEvent)
+      .map(extractTextFromSessionEvent)
+      .filter(Boolean)
+      .join('\n')
+
+    const explicitVerdictRaw =
+      typeof reportArtifactEvent?.payload.verdict === 'string'
+        ? reportArtifactEvent.payload.verdict.trim().toLowerCase()
+        : ''
+    const verdict: ParsedReviewVerdict =
+      explicitVerdictRaw === 'changes_requested' || explicitVerdictRaw === 'rejected'
+        ? 'changes_requested'
+        : explicitVerdictRaw === 'approved' || explicitVerdictRaw === 'okay'
+          ? 'approved'
+          : parseReviewVerdict(assistantText)
+
+    const summaryText =
+      (typeof reportArtifactEvent?.payload.summary === 'string' &&
+        reportArtifactEvent.payload.summary.trim()) ||
+      assistantText.trim().slice(0, 400) ||
+      (verdict === 'approved'
+        ? '独立机器审查通过 (OKAY)'
+        : verdict === 'changes_requested'
+          ? '独立机器审查发现需要修改项 (CHANGES_REQUESTED)'
+          : '独立机器审查结论不明确，请人工验收')
+
+    const reviewedRunId =
+      meta?.reviewedRunId ??
+      kernel.listRuns({ workId: work.id, kind: 'execute', limit: 1 })[0]?.id ??
+      null
+    const snapshotKey =
+      meta?.snapshotKey ?? this.computeReviewSnapshotKey(kernel, work.id, reviewedRunId)
+
+    const reviewArtifact = kernel.recordArtifact({
+      workId: work.id,
+      runId: auditRun.id,
+      kind: 'review',
+      title:
+        verdict === 'approved'
+          ? '机器审查报告：通过'
+          : verdict === 'changes_requested'
+            ? '机器审查报告：需返工'
+            : '机器审查报告：需人工复核',
+      content: assistantText || summaryText,
+      l1Summary: summaryText.slice(0, 240),
+      l2Detail: {
+        verdict,
+        snapshotKey,
+        reviewedRunId,
+        reviewerSessionId: sessionId,
+        findings: assistantText.slice(0, 2000),
+      },
+      stage: 'review',
+      originRoleId: 'reviewer',
+      mimeType: 'text/markdown',
+      encoding: 'utf8',
+      sourceRef: `audit-review:${auditRun.id}`,
+      actor: 'system:reviewer',
+    })
+
+    kernel.updateRun(auditRun.id, {
+      status: 'completed',
+      stopReason: 'completed',
+      stage: 'review',
+      summary: `review:${verdict}`,
+    })
+
+    const leaseToRelease = meta?.leaseId ?? auditRun.leaseId
+    if (leaseToRelease) {
+      try {
+        kernel.releaseLease(leaseToRelease as never, {
+          actor: 'system:reviewer',
+          metadata: { reason: 'audit_completed' },
+        })
+      } catch {
+        // Best-effort lease release.
+      }
+    }
+
+    // Unbind ephemeral audit session so primary bound session remains primary, and prune tracking maps.
+    try {
+      kernel.unbindSessionFromWork(sessionId, { actor: 'system:reviewer' })
+    } catch {
+      // Best-effort unbind.
+    }
+    this.pruneSessionTracking(sessionId)
+
+    this.options.eventBus.publish({
+      kind: 'run_updated',
+      workId: work.id,
+      runId: auditRun.id,
+      sessionId,
+      projectKey: work.projectKey,
+      payload: { status: 'completed', kind: 'audit', verdict, reviewArtifactId: reviewArtifact.id },
+    })
+
+    await this.evaluateWorkInReview(kernel, work.id, reviewedRunId)
+  }
+
+  private async selectWriteCapableExecuteSession(
+    kernel: WorkKernel,
+    workId: WorkId,
+  ): Promise<string | null> {
+    const activeSubs = kernel.listSubscriptions({
+      workId,
+      channelId: METIS_SESSION_CHANNEL_ID,
+      activeOnly: true,
+    })
+    const latestExecRun = kernel.listRuns({ workId, kind: 'execute', limit: 1 })[0] ?? null
+    const preferredSessionId = resolveWorkerSessionIdForRun(latestExecRun)
+
+    const orderedSubs = [...activeSubs].sort((a, b) => {
+      if (preferredSessionId && a.threadKey === preferredSessionId) return -1
+      if (preferredSessionId && b.threadKey === preferredSessionId) return 1
+      return 0
+    })
+
+    for (const sub of orderedSubs) {
+      if (sub.mode === 'ask_only') continue
+      const sid = sub.threadKey.trim()
+      if (!sid) continue
+      const binding = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+      if (binding?.roleId && READ_ONLY_ROLE_IDS.has(binding.roleId)) continue
+      if (sub.runId) {
+        const subRun = kernel.getRun(sub.runId)
+        if (subRun && (subRun.kind === 'audit' || subRun.kind === 'ask')) continue
+      }
+      const summary = await this.inspectSessionSummary(sid)
+      if (summary?.archived) continue
+      return sid
+    }
+    return null
+  }
+
+  private async handleReviewChangesRequested(
+    kernel: WorkKernel,
+    work: Work,
+    reviewArtifact: Artifact,
+  ): Promise<void> {
+    const reworkCount =
+      typeof work.traits.autoReworkCount === 'number' && Number.isFinite(work.traits.autoReworkCount)
+        ? work.traits.autoReworkCount
+        : 0
+
+    if (reworkCount >= this.maxAutoRework || work.autonomy === 'off') {
+      kernel.appendEvent({
+        workId: work.id,
+        actor: 'system:reviewer',
+        type: 'friction.recorded',
+        payload: {
+          category: 'auto_rework_limit_reached',
+          reason: `已达到自动返工上限 (${this.maxAutoRework})，保留在待验收阶段等待人类决策`,
+          autoReworkCount: reworkCount,
+          reviewArtifactId: reviewArtifact.id,
+        },
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: reviewArtifact.runId,
+        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        roleId: 'reviewer',
+        stage: 'review',
+        stopReason: 'ready_for_review',
+        summary: `已达自动返工上限 (${this.maxAutoRework})，请人工介入`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: work.id,
+        projectKey: work.projectKey,
+        payload: {
+          reason: 'auto_rework_limit_reached',
+          autoReworkCount: reworkCount,
+          liveExecution: live,
+        },
+      })
+      return
+    }
+
+    const findings =
+      typeof reviewArtifact.l2Detail.findings === 'string' && reviewArtifact.l2Detail.findings.trim()
+        ? reviewArtifact.l2Detail.findings.trim()
+        : reviewArtifact.l1Summary
+
+    const targetSessionId = await this.selectWriteCapableExecuteSession(kernel, work.id)
+    const canSendToExisting = Boolean(targetSessionId && this.options.hostRuntime?.sendPrompt)
+    const canDispatchFresh = Boolean(!canSendToExisting && this.options.hostRuntime)
+
+    if (!canSendToExisting && !canDispatchFresh) {
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: reviewArtifact.runId,
+        sessionId: null,
+        roleId: 'reviewer',
+        stage: 'review',
+        stopReason: 'error',
+        summary: '未找到可写执行会话，无法自动返工，请人工处理',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: work.id,
+        projectKey: work.projectKey,
+        work,
+        payload: { reason: 'auto_rework_no_runner', liveExecution: live },
+      })
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: work.id,
+        projectKey: work.projectKey,
+        payload: { reason: 'auto_rework_no_runner', liveExecution: live },
+      })
+      return
+    }
+
+    const nextReworkCount = reworkCount + 1
+
+    if (canSendToExisting && targetSessionId && this.options.hostRuntime?.sendPrompt) {
+      let updatedWork = kernel.updateWork(work.id, {
+        mergeTraits: { autoReworkCount: nextReworkCount },
+        actor: 'system:reviewer',
+      })
+      updatedWork = kernel.transitionWork(updatedWork.id, 'active', {
+        reason: `auto_rework:${nextReworkCount}/${this.maxAutoRework}`,
+        actor: 'system:reviewer',
+      }).work
+
+      const reworkRun = kernel.startRun({
+        workId: updatedWork.id,
+        kind: 'execute',
+        executorId: `session:${targetSessionId}`,
+        status: 'running',
+        leaseId: kernel.findActiveWriteLeaseForWork(updatedWork.id)?.id ?? null,
+        stage: 'active',
+        summary: `auto_rework:${nextReworkCount}/${this.maxAutoRework}`,
+      })
+      kernel.bindSessionToWork(targetSessionId, updatedWork.id, {
+        runId: reworkRun.id,
+        mode: 'direct',
+        actor: 'system:reviewer',
+      })
+
+      try {
+        await this.options.hostRuntime.sendPrompt({
+          sessionId: targetSessionId,
+          text: `独立审查发现了阻塞问题（第 ${nextReworkCount}/${this.maxAutoRework} 次自动返工），请针对以下意见修复并重新验证：\n\n${findings}`,
+          mode: 'send',
+        })
+      } catch (reworkErr) {
+        const errMsg = reworkErr instanceof Error ? reworkErr.message : String(reworkErr)
+        const failSummary = `自动返工派发失败：${errMsg.slice(0, 200)}`
+        kernel.updateRun(reworkRun.id, {
+          status: 'failed',
+          stopReason: 'error',
+          stage: 'review',
+          summary: failSummary,
+        })
+        this.pruneSettledRunTracking(reworkRun.id)
+        const restoredWork = kernel.transitionWork(updatedWork.id, 'review', {
+          reason: 'auto_rework_send_failed',
+          actor: 'system:reviewer',
+        }).work
+        const failLive: WorkLiveExecutionDto = {
+          state: 'awaiting_human',
+          runId: reworkRun.id,
+          sessionId: targetSessionId,
+          roleId: 'reviewer',
+          stage: 'review',
+          stopReason: 'error',
+          summary: failSummary,
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(restoredWork.id, failLive)
+        this.publishRunAndWork(restoredWork, reworkRun.id, targetSessionId, 'failed', 'error', failLive, true)
+        return
+      }
+
+      const live: WorkLiveExecutionDto = {
+        state: 'running',
+        runId: reworkRun.id,
+        sessionId: targetSessionId,
+        roleId:
+          this.options.sessionPolicyRegistry?.getSessionBinding(targetSessionId)?.roleId ?? null,
+        stage: 'active',
+        stopReason: null,
+        summary: `自动返工 (${nextReworkCount}/${this.maxAutoRework})`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWork.id, live)
+      this.options.eventBus.publish({
+        kind: 'run_updated',
+        workId: updatedWork.id,
+        runId: reworkRun.id,
+        sessionId: targetSessionId,
+        projectKey: updatedWork.projectKey,
+        payload: { status: 'running', liveExecution: live },
+      })
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: updatedWork.id,
+        runId: reworkRun.id,
+        sessionId: targetSessionId,
+        projectKey: updatedWork.projectKey,
+        work: updatedWork,
+        payload: {
+          reason: 'auto_rework_triggered',
+          autoReworkCount: nextReworkCount,
+          reviewArtifactId: reviewArtifact.id,
+          liveExecution: live,
+        },
+      })
+      return
+    }
+
+    // No live write-capable execute session bound -> dispatch a fresh execute session, or restore to `review` on failure.
+    let updatedWork = kernel.updateWork(work.id, {
+      mergeTraits: {
+        autoReworkCount: nextReworkCount,
+        lastReviewFindings: findings.slice(0, 1000),
+      },
+      actor: 'system:reviewer',
+    })
+    try {
+      await this.options.dispatchWorkForAutopilot(updatedWork)
+      updatedWork = kernel.requireWork(work.id)
+      const latestSessionId = kernel.getWorkSessions(updatedWork.id)[0] ?? null
+      const live: WorkLiveExecutionDto = {
+        state: 'running',
+        runId: kernel.listRuns({ workId: updatedWork.id, kind: 'execute', limit: 1 })[0]?.id ?? null,
+        sessionId: latestSessionId,
+        roleId: 'orchestrator',
+        stage: updatedWork.status,
+        stopReason: null,
+        summary: `自动返工 (${nextReworkCount}/${this.maxAutoRework})`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWork.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: updatedWork.id,
+        sessionId: latestSessionId,
+        projectKey: updatedWork.projectKey,
+        work: updatedWork,
+        payload: {
+          reason: 'auto_rework_triggered',
+          autoReworkCount: nextReworkCount,
+          reviewArtifactId: reviewArtifact.id,
+          liveExecution: live,
+        },
+      })
+    } catch (dispatchErr) {
+      const errMsg = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr)
+      const freshWork = kernel.getWork(work.id)
+      const restoredWork =
+        freshWork && freshWork.status !== 'review'
+          ? kernel.transitionWork(work.id, 'review', {
+              reason: 'auto_rework_dispatch_failed',
+              actor: 'system:reviewer',
+            }).work
+          : (freshWork ?? updatedWork)
+      const failSummary = `自动返工创建执行会话失败：${errMsg.slice(0, 200)}`
+      const failLive: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: reviewArtifact.runId,
+        sessionId: null,
+        roleId: 'reviewer',
+        stage: 'review',
+        stopReason: 'error',
+        summary: failSummary,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(restoredWork.id, failLive)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: restoredWork.id,
+        projectKey: restoredWork.projectKey,
+        work: restoredWork,
+        payload: { reason: 'auto_rework_dispatch_failed', stopReason: 'error', liveExecution: failLive },
+      })
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: restoredWork.id,
+        projectKey: restoredWork.projectKey,
+        payload: { reason: 'auto_rework_dispatch_failed', stopReason: 'error', liveExecution: failLive },
+      })
+    }
+  }
+
+  /**
+   * Fast-track verified `plannedChild` sub-works (`review -> done`), release
+   * clean managed leases, unlock downstream works, schedule debounced Autopilot
+   * frontier tick, and auto-advance parent Epic to `review` once all children
+   * reach terminal states.
+   */
+  async tryFastTrackAndParentRollup(kernel: WorkKernel, workId: WorkId): Promise<boolean> {
+    const work = kernel.getWork(workId)
+    if (!work || work.status !== 'review') return false
+    if (work.traits.plannedChild !== true) return false
+
+    const resolvedExecRun = kernel.listRuns({ workId: work.id, kind: 'execute', limit: 1 })[0] ?? null
+    const resolvedExecRunId = resolvedExecRun?.id ?? null
+    const workerSessionId = resolveWorkerSessionIdForRun(resolvedExecRun)
+    const snapshotKey = this.computeReviewSnapshotKey(kernel, work.id, resolvedExecRunId)
+
+    const checkoutPath = this.resolveCheckoutPathForRun(
+      kernel,
+      work,
+      resolvedExecRun ?? ({
+        id: 'run_none' as RunId,
+        workId: work.id,
+        kind: 'execute',
+        executorId: '',
+        status: 'completed',
+        inputsDelivered: 0,
+        inputsRead: 0,
+        spawnsUsed: 0,
+        contextWatermark: 0,
+        summary: '',
+        leaseId: null,
+        stopReason: null,
+        stage: null,
+        startedAt: work.updatedAt,
+        endedAt: work.updatedAt,
+      }),
+    )
+    const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
+    if (missingOutputs.length > 0) return false
+
+    const artifacts = kernel.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 100 })
+    const hasPassingReview = artifacts.some((art) => {
+      if (
+        !isValidIndependentMachineReview(art, {
+          resolvedExecRunId,
+          workerSessionId,
+          snapshotKey,
+        })
+      ) {
+        return false
+      }
+      const rawVerdict =
+        typeof art.l2Detail.verdict === 'string'
+          ? art.l2Detail.verdict.trim().toLowerCase()
+          : ''
+      const verdict: ParsedReviewVerdict =
+        rawVerdict === 'approved' || rawVerdict === 'okay'
+          ? 'approved'
+          : rawVerdict === 'changes_requested' || rawVerdict === 'rejected'
+            ? 'changes_requested'
+            : rawVerdict === 'ambiguous'
+              ? 'ambiguous'
+              : parseReviewVerdict(art.l1Summary)
+      return verdict === 'approved'
+    })
+    const hasPassingProof = artifacts.some((art) => {
+      if (art.kind !== 'proof') return false
+      const failedCount =
+        typeof art.l2Detail.failedCount === 'number' ? art.l2Detail.failedCount : 0
+      const passedCount =
+        typeof art.l2Detail.passedCount === 'number' ? art.l2Detail.passedCount : 1
+      return failedCount === 0 && passedCount > 0
+    })
+    if (!hasPassingReview && !hasPassingProof) return false
+
+    const card = kernel.buildWorkCard(work.id)
+    if (
+      card.l1.risk === 'high' ||
+      card.l1.risk === 'critical' ||
+      !card.l1.reversible ||
+      card.l1.intentionalFriction
+    ) {
+      return false
+    }
+
+    const transitioned = kernel.transitionWork(work.id, 'done', {
+      reason: 'planned_child_verified_fast_track',
+      actor: 'system:fast_track',
+    })
+    this.clearWorkLiveState(work.id)
+
+    await this.options.leaseCoordinator
+      .releaseWorkLeases(kernel, work.id, {
+        cleanupIfClean: true,
+        actor: 'system:fast_track',
+        reason: 'fast_track_done',
+      })
+      .catch(() => {})
+
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      workId: transitioned.work.id,
+      projectKey: transitioned.work.projectKey,
+      work: transitioned.work,
+      payload: { reason: 'fast_track_done', unlockedCount: transitioned.unlockedWorks.length },
+    })
+
+    for (const unlocked of transitioned.unlockedWorks) {
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: unlocked.id,
+        projectKey: unlocked.projectKey,
+        work: unlocked,
+        payload: { reason: 'unlocked_by_upstream', upstreamWorkId: work.id },
+      })
+    }
+
+    if (transitioned.unlockedWorks.length > 0) {
+      this.scheduleFrontierTick()
+    }
+
+    await this.checkParentRollup(kernel, work.id)
+    return true
+  }
+
+  /**
+   * When a child Work reaches a terminal status, check all direct parents:
+   * if `allChildrenTerminal` is true and the parent is still `active` or `ready`,
+   * auto-advance the parent Epic to `'review'`.
+   */
+  async checkParentRollup(kernel: WorkKernel, childWorkId: WorkId): Promise<readonly Work[]> {
+    const rolledUp: Work[] = []
+    const parents = kernel.repo.getDirectParents(childWorkId)
+    for (const parent of parents) {
+      if (parent.status !== 'active' && parent.status !== 'ready') continue
+      const progress = kernel.getParentProgress(parent.id)
+      if (progress.total > 0 && progress.allChildrenTerminal) {
+        const updatedParent = kernel.transitionWork(parent.id, 'review', {
+          reason: 'all_children_terminal',
+          actor: 'system:rollup',
+        }).work
+        rolledUp.push(updatedParent)
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: updatedParent.id,
+          projectKey: updatedParent.projectKey,
+          work: updatedParent,
+          payload: { reason: 'parent_rollup_review', progress },
+        })
+        this.options.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: updatedParent.id,
+          projectKey: updatedParent.projectKey,
+          payload: { reason: 'parent_rollup_review' },
+        })
+      }
+    }
+    return rolledUp
+  }
+}

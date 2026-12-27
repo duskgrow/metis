@@ -373,8 +373,9 @@ export function PendingEnvelopeCard({
                 type="button"
                 className="bridge-lineage-link"
                 onClick={() => onOpenWork?.(item.source.workId!)}
+                title={item.source.workTitle ?? item.source.workId}
               >
-                {item.source.workTitle ?? item.source.workId}
+                {item.source.workTitle ?? "关联事项"}
               </button>
             </>
           )}
@@ -413,7 +414,7 @@ export function PendingEnvelopeCard({
           {!item.source.workspaceLabel &&
             !item.source.workId &&
             !item.source.sessionId && (
-              <span className="bridge-lineage-seg">事项账本</span>
+              <span className="bridge-lineage-seg">全局总览</span>
             )}
         </nav>
 

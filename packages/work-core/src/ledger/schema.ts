@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 export const SCHEMA_V1_SQL = `
 -- ============================================================================
@@ -260,4 +260,114 @@ CREATE INDEX IF NOT EXISTS idx_sidecar_messages_thread_seq
   ON sidecar_messages(thread_id, seq ASC);
 `
 
-export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${SCHEMA_V3_SQL}`
+export const SCHEMA_V4_SQL = `
+-- ============================================================================
+-- Metis Work OS Kernel Ledger Schema v4
+-- Additive migration: VCS-agnostic execution_leases (1:N), runs/works/work_edges/artifacts v4 columns
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS execution_leases (
+  id             TEXT PRIMARY KEY,
+  mount_id       TEXT NOT NULL REFERENCES workspace_mounts(id) ON DELETE CASCADE,
+  work_id        TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  run_id         TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  checkout_path  TEXT NOT NULL,
+  isolation_kind TEXT NOT NULL CHECK (isolation_kind IN ('none', 'git_worktree', 'vcs_checkout', 'copy_on_write')),
+  access         TEXT NOT NULL CHECK (access IN ('read_only', 'read_write')),
+  status         TEXT NOT NULL CHECK (status IN ('active', 'released', 'orphaned')),
+  base_ref       TEXT,
+  ref_name       TEXT,
+  metadata_json  TEXT NOT NULL DEFAULT '{}',
+  created_at     TEXT NOT NULL,
+  released_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_leases_work_status
+  ON execution_leases(work_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_execution_leases_mount_status
+  ON execution_leases(mount_id, status);
+`
+
+export const SCHEMA_V4_ARTIFACTS_REBUILD_SQL = `
+DROP TRIGGER IF EXISTS trg_artifacts_fts_ai;
+DROP TRIGGER IF EXISTS trg_artifacts_fts_ad;
+DROP TRIGGER IF EXISTS trg_artifacts_fts_au;
+DROP TABLE IF EXISTS artifacts_fts;
+
+CREATE TABLE artifacts_v4 (
+  id               TEXT PRIMARY KEY,
+  work_id          TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+  run_id           TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  kind             TEXT NOT NULL CHECK (kind IN ('diff','decision','lesson','spec','proof','digest','note','review','media')),
+  title            TEXT NOT NULL,
+  content_hash     TEXT NOT NULL,
+  dep_anchors_json TEXT NOT NULL DEFAULT '[]',
+  freshness        TEXT NOT NULL DEFAULT 'fresh'
+                   CHECK (freshness IN ('fresh','stale','superseded')),
+  l1_summary       TEXT NOT NULL DEFAULT '',
+  l2_detail_json   TEXT NOT NULL DEFAULT '{}',
+  stage            TEXT,
+  origin_role_id   TEXT,
+  mime_type        TEXT,
+  byte_length      INTEGER,
+  encoding         TEXT,
+  source_ref       TEXT,
+  created_at       TEXT NOT NULL
+);
+
+INSERT INTO artifacts_v4 (
+  id, work_id, run_id, kind, title, content_hash,
+  dep_anchors_json, freshness, l1_summary, l2_detail_json,
+  stage, origin_role_id, mime_type, byte_length, encoding, source_ref, created_at
+)
+SELECT
+  id, work_id, run_id, kind, title, content_hash,
+  dep_anchors_json, freshness, l1_summary, l2_detail_json,
+  NULL, NULL, NULL, NULL, NULL, NULL, created_at
+FROM artifacts;
+
+DROP TABLE artifacts;
+ALTER TABLE artifacts_v4 RENAME TO artifacts;
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_work_kind        ON artifacts(work_id, kind, freshness);
+CREATE INDEX IF NOT EXISTS idx_artifacts_hash             ON artifacts(content_hash);
+CREATE INDEX IF NOT EXISTS idx_artifacts_work_stage       ON artifacts(work_id, stage);
+CREATE INDEX IF NOT EXISTS idx_artifacts_work_source_hash ON artifacts(work_id, source_ref, content_hash);
+
+CREATE VIRTUAL TABLE artifacts_fts USING fts5(
+  title, l1_summary, l2_detail_json,
+  content='artifacts', content_rowid='rowid',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER trg_artifacts_fts_ai AFTER INSERT ON artifacts BEGIN
+  INSERT INTO artifacts_fts(rowid, title, l1_summary, l2_detail_json)
+  VALUES (new.rowid, new.title, new.l1_summary, new.l2_detail_json);
+END;
+
+CREATE TRIGGER trg_artifacts_fts_ad AFTER DELETE ON artifacts BEGIN
+  INSERT INTO artifacts_fts(artifacts_fts, rowid, title, l1_summary, l2_detail_json)
+  VALUES ('delete', old.rowid, old.title, old.l1_summary, old.l2_detail_json);
+END;
+
+CREATE TRIGGER trg_artifacts_fts_au AFTER UPDATE OF title, l1_summary, l2_detail_json ON artifacts BEGIN
+  INSERT INTO artifacts_fts(artifacts_fts, rowid, title, l1_summary, l2_detail_json)
+  VALUES ('delete', old.rowid, old.title, old.l1_summary, old.l2_detail_json);
+  INSERT INTO artifacts_fts(rowid, title, l1_summary, l2_detail_json)
+  VALUES (new.rowid, new.title, new.l1_summary, new.l2_detail_json);
+END;
+
+INSERT INTO artifacts_fts(artifacts_fts) VALUES('rebuild');
+`
+
+export const SCHEMA_V4_ADDITIVE_COLUMNS_SQL = `
+ALTER TABLE runs ADD COLUMN lease_id TEXT;
+ALTER TABLE runs ADD COLUMN stop_reason TEXT;
+ALTER TABLE runs ADD COLUMN stage TEXT;
+ALTER TABLE works ADD COLUMN expected_outputs_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE works ADD COLUMN sizing_tier TEXT;
+ALTER TABLE work_edges ADD COLUMN source TEXT NOT NULL DEFAULT 'human';
+`
+
+export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${SCHEMA_V3_SQL}\n${SCHEMA_V4_SQL}\n${SCHEMA_V4_ADDITIVE_COLUMNS_SQL}\n${SCHEMA_V4_ARTIFACTS_REBUILD_SQL}`

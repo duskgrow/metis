@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import type { WorkRepo } from '../ledger/repo.ts'
+import { unlockDownstreamWorks } from '../scheduler/frontier.ts'
 import { isHumanActor } from './fork-bomb.ts'
 import {
   type AnchorCheckResult,
@@ -22,12 +23,20 @@ import {
 
 const CANCELLABLE_RUN_STATUSES: readonly RunStatus[] = ['queued', 'running', 'paused', 'parked']
 
+export interface MigrateDownstreamEdgesResult {
+  readonly migratedEdges: readonly WorkEdge[]
+  readonly skippedCycleTargetIds: readonly WorkId[]
+  readonly skippedDuplicateTargetIds: readonly WorkId[]
+  readonly removedOldEdgeTargetIds: readonly WorkId[]
+}
+
 export interface SupersedeWorkResult {
   readonly oldWork: Work
   readonly newWork: Work
   readonly edge: WorkEdge
   readonly staleWorkIds: readonly WorkId[]
   readonly staleArtifactIds: readonly ArtifactId[]
+  readonly migratedEdges: readonly WorkEdge[]
 }
 
 export interface CompostWorkResult {
@@ -350,10 +359,85 @@ export async function checkPreflightFreshness(
 }
 
 /**
+ * Migrates active/non-terminal downstream `blocks` edges (`oldWorkId -> B`) to (`newWorkId -> B`)
+ * when `oldWorkId` is superseded by `newWorkId`. Skips terminal targets, cycles, and duplicates.
+ */
+export function migrateDownstreamEdgesOnSupersede(
+  repo: WorkRepo,
+  oldWorkId: WorkId,
+  newWorkId: WorkId,
+  opts: { readonly reason?: string } = {},
+): MigrateDownstreamEdgesResult {
+  const newWork = repo.requireWork(newWorkId)
+  const outgoingBlocks = repo.listEdges(oldWorkId, { direction: 'out', kind: 'blocks' })
+  const existingNewBlocks = new Set<WorkId>(
+    repo.listEdges(newWorkId, { direction: 'out', kind: 'blocks' }).map((e) => e.toId),
+  )
+
+  const migratedEdges: WorkEdge[] = []
+  const skippedCycleTargetIds: WorkId[] = []
+  const skippedDuplicateTargetIds: WorkId[] = []
+  const removedOldEdgeTargetIds: WorkId[] = []
+
+  for (const oldEdge of outgoingBlocks) {
+    const targetId = oldEdge.toId
+    if (targetId === newWorkId) {
+      repo.removeEdge(oldWorkId, targetId, 'blocks')
+      removedOldEdgeTargetIds.push(targetId)
+      continue
+    }
+
+    const target = repo.getWork(targetId)
+    if (!target || isTerminalWorkStatus(target.status)) continue
+
+    if (existingNewBlocks.has(targetId)) {
+      skippedDuplicateTargetIds.push(targetId)
+      repo.removeEdge(oldWorkId, targetId, 'blocks')
+      removedOldEdgeTargetIds.push(targetId)
+      continue
+    }
+
+    if (repo.hasDirectedPath(targetId, newWorkId, 'blocks')) {
+      skippedCycleTargetIds.push(targetId)
+      repo.removeEdge(oldWorkId, targetId, 'blocks')
+      removedOldEdgeTargetIds.push(targetId)
+      continue
+    }
+
+    const migrated = repo.addEdge({
+      fromId: newWorkId,
+      toId: targetId,
+      kind: 'blocks',
+      reason:
+        oldEdge.reason ||
+        opts.reason ||
+        `Migrated downstream block from superseded ${oldWorkId}`,
+      source: 'supersede',
+    })
+    repo.removeEdge(oldWorkId, targetId, 'blocks')
+    removedOldEdgeTargetIds.push(targetId)
+    existingNewBlocks.add(targetId)
+    migratedEdges.push(migrated)
+
+    if (!isTerminalWorkStatus(newWork.status) && target.status === 'ready') {
+      repo.updateWork(target.id, { status: 'blocked' })
+    }
+  }
+
+  return {
+    migratedEdges,
+    skippedCycleTargetIds,
+    skippedDuplicateTargetIds,
+    removedOldEdgeTargetIds,
+  }
+}
+
+/**
  * Marks `oldWorkId` as superseded by `newWorkId` and cascades `stale` to:
  * 1. Downstream uncompleted works (`parent_of` children and `blocks` dependents)
  * 2. Fresh artifacts on those downstream works AND any fresh artifact anywhere
  *    whose `depAnchors` references `oldWorkId` or an artifact on `oldWorkId`.
+ * 3. Migrates active/non-terminal downstream `blocks` edges (`oldWorkId -> B`) to `newWorkId -> B`.
  */
 export function supersedeWork(
   repo: WorkRepo,
@@ -378,6 +462,7 @@ export function supersedeWork(
       toId: oldWork.id,
       kind: 'supersedes',
       reason,
+      source: 'supersede',
     })
 
     const updatedOldWork = repo.updateWork(oldWork.id, {
@@ -495,6 +580,45 @@ export function supersedeWork(
       }
     }
 
+    // Migrate active/non-terminal downstream `blocks` edges (oldWork -> B) to (newWork -> B)
+    const edgeMigration = migrateDownstreamEdgesOnSupersede(repo, oldWork.id, newWork.id, {
+      reason,
+    })
+
+    // Unlock any downstream `blocked` Works that now have 0 unfinished blockers (e.g.
+    // oldWork -> newWork removed, cycle-skipped edges removed, or newWork already terminal).
+    unlockDownstreamWorks(repo, oldWork.id, actor)
+    for (const candidateId of new Set<WorkId>(edgeMigration.removedOldEdgeTargetIds)) {
+      const candidate = repo.getWork(candidateId)
+      if (!candidate || candidate.status !== 'blocked') continue
+      const hasUnfinishedBlocker = repo
+        .listEdges(candidate.id, { direction: 'in', kind: 'blocks' })
+        .some((e) => {
+          const blocker = repo.getWork(e.fromId)
+          return blocker !== null && !isTerminalWorkStatus(blocker.status)
+        })
+      if (hasUnfinishedBlocker) continue
+      const hasActiveConflict = repo
+        .listEdges(candidate.id, { direction: 'both', kind: 'contradicts' })
+        .some((e) => {
+          const peerId = e.fromId === candidate.id ? e.toId : e.fromId
+          const peer = repo.getWork(peerId)
+          return peer !== null && peer.status !== 'superseded' && peer.status !== 'composted'
+        })
+      if (hasActiveConflict) continue
+      repo.updateWork(candidate.id, { status: 'ready' })
+      repo.appendEvent({
+        workId: candidate.id,
+        actor,
+        type: 'work.unblocked',
+        payload: {
+          workId: candidate.id,
+          unblockedBy: oldWork.id,
+          reason: 'supersede_edge_cleanup',
+        },
+      })
+    }
+
     repo.appendEvent({
       workId: oldWork.id,
       actor,
@@ -506,6 +630,9 @@ export function supersedeWork(
         cancelledRunIds,
         staleWorkIds,
         staleArtifactIds: [...staleArtifactIdSet],
+        migratedBlockTargetIds: edgeMigration.migratedEdges.map((e) => e.toId),
+        skippedCycleTargetIds: edgeMigration.skippedCycleTargetIds,
+        skippedDuplicateTargetIds: edgeMigration.skippedDuplicateTargetIds,
       },
     })
 
@@ -515,6 +642,7 @@ export function supersedeWork(
       edge,
       staleWorkIds,
       staleArtifactIds: [...staleArtifactIdSet],
+      migratedEdges: edgeMigration.migratedEdges,
     }
   })
 }

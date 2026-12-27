@@ -9,10 +9,12 @@ import type {
   WorkStatus,
 } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import { buildFrictionChecklist } from "./work-view-utils";
 
 export interface WorkFrictionPayload {
   readonly action: WorkActionType;
   readonly work: WorkRecordDto;
+  readonly batchWorks?: readonly WorkRecordDto[];
   readonly card?: WorkGlassBoxCardDto;
   readonly toStatus?: WorkStatus;
   readonly resolution?: WorkConflictResolution;
@@ -52,46 +54,6 @@ const RESOLUTION_LABEL: Readonly<Record<WorkConflictResolution, string>> = {
   supersede_peer: "采用当前方案（替换对方方案）",
   keep_both: "保留双方（解除分歧标记）",
 };
-
-function buildConfirmChecklist(
-  action: WorkActionType,
-  card: WorkGlassBoxCardDto | undefined,
-  explicitChecklist?: readonly string[],
-): readonly string[] {
-  if (explicitChecklist && explicitChecklist.length > 0) {
-    return explicitChecklist;
-  }
-  const cardChecklist = card?.l1.actions.find(
-    (a) =>
-      (action === "approve" && a.id === "approve") ||
-      (action === "redirect" && a.id === "redirect") ||
-      (action === "compost" && a.id === "compost") ||
-      (action === "supersede" && a.id === "supersede") ||
-      (action === "resolve_conflict" && a.primary === true),
-  )?.requiresChecklist;
-  if (cardChecklist && cardChecklist.length > 0) {
-    return cardChecklist;
-  }
-  if (action === "compost") {
-    return [
-      "已确认该工作项不再推进，归档后仍可查看历史记录",
-      "已知晓关联中的后台任务将被停止（无法自动恢复）",
-    ];
-  }
-  if (action === "supersede") {
-    return [
-      "已确认新方案覆盖当前目标或已明确变更边界",
-      "已知晓当前项将标记为已替换，关联下游会收到更新提醒",
-    ];
-  }
-  if (action === "resolve_conflict") {
-    return [
-      "已对比双方方案的依据与影响范围",
-      "确认按所选方式解决分歧并继续推进",
-    ];
-  }
-  return ["已复核该重要操作的影响范围与相关依据"];
-}
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -138,7 +100,7 @@ export function WorkFrictionConfirm({
   const titleId = useId();
   const modalRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const checklist = buildConfirmChecklist(
+  const checklist = buildFrictionChecklist(
     request.action,
     request.card,
     request.explicitChecklist,
@@ -224,6 +186,16 @@ export function WorkFrictionConfirm({
     });
   };
 
+  const batchWorks =
+    request.batchWorks && request.batchWorks.length > 1
+      ? request.batchWorks
+      : null;
+  const modalTitle = batchWorks
+    ? request.action === "compost"
+      ? `批量放弃并归档 (${batchWorks.length} 项)`
+      : `${ACTION_TITLE[request.action] ?? "确认重要操作"} (${batchWorks.length} 项)`
+    : (ACTION_TITLE[request.action] ?? "确认重要操作");
+
   return (
     <div
       className="work-modal-backdrop"
@@ -244,7 +216,7 @@ export function WorkFrictionConfirm({
           <div className="work-modal-title-row">
             <ShieldAlert size={16} className="work-friction-icon" />
             <h3 id={titleId} className="work-modal-title">
-              {ACTION_TITLE[request.action] ?? "确认重要操作"}
+              {modalTitle}
             </h3>
           </div>
           <button
@@ -263,12 +235,24 @@ export function WorkFrictionConfirm({
 
         <div className="work-modal-body">
           <div className="work-friction-target">
-            <span className="work-friction-target-title">
-              {request.work.title}
-            </span>
-            <span className="work-friction-target-id mono">
-              {request.work.id}
-            </span>
+            {batchWorks ? (
+              <span
+                className="work-friction-target-title"
+                title={batchWorks.map((w) => w.title).join(" / ")}
+              >
+                {`已选 ${batchWorks.length} 项：${batchWorks
+                  .slice(0, 3)
+                  .map((w) => w.title)
+                  .join("、")}${batchWorks.length > 3 ? " 等" : ""}`}
+              </span>
+            ) : (
+              <span
+                className="work-friction-target-title"
+                title={request.work.id}
+              >
+                {request.work.title}
+              </span>
+            )}
           </div>
 
           {request.card && !request.card.l1.reversible && (
@@ -326,7 +310,7 @@ export function WorkFrictionConfirm({
                 ) : (
                   (request.candidateTargets ?? []).map((cand) => (
                     <option key={cand.id} value={cand.id}>
-                      {cand.title} ({cand.id})
+                      {cand.title}
                     </option>
                   ))
                 )}

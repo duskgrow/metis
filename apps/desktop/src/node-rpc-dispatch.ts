@@ -31,12 +31,15 @@ import {
   parseWorkCadence,
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
+  parseWorkDispatchIsolationMode,
   parseWorkDispatchRoleId,
   parseWorkEdgeKind,
+  parseWorkEdgeSource,
   parseWorkIntakeMode,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkModelTier,
+  parseWorkSizingTier,
   parseWorkStatus,
   parseWorkTriageAction,
   parseWorkWorkspaceDriverKind,
@@ -64,10 +67,13 @@ import {
   type WorkAskPromoteRequest,
   type WorkAskQuoteContextDto,
   type WorkAskRequest,
+  type WorkAutopilotUpdateRequest,
   type WorkCreateRequest,
+  type WorkDecompositionProposalDto,
   type WorkDispatchRequest,
   type WorkEdgeMutateRequest,
   type WorkEvolveRequest,
+  type WorkExpectedOutputDto,
   type WorkFrictionAckDto,
   type WorkGuardOverrideDto,
   type WorkId,
@@ -115,6 +121,7 @@ import {
 } from "./node-rpc-helpers.js";
 import {
   buildLegacyAcpPromptBlocks,
+  buildUnsupportedWorkAutopilot,
   buildUnsupportedWorkBridge,
   buildUnsupportedWorkCoordinator,
   buildUnsupportedWorkDigest,
@@ -148,6 +155,17 @@ import {
 import type { NodeWaterfallRegistry } from "./node-rpc-waterfall.js";
 
 export { toNodeRpcError } from "./node-rpc-helpers.js";
+
+const activeWorkStreamPolls = new Map<string, AbortController>();
+
+/** Aborts any in-flight `work:stream` long-poll for the given nodeId (used on disconnect/dispose). */
+export function abortWorkStreamPoll(nodeId: string): void {
+  const active = activeWorkStreamPolls.get(nodeId);
+  if (active) {
+    activeWorkStreamPolls.delete(nodeId);
+    active.abort();
+  }
+}
 
 export interface DispatchNodeRpcContext {
   readonly handle: MetisNodeHandle;
@@ -982,6 +1000,14 @@ async function dispatchWork(
       const cadence = parseWorkCadence(p.cadence);
       const autonomy = parseWorkAutonomyLevel(p.autonomy);
       const acceptance = parseOptionalStringList(p.acceptance);
+      const blockedByIds = parseOptionalStringList(p.blockedByIds) as
+        | readonly WorkId[]
+        | undefined;
+      const edgeSource = parseWorkEdgeSource(p.edgeSource);
+      const sizingTier =
+        p.sizingTier === null
+          ? null
+          : parseWorkSizingTier(p.sizingTier);
       const req: WorkCreateRequest = {
         title,
         ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
@@ -1011,6 +1037,13 @@ async function dispatchWork(
           ? { anchors: p.anchors as readonly WorkRealityAnchorDto[] }
           : {}),
         ...(isRecord(p.traits) ? { traits: p.traits } : {}),
+        ...(Array.isArray(p.expectedOutputs)
+          ? {
+              expectedOutputs:
+                p.expectedOutputs as readonly WorkExpectedOutputDto[],
+            }
+          : {}),
+        ...(sizingTier !== undefined ? { sizingTier } : {}),
         ...(finiteNum(p, "priorityScore") !== undefined
           ? { priorityScore: finiteNum(p, "priorityScore") }
           : {}),
@@ -1020,6 +1053,11 @@ async function dispatchWork(
         ...(strTrim(p, "parentId")
           ? { parentId: strTrim(p, "parentId") as WorkId }
           : {}),
+        ...(blockedByIds && blockedByIds.length > 0 ? { blockedByIds } : {}),
+        ...(typeof p.skipShaping === "boolean"
+          ? { skipShaping: p.skipShaping }
+          : {}),
+        ...(edgeSource ? { edgeSource } : {}),
         ...(strTrim(p, "runId")
           ? { runId: strTrim(p, "runId") as WorkRunId }
           : {}),
@@ -1086,6 +1124,17 @@ async function dispatchWork(
           ? { anchors: p.anchors as readonly WorkRealityAnchorDto[] }
           : {}),
         ...(isRecord(p.traits) ? { traits: p.traits } : {}),
+        ...(Array.isArray(p.expectedOutputs)
+          ? {
+              expectedOutputs:
+                p.expectedOutputs as readonly WorkExpectedOutputDto[],
+            }
+          : {}),
+        ...(p.sizingTier === null
+          ? { sizingTier: null }
+          : parseWorkSizingTier(p.sizingTier) !== undefined
+            ? { sizingTier: parseWorkSizingTier(p.sizingTier) }
+            : {}),
         ...(finiteNum(p, "priorityScore") !== undefined
           ? { priorityScore: finiteNum(p, "priorityScore") }
           : {}),
@@ -1174,6 +1223,12 @@ async function dispatchWork(
         ...(finiteNum(p, "priorityScore") !== undefined
           ? { priorityScore: finiteNum(p, "priorityScore") }
           : {}),
+        ...(strTrim(p, "blockerWorkId")
+          ? { blockerWorkId: strTrim(p, "blockerWorkId") as WorkId }
+          : {}),
+        ...(isRecord(p.proposal)
+          ? { proposal: p.proposal as unknown as WorkDecompositionProposalDto }
+          : {}),
       };
       try {
         return ok(await workClient.performAction(req));
@@ -1215,12 +1270,19 @@ async function dispatchWork(
       if (!op || !fromId || !toId || !kind) {
         return invalid("missing_work_edge_fields");
       }
+      let source: WorkEdgeMutateRequest["source"];
+      if (p.source !== undefined) {
+        const parsed = parseWorkEdgeSource(p.source);
+        if (!parsed) return invalid("invalid_work_edge_source");
+        source = parsed;
+      }
       const req: WorkEdgeMutateRequest = {
         op,
         fromId,
         toId,
         kind,
         ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
+        ...(source ? { source } : {}),
         ...(strTrim(p, "runId")
           ? { runId: strTrim(p, "runId") as WorkRunId }
           : {}),
@@ -1630,19 +1692,41 @@ async function dispatchWork(
       const waitMs = parseIntOpt(p.waitMs);
       const limit = parseIntOpt(p.limit);
       const projectKey = strTrim(p, "projectKey");
+      const nodeId = handle.nodeId;
+      const prevController = activeWorkStreamPolls.get(nodeId);
+      if (prevController) {
+        prevController.abort();
+      }
+      const controller = new AbortController();
+      activeWorkStreamPolls.set(nodeId, controller);
       try {
-        const res = await workClient.getStream({
-          ...(afterSeq !== undefined ? { afterSeq } : {}),
-          ...(waitMs !== undefined ? { waitMs } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(projectKey ? { projectKey } : {}),
-        });
+        const res = await workClient.getStream(
+          {
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(projectKey ? { projectKey } : {}),
+          },
+          { signal: controller.signal },
+        );
         return ok({ ...res, supported: true as const });
       } catch (error) {
+        if (controller.signal.aborted) {
+          return ok({
+            ok: true,
+            events: [],
+            latestStreamSeq: afterSeq ?? 0,
+            supported: true as const,
+          });
+        }
         if (isRuntimeRouteNotFound(error)) {
           return ok(buildUnsupportedWorkStream());
         }
         return toWorkHttpError(error);
+      } finally {
+        if (activeWorkStreamPolls.get(nodeId) === controller) {
+          activeWorkStreamPolls.delete(nodeId);
+        }
       }
     }
     case "work:dispatch": {
@@ -1654,6 +1738,12 @@ async function dispatchWork(
         const parsed = parseWorkDispatchRoleId(p.roleId);
         if (!parsed) return invalid("invalid_work_dispatch_role");
         roleId = parsed;
+      }
+      let isolation: WorkDispatchRequest["isolation"];
+      if (p.isolation !== undefined) {
+        const parsed = parseWorkDispatchIsolationMode(p.isolation);
+        if (!parsed) return invalid("invalid_work_dispatch_isolation");
+        isolation = parsed;
       }
       const acceptance = parseOptionalStringList(p.acceptance);
       const parsedAttachments = parseMetisPromptImageAttachments(
@@ -1680,6 +1770,8 @@ async function dispatchWork(
             }
           : {}),
         ...(roleId ? { roleId } : {}),
+        ...(isolation ? { isolation } : {}),
+        ...(typeof p.planFirst === "boolean" ? { planFirst: p.planFirst } : {}),
         ...(typeof p.createWorktree === "boolean"
           ? { createWorktree: p.createWorktree }
           : {}),
@@ -1702,6 +1794,35 @@ async function dispatchWork(
       };
       try {
         return ok(await workClient.dispatch(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:autopilotGet": {
+      try {
+        const res = await workClient.getAutopilot();
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkAutopilot());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:autopilotUpdate": {
+      if (typeof p.paused !== "boolean") {
+        return invalid("missing_work_autopilot_paused");
+      }
+      const req: WorkAutopilotUpdateRequest = {
+        paused: p.paused,
+        ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.updateAutopilot(req));
       } catch (error) {
         if (isRuntimeRouteNotFound(error)) {
           return buildUnsupportedWorkWriteError();
