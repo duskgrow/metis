@@ -1,4 +1,12 @@
-import { ArrowLeft, Bot, Clock, Cpu, Square } from "lucide-react";
+import {
+  ArrowLeft,
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Cpu,
+  Square,
+} from "lucide-react";
 import {
   formatCompactTokenCount,
   formatDurationMs,
@@ -11,6 +19,8 @@ import { useLiveElapsedMs } from "./useLiveElapsedMs";
 export interface SubagentInstrumentBarProps {
   readonly session: SessionItem;
   readonly parentSessionTitle?: string;
+  readonly siblingSubagents?: readonly SessionItem[];
+  readonly onSelectSibling?: (sessionId: string) => void;
   readonly returnLabel?: string;
   readonly returnTitle?: string;
   readonly onStopSubagent?: (sessionId: string) => void;
@@ -44,6 +54,8 @@ export function computeSubagentElapsedMs(
 export function SubagentInstrumentBar({
   session,
   parentSessionTitle,
+  siblingSubagents,
+  onSelectSibling,
   returnLabel,
   returnTitle,
   onStopSubagent,
@@ -96,14 +108,28 @@ export function SubagentInstrumentBar({
     typeof onStopSubagent === "function";
   const parentId = session.parentSessionId?.trim() || "";
   const canReturn = Boolean(onReturnToParent && (parentId || returnLabel));
-  const resolvedReturnLabel = returnLabel ?? "返回主对话";
+  const resolvedReturnLabel = returnLabel ?? "返回父会话";
   const resolvedReturnTitle =
     returnTitle ??
     (parentSessionTitle
-      ? `返回主对话「${parentSessionTitle}」(g p)`
+      ? `返回父会话「${parentSessionTitle}」(g p)`
       : returnLabel
         ? `${returnLabel} (Ctrl+O)`
-        : "返回主对话 (g p)");
+        : "返回父会话 (g p)");
+
+  const siblingCount = siblingSubagents?.length ?? 0;
+  const siblingIndex =
+    siblingSubagents && siblingCount > 1
+      ? siblingSubagents.findIndex((s) => s.id === session.id)
+      : -1;
+  const showSiblingStepper =
+    siblingIndex >= 0 && siblingCount > 1 && typeof onSelectSibling === "function";
+  const prevSibling = showSiblingStepper
+    ? siblingSubagents![(siblingIndex - 1 + siblingCount) % siblingCount]
+    : undefined;
+  const nextSibling = showSiblingStepper
+    ? siblingSubagents![(siblingIndex + 1) % siblingCount]
+    : undefined;
 
   return (
     <div
@@ -155,6 +181,43 @@ export function SubagentInstrumentBar({
       </div>
 
       <div className="subagent-instrument-actions">
+        {showSiblingStepper && prevSibling && nextSibling && (
+          <div
+            className="subagent-sibling-stepper"
+            role="group"
+            aria-label="同级子代理切换"
+            data-testid="subagent-sibling-stepper"
+          >
+            <button
+              type="button"
+              className="subagent-stepper-btn"
+              onClick={() => onSelectSibling!(prevSibling.id)}
+              aria-label="上一个同级子代理 ([ s)"
+              title={`上一个子代理：${prevSibling.subagentLabel || prevSibling.title} ([ s)`}
+              data-testid="subagent-sibling-prev"
+            >
+              <ChevronLeft size={12} aria-hidden="true" />
+              <kbd className="subagent-instrument-kbd mono">[s</kbd>
+            </button>
+            <span
+              className="subagent-stepper-pos mono tnum"
+              data-testid="subagent-sibling-pos"
+            >
+              {siblingIndex + 1}/{siblingCount}
+            </span>
+            <button
+              type="button"
+              className="subagent-stepper-btn"
+              onClick={() => onSelectSibling!(nextSibling.id)}
+              aria-label="下一个同级子代理 (] s)"
+              title={`下一个子代理：${nextSibling.subagentLabel || nextSibling.title} (] s)`}
+              data-testid="subagent-sibling-next"
+            >
+              <kbd className="subagent-instrument-kbd mono">]s</kbd>
+              <ChevronRight size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {canStop && (
           <button
             type="button"

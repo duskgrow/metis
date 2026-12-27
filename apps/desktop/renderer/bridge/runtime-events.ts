@@ -55,6 +55,7 @@ import {
   formatClockTime,
   formatRelativeTime,
 } from "./dsh-normalizers";
+import { tryExtractChoiceQuestionsFromElicitationSchema } from "./ask-question-semantics";
 import {
   formatTokenCount,
   normalizeQuestionItems,
@@ -4036,9 +4037,27 @@ function toDesktopPendingQuestion(
     | "source"
   >,
 ): PendingQuestion {
-  const questions = normalizeQuestionItems(raw.questions, raw.requestId);
-  const firstQuestion = questions[0];
+  let questions = normalizeQuestionItems(raw.questions, raw.requestId);
   const topOptions = normalizeQuestionOptions(raw.options);
+  let mode = raw.mode;
+  let acpFieldMap: PendingQuestion["acpFieldMap"];
+  if (
+    mode === "form" &&
+    raw.schema &&
+    questions.length === 0 &&
+    topOptions.length === 0
+  ) {
+    const extracted = tryExtractChoiceQuestionsFromElicitationSchema(
+      raw.schema,
+      raw.message ?? raw.prompt ?? raw.title,
+    );
+    if (extracted) {
+      questions = extracted.questions;
+      acpFieldMap = extracted.acpFieldMap;
+      mode = "choice";
+    }
+  }
+  const firstQuestion = questions[0];
   const options =
     topOptions.length > 0 ? topOptions : (firstQuestion?.options ?? []);
   const header = raw.header ?? firstQuestion?.header;
@@ -4053,10 +4072,11 @@ function toDesktopPendingQuestion(
     ...(header ? { header } : {}),
     ...(detail ? { detail } : {}),
     ...(multiSelect ? { multiSelect: true } : {}),
-    mode: raw.mode,
+    mode,
     ...(raw.title ? { title: raw.title } : {}),
     ...(raw.message !== undefined ? { message: raw.message } : {}),
     ...(raw.schema ? { schema: raw.schema } : {}),
+    ...(acpFieldMap && acpFieldMap.length > 0 ? { acpFieldMap } : {}),
     ...(raw.url ? { url: raw.url } : {}),
     ...(raw.source ? { source: raw.source } : {}),
     ...(raw.awaitingExternal !== undefined

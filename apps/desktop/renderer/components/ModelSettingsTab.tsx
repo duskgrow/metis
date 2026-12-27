@@ -20,6 +20,7 @@ import type {
 import { CustomProviderForm } from "./CustomProviderForm";
 import { ExternalEnginesSection } from "./ExternalEnginesSection";
 import { FastModelSettingsCard } from "./FastModelSettingsCard";
+import { MetisSelect } from "./primitives/index";
 import {
   formatHostStatusFull,
   formatHostStatusShort,
@@ -462,18 +463,17 @@ export function ModelSettingsTab({
         <section className="st-section">
           <div className="st-row st-row-top">
             <span className="st-row-label">目标节点</span>
-            <select
+            <MetisSelect
               className="st-select"
               aria-label="目标节点"
+              size="sm"
               value={nodeId}
-              onChange={(e) => onChangeNodeId(e.target.value)}
-            >
-              {snapshot.hosts.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name} ({formatHostStatusShort(h.status)})
-                </option>
-              ))}
-            </select>
+              options={snapshot.hosts.map((h) => ({
+                value: h.id,
+                label: `${h.name} (${formatHostStatusShort(h.status)})`,
+              }))}
+              onChange={(nextNodeId) => onChangeNodeId(nextNodeId)}
+            />
           </div>
         </section>
       )}

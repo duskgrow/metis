@@ -24,6 +24,7 @@ import type {
   ModelCatalogEntry,
 } from "../bridge/types";
 import { CodeSurface } from "./code-surface/CodeSurface";
+import { MetisSelect, type MetisSelectOption } from "./primitives/index";
 import { formatHostStatusShort } from "./host-status-utils";
 import {
   PermissionRuleList,
@@ -868,13 +869,17 @@ function RoleFormBody({
         {runtimeOpen && (
           <div className="st-field-grid">
             <label className="st-field-label" htmlFor={`role-eng-${draft.id}`}>引擎亲和性</label>
-            <select
+            <MetisSelect
               id={`role-eng-${draft.id}`}
               className="st-select st-field-grow"
               aria-label="引擎亲和性"
+              size="sm"
               value={draft.engine}
-              onChange={(e) => {
-                const nextEngine = e.target.value;
+              options={engineOptions.map((opt) => ({
+                value: opt.id,
+                label: opt.label,
+              }))}
+              onChange={(nextEngine) => {
                 const nextModelEntry = customModelMode
                   ? null
                   : findCatalogModelForRoleDraft(draft.model, modelCatalog, nextEngine);
@@ -883,25 +888,36 @@ function RoleFormBody({
                   : draft.effort;
                 onChangeDraft({ ...draft, engine: nextEngine, effort: nextEffort });
               }}
-            >
-              {engineOptions.map((opt) => (
-                <option key={opt.id || "default"} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
+            />
 
             <label className="st-field-label" htmlFor={`role-mod-${draft.id}`}>偏好模型</label>
             <div className="st-field-stack">
-              <select
+              <MetisSelect
                 id={`role-mod-${draft.id}`}
                 className="st-select st-field-grow"
                 aria-label="偏好模型"
+                data-testid={`role-preferred-model-${draft.id}`}
+                size="sm"
+                searchable
                 value={modelSelectValue}
-                onChange={(e) => {
-                  if (e.target.value === CUSTOM_MODEL_SENTINEL) {
+                options={[
+                  { value: "", label: "跟随会话模型" },
+                  ...catalogGroups.flatMap<MetisSelectOption>((group) =>
+                    group.models.map((m) => ({
+                      value: formatRolePresetModelOptionValue(m, modelCatalog),
+                      label: `${m.displayName} (${m.id})`,
+                      group: group.providerName,
+                      keywords: `${group.provider} ${group.providerName} ${m.id} ${m.displayName}`,
+                    })),
+                  ),
+                  { value: CUSTOM_MODEL_SENTINEL, label: "自定义模型 ID…" },
+                ]}
+                onChange={(nextVal) => {
+                  if (nextVal === CUSTOM_MODEL_SENTINEL) {
                     setCustomModelMode(true);
                   } else {
                     setCustomModelMode(false);
-                    const nextModel = e.target.value;
+                    const nextModel = nextVal;
                     const nextEntry = findCatalogModelForRoleDraft(nextModel, modelCatalog);
                     const nextEngine =
                       nextEntry &&
@@ -920,22 +936,7 @@ function RoleFormBody({
                     });
                   }
                 }}
-              >
-                <option value="">跟随会话模型</option>
-                {catalogGroups.map((group) => (
-                  <optgroup key={group.provider} label={group.providerName}>
-                    {group.models.map((m) => (
-                      <option
-                        key={`${m.provider}/${m.id}`}
-                        value={formatRolePresetModelOptionValue(m, modelCatalog)}
-                      >
-                        {m.displayName} ({m.id})
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-                <option value={CUSTOM_MODEL_SENTINEL}>自定义模型 ID…</option>
-              </select>
+              />
               {modelSelectValue === CUSTOM_MODEL_SENTINEL && (
                 <input
                   type="text"
@@ -1038,25 +1039,26 @@ function RoleFormBody({
                         })}
                       </div>
                     ) : (
-                      <select
+                      <MetisSelect
                         id={`role-eff-${draft.id}`}
                         className="st-select st-field-grow"
                         aria-label="推理力度"
+                        size="sm"
                         value={
                           resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) ?? ""
                         }
-                        onChange={(e) => onChangeDraft({ ...draft, effort: e.target.value })}
-                      >
-                        <option value="">跟随默认</option>
-                        {selectedCatalogModel.reasoning.levels.map((lvl) => (
-                          <option key={lvl.id} value={lvl.id}>
-                            {lvl.label}
-                            {lvl.fullLabel && lvl.fullLabel !== lvl.label
-                              ? ` (${lvl.fullLabel})`
-                              : ""}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          { value: "", label: "跟随默认" },
+                          ...selectedCatalogModel.reasoning.levels.map((lvl) => ({
+                            value: lvl.id,
+                            label:
+                              lvl.fullLabel && lvl.fullLabel !== lvl.label
+                                ? `${lvl.label} (${lvl.fullLabel})`
+                                : lvl.label,
+                          })),
+                        ]}
+                        onChange={(nextEffort) => onChangeDraft({ ...draft, effort: nextEffort })}
+                      />
                     )}
                     {draft.effort.trim() &&
                       resolveRolePresetEffortForModel(draft.effort, selectedCatalogModel) === undefined && (
@@ -1088,16 +1090,18 @@ function RoleFormBody({
             )}
 
             <label className="st-field-label" htmlFor={`role-wr-${draft.id}`}>Work 角色</label>
-            <select
+            <MetisSelect
               id={`role-wr-${draft.id}`}
               className="st-select st-field-grow"
+              aria-label="Work 角色"
+              size="sm"
               value={draft.workRole}
-              onChange={(e) => onChangeDraft({ ...draft, workRole: e.target.value })}
-            >
-              {workRoleOptions.map((opt) => (
-                <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
+              options={workRoleOptions.map((opt) => ({
+                value: opt.id,
+                label: opt.label,
+              }))}
+              onChange={(nextWorkRole) => onChangeDraft({ ...draft, workRole: nextWorkRole })}
+            />
 
             <span className="st-field-label">默认组件</span>
             <div>
@@ -1182,32 +1186,36 @@ function RoleFormBody({
         {dispatchOpen && (
           <div className="st-field-grid">
             <label className="st-field-label" htmlFor={`role-cat-${draft.id}`}>角色定位</label>
-            <select
+            <MetisSelect
               id={`role-cat-${draft.id}`}
               className="st-select st-field-grow"
+              aria-label="角色定位"
+              size="sm"
               value={draft.dispatchCategory}
-              onChange={(e) =>
-                onChangeDraft({ ...draft, dispatchCategory: e.target.value as MetisRoleDispatchCategory | "" })
+              options={ROLE_CATEGORY_OPTIONS.map((opt) => ({
+                value: opt.id as MetisRoleDispatchCategory | "",
+                label: opt.label,
+              }))}
+              onChange={(nextCat) =>
+                onChangeDraft({ ...draft, dispatchCategory: nextCat })
               }
-            >
-              {ROLE_CATEGORY_OPTIONS.map((opt) => (
-                <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
+            />
 
             <label className="st-field-label" htmlFor={`role-cost-${draft.id}`}>成本档位</label>
-            <select
+            <MetisSelect
               id={`role-cost-${draft.id}`}
               className="st-select st-field-grow"
+              aria-label="成本档位"
+              size="sm"
               value={draft.dispatchCostTier}
-              onChange={(e) =>
-                onChangeDraft({ ...draft, dispatchCostTier: e.target.value as MetisRoleCostTier | "" })
+              options={ROLE_COST_TIER_OPTIONS.map((opt) => ({
+                value: opt.id as MetisRoleCostTier | "",
+                label: opt.label,
+              }))}
+              onChange={(nextCost) =>
+                onChangeDraft({ ...draft, dispatchCostTier: nextCost })
               }
-            >
-              {ROLE_COST_TIER_OPTIONS.map((opt) => (
-                <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
+            />
 
             <span className="st-field-label">允许被委派</span>
             <div>
@@ -1271,15 +1279,21 @@ function RoleFormBody({
                   {defaultCapIds.map((capId) => (
                     <div key={capId} className="st-default-row">
                       <span className="st-default-label" title={capId}>{formatCapabilityLabel(capId)}</span>
-                      <select
+                      <MetisSelect
                         className="st-select st-default-select"
                         aria-label={`${formatCapabilityLabel(capId)} 默认权限`}
+                        size="xs"
+                        minMenuWidth={128}
                         value={draft.defaults[capId] ?? ""}
-                        onChange={(e) => setCapabilityDefault(capId, e.target.value)}
-                      >
-                        <option value="">继承默认</option>
-                        {EFFECT_OPTIONS.map((eff) => <option key={eff.id} value={eff.id}>{eff.label}</option>)}
-                      </select>
+                        options={[
+                          { value: "", label: "继承默认" },
+                          ...EFFECT_OPTIONS.map((eff) => ({
+                            value: eff.id,
+                            label: eff.label,
+                          })),
+                        ]}
+                        onChange={(nextVal) => setCapabilityDefault(capId, nextVal)}
+                      />
                     </div>
                   ))}
                 </div>
@@ -1653,11 +1667,17 @@ export function SettingsRolesTab({
         <section className="st-section">
           <div className="st-row st-row-top">
             <span className="st-row-label">目标节点</span>
-            <select className="st-select" aria-label="目标节点" value={nodeId} onChange={(e) => onChangeNodeId(e.target.value)}>
-              {snapshot.hosts.map((h) => (
-                <option key={h.id} value={h.id}>{h.name} ({formatHostStatusShort(h.status)})</option>
-              ))}
-            </select>
+            <MetisSelect
+              className="st-select"
+              aria-label="目标节点"
+              size="sm"
+              value={nodeId}
+              options={snapshot.hosts.map((h) => ({
+                value: h.id,
+                label: `${h.name} (${formatHostStatusShort(h.status)})`,
+              }))}
+              onChange={(nextNodeId) => onChangeNodeId(nextNodeId)}
+            />
           </div>
         </section>
       )}

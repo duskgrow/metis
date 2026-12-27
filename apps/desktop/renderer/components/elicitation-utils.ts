@@ -3,6 +3,8 @@ import {
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
 } from "@metis/protocol/runtime";
+import type { QuestionAnswerDraft } from "../bridge/ask-question-semantics";
+import type { PendingQuestionOption } from "../bridge/types-session";
 
 export type ElicitationFormValues = Record<string, unknown>;
 
@@ -193,4 +195,109 @@ export function validateElicitationForm(
     errors,
     content,
   };
+}
+
+/**
+ * Orthogonal 3-state option toggle for AskUser choice cards:
+ * - Multi-select: toggles `label` in `selected` without touching `custom`.
+ * - Single-select: clicking an unselected option selects it while preserving
+ *   `custom`; clicking an already-selected option deselects it (`selected: []`)
+ *   so the user can submit a custom-only answer.
+ */
+export function applyQuestionOptionToggle(
+  existing: QuestionAnswerDraft,
+  label: string,
+  isMultiSelect: boolean,
+): QuestionAnswerDraft {
+  const alreadySelected = existing.selected.includes(label);
+  if (isMultiSelect) {
+    const nextSelected = alreadySelected
+      ? existing.selected.filter((item) => item !== label)
+      : [...existing.selected, label];
+    return {
+      selected: nextSelected,
+      custom: existing.custom,
+    };
+  }
+  return {
+    selected: alreadySelected ? [] : [label],
+    custom: existing.custom,
+  };
+}
+
+/**
+ * Orthogonal custom/supplement text update: preserves `selected` in BOTH
+ * single-select and multi-select modes.
+ */
+export function applyQuestionCustomInput(
+  existing: QuestionAnswerDraft,
+  custom: string,
+): QuestionAnswerDraft {
+  return {
+    selected: existing.selected,
+    custom,
+  };
+}
+
+const COMPACT_TWO_COL_MAX_LABEL_LEN = 26;
+const NARROW_SINGLE_COL_WIDTH_PX = 560;
+
+/**
+ * Adaptive layout selector for AskUser options:
+ * Use a comfortable full-width single-column list when any option carries a
+ * description (`detail`), has a label longer than 26 chars, has <= 1 option,
+ * or the card container is narrower than 560px. Use a compact 2-column grid
+ * only for short, detail-free options in wider viewports.
+ */
+export function shouldUseSingleColumnQuestionOptions(
+  options: readonly PendingQuestionOption[],
+  containerWidth?: number,
+): boolean {
+  if (options.length <= 1) return true;
+  if (
+    typeof containerWidth === "number" &&
+    Number.isFinite(containerWidth) &&
+    containerWidth > 0 &&
+    containerWidth < NARROW_SINGLE_COL_WIDTH_PX
+  ) {
+    return true;
+  }
+  for (const opt of options) {
+    if (opt.detail && opt.detail.trim().length > 0) return true;
+    if (opt.label.trim().length > COMPACT_TWO_COL_MAX_LABEL_LEN) return true;
+  }
+  return false;
+}
+
+export function resolveQuestionCustomPlaceholder(
+  hasOptions: boolean,
+  selectedCount: number,
+): string {
+  if (!hasOptions) return "输入回答…";
+  return selectedCount > 0
+    ? "补充额外说明或约束（可选，将随所选方案一并发送）…"
+    : "不选上方方案，直接输入自定义回答…";
+}
+
+export function resolveQuestionSubmitCopy(
+  draft: QuestionAnswerDraft,
+  isMultiSelect: boolean,
+): { readonly label: string; readonly canSubmit: boolean } {
+  const hasSelected = draft.selected.length > 0;
+  const hasCustom = draft.custom.trim().length > 0;
+  if (hasSelected && hasCustom) {
+    return { label: "提交选择与补充", canSubmit: true };
+  }
+  if (hasSelected && !hasCustom) {
+    return {
+      label: isMultiSelect
+        ? `提交选择 (${draft.selected.length})`
+        : "提交选择",
+      canSubmit: true,
+    };
+  }
+  if (!hasSelected && hasCustom) {
+    return { label: "提交自定义回答", canSubmit: true };
+  }
+  return { label: "提交选择", canSubmit: false };
 }

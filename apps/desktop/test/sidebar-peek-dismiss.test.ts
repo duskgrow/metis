@@ -940,12 +940,23 @@ function mountSidebar(opts: MountOptions) {
     children: React.ReactNode;
   }) {
     const { bridge } = useMetisBridge();
+    bridge.deleteSession = async (id, deleteOpts) => {
+      archivedCalls.push({ id, force: deleteOpts?.force });
+      if (opts.archiveSessionImpl) {
+        return opts.archiveSessionImpl(id, deleteOpts);
+      }
+      currentSnapshot = {
+        ...currentSnapshot,
+        sessions: currentSnapshot.sessions.filter((s) => s.id !== id),
+      };
+      setSnapshotExternal?.(currentSnapshot);
+      return { ok: true };
+    };
     bridge.archiveSession = async (id, archiveOpts) => {
       archivedCalls.push({ id, force: archiveOpts?.force });
       if (opts.archiveSessionImpl) {
         return opts.archiveSessionImpl(id, archiveOpts);
       }
-      // Default: archive session in snapshot and return ok
       currentSnapshot = {
         ...currentSnapshot,
         sessions: currentSnapshot.sessions.map((s) =>
@@ -994,9 +1005,9 @@ function mountSidebar(opts: MountOptions) {
   });
 
   const hoverRow = (sessionId: string) => {
-    const row = container.querySelector(
-      `[data-session-id="${sessionId}"]`,
-    );
+    const row =
+      container.querySelector(`.session-row[data-session-id="${sessionId}"]`) ??
+      container.querySelector(`[data-session-id="${sessionId}"]`);
     assert.ok(row, `Expected row for ${sessionId}`);
     act(() => {
       row.dispatchEvent(
@@ -1078,10 +1089,10 @@ test("hovering an inactive idle session >= 700ms shows peek card and clicking in
     assert.ok(peekCard, "peek card should appear at 700ms");
     assert.match(peekCard.textContent, /Idle To Archive/);
 
-    // Click inline Archive button without firing mouseleave on the row
-    const archiveBtn = row.querySelector('button[aria-label="归档会话"]');
-    assert.ok(archiveBtn, "inline archive button should exist");
-    h.clickElement(archiveBtn);
+    // Click inline Delete button without firing mouseleave on the row
+    const deleteBtn = row.querySelector('button[aria-label="删除对话"]');
+    assert.ok(deleteBtn, "inline delete button should exist");
+    h.clickElement(deleteBtn);
 
     // Must dismiss immediately, even before async archive resolves
     assert.equal(
@@ -1147,9 +1158,9 @@ test("clicking inline Archive on a session with a busy subagent opens ArchiveCon
     h.advance(700);
     assert.ok(h.getPeekCard(), "peek card should appear for inactive parent");
 
-    const archiveBtn = row.querySelector('button[aria-label="归档会话"]');
-    assert.ok(archiveBtn, "idle parent row should expose inline archive button");
-    h.clickElement(archiveBtn);
+    const deleteBtn = row.querySelector('button[aria-label="删除对话"]');
+    assert.ok(deleteBtn, "idle parent row should expose inline delete button");
+    h.clickElement(deleteBtn);
 
     assert.ok(
       h.container.querySelector('[data-testid="archive-confirm-modal"]'),
@@ -1191,10 +1202,10 @@ test("clicking inline Archive when backend returns requiresConfirm dismisses pee
     h.advance(700);
     assert.ok(h.getPeekCard(), "peek card should appear at 700ms");
 
-    const archiveBtn = row.querySelector('button[aria-label="归档会话"]');
-    assert.ok(archiveBtn);
+    const deleteBtn = row.querySelector('button[aria-label="删除对话"]');
+    assert.ok(deleteBtn);
     await act(async () => {
-      archiveBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+      deleteBtn.dispatchEvent(new MiniEvent("click", { bubbles: true }));
       await Promise.resolve();
     });
 
@@ -1361,7 +1372,7 @@ test("collapsing workspace group in project view or subagent group dismisses pee
     h.clickElement(togglePill);
 
     assert.equal(
-      h.container.querySelector('[data-session-id="s-sub"]') === null,
+      h.container.querySelector('.session-row[data-session-id="s-sub"]') === null,
       true,
       "subagent row should collapse",
     );
@@ -1371,16 +1382,10 @@ test("collapsing workspace group in project view or subagent group dismisses pee
       "peek card must dismiss when subagent parent collapses",
     );
 
-    // 2. Switch to project view and collapse workspace group
-    const projectBtn = h.container
-      .querySelectorAll(".segmented-mini button")
-      .find((btn) => btn.textContent.includes("按项目"));
-    assert.ok(projectBtn, "project group-by button should exist");
-    h.clickElement(projectBtn);
-
+    // 2. Collapse workspace group in unified workspace hierarchy tree
     h.hoverRow("s-parent");
     h.advance(700);
-    assert.ok(h.hasPeekCard(), "peek card should appear in project view");
+    assert.ok(h.hasPeekCard(), "peek card should appear in workspace tree");
 
     const chevron = h.container.querySelector("button.ws-tree-chevron");
     assert.ok(chevron, "workspace collapse chevron should exist");
@@ -1696,49 +1701,28 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
   });
 
   try {
-    // 1. Verify 4 status buckets in exact order
-    const groups = h.container.querySelectorAll("[data-status-group]");
-    assert.deepEqual(
-      groups.map((g) => g.getAttribute("data-status-group")),
-      ["attention", "running", "unread", "recent"],
-    );
-    const groupTitles = groups.map(
-      (g) => g.querySelector(".session-group-title")?.textContent ?? "",
-    );
-    assert.deepEqual(groupTitles, ["待处理", "运行中", "待查看", "近期活跃"]);
-
-    // Unread group sorted newest first
-    const unreadRows = groups[2]!.querySelectorAll("[data-session-id]");
-    assert.deepEqual(
-      unreadRows.map((r) => r.getAttribute("data-session-id")),
-      ["s-unread-new", "s-unread-old"],
-    );
-
-    // Unread dot + bold title present on unread rows, no pin icon on pinned idle row
-    const unreadDot = unreadRows[0]!.querySelector(
+    // 1. Verify unified workspace tree renders zero obsolete status groups, unread dot, and no pin icon
+    assert.equal(h.container.querySelectorAll("[data-status-group]").length, 0);
+    const unreadRow = h.container.querySelector('.session-row[data-session-id="s-unread-new"]');
+    assert.ok(unreadRow, "unread session row should render");
+    const unreadDot = unreadRow.querySelector(
       '[data-testid="session-unread-dot"]',
     );
     assert.ok(unreadDot, "unread row must render unread status dot");
     assert.equal(unreadDot.getAttribute("title"), "已完成，待查看");
     assert.ok(
-      unreadRows[0]!.querySelector(".session-title.unread"),
+      unreadRow.querySelector(".session-title.unread"),
       "unread row must have bold .session-title.unread",
     );
-
-    // Recent group ignores pinned flag and sorts by updatedAtMs descending
-    const recentRows = groups[3]!.querySelectorAll("[data-session-id]");
-    assert.deepEqual(
-      recentRows.map((r) => r.getAttribute("data-session-id")),
-      ["s-recent-newer", "s-recent-pinned"],
-    );
+    const pinnedRow = h.container.querySelector('.session-row[data-session-id="s-recent-pinned"]');
     assert.equal(
-      recentRows[1]!.querySelector(".pin-slot-icon"),
+      pinnedRow?.querySelector(".pin-slot-icon") ?? null,
       null,
       "pinned session must not render pin slot icon",
     );
 
     // 2. Verify live 1s subagent duration tick advances calmly in whole seconds
-    const subRow = h.container.querySelector('[data-session-id="s-sub-run"]');
+    const subRow = h.container.querySelector('.session-row[data-session-id="s-sub-run"]');
     assert.ok(subRow, "running subagent row should auto-expand and be visible");
     const metricBefore =
       subRow.querySelector(".session-metric.metric-working")?.textContent ?? "";
@@ -1748,7 +1732,7 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
     h.advance(3_000);
     const metricAfter =
       h.container
-        .querySelector('[data-session-id="s-sub-run"]')
+        .querySelector('.session-row[data-session-id="s-sub-run"]')
         ?.querySelector(".session-metric.metric-working")?.textContent ?? "";
     assert.match(metricAfter, /^\d+s$/);
     const secAfter = Number(metricAfter.replace(/s$/, ""));
@@ -1757,15 +1741,9 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
       `expected running subagent duration to advance by >=2s (${metricBefore} -> ${metricAfter})`,
     );
 
-    // 3. Switch to project view and verify priority ordering within workspace
-    const projectBtn = h.container
-      .querySelectorAll(".segmented-mini button")
-      .find((btn) => btn.textContent.includes("按项目"));
-    assert.ok(projectBtn);
-    h.clickElement(projectBtn);
-
+    // 3. Verify priority ordering within unified workspace tree
     const projectSessionIds = h.container
-      .querySelectorAll(".ws-tree-group [data-session-id]")
+      .querySelectorAll(".ws-tree-group .session-row[data-session-id]")
       .filter((el) => el.getAttribute("data-subagent") !== "true")
       .map((el) => el.getAttribute("data-session-id"));
     assert.deepEqual(projectSessionIds, [

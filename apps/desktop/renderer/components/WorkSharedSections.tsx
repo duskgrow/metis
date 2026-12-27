@@ -28,6 +28,7 @@ import type {
   WorkStageReadyHintDto,
 } from "@metis/protocol";
 import { useMetisBridge } from "../bridge/context";
+import { MetisCheckbox } from "./primitives/index";
 import { buildSafeImageDataUrl } from "../bridge/media-attachments";
 import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
@@ -1754,10 +1755,10 @@ export function WorkStageBar({
                               className="wk-handoff-iso-row"
                               data-testid={`work-stage-bar-isolation-toggle-${variant}`}
                             >
-                              <input
-                                type="checkbox"
+                              <MetisCheckbox
                                 checked={isolateChecked}
-                                onChange={(e) => setIsolateChecked(e.target.checked)}
+                                onChange={(checked) => setIsolateChecked(checked)}
+                                ariaLabel="隔离分支"
                               />
                               <span className="wk-handoff-iso-copy">
                                 <strong>
@@ -1814,10 +1815,10 @@ export function WorkStageBar({
                     }
                     data-testid={`work-stage-bar-isolation-toggle-${variant}`}
                   >
-                    <input
-                      type="checkbox"
+                    <MetisCheckbox
                       checked={isolateChecked}
-                      onChange={(e) => setIsolateChecked(e.target.checked)}
+                      onChange={(checked) => setIsolateChecked(checked)}
+                      ariaLabel="隔离分支"
                     />
                     <GitBranch size={10} aria-hidden="true" />
                     <span>隔离分支</span>
@@ -1860,10 +1861,10 @@ export function WorkStageBar({
                         }
                         data-testid={`work-stage-bar-isolation-toggle-${variant}`}
                       >
-                        <input
-                          type="checkbox"
+                        <MetisCheckbox
                           checked={isolateChecked}
-                          onChange={(e) => setIsolateChecked(e.target.checked)}
+                          onChange={(checked) => setIsolateChecked(checked)}
+                          ariaLabel="隔离分支"
                         />
                         <GitBranch size={10} aria-hidden="true" />
                         <span>隔离分支</span>
@@ -2655,10 +2656,10 @@ export function WorkInlineDecisionStrip({
                   }
                   data-testid="work-decision-ready-isolation"
                 >
-                  <input
-                    type="checkbox"
+                  <MetisCheckbox
                     checked={isolateChecked}
-                    onChange={(e) => setIsolateChecked(e.target.checked)}
+                    onChange={(checked) => setIsolateChecked(checked)}
+                    ariaLabel="隔离分支"
                   />
                   <GitBranch size={10} aria-hidden="true" />
                   <span>隔离分支</span>
@@ -2735,10 +2736,10 @@ export function WorkInlineDecisionStrip({
                 }
                 data-testid="work-decision-shaping-isolation"
               >
-                <input
-                  type="checkbox"
+                <MetisCheckbox
                   checked={isolateChecked}
-                  onChange={(e) => setIsolateChecked(e.target.checked)}
+                  onChange={(checked) => setIsolateChecked(checked)}
+                  ariaLabel="隔离分支"
                 />
                 <GitBranch size={10} aria-hidden="true" />
                 <span>隔离分支</span>

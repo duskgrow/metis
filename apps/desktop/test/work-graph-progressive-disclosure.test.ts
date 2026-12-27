@@ -1283,10 +1283,10 @@ test("P2-D: Full App L0 -> L2 (1-hop neighborhood + sessionless Inspector) -> L3
 
     // Close inspector before drilling to L3
     await act(async () => {
-      inspector!.querySelector('button[aria-label="关闭审阅面板"]')!.click();
+      container.querySelector('[data-testid="right-dock-close"]')!.click();
     });
 
-    // 4. Drill down from L2 WorkItemHomeView to L3 bound session -> verify 4-level breadcrumb
+    // 4. Drill down from L2 WorkItemHomeView to L3 bound session -> verify global TopBar 5-level breadcrumb
     const boundSessionBtn = home!.querySelector(
       '[data-testid="work-home-sessions-section"] .bridge-session-link',
     )!;
@@ -1294,16 +1294,16 @@ test("P2-D: Full App L0 -> L2 (1-hop neighborhood + sessionless Inspector) -> L3
     await act(async () => {
       boundSessionBtn.click();
     });
-    const bridgeBtn = container.querySelector(
-      '[data-testid="thread-work-bridge-btn"]',
+    const overviewBtn = container.querySelector(
+      '[data-testid="topbar-crumb-overview"]',
     );
     assert.ok(
-      bridgeBtn && bridgeBtn.textContent.includes("全局总览"),
-      "L3 ThreadHeader must show 全局总览 root breadcrumb",
+      overviewBtn,
+      "L3 global TopBar must show 全局总览 root Compass breadcrumb",
     );
     assert.ok(
-      container.querySelector('[data-testid="thread-crumb-project-btn"]'),
-      "L3 ThreadHeader must show clickable <项目> breadcrumb segment",
+      container.querySelector('[data-testid="topbar-crumb-project"]'),
+      "L3 global TopBar must show clickable <项目> breadcrumb segment",
     );
 
     // 5. Press Mod+[ twice (L3 -> L2 -> L0) and verify exact L0 zoom restored!

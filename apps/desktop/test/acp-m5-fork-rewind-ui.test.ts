@@ -497,7 +497,7 @@ test("ThreadHeader renders clickable parent fork badge when parent exists and mu
     /<button[^>]*data-testid="thread-fork-lineage-btn"/,
   );
   assert.match(htmlArchivedDshParent, /归档的父会话/);
-  assert.match(htmlArchivedDshParent, /已归档/);
+  assert.match(htmlArchivedDshParent, /Fork #2/);
 });
 
 test("snapshot-clone deep-clones cursorId and fork lineage fields and detects cursorId mutations on prefix and tail messages", () => {

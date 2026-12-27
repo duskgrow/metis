@@ -462,75 +462,33 @@ test('capability pack registry persists atomically to packs.json, validates allo
   const dataDir = createTempDir(cleanup, 'metis-packs-test-')
   const clock = createTestClock('2026-12-21T12:00:00.000Z')
 
-  assert.deepEqual(
-    BUILTIN_CAPABILITY_PACKS.map((p) => p.id),
-    ['code_workspace', 'spaced_review', 'recurring_habits'],
-  )
+  assert.deepEqual(BUILTIN_CAPABILITY_PACKS, [])
 
-  // Reading defaults does not eagerly create packs.json
+  // Capability packs are retired: listCapabilityPacks always returns [] and never creates packs.json
   const initial = listCapabilityPacks(dataDir)
+  assert.deepEqual(initial, [])
   assert.equal(existsSync(join(dataDir, 'packs.json')), false)
-  assert.equal(initial.find((p) => p.id === 'code_workspace')?.installed, true)
-  assert.equal(initial.find((p) => p.id === 'spaced_review')?.installed, false)
-  assert.equal(initial.find((p) => p.id === 'recurring_habits')?.installed, false)
-  assert.deepEqual(initial.find((p) => p.id === 'code_workspace')?.slots, [
-    'inspector.files',
-    'inspector.diff',
-    'dock.terminal',
-    'work.workspace_mount',
-  ])
 
-  // Install spaced_review -> atomic write to packs.json
-  const afterInstall = installCapabilityPack(dataDir, 'spaced_review', { clock })
-  assert.equal(existsSync(join(dataDir, 'packs.json')), true)
-  assert.equal(afterInstall.find((p) => p.id === 'spaced_review')?.installed, true)
-  assert.equal(afterInstall.find((p) => p.id === 'code_workspace')?.installed, true)
+  // Deprecated install/uninstall helpers are safe no-ops returning [] without disk writes
+  assert.deepEqual(installCapabilityPack(dataDir, 'spaced_review', { clock }), [])
+  assert.deepEqual(uninstallCapabilityPack(dataDir, 'code_workspace', { clock }), [])
+  assert.equal(existsSync(join(dataDir, 'packs.json')), false)
 
-  const diskJson = JSON.parse(readFileSync(join(dataDir, 'packs.json'), 'utf8')) as {
-    version: number
-    installed: string[]
-    updatedAt: string
-  }
-  assert.equal(diskJson.version, 1)
-  assert.deepEqual(diskJson.installed, ['code_workspace', 'spaced_review'])
-  assert.equal(diskJson.updatedAt, '2026-12-21T12:00:00.000Z')
-
-  // Uninstall code_workspace -> persisted cleanly
-  clock.advanceMs(5_000)
-  const afterUninstall = uninstallCapabilityPack(dataDir, 'code_workspace', { clock })
-  assert.equal(afterUninstall.find((p) => p.id === 'code_workspace')?.installed, false)
-  assert.equal(afterUninstall.find((p) => p.id === 'spaced_review')?.installed, true)
-
-  // Strict allowlist validation rejects unknown pack IDs
-  assert.throws(
-    () => installCapabilityPack(dataDir, 'unknown_pack', { clock }),
-    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_INVALID_INPUT',
-  )
-  assert.throws(
-    () => uninstallCapabilityPack(dataDir, '../evil', { clock }),
-    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_INVALID_INPUT',
-  )
-
-  // Corrupt packs.json falls back cleanly to defaults without throwing
+  // Legacy/corrupt packs.json on disk is safely ignored and still yields []
   writeFileSync(join(dataDir, 'packs.json'), '{not valid json', 'utf8')
-  const recovered = listCapabilityPacks(dataDir)
-  assert.equal(recovered.find((p) => p.id === 'code_workspace')?.installed, true)
-  assert.equal(recovered.find((p) => p.id === 'spaced_review')?.installed, false)
+  assert.deepEqual(listCapabilityPacks(dataDir), [])
 
-  // In-memory standalone & per-kernel isolation
+  // In-memory & kernel listCapabilityPacks also always return []
   resetInMemoryCapabilityPacks(':memory:')
   cleanup.add(() => resetInMemoryCapabilityPacks(':memory:'))
-  installCapabilityPack(':memory:', 'recurring_habits', { clock })
-  assert.equal(
-    listCapabilityPacks(':memory:').find((p) => p.id === 'recurring_habits')?.installed,
-    true,
-  )
+  assert.deepEqual(installCapabilityPack(':memory:', 'recurring_habits', { clock }), [])
+  assert.deepEqual(listCapabilityPacks(':memory:'), [])
 
   const k1 = createWorkKernel({ dataDir: ':memory:', clock })
   const k2 = createWorkKernel({ dataDir: ':memory:', clock })
   cleanup.add(() => k1.close())
   cleanup.add(() => k2.close())
-  k1.installCapabilityPack('spaced_review')
-  assert.equal(k1.listCapabilityPacks().find((p) => p.id === 'spaced_review')?.installed, true)
-  assert.equal(k2.listCapabilityPacks().find((p) => p.id === 'spaced_review')?.installed, false)
+  assert.deepEqual(k1.installCapabilityPack('spaced_review'), [])
+  assert.deepEqual(k1.listCapabilityPacks(), [])
+  assert.deepEqual(k2.listCapabilityPacks(), [])
 })

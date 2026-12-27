@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type {
   DesktopSnapshot,
@@ -72,6 +74,12 @@ const { parsePaletteQuery } = await import(
 );
 const { createDesktopCommands } = await import(
   "../renderer/useDesktopCommands.ts"
+);
+const { SessionSubagentStrip, collectChildSubagents } = await import(
+  "../renderer/components/SessionSubagentStrip.tsx"
+);
+const { SubagentInstrumentBar } = await import(
+  "../renderer/components/SubagentInstrumentBar.tsx"
 );
 
 function makeSession(
@@ -439,4 +447,142 @@ test("createDesktopCommands wires g f, g d, and g p chords with Helix hints and 
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
   }
+});
+
+test("SessionSubagentStrip returns null on 0 children and renders live dispatch chips, approval tone, settled tone, and expandable drawer", () => {
+  // 1. Zero children -> Calm UI 0px null render
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(SessionSubagentStrip, {
+      parentSessionId: "parent-1",
+      childSubagents: [],
+      onSelectSubagent: () => {},
+    }),
+  );
+  assert.equal(emptyHtml, "");
+
+  // 2. Active running + waiting subagents -> approval tone summary & chips with Stop button
+  const childRun = makeSession("sub-run", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    roleId: "explorer",
+    roleName: "探索调研员",
+    subagentLabel: "排查侧栏代码",
+    status: "running",
+    subagentCanCancel: true,
+    subagentTiming: {
+      settledMs: 0,
+      active: { since: 1_000_000, through: 1_014_000 },
+    },
+  });
+  const childWait = makeSession("sub-wait", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    roleId: "worker",
+    roleName: "执行子代理",
+    subagentLabel: "写入迁移脚本",
+    status: "approval",
+  });
+  const childDone = makeSession("sub-done", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    roleId: "reviewer",
+    roleName: "对抗审查顾问",
+    subagentLabel: "审查接口",
+    status: "idle",
+    subagentTiming: { settledMs: 32_000 },
+  });
+  const collected = collectChildSubagents("parent-1", [
+    makeSession("parent-1"),
+    childRun,
+    childWait,
+    childDone,
+    makeSession("sub-archived", {
+      origin: "subagent",
+      parentSessionId: "parent-1",
+      archived: true,
+    }),
+  ]);
+  assert.equal(collected.length, 3);
+
+  const liveHtml = renderToStaticMarkup(
+    React.createElement(SessionSubagentStrip, {
+      parentSessionId: "parent-1",
+      childSubagents: collected,
+      onSelectSubagent: () => {},
+      onStopSubagent: () => {},
+      defaultExpanded: true,
+      now: () => 1_014_000,
+    }),
+  );
+  assert.match(liveHtml, /data-testid="session-subagent-strip"/);
+  assert.match(liveHtml, /data-summary-tone="waiting"/);
+  assert.match(liveHtml, /1 待拍板/);
+  assert.match(liveHtml, /1 运行中/);
+  assert.match(liveHtml, /data-testid="session-subagent-chip-sub-run"/);
+  assert.match(liveHtml, /data-testid="session-subagent-stop-sub-run"/);
+  assert.match(liveHtml, /14s/);
+  assert.match(liveHtml, /data-testid="session-subagent-drawer"/);
+
+  // 3. All settled -> quiet settled summary
+  const settledHtml = renderToStaticMarkup(
+    React.createElement(SessionSubagentStrip, {
+      parentSessionId: "parent-1",
+      childSubagents: [childDone],
+      onSelectSubagent: () => {},
+      now: () => 1_050_000,
+    }),
+  );
+  assert.match(settledHtml, /data-summary-tone="settled"/);
+  assert.match(settledHtml, /已调度 1 个子代理/);
+});
+
+test("SubagentInstrumentBar renders inline sibling stepper [◀ [s] 2/3 [▶ ]s] when siblingSubagents > 1", () => {
+  const s1 = makeSession("sub-1", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    subagentLabel: "探索 A",
+    status: "idle",
+  });
+  const s2 = makeSession("sub-2", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    subagentLabel: "执行 B",
+    status: "running",
+  });
+  const s3 = makeSession("sub-3", {
+    origin: "subagent",
+    parentSessionId: "parent-1",
+    subagentLabel: "审查 C",
+    status: "idle",
+  });
+
+  const html = renderToStaticMarkup(
+    React.createElement(SubagentInstrumentBar, {
+      session: s2,
+      parentSessionTitle: "主对话",
+      siblingSubagents: [s1, s2, s3],
+      onSelectSibling: () => {},
+      onReturnToParent: () => {},
+      now: () => 1_010_000,
+    }),
+  );
+  assert.match(html, /data-testid="subagent-sibling-stepper"/);
+  assert.match(html, /data-testid="subagent-sibling-prev"/);
+  assert.match(html, /data-testid="subagent-sibling-next"/);
+  assert.match(html, /2\/3/);
+  assert.match(html, /\[s/);
+  assert.match(html, /\]s/);
+  assert.match(html, /data-testid="subagent-instrument-back-btn"/);
+
+  // Single subagent hides sibling stepper
+  const soloHtml = renderToStaticMarkup(
+    React.createElement(SubagentInstrumentBar, {
+      session: s2,
+      parentSessionTitle: "主对话",
+      siblingSubagents: [s2],
+      onSelectSibling: () => {},
+      onReturnToParent: () => {},
+    }),
+  );
+  assert.equal(soloHtml.includes('data-testid="subagent-sibling-stepper"'), false);
 });

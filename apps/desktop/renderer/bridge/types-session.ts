@@ -301,6 +301,17 @@ export interface PendingQuestionItem {
   intent?: string;
 }
 
+export interface AcpElicitationFieldMapping {
+  readonly questionId: string;
+  readonly choiceField: string;
+  readonly otherField?: string;
+  readonly isMultiSelect: boolean;
+  /** Original synthetic `"Other"` / `"其他"` enum entry stripped from options, if present. */
+  readonly otherEnumValue?: string;
+  /** Original schema enum values before stripping synthetic Other. */
+  readonly rawEnumValues: readonly string[];
+}
+
 export interface PendingQuestion {
   id: string;
   sessionId: string;
@@ -314,6 +325,8 @@ export interface PendingQuestion {
   title?: string;
   message?: string;
   schema?: HostElicitationFormSchema;
+  /** Field mapping preserved when an ACP form schema was lifted into structured `mode: "choice"`. */
+  acpFieldMap?: readonly AcpElicitationFieldMapping[];
   url?: string;
   source?: "dsh" | "acp";
   awaitingExternal?: boolean;
@@ -345,6 +358,32 @@ export interface ArchiveSessionResult {
   ok: boolean;
   requiresConfirm?: boolean;
   undoId?: string;
+}
+
+export interface DeleteSessionOptions {
+  readonly force?: boolean;
+  /** Skip the 5-second undo window and commit backend deletion immediately. */
+  readonly immediate?: boolean;
+}
+
+export interface DeleteSessionResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly error?: string;
+  readonly requiresConfirm?: boolean;
+  readonly undoId?: string;
+}
+
+export interface PendingDeleteSession {
+  readonly undoId: string;
+  readonly sessionId: string;
+  readonly hostId: string;
+  readonly title: string;
+  readonly affectedSessionIds: readonly string[];
+  readonly force?: boolean;
+  readonly expiresAtMs: number;
+  readonly wasActive?: boolean;
+  readonly previousActiveSessionId?: string | null;
 }
 
 export interface LastUndoArchive {

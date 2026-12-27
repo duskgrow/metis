@@ -188,8 +188,8 @@ function normalizePortableSlashes(candidatePath: string): string {
 
 const PORTABLE_WORKTREES_SEGMENT_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
 const PORTABLE_WORK_SIDECAR_RE = /(?:^|\/)\.metis\/work\/sidecar(?:\/|$)/i;
-const PORTABLE_INTERNAL_CONTROL_RE =
-  /(?:^|\/)\.metis\/(?:work\/(?:sidecar|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+const PORTABLE_METIS_HOME_RE =
+  /(?:^|\/)\.metis(?:\/(?:work|acp-cwd|acp-overlay|acp-sessions|drafts|host|roles|runtime|artifacts|workspace)(?:\/|$)|$)/i;
 
 /**
  * Returns true if `candidatePath` is equal to or inside `<METIS_HOME>/work/sidecar`
@@ -217,9 +217,10 @@ export function isMetisWorkSidecarPath(
 }
 
 /**
- * Returns true if `candidatePath` points to or inside a Metis internal control
- * directory (`work/sidecar`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must
- * never be surfaced as a user workspace.
+ * Returns true if `candidatePath` points to `<METIS_HOME>` itself or any
+ * internal subdirectory under `<METIS_HOME>/` (such as `work/chief`,
+ * `work/sidecar`, `work/scratch`, `acp-cwd`, `acp-overlay`, `acp-sessions`,
+ * `drafts`, `host`, etc.) that must never be surfaced as a user workspace.
  *
  * Explicitly allows `<METIS_HOME>/worktrees/**`, which are user-managed Git
  * worktrees merged under their main repository workspace.
@@ -238,18 +239,10 @@ export function isMetisInternalControlPath(
   ) {
     return false;
   }
-  const internalRoots = [
-    resolveMetisWorkSidecarDir(root),
-    resolveMetisWorkScratchDir(root),
-    resolveMetisAcpCwdDir(root),
-    resolveMetisAcpOverlayDir(root),
-  ];
-  for (const internalRoot of internalRoots) {
-    if (isPathEqualOrInside(internalRoot, trimmed)) {
-      return true;
-    }
+  if (isPathEqualOrInside(root, trimmed)) {
+    return true;
   }
-  return PORTABLE_INTERNAL_CONTROL_RE.test(portable);
+  return PORTABLE_METIS_HOME_RE.test(portable);
 }
 
 export interface IsolatedRuntimeEnvOptions {

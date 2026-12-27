@@ -37,6 +37,10 @@ import {
   type FileSelfEditedEvent,
   type FocusedFileTarget,
 } from "./FilesView";
+import {
+  SegmentedControl,
+  type SegmentedControlOption,
+} from "./primitives/index";
 
 export { buildFocusedFileTarget };
 export type { FileSelfEditedEvent, FocusedArtifactTarget, FocusedFileTarget };
@@ -204,8 +208,12 @@ export function computeTurnSignal(
   return `${latest.seq}:${latest.revision ?? 0}`;
 }
 
-interface InspectorPaneProps {
+export interface InspectorPaneProps {
   visible?: boolean;
+  /** When true, InspectorPane is hosted inside <WorkbenchRightDock>: removes outer frame/resizer/duplicate header. */
+  embeddedInRightDock?: boolean;
+  /** When embedded inside an unbound <WorkbenchRightDock> whose 36px top bar already owns [变更|文件|文档]. */
+  hidePrimaryTabs?: boolean;
   nodeId: string;
   workspaceId: string;
   sessionId?: string;
@@ -299,6 +307,8 @@ function saveInspectorWidth(width: number): void {
 
 export function InspectorPane({
   visible = true,
+  embeddedInRightDock = false,
+  hidePrimaryTabs = false,
   nodeId,
   workspaceId,
   sessionId,
@@ -628,15 +638,53 @@ export function InspectorPane({
 
   const effectiveFullWidth = fullWidth && visible;
   const isWide = effectiveFullWidth || effectiveWidth >= 540;
-  const asideStyle = !visible
-    ? { display: "none" }
-    : effectiveFullWidth
-      ? undefined
-      : { width: effectiveWidth };
+  const asideStyle = embeddedInRightDock
+    ? !visible
+      ? { display: "none" }
+      : undefined
+    : !visible
+      ? { display: "none" }
+      : effectiveFullWidth
+        ? undefined
+        : { width: effectiveWidth };
+
+  const embeddedTabOptions: SegmentedControlOption<InspectorTab>[] = [];
+  if (showDiffTab) {
+    embeddedTabOptions.push({
+      value: "diff",
+      label: "变更",
+      icon: <FileDiff size={12} aria-hidden="true" />,
+      ...(inlineComments.length > 0 ? { badge: inlineComments.length } : {}),
+      title: "变更 (Diff)",
+      testId: "inspector-tab-diff",
+    });
+  }
+  if (showFilesTab) {
+    embeddedTabOptions.push({
+      value: "files",
+      label: "文件",
+      icon: <FolderTree size={12} aria-hidden="true" />,
+      title: "文件 (Files)",
+      testId: "inspector-tab-files",
+    });
+  }
+  if (showArtifactsTab) {
+    embeddedTabOptions.push({
+      value: "artifacts",
+      label: "文档",
+      icon: <FileText size={12} aria-hidden="true" />,
+      ...(effectiveArtifactCount > 0 ? { badge: effectiveArtifactCount } : {}),
+      ...(effectiveHasUnreadArtifacts && effectiveActiveTab !== "artifacts"
+        ? { dot: "unread" as const }
+        : {}),
+      title: "文档 (产物)",
+      testId: "inspector-tab-artifacts",
+    });
+  }
 
   return (
     <>
-      {visible && !effectiveFullWidth && (
+      {!embeddedInRightDock && visible && !effectiveFullWidth && (
         <div
           className={`inspector-resizer ${dragging ? "dragging" : ""}`}
           role="separator"
@@ -654,18 +702,21 @@ export function InspectorPane({
       )}
 
       <aside
-        className={`inspector-pane ${effectiveFullWidth ? "full-width" : ""}${
-          workDock ? " has-work-dock-tabs" : ""
+        className={`inspector-pane${
+          embeddedInRightDock ? " is-embedded" : ""
+        }${!embeddedInRightDock && effectiveFullWidth ? " full-width" : ""}${
+          !embeddedInRightDock && workDock ? " has-work-dock-tabs" : ""
         }`}
         style={asideStyle}
         aria-hidden={!visible || undefined}
         data-testid="inspector-pane"
-        data-focus-region="inspector"
-        tabIndex={-1}
+        data-embedded={embeddedInRightDock ? "true" : undefined}
+        data-focus-region={embeddedInRightDock ? undefined : "inspector"}
+        tabIndex={embeddedInRightDock ? undefined : -1}
         onKeyDown={handleAsideKeyDown}
         aria-label="右侧审阅面板"
       >
-        {workDock && (
+        {!embeddedInRightDock && workDock && (
           <div
             className="wk-dock-tabs-bar"
             role="tablist"
@@ -722,6 +773,28 @@ export function InspectorPane({
             </div>
           </div>
         )}
+        {embeddedInRightDock ? (
+          !hidePrimaryTabs && embeddedTabOptions.length > 0 ? (
+            <div
+              className="inspector-embedded-subbar"
+              data-testid="inspector-embedded-subbar"
+            >
+              <SegmentedControl
+                size="xs"
+                role="tablist"
+                ariaLabel="审阅面板视图"
+                value={effectiveActiveTab}
+                options={embeddedTabOptions}
+                onChange={(nextTab) => {
+                  onChangeTab(nextTab);
+                  if (nextTab === "artifacts" && sessionId) {
+                    onMarkArtifactsRead?.(sessionId);
+                  }
+                }}
+              />
+            </div>
+          ) : null
+        ) : (
         <header className="inspector-header">
           <div className="inspector-header-left">
             <div
@@ -836,6 +909,7 @@ export function InspectorPane({
             </div>
           )}
         </header>
+        )}
 
         <div className="inspector-body">
           {codeWorkspaceEnabled && (diffMounted || effectiveActiveTab === "diff") && (

@@ -7,11 +7,11 @@ import {
   ChevronDown,
   ChevronRight,
   Columns3,
+  Compass,
   GitBranch,
-  Layers,
+  GitFork,
   List,
   MessageSquare,
-  Package,
   Pause,
   Play,
   Plus,
@@ -37,6 +37,7 @@ import {
   useOptionalKeyboard,
   useRegisterNodePeek,
 } from "../keyboard/context";
+import type { FormattedSemanticQuestionAnswer } from "../bridge/ask-question-semantics";
 import type {
   OpenFileReferenceOptions,
   ParsedFileReference,
@@ -60,15 +61,14 @@ import type {
   WorkId,
   WorkLensKind,
   WorkLensView,
-  WorkLifeCheckInOutcome,
   WorkRecordDto,
   WorkStatus,
   WorkStreamEventDto,
   WorkTriageRequest,
   WorkWorkspaceDriverKind,
 } from "../bridge/types";
-import { CapabilityPacksModal } from "./CapabilityPacksModal";
 import { PendingEnvelopeCard } from "./PendingEnvelopeCard";
+import { MetisCheckbox, MetisSelect } from "./primitives/index";
 import {
   WorkFrictionConfirm,
   type WorkFrictionConfirmResult,
@@ -85,16 +85,13 @@ import {
 } from "./WorkSharedSections";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
-  DEFAULT_CAPABILITY_PACKS,
   buildFallbackBridgeResponse,
   extractWorkWorkspaces,
   formatBridgeClockTime,
   formatBridgeRelativeTime,
-  isCapabilityPackInstalled,
   mergeBridgePendingInteractions,
 } from "./bridge-view-utils";
 import {
-  WORK_CADENCE_LABEL,
   WORK_LIVE_EXECUTION_LABEL,
   WORK_MAINLINE_STAGES,
   WORK_STATUS_LABEL,
@@ -102,6 +99,7 @@ import {
   formatWorkRoleLabel,
   isWorkTerminal,
   resolveMainlineStageIndex,
+  resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
@@ -221,7 +219,6 @@ export interface WorkLedgerViewProps {
   readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
   readonly onOpenSubagent?: (subagentId: string, hostId?: string) => void;
   readonly onOpenWorkInspector?: (target: WorkInspectorTarget) => void;
-  readonly onOpenPacks?: (hostId?: string) => void;
   readonly onAskMetis?: (req: WorkLedgerAskRequest) => void;
   readonly onOpenFile?: (
     target: ParsedFileReference,
@@ -410,7 +407,6 @@ export function WorkLedgerView({
   rolesCatalog,
   onOpenSubagent,
   onOpenWorkInspector,
-  onOpenPacks,
   onAskMetis,
   onOpenFile,
   onAnswerPendingQuestion,
@@ -502,6 +498,7 @@ export function WorkLedgerView({
   const [searchQuery, setSearchQuery] = useState("");
   const [foldRunning, setFoldRunning] = useState(false);
   const [terminalExpanded, setTerminalExpanded] = useState(false);
+  const [terminalVisibleLimit, setTerminalVisibleLimit] = useState(40);
   const [collapsedBoardCols, setCollapsedBoardCols] = useState<
     Readonly<Record<string, boolean>>
   >({ shaping: false, terminal: true });
@@ -515,7 +512,6 @@ export function WorkLedgerView({
   const [autopilotSupported, setAutopilotSupported] = useState(false);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
 
-  const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busyWorkId, setBusyWorkId] = useState<WorkId | null>(null);
   const [banner, setBanner] = useState<LedgerBanner | null>(null);
@@ -627,7 +623,6 @@ export function WorkLedgerView({
     setLensView(null);
     setLensError(null);
     setLensUnsupported(false);
-    setPacksModalOpen(false);
     setAutopilot(null);
     setAutopilotSupported(false);
     if (viewportMemoryRef.current.selectedNodeId !== null) {
@@ -878,19 +873,6 @@ export function WorkLedgerView({
   const activeNonTerminalCount = useMemo(
     () => allKnownWorks.filter((w) => !isWorkTerminal(w.status)).length,
     [allKnownWorks],
-  );
-
-  const installedPacks =
-    bridgeData.installedPacks.length > 0
-      ? bridgeData.installedPacks
-      : DEFAULT_CAPABILITY_PACKS;
-  const installedPacksCount = useMemo(
-    () => installedPacks.filter((p) => p.installed).length,
-    [installedPacks],
-  );
-  const codeWorkspaceEnabled = isCapabilityPackInstalled(
-    installedPacks,
-    "code_workspace",
   );
 
   const loadHostWorkData = useCallback(
@@ -1457,10 +1439,6 @@ export function WorkLedgerView({
     workItemHostId === effectiveHostId
       ? hostGraph?.edges
       : workItemHostState?.graph?.edges;
-  const workItemInstalledPacks =
-    workItemBridgeData.installedPacks.length > 0
-      ? workItemBridgeData.installedPacks
-      : DEFAULT_CAPABILITY_PACKS;
   const workItemIsHydrating =
     workItemHostId === effectiveHostId
       ? isHydrating
@@ -1613,14 +1591,6 @@ export function WorkLedgerView({
     },
     [updateViewportMemory],
   );
-
-  const handleOpenPacks = () => {
-    if (onOpenPacks) {
-      onOpenPacks(effectiveHostIdRef.current);
-    } else {
-      setPacksModalOpen(true);
-    }
-  };
 
   const handleToggleAutopilot = async () => {
     const hostId = effectiveHostIdRef.current;
@@ -2146,25 +2116,6 @@ export function WorkLedgerView({
     [bridge, loadGraph, loadHostWorkData, selectInspectedWork, worksById],
   );
 
-  const handleLifeCheckIn = async (
-    workId: WorkId,
-    outcome: WorkLifeCheckInOutcome,
-  ) => {
-    const hostId = effectiveHostIdRef.current;
-    if (!hostId || !bridge.recordWorkLifeCheckIn) return;
-    setBusyWorkId(workId);
-    try {
-      await bridge.recordWorkLifeCheckIn(hostId, { workId, outcome });
-      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
-      await loadHostWorkData(hostId);
-      setDrawerRefreshSeq((n) => n + 1);
-    } finally {
-      if (mountedRef.current && effectiveHostIdRef.current === hostId) {
-        setBusyWorkId(null);
-      }
-    }
-  };
-
   const handleMountWorkspace = async (
     workId: WorkId,
     op: "mount" | "unmount",
@@ -2277,11 +2228,13 @@ export function WorkLedgerView({
     requestId: string,
     sessionId: string,
     answer: string,
+    answers?: readonly FormattedSemanticQuestionAnswer[],
   ) => {
     const hostId = effectiveHostIdRef.current;
     const target: PendingInteractionTarget = {
       ...(sessionId ? { sessionId } : {}),
       ...(hostId ? { nodeId: hostId } : {}),
+      ...(answers && answers.length > 0 ? { answers } : {}),
     };
     if (onAnswerPendingQuestion) {
       await onAnswerPendingQuestion(requestId, answer, target);
@@ -2535,7 +2488,6 @@ export function WorkLedgerView({
       ledgerTab !== "list" ||
       flatVisibleListWorks.length === 0 ||
       frictionRequest ||
-      packsModalOpen ||
       kbActiveRegion !== "stream" ||
       kbHasOverlay ||
       kbShortcutSheetOpen ||
@@ -2666,11 +2618,19 @@ export function WorkLedgerView({
     kbShortcutSheetOpen,
     ledgerTab,
     onSelectWorkId,
-    packsModalOpen,
     selectInspectedWork,
     selectedWorkId,
     toggleBulkSelect,
   ]);
+
+  const hostSelectOptions = useMemo(
+    () =>
+      snapshot.hosts.map((h) => ({
+        value: h.id,
+        label: `${h.name}${h.status === "offline" ? " (离线)" : ""}`,
+      })),
+    [snapshot.hosts],
+  );
 
   const renderLedgerHeader = () => (
     <header
@@ -2678,7 +2638,7 @@ export function WorkLedgerView({
       data-testid="work-ledger-header"
     >
       <div className="work-header-left">
-        <Layers size={15} className="work-head-icon" aria-hidden="true" />
+        <Compass size={15} className="work-head-icon" aria-hidden="true" />
         <h2 className="work-head-title">全局总览</h2>
         {snapshot.hosts.length > 1 && (
           <div className="work-host-switcher">
@@ -2689,20 +2649,15 @@ export function WorkLedgerView({
                 aria-hidden="true"
               />
             )}
-            <select
+            <MetisSelect
+              size="xs"
               className="work-host-select"
-              aria-label="选择主机节点"
+              ariaLabel="选择主机节点"
               value={effectiveHostId}
-              onChange={(e) => handleSelectHost(e.target.value)}
-              data-testid="work-host-selector"
-            >
-              {snapshot.hosts.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name}
-                  {h.status === "offline" ? " (离线)" : ""}
-                </option>
-              ))}
-            </select>
+              options={hostSelectOptions}
+              onChange={(nextHostId) => handleSelectHost(nextHostId)}
+              testId="work-host-selector"
+            />
           </div>
         )}
       </div>
@@ -2789,19 +2744,6 @@ export function WorkLedgerView({
           >
             <Sparkles size={12} aria-hidden="true" />
             <span>问 Metis</span>
-          </button>
-        )}
-
-        {!isOffline && !isUnsupported && (
-          <button
-            type="button"
-            className="work-btn work-btn-sm work-btn-secondary"
-            onClick={handleOpenPacks}
-            data-testid="bridge-packs-trigger"
-          >
-            <Package size={12} aria-hidden="true" />
-            <span>能力包</span>
-            <span className="work-count-chip tnum">{installedPacksCount}</span>
           </button>
         )}
 
@@ -2972,7 +2914,7 @@ export function WorkLedgerView({
       {visiblePending.length === 0 && (
         <div className="bridge-zero-works-intro">
           <div className="bridge-zero-works-icon" aria-hidden="true">
-            <Layers size={16} />
+            <Compass size={16} />
           </div>
           <div className="bridge-zero-works-copy">
             <div className="bridge-zero-works-title">还没有记录中的事项</div>
@@ -3066,6 +3008,16 @@ export function WorkLedgerView({
 
     const subtaskTotal = bn?.subtaskProgress.total ?? 0;
     const subtaskDone = bn?.subtaskProgress.done ?? 0;
+    const rowBoundSessions = hostSessions.filter(
+      (s) => bridgeData.sessionBindings[s.id] === work.id,
+    );
+    const worktreeCtx = resolveWorkWorktreeContext({
+      nodeId: effectiveHostId,
+      work,
+      boundSessions: rowBoundSessions,
+      gitStatusByCwd: snapshot.gitStatusByCwd,
+      worktreesByRepo: snapshot.worktreesByRepo,
+    });
 
     return (
       <div
@@ -3076,13 +3028,12 @@ export function WorkLedgerView({
         data-testid={`ledger-list-row-${work.id}`}
         data-work-id={work.id}
       >
-        <input
-          type="checkbox"
+        <MetisCheckbox
           className="ledger-row-checkbox"
           checked={isChecked}
-          aria-label={`选择事项 ${work.title}`}
+          ariaLabel={`选择事项 ${work.title}`}
           onChange={() => toggleBulkSelect(work.id)}
-          data-testid={`ledger-row-check-${work.id}`}
+          testId={`ledger-row-check-${work.id}`}
         />
 
         <button
@@ -3100,9 +3051,14 @@ export function WorkLedgerView({
               {subtaskDone}/{subtaskTotal}
             </span>
           )}
-          {work.cadence !== "once" && (
-            <span className={`work-micro-tag cadence-${work.cadence}`}>
-              {WORK_CADENCE_LABEL[work.cadence]}
+          {worktreeCtx && (
+            <span
+              className="work-micro-tag work-worktree-chip mono"
+              title={`隔离 Worktree: ${worktreeCtx.worktreePath}`}
+              data-testid={`ledger-row-worktree-${work.id}`}
+            >
+              <GitFork size={10} aria-hidden="true" />
+              <span>{worktreeCtx.branchName}</span>
             </span>
           )}
         </button>
@@ -3433,16 +3389,35 @@ export function WorkLedgerView({
                   <ChevronRight size={13} aria-hidden="true" />
                 )}
                 <h3 className="ledger-group-title">
-                  终态：已完成 / 已弃用 / 已替代
+                  已完成与归档事项
                 </h3>
                 <span className="work-count-chip tnum">
                   {listGroups.terminal.length}
                 </span>
               </button>
               {terminalExpanded && (
-                <div className="ledger-list-rows">
-                  {listGroups.terminal.map(renderListRow)}
-                </div>
+                <>
+                  <div className="ledger-list-rows">
+                    {listGroups.terminal
+                      .slice(0, terminalVisibleLimit)
+                      .map(renderListRow)}
+                  </div>
+                  {listGroups.terminal.length > terminalVisibleLimit && (
+                    <div className="ledger-terminal-more-row">
+                      <button
+                        type="button"
+                        className="work-btn work-btn-xs work-btn-ghost"
+                        onClick={() =>
+                          setTerminalVisibleLimit((prev) => prev + 40)
+                        }
+                        data-testid="ledger-terminal-show-more"
+                      >
+                        显示更多（剩余{" "}
+                        {listGroups.terminal.length - terminalVisibleLimit} 项）
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </section>
           )}
@@ -3637,16 +3612,21 @@ export function WorkLedgerView({
                   ) : (
                     items.map((w) => {
                       const isInspected = inspectedWorkId === w.id;
-                      const bn = bridgeNodeByWorkId.get(w.id);
                       const liveState = w.liveExecution?.state;
-                      const subLabel =
-                        liveState &&
-                        liveState !== "idle" &&
-                        liveState !== "awaiting_human"
-                          ? WORK_LIVE_EXECUTION_LABEL[liveState]
-                          : bn && bn.subtaskProgress.total > 0
-                            ? `${bn.subtaskProgress.done}/${bn.subtaskProgress.total}`
-                            : formatRelativeIso(w.updatedAt);
+                      const isLivePulse =
+                        liveState === "running" ||
+                        liveState === "auditing" ||
+                        liveState === "queued";
+                      const cardBoundSessions = hostSessions.filter(
+                        (s) => bridgeData.sessionBindings[s.id] === w.id,
+                      );
+                      const worktreeCtx = resolveWorkWorktreeContext({
+                        nodeId: effectiveHostId,
+                        work: w,
+                        boundSessions: cardBoundSessions,
+                        gitStatusByCwd: snapshot.gitStatusByCwd,
+                        worktreesByRepo: snapshot.worktreesByRepo,
+                      });
 
                       return (
                         <button
@@ -3667,13 +3647,42 @@ export function WorkLedgerView({
                               size={11}
                               decorative
                             />
-                            <span className="ledger-board-card-title">
+                            <span
+                              className="ledger-board-card-title is-truncate"
+                              title={w.title}
+                            >
                               {w.title}
                             </span>
                           </div>
                           <div className="ledger-board-card-line2 mono tnum">
-                            <span>{w.projectKey || "未绑定"}</span>
-                            <span>{subLabel}</span>
+                            <span className="ledger-board-card-proj is-truncate">
+                              {w.projectKey || "未绑定"}
+                            </span>
+                            <span className="ledger-board-card-signals">
+                              {isLivePulse ? (
+                                <span className="ledger-board-pulse-badge">
+                                  <span
+                                    className="ledger-board-pulse-dot"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {WORK_LIVE_EXECUTION_LABEL[liveState]}
+                                  </span>
+                                </span>
+                              ) : worktreeCtx ? (
+                                <span
+                                  className="work-worktree-chip-mini mono"
+                                  title={`隔离 Worktree: ${worktreeCtx.worktreePath}`}
+                                  data-testid={`board-card-worktree-${w.id}`}
+                                >
+                                  <GitFork size={9} aria-hidden="true" />
+                                  <span className="is-truncate">
+                                    {worktreeCtx.branchName}
+                                  </span>
+                                </span>
+                              ) : null}
+                              <MicroStageRail status={w.status} />
+                            </span>
                           </div>
                         </button>
                       );
@@ -3744,7 +3753,6 @@ export function WorkLedgerView({
             allKnownWorks,
           )}
           effectiveCwd={inspectedWorkCwd}
-          codeWorkspaceEnabled={codeWorkspaceEnabled}
           busy={busyWorkId === inspectedWork.id}
           refreshSeq={drawerRefreshSeq}
           onClose={closeStageDrawer}
@@ -3765,7 +3773,6 @@ export function WorkLedgerView({
           }
           onTriageWork={bridge.triageWork ? handleTriageWork : undefined}
           onUpdateWork={handleUpdateWork}
-          onLifeCheckIn={handleLifeCheckIn}
           onRequestFriction={handleRequestFriction}
           onMountWorkspace={handleMountWorkspace}
           onInheritHeritage={handleInheritHeritage}
@@ -3809,7 +3816,6 @@ export function WorkLedgerView({
           graphEdges={workItemGraphEdges}
           sessions={snapshot.sessions}
           hostWorkspaces={workItemHost?.workspaceEntries ?? []}
-          installedPacks={workItemInstalledPacks}
           rolesCatalog={rolesCatalog ?? snapshot.rolesByNode?.[workItemHostId]}
           hasConcurrentInPlaceWritePeer={hasConcurrentInPlacePeerFor(
             workItemAllKnownWorks.find((w) => w.id === selectedWorkId),
@@ -4111,16 +4117,6 @@ export function WorkLedgerView({
           )}
         </div>
       )}
-
-      <CapabilityPacksModal
-        open={packsModalOpen}
-        nodeId={effectiveHostId}
-        packs={installedPacks}
-        onClose={() => setPacksModalOpen(false)}
-        onPacksChanged={() => {
-          void loadHostWorkData(effectiveHostId);
-        }}
-      />
 
       {frictionRequest && (
         <WorkFrictionConfirm

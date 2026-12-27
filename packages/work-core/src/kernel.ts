@@ -1179,14 +1179,17 @@ export class WorkKernel {
     return this.repo.promoteSidecarToWork(input)
   }
 
+  /** @deprecated Capability packs have been retired; always returns `[]`. */
   listCapabilityPacks(): CapabilityPackState[] {
     return listCapabilityPacks(this.packsDataDir)
   }
 
+  /** @deprecated Capability packs have been retired; no-op returning `[]`. */
   installCapabilityPack(packId: string): CapabilityPackState[] {
     return installCapabilityPack(this.packsDataDir, packId, { clock: this.clock })
   }
 
+  /** @deprecated Capability packs have been retired; no-op returning `[]`. */
   uninstallCapabilityPack(packId: string): CapabilityPackState[] {
     return uninstallCapabilityPack(this.packsDataDir, packId, { clock: this.clock })
   }

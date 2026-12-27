@@ -30,6 +30,16 @@ import {
 } from "lucide-react";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
 import {
+  useAnchoredPopoverPosition,
+  usePortalDismiss,
+  type AnchoredPopoverPosition,
+} from "./primitives/AnchoredPopover";
+export {
+  useAnchoredPopoverPosition,
+  usePortalDismiss,
+  type AnchoredPopoverPosition,
+};
+import {
   pathBaseName,
   sameWorkspacePath,
   workspaceGitKey,
@@ -173,135 +183,6 @@ function isBusyStatus(status: SessionItem["status"]): boolean {
 
 function sanitizeRepoSlug(name: string): string {
   return name.trim().replace(/[^a-zA-Z0-9._-]+/g, "-") || "repo";
-}
-
-export interface AnchoredPopoverPosition {
-  readonly left: number;
-  readonly width: number;
-  readonly top?: number;
-  readonly bottom?: number;
-  readonly maxHeight: number;
-  readonly resolvedPlacement: "down" | "up";
-}
-
-export function useAnchoredPopoverPosition(
-  anchorRef: RefObject<HTMLElement | null> | undefined,
-  placement: "down" | "up",
-): AnchoredPopoverPosition {
-  const compute = useCallback((): AnchoredPopoverPosition => {
-    const margin = 12;
-    const gap = 6;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 720;
-    const width = Math.min(320, Math.max(220, vw - margin * 2));
-    const rect = anchorRef?.current?.getBoundingClientRect();
-    if (!rect) {
-      return {
-        left: margin,
-        top: 50,
-        width,
-        maxHeight: Math.max(160, vh - 62),
-        resolvedPlacement: placement,
-      };
-    }
-    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
-    const spaceBelow = vh - rect.bottom - gap - margin;
-    const spaceAbove = rect.top - gap - margin;
-    if (placement === "up") {
-      if (spaceAbove >= 160 || spaceAbove >= spaceBelow) {
-        return {
-          left,
-          width,
-          bottom: vh - rect.top + gap,
-          maxHeight: Math.max(140, spaceAbove),
-          resolvedPlacement: "up",
-        };
-      }
-      return {
-        left,
-        width,
-        top: rect.bottom + gap,
-        maxHeight: Math.max(140, spaceBelow),
-        resolvedPlacement: "down",
-      };
-    }
-    if (spaceBelow >= 180 || spaceBelow >= spaceAbove) {
-      return {
-        left,
-        width,
-        top: rect.bottom + gap,
-        maxHeight: Math.max(140, spaceBelow),
-        resolvedPlacement: "down",
-      };
-    }
-    return {
-      left,
-      width,
-      bottom: vh - rect.top + gap,
-      maxHeight: Math.max(140, spaceAbove),
-      resolvedPlacement: "up",
-    };
-  }, [anchorRef, placement]);
-
-  const [pos, setPos] = useState<AnchoredPopoverPosition>(compute);
-
-  useLayoutEffect(() => {
-    const update = () => {
-      const next = compute();
-      setPos((prev) =>
-        prev.left === next.left &&
-        prev.width === next.width &&
-        prev.top === next.top &&
-        prev.bottom === next.bottom &&
-        prev.maxHeight === next.maxHeight &&
-        prev.resolvedPlacement === next.resolvedPlacement
-          ? prev
-          : next,
-      );
-    };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-    };
-  }, [compute]);
-
-  return pos;
-}
-
-export function usePortalDismiss(
-  popoverRef: RefObject<HTMLElement | null>,
-  anchorRef: RefObject<HTMLElement | null> | undefined,
-  onClose: () => void,
-): void {
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (popoverRef.current?.contains(target)) return;
-      if (anchorRef?.current?.contains(target)) return;
-      onCloseRef.current();
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [popoverRef, anchorRef]);
 }
 
 export function WorktreePickerPopover({

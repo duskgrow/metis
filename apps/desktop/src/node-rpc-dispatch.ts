@@ -2682,12 +2682,12 @@ export async function dispatchNodeRpc(
           const filteredItems = rawList.items.filter((item) => {
             if (!isRecord(item)) return true;
             const origin = strTrim(item, "origin");
-            if (origin === "sidecar") return false;
+            if (origin === "sidecar" || origin === "chief") return false;
             const itemCwd = strTrim(item, "cwd");
             if (
               origin !== "subagent" &&
               itemCwd &&
-              isMetisWorkSidecarPath(itemCwd, metisHome)
+              isMetisInternalControlPath(itemCwd, metisHome)
             ) {
               return false;
             }

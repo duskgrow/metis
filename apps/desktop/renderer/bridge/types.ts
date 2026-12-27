@@ -293,6 +293,15 @@ import type {
   ThemePreference,
 } from "./types-models";
 import type {
+  FormattedSemanticQuestionAnswer,
+  MultiQuestionSemanticPayload,
+  QuestionAnswerDraft,
+  QuestionItemLike,
+  SemanticQuestionAnswerKind,
+  StructuredSemanticQuestionAnswer,
+} from "./ask-question-semantics";
+import type {
+  AcpElicitationFieldMapping,
   ActiveCompactionState,
   ArchiveSessionResult,
   AssistantBlock as BaseAssistantBlock,
@@ -300,6 +309,8 @@ import type {
   CompactionRecord,
   CreateWorkspaceWorktreeOptions,
   CreateWorkspaceWorktreeResult,
+  DeleteSessionOptions,
+  DeleteSessionResult,
   DraftGitConfig,
   ElicitationReplyPayload,
   ForkSessionOptions,
@@ -308,6 +319,7 @@ import type {
   MessageItem as BaseMessageItem,
   MessageMediaAttachment,
   PendingApproval,
+  PendingDeleteSession,
   PendingQuestion,
   QueuedMessageItem,
   RemoveWorkspaceWorktreeOptions,
@@ -667,6 +679,16 @@ export type {
 } from "./types-models";
 
 export type {
+  FormattedSemanticQuestionAnswer,
+  MultiQuestionSemanticPayload,
+  QuestionAnswerDraft,
+  QuestionItemLike,
+  SemanticQuestionAnswerKind,
+  StructuredSemanticQuestionAnswer,
+};
+
+export type {
+  AcpElicitationFieldMapping,
   ActiveCompactionState,
   ArchiveSessionResult,
   SystemContextNote,
@@ -677,6 +699,8 @@ export type {
   ComposerAttachmentKind,
   CreateWorkspaceWorktreeOptions,
   CreateWorkspaceWorktreeResult,
+  DeleteSessionOptions,
+  DeleteSessionResult,
   DiffCommentPayload,
   DraftGitConfig,
   ElicitationReplyPayload,
@@ -686,6 +710,7 @@ export type {
   MessageMediaAttachment,
   MessageReceipt,
   PendingApproval,
+  PendingDeleteSession,
   PendingQuestion,
   QueuedMessageItem,
   RemoveWorkspaceWorktreeOptions,
@@ -1019,6 +1044,10 @@ export interface DesktopSnapshot {
   >;
   diffRevisionByCwd?: Record<string, number>;
   lastUndoArchive?: LastUndoArchive | null;
+  /** Session IDs currently in the 5-second undoable soft-delete window. */
+  pendingDeleteSessionIds?: string[];
+  /** Latest undoable delete toast descriptor (5s grace window before backend commit). */
+  lastPendingDelete?: PendingDeleteSession | null;
 }
 
 export type WorkbenchSnapshot = DesktopSnapshot;
@@ -1048,6 +1077,8 @@ export interface MaterializedSessionModelSelection {
 export interface PendingInteractionTarget {
   readonly sessionId?: string;
   readonly nodeId?: string;
+  /** Optional structured 3-state AskUser answers (used for ACP schema round-trip & structured receipts). */
+  readonly answers?: readonly FormattedSemanticQuestionAnswer[];
 }
 
 export interface SelectSessionOptions {
@@ -1143,8 +1174,10 @@ export interface RendererBridge {
   ): Promise<{ ok: boolean; code?: string; error?: string } | void>;
   deleteSession?(
     sessionId: string,
-    opts?: { force?: boolean },
-  ): Promise<{ ok: boolean; code?: string; error?: string }>;
+    opts?: DeleteSessionOptions,
+  ): Promise<DeleteSessionResult>;
+  undoDeleteSession?(undoId?: string): Promise<boolean>;
+  flushPendingDeletes?(): Promise<void>;
   undoArchiveSession?(): Promise<void>;
   togglePinSession(sessionId: string): Promise<void>;
   reorderSessionInWorkspace(
@@ -1998,6 +2031,8 @@ export interface RendererBridge {
   refreshWorkbench(): Promise<void>;
   copyPublicKey(): Promise<boolean>;
   subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void;
+  /** Clean up background keepalive timers, listeners, and flush pending deletes. */
+  dispose?(): void;
 }
 
 export type MetisBridge = RendererBridge;

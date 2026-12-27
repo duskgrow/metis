@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Check, Eye, EyeOff, RotateCcw, X } from 'lucide-react'
 import type { SchemaFieldDescriptor, SettingsNamespaceSchema } from '../bridge/types'
+import { MetisSelect, MetisSwitch } from './primitives/index'
 
 export interface SchemaFormProps {
   schema: SettingsNamespaceSchema
@@ -120,18 +121,28 @@ export function SchemaForm({ schema, onSave }: SchemaFormProps) {
     if (field.type === 'boolean') {
       const checked = Boolean(val)
       return (
-        <button type="button" role="switch" aria-checked={checked} aria-label={field.label} disabled={readOnly}
-          className={`st-switch ${checked ? 'on' : ''}`} onClick={() => !readOnly && setField(field.key, !checked)}>
-          <span className="st-switch-knob" />
-        </button>
+        <MetisSwitch
+          checked={checked}
+          disabled={readOnly}
+          aria-label={field.label}
+          onChange={(next) => !readOnly && setField(field.key, next)}
+        />
       )
     }
     if (field.type === 'select') {
       return (
-        <select className="st-select" aria-label={field.label} disabled={readOnly} value={typeof val === 'string' ? val : ''}
-          onChange={(e) => setField(field.key, e.target.value)}>
-          {(field.options ?? []).map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-        </select>
+        <MetisSelect
+          className="st-select"
+          aria-label={field.label}
+          size="sm"
+          disabled={readOnly}
+          value={typeof val === 'string' ? val : ''}
+          options={(field.options ?? []).map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+          }))}
+          onChange={(nextVal) => setField(field.key, nextVal)}
+        />
       )
     }
     if (field.type === 'number') {

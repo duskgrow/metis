@@ -785,13 +785,21 @@ export function createElectronWorkActions(
 
     async listWorkPacks(nodeId) {
       if (!api.work?.packs) {
-        return { ok: true, supported: false };
+        return {
+          ok: true,
+          supported: false,
+          data: { ok: true, installedPacks: [] },
+        };
       }
       const res = await safeInvoke(() =>
         api.work!.packs!({ nodeId, op: "list" }),
       );
-      if (isUnsupportedError(res)) {
-        return { ok: true, supported: false };
+      if (isUnsupportedError(res) || res?.code === "ERR_CAPABILITY_PACKS_RETIRED") {
+        return {
+          ok: true,
+          supported: false,
+          data: { ok: true, installedPacks: [] },
+        };
       }
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "获取能力包列表失败") };
@@ -814,14 +822,21 @@ export function createElectronWorkActions(
       if (!api.work?.packs) {
         return {
           ok: false,
-          code: "WORK_UNSUPPORTED",
-          error: "当前节点暂不支持能力包管理",
+          code: "ERR_CAPABILITY_PACKS_RETIRED",
+          error: "能力包机制已下线，代码工作区现为原生内置能力",
         };
       }
       const res = await safeInvoke(() =>
         api.work!.packs!({ nodeId, op: "mutate", ...req }),
       );
       if (!res?.ok || !res.data) {
+        if (res?.code === "ERR_CAPABILITY_PACKS_RETIRED") {
+          return {
+            ok: false,
+            code: "ERR_CAPABILITY_PACKS_RETIRED",
+            error: "能力包机制已下线，代码工作区现为原生内置能力",
+          };
+        }
         return { ok: false, ...formatWorkFailure(res, "更新能力包状态失败") };
       }
       const latest = getNodeWorkState(nodeId);

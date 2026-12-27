@@ -36,6 +36,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  white-space: nowrap;
   transition:
     background-color 95ms ease,
     border-color 95ms ease,
@@ -77,9 +78,12 @@
 .sidebar-bridge-entry.active .sidebar-bridge-icon {
   color: var(--metis-accent);
 }
-.icon-btn.sidebar-quick-new-btn {
+.icon-btn.sidebar-quick-new-btn,
+.icon-btn.sidebar-filter-toggle {
   width: 30px;
   height: 30px;
+  flex-shrink: 0;
+  white-space: nowrap;
   border-radius: var(--metis-radius-md);
   border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
   background: var(--metis-bg-surface);
@@ -91,7 +95,10 @@
 }
 .icon-btn.sidebar-quick-new-btn:hover,
 .icon-btn.sidebar-quick-new-btn.active,
-.icon-btn.sidebar-quick-new-btn[aria-expanded="true"] {
+.icon-btn.sidebar-quick-new-btn[aria-expanded="true"],
+.icon-btn.sidebar-filter-toggle:hover,
+.icon-btn.sidebar-filter-toggle.active,
+.icon-btn.sidebar-filter-toggle[aria-expanded="true"] {
   border-color: var(--metis-border-strong);
   background: var(--metis-bg-hover);
   color: var(--metis-text-primary);
@@ -1600,6 +1607,7 @@ html[data-kb-nav="true"] .sidebar-work-row:has(.sidebar-work-main:focus-visible)
 }
 .sidebar-work-xws {
   flex-shrink: 0;
+  white-space: nowrap;
   padding: 0 4px;
   height: 15px;
   border-radius: 4px;
@@ -1643,6 +1651,7 @@ html[data-kb-nav="true"] .sidebar-work-row:has(.sidebar-work-main:focus-visible)
   gap: 5px;
   font-size: 11px;
   color: var(--metis-text-muted);
+  white-space: nowrap;
   transition:
     background-color 95ms ease,
     color 95ms ease;
@@ -1654,10 +1663,62 @@ html[data-kb-nav="true"] .sidebar-work-row:has(.sidebar-work-main:focus-visible)
 .sidebar-unbound-count {
   margin-left: auto;
   font-size: 10.5px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
-.sidebar-unmounted-header {
+.sidebar-older-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+}
+.sidebar-older-toggle {
+  height: 24px;
+  width: 100%;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.sidebar-older-toggle:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-secondary);
+}
+.sidebar-older-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sidebar-unmounted-header,
+.sidebar-unmatched-header {
   width: 100%;
   text-align: left;
+  white-space: nowrap;
+}
+.sidebar-unmatched-group {
+  margin-top: 2px;
+}
+.sidebar-unmatched-list {
+  padding-top: 2px;
+}
+.sidebar-add-workspace-trigger {
+  color: var(--metis-accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sidebar-footer .settings-trigger {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.session-row-delete-btn:hover {
+  color: var(--metis-status-danger);
 }
 
 /* Shared Right-Click & ··· Context Menu */

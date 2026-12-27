@@ -93,7 +93,7 @@ export function isLikelyManagedWorktreePath(
 const INTERNAL_WORKTREES_CWD_RE = /(?:^|\/)\.metis\/worktrees(?:\/|$)/i;
 const INTERNAL_SIDECAR_CWD_RE = /(?:^|\/)\.metis\/work\/sidecar(?:\/|$)/i;
 const INTERNAL_CONTROL_CWD_RE =
-  /(?:^|\/)\.metis\/(?:work\/(?:sidecar|scratch)|acp-cwd|acp-overlay)(?:\/|$)/i;
+  /(?:^|\/)\.metis(?:\/(?:work|acp-cwd|acp-overlay|acp-sessions|drafts|host|roles|runtime|artifacts|workspace)(?:\/|$)|$)/i;
 
 function collapsePortableDotSegments(normPath: string): string {
   const raw = normPath.trim().replace(/\\/g, "/");
@@ -171,9 +171,11 @@ export function isInternalMetisSidecarCwd(
 }
 
 /**
- * Returns true if `cwd` points to or inside a Metis internal control directory
- * (`work/sidecar`, `work/scratch`, `acp-cwd`, `acp-overlay`) that must never
- * appear as a user workspace node. Explicitly allows `<METIS_HOME>/worktrees/**`.
+ * Returns true if `cwd` points to `<METIS_HOME>` itself or any internal
+ * subdirectory under `<METIS_HOME>/` (such as `work/chief`, `work/sidecar`,
+ * `work/scratch`, `acp-cwd`, `acp-overlay`, `acp-sessions`, `drafts`, `host`)
+ * that must never appear as a user workspace node.
+ * Explicitly allows `<METIS_HOME>/worktrees/**`.
  */
 export function isInternalMetisControlCwd(
   cwd?: string | null,
@@ -186,12 +188,7 @@ export function isInternalMetisControlCwd(
     if (isEqualOrInsideNormalizedRoot(norm, `${normHome}/worktrees`)) {
       return false;
     }
-    if (
-      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/sidecar`) ||
-      isEqualOrInsideNormalizedRoot(norm, `${normHome}/work/scratch`) ||
-      isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-cwd`) ||
-      isEqualOrInsideNormalizedRoot(norm, `${normHome}/acp-overlay`)
-    ) {
+    if (isEqualOrInsideNormalizedRoot(norm, normHome)) {
       return true;
     }
   }

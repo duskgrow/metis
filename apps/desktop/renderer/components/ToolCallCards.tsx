@@ -68,6 +68,7 @@ import {
   pathBaseName,
   type ParsedFileReference,
 } from "../bridge/path-utils";
+import { parseSemanticQuestionAnswerText } from "../bridge/ask-question-semantics";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import {
   deriveDesktopSubagentPresentation,
@@ -5913,8 +5914,12 @@ export function AskUserToolCard({
   const questions = payload?.questions ?? [];
   const firstQuestion = questions[0]?.question ?? tool.summary?.trim() ?? "";
   const answered =
-    questions.some((q) => Boolean(q.answer?.trim())) ||
-    tool.status === "done";
+    questions.some(
+      (q) =>
+        Boolean(q.answer?.trim()) ||
+        Boolean(q.selected && q.selected.length > 0) ||
+        Boolean(q.custom?.trim()),
+    ) || tool.status === "done";
   const statusLabel = answered ? "已回复" : "待回复";
   const hasDetail = Boolean(
     questions.length > 0 || tool.inputPreview || tool.outputPreview,
@@ -5973,14 +5978,71 @@ export function AskUserToolCard({
             const hasOptionDescriptions = opts.some((opt) =>
               Boolean(descLookup(opt)),
             );
-            const { selectedSet, customAnswer } = matchSelectedAskUserOptions(
-              opts,
-              q.answer,
-            );
+
+            // Prefer structured { selected, custom, answerKind } from viewPayload;
+            // fall back to semantic text parser, then legacy " · " splitter.
+            const hasStructuredFields =
+              (q.selected !== undefined && q.selected.length > 0) ||
+              Boolean(q.custom?.trim()) ||
+              q.answerKind !== undefined;
+
+            let selectedList: readonly string[] = [];
+            let customAnswer: string | undefined;
+            let resolvedKind = q.answerKind;
+
+            if (hasStructuredFields) {
+              selectedList = q.selected ?? [];
+              customAnswer = q.custom?.trim() || undefined;
+              if (!resolvedKind) {
+                resolvedKind =
+                  selectedList.length > 0 && customAnswer
+                    ? "preset_with_supplement"
+                    : selectedList.length > 0
+                      ? "preset_only"
+                      : customAnswer
+                        ? "custom_only"
+                        : undefined;
+              }
+            } else if (q.answer?.trim()) {
+              const semantic = parseSemanticQuestionAnswerText(q.answer);
+              if (semantic && semantic.kind !== "empty") {
+                selectedList = semantic.selected;
+                customAnswer = semantic.custom;
+                resolvedKind = semantic.kind;
+              } else {
+                const legacy = matchSelectedAskUserOptions(opts, q.answer);
+                selectedList = Array.from(legacy.selectedSet);
+                customAnswer = legacy.customAnswer;
+                resolvedKind =
+                  selectedList.length > 0 && customAnswer
+                    ? "preset_with_supplement"
+                    : selectedList.length > 0
+                      ? "preset_only"
+                      : customAnswer
+                        ? "custom_only"
+                        : undefined;
+              }
+            }
+
+            const selectedSet = new Set(selectedList);
+            const hasAnyAnswer =
+              selectedList.length > 0 ||
+              Boolean(customAnswer) ||
+              Boolean(q.answer?.trim());
             const showRichOptions =
-              opts.length > 0 && (Boolean(q.answer) || hasOptionDescriptions);
+              opts.length > 0 && (hasAnyAnswer || hasOptionDescriptions);
+            const customTagLabel =
+              resolvedKind === "preset_with_supplement" ||
+              (selectedList.length > 0 && Boolean(customAnswer))
+                ? "补充说明"
+                : "自定义回答";
+
             return (
-              <div key={idx} className="tool-qa-item">
+              <div
+                key={idx}
+                className="tool-qa-item"
+                data-answer-kind={resolvedKind}
+              >
                 <div className="tool-qa-question">
                   <span className="tool-qa-tag">问题</span>
                   <span className="tool-qa-text">{q.question}</span>
@@ -6018,20 +6080,43 @@ export function AskUserToolCard({
                     })}
                   </div>
                 )}
-                {q.answer ? (
-                  <div className="tool-qa-answer">
-                    <span className="tool-qa-tag is-answer">
-                      {customAnswer && selectedSet.size > 0
-                        ? "补充"
-                        : customAnswer && opts.length > 0
-                          ? "自定义"
-                          : "回复"}
-                    </span>
-                    <span className="tool-qa-answer-text">
-                      {customAnswer && selectedSet.size > 0
-                        ? customAnswer
-                        : q.answer}
-                    </span>
+                {hasAnyAnswer ? (
+                  <div className="tool-qa-receipt">
+                    {selectedList.length > 0 && (
+                      <div
+                        className="tool-qa-answer is-selected-row"
+                        data-testid="tool-ask-user-selected-chips"
+                      >
+                        <span className="tool-qa-tag is-answer">已选</span>
+                        <div className="tool-qa-chip-list">
+                          {selectedList.map((sel) => (
+                            <span key={sel} className="tool-qa-selected-chip">
+                              <Check size={10} aria-hidden="true" />
+                              <span>{sel}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {customAnswer && (
+                      <div
+                        className="tool-qa-answer is-custom-row"
+                        data-testid="tool-ask-user-custom"
+                      >
+                        <span className="tool-qa-tag is-answer">
+                          {customTagLabel}
+                        </span>
+                        <span className="tool-qa-answer-text">
+                          {customAnswer}
+                        </span>
+                      </div>
+                    )}
+                    {selectedList.length === 0 && !customAnswer && q.answer && (
+                      <div className="tool-qa-answer">
+                        <span className="tool-qa-tag is-answer">回复</span>
+                        <span className="tool-qa-answer-text">{q.answer}</span>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="tool-qa-pending">等待用户回复…</div>

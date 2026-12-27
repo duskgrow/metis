@@ -19,6 +19,11 @@ import {
   type MetisPlanSnapshot,
 } from "@metis/protocol/runtime";
 import {
+  buildAcpElicitationChoiceContent,
+  tryExtractChoiceQuestionsFromElicitationSchema,
+  type ExtractedElicitationChoiceQuestions,
+} from "./ask-question-semantics";
+import {
   formatRelativeTime,
   parseSubagentCatalog,
   parseSubagentTiming,
@@ -478,6 +483,12 @@ function normalizeAcpElicitationFormSchema(
   };
 }
 
+export {
+  buildAcpElicitationChoiceContent,
+  tryExtractChoiceQuestionsFromElicitationSchema,
+  type ExtractedElicitationChoiceQuestions,
+};
+
 export function normalizeAcpPendingElicitation(
   raw: unknown,
   sessionId: string,
@@ -485,28 +496,45 @@ export function normalizeAcpPendingElicitation(
   if (!isRec(raw)) return null;
   const requestId = str(raw.requestId) ?? str(raw.elicitationId) ?? str(raw.id);
   if (!requestId) return null;
-  const questions = normalizeQuestionItems(raw.questions, requestId);
-  const firstQuestion = questions[0];
-  const topOptions = normalizeQuestionOptions(raw.options ?? raw.choices);
-  const options =
-    topOptions.length > 0 ? topOptions : (firstQuestion?.options ?? []);
+  let questions = normalizeQuestionItems(raw.questions, requestId);
+  let topOptions = normalizeQuestionOptions(raw.options ?? raw.choices);
   const schema = normalizeAcpElicitationFormSchema(raw.schema);
-  const mode =
+  const message = typeof raw.message === "string" ? raw.message : undefined;
+  let mode =
     parseMetisQuestionMode(raw.mode) ??
     (str(raw.url)
       ? "url"
       : schema
         ? "form"
-        : options.length > 0 || questions.length > 0
+        : topOptions.length > 0 || questions.length > 0
           ? "choice"
           : "form");
+  let acpFieldMap: PendingQuestion["acpFieldMap"];
+  if (
+    mode === "form" &&
+    schema &&
+    questions.length === 0 &&
+    topOptions.length === 0
+  ) {
+    const extracted = tryExtractChoiceQuestionsFromElicitationSchema(
+      schema,
+      message ?? str(raw.prompt) ?? str(raw.title),
+    );
+    if (extracted) {
+      questions = extracted.questions;
+      acpFieldMap = extracted.acpFieldMap;
+      mode = "choice";
+    }
+  }
+  const firstQuestion = questions[0];
+  const options =
+    topOptions.length > 0 ? topOptions : (firstQuestion?.options ?? []);
   const title = str(raw.title);
   const header = str(raw.header) ?? firstQuestion?.header;
   const detail = str(raw.detail) ?? firstQuestion?.detail;
   const multiSelect = Boolean(
     raw.multiSelect ?? raw.multi_select ?? firstQuestion?.multiSelect,
   );
-  const message = typeof raw.message === "string" ? raw.message : undefined;
   const prompt =
     (typeof raw.prompt === "string" && raw.prompt) ||
     firstQuestion?.question ||
@@ -541,6 +569,7 @@ export function normalizeAcpPendingElicitation(
     ...(title ? { title } : {}),
     ...(message !== undefined ? { message } : {}),
     ...(schema ? { schema } : {}),
+    ...(acpFieldMap && acpFieldMap.length > 0 ? { acpFieldMap } : {}),
     ...(safeUrl ? { url: safeUrl } : {}),
     source,
     ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),

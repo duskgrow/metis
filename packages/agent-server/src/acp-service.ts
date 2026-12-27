@@ -776,6 +776,11 @@ export interface MetisAcpServiceOptions {
   readonly backgroundSlimmingIntervalMs?: number
   /** Optional injectable async session file reader for deterministic concurrency tests. */
   readonly readSessionFile?: (filePath: string) => Promise<string>
+  /**
+   * Startup delay in ms before silently warming up cached quotas for enabled
+   * quota-capable engines (default 1_500; pass `null` or `< 0` to disable).
+   */
+  readonly startupQuotaWarmupDelayMs?: number | null
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -1046,9 +1051,10 @@ function yieldToEventLoop(): Promise<void> {
   })
 }
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
-const AUTO_QUOTA_COOLDOWN_MS = 5 * 60 * 1000
+const AUTO_QUOTA_COOLDOWN_MS = 3 * 60 * 1000
 const LOW_QUOTA_AUTO_COOLDOWN_MS = 60 * 1000
 const MANUAL_QUOTA_COOLDOWN_MS = 15 * 1000
+const DEFAULT_STARTUP_QUOTA_WARMUP_DELAY_MS = 1_500
 const QUOTA_RESET_GRACE_MS = 5 * 1000
 const AGY_PARENT_SYNC_ACTIVE_THROTTLE_MS = 750
 const AGY_PARENT_SYNC_IDLE_THROTTLE_MS = 2_000
@@ -3325,6 +3331,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly agyChildHydrateInFlight = new Map<string, Promise<number>>()
   private readonly artifactRefreshQueue = new Map<string, Promise<unknown>>()
   private readonly idleTimer?: ReturnType<typeof setInterval>
+  private startupQuotaWarmupTimer?: ReturnType<typeof setTimeout>
   private config: AcpEnginesConfigFile
 
   constructor(options: MetisAcpServiceOptions) {
@@ -3454,6 +3461,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         void this.reapIdleSessions().catch(() => {})
       }, 60_000)
       this.idleTimer.unref?.()
+    }
+
+    const warmupDelayMs =
+      options.startupQuotaWarmupDelayMs === undefined
+        ? DEFAULT_STARTUP_QUOTA_WARMUP_DELAY_MS
+        : options.startupQuotaWarmupDelayMs
+    if (
+      typeof warmupDelayMs === 'number' &&
+      Number.isFinite(warmupDelayMs) &&
+      warmupDelayMs >= 0
+    ) {
+      this.startupQuotaWarmupTimer = setTimeout(() => {
+        this.startupQuotaWarmupTimer = undefined
+        if (this.disposed) return
+        void this.refreshQuotas({ mode: 'auto' }).catch(() => {})
+      }, Math.floor(warmupDelayMs))
+      this.startupQuotaWarmupTimer.unref?.()
     }
   }
 
@@ -6916,6 +6940,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
       params.signal?.addEventListener('abort', onAbort, { once: true })
+      let promptIneligible = false
+      let quotaErrorBypassTriggered = false
       try {
         const initialRolePreamble = tracked.pendingInitialRolePrompt
         const executionContextWireText = internalOpts?.executionContextWireText?.trim()
@@ -6988,9 +7014,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           cache.reason = res.ineligible.reason
           cache.verificationUrl = res.ineligible.verificationUrl
           this.quotaRevision += 1
-        } else {
-          // Adaptive rate-limited (5m healthy / 60s low-quota / 15s post-reset) passive quota refresh after turns; zero idle polling.
-          void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
+          promptIneligible = true
         }
         return {
           turnId: res.turnId,
@@ -7006,6 +7030,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           message: err instanceof Error ? err.message : String(err),
         }
         if (isQuotaOrAuthError(err)) {
+          quotaErrorBypassTriggered = true
           void this.refreshQuota(tracked.driverId, {
             mode: 'auto',
             bypassAutoCooldown: true,
@@ -7014,6 +7039,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         throw err
       } finally {
         params.signal?.removeEventListener('abort', onAbort)
+        if (!this.disposed && !promptIneligible && !quotaErrorBypassTriggered) {
+          // Adaptive rate-limited (3m healthy / 60s low-quota <=20% / 15s post-reset) passive quota refresh after every turn (incl. background roles).
+          void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
+        }
         tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
         const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
         if (tracked.activePrompts === 0 && !isAlive) {
@@ -8252,6 +8281,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.disposed = true
     this.eventBus.dispose()
     if (this.idleTimer) clearInterval(this.idleTimer)
+    if (this.startupQuotaWarmupTimer) {
+      clearTimeout(this.startupQuotaWarmupTimer)
+      this.startupQuotaWarmupTimer = undefined
+    }
     if (this.backgroundSlimmingTimer) {
       clearTimeout(this.backgroundSlimmingTimer)
       this.backgroundSlimmingTimer = undefined

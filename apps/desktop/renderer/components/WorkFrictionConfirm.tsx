@@ -9,6 +9,7 @@ import type {
   WorkStatus,
 } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import { MetisCheckbox, MetisSelect } from "./primitives/index";
 import { buildFrictionChecklist } from "./work-view-utils";
 
 export interface WorkFrictionPayload {
@@ -299,22 +300,23 @@ export function WorkFrictionConfirm({
               >
                 选择替代后的新事项
               </label>
-              <select
+              <MetisSelect
                 id="work-supersede-target"
                 className="work-select-input"
+                aria-label="选择替代后的新事项"
+                size="sm"
+                disabled={(request.candidateTargets ?? []).length === 0}
                 value={targetWorkId}
-                onChange={(e) => setTargetWorkId(e.target.value)}
-              >
-                {(request.candidateTargets ?? []).length === 0 ? (
-                  <option value="">暂无可选替代项（请先创建新事项）</option>
-                ) : (
-                  (request.candidateTargets ?? []).map((cand) => (
-                    <option key={cand.id} value={cand.id}>
-                      {cand.title}
-                    </option>
-                  ))
-                )}
-              </select>
+                options={
+                  (request.candidateTargets ?? []).length === 0
+                    ? [{ value: "", label: "暂无可选替代项（请先创建新事项）" }]
+                    : (request.candidateTargets ?? []).map((cand) => ({
+                        value: cand.id,
+                        label: cand.title,
+                      }))
+                }
+                onChange={(nextId) => setTargetWorkId(nextId)}
+              />
             </div>
           )}
 
@@ -325,31 +327,27 @@ export function WorkFrictionConfirm({
             {checklist.map((item, idx) => {
               const checked = checkedMap[item] === true;
               return (
-                <label
+                <MetisCheckbox
                   key={item}
                   className={`work-check-row ${checked ? "checked" : ""}`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleItem(item)}
-                    data-testid={`work-friction-checkbox-${idx}`}
-                  />
-                  <span>{item}</span>
-                </label>
+                  align="top"
+                  checked={checked}
+                  onChange={() => toggleItem(item)}
+                  data-testid={`work-friction-checkbox-${idx}`}
+                  label={item}
+                />
               );
             })}
           </div>
 
           {request.action === "compost" && (
-            <label className="work-check-row subtle">
-              <input
-                type="checkbox"
-                checked={cascade}
-                onChange={(e) => setCascade(e.target.checked)}
-              />
-              <span>同时放弃并归档所有未完成的子事项</span>
-            </label>
+            <MetisCheckbox
+              className="work-check-row subtle"
+              align="top"
+              checked={cascade}
+              onChange={(checked) => setCascade(checked)}
+              label="同时放弃并归档所有未完成的子事项"
+            />
           )}
 
           <div className="work-form-field">

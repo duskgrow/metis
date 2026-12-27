@@ -477,45 +477,8 @@ function pushMockStreamEvent(
   return ev;
 }
 
-function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
-  return [
-    {
-      id: "code_workspace",
-      name: "代码与工作区",
-      description: "在事项主页中查看关联代码目录、文件与改动对比，并支持直接编辑保存",
-      defaultInstalled: true,
-      installed: true,
-      slots: [
-        "inspector.files",
-        "inspector.diff",
-        "dock.terminal",
-        "work.workspace_mount",
-      ],
-      updatedAt,
-    },
-    {
-      id: "spaced_review",
-      name: "间隔复习",
-      description: "为学习类事项提供记忆保持曲线与到期复习队列",
-      defaultInstalled: false,
-      installed: false,
-      slots: ["work.review_rating", "overview.review_filter"],
-      updatedAt,
-    },
-    {
-      id: "recurring_habits",
-      name: "周期打卡",
-      description: "为日常习惯与周期性事项提供温和提醒与连续记录",
-      defaultInstalled: false,
-      installed: false,
-      slots: ["work.habit_checkin", "overview.habit_filter"],
-      updatedAt,
-    },
-  ];
-}
-
 const MOCK_STATUS_BADGE: Readonly<Record<WorkStatus, string>> = {
-  shaping: "想法",
+  shaping: "立项",
   ready: "待开始",
   active: "进行中",
   blocked: "阻塞",
@@ -1986,7 +1949,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_shape_zero",
       title: "探索移动端单手 Work 决策收件箱手势交互",
-      summary: "未绑定目录的早期构想：右滑确认低风险事项、长按展开详细边界说明",
+      summary: "未绑定目录的早期立项想法：右滑确认低风险事项、长按展开详细边界说明",
       livingSpec: "纯想法阶段，暂不绑定任何代码目录。先梳理高风险不可逆事项如何防止误滑确认。",
       status: "shaping",
       cadence: "once",
@@ -2659,7 +2622,7 @@ function createRichMockDataset(): MockWorkDataset {
       "bridge:local": "s-1",
       "work:wrk_bridge_desktop": "s-1",
     },
-    installedPacks: buildDefaultMockPacks(nowIso),
+    installedPacks: [],
     autopilot: {
       enabled: true,
       paused: false,
@@ -2690,7 +2653,7 @@ function createEmptyMockDataset(): MockWorkDataset {
     qaAnswers: {},
     sessionBindings: {},
     coordinatorSessions: {},
-    installedPacks: buildDefaultMockPacks(new Date().toISOString()),
+    installedPacks: [],
     autopilot: {
       enabled: true,
       paused: false,

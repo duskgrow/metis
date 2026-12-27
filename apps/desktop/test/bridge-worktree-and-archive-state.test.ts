@@ -3582,7 +3582,7 @@ test("restoreSession on an ACP session handles CWD_MISSING cleanly and restores 
   );
 });
 
-test("deleteSession permanently deletes ACP sessions via unified api.sessions.delete and rejects DSH sessions with UNSUPPORTED (Electron & Mock)", async () => {
+test("deleteSession supports unified dual-engine 5s undoable soft-delete, undo restoration, flush commit, and immediate delete (Electron & Mock)", async () => {
   const state = buildInitialLiveSnapshot();
   state.hosts.push(makeHost());
   const acpId = "acp-agy-del-1";
@@ -3647,6 +3647,7 @@ test("deleteSession permanently deletes ACP sessions via unified api.sessions.de
     resolveWorkspaceId: () => "ws-1",
     followActive: async () => {},
     hydrateAndSync: async () => {},
+    deleteUndoWindowMs: 5_000,
     acpPoller: {
       startPolling: () => {},
       stopPolling: (sid: string) => {
@@ -3658,32 +3659,42 @@ test("deleteSession permanently deletes ACP sessions via unified api.sessions.de
     },
   });
 
-  // 1. DSH session rejected with UNSUPPORTED without backend call
+  // 1. DSH session enters 5s undoable soft-delete (0 backend calls until undo window expires or flushed)
   const dshRes = await actions.deleteSession!(dshId);
-  assert.equal(dshRes.ok, false);
-  assert.equal(dshRes.code, "UNSUPPORTED");
+  assert.equal(dshRes.ok, true);
+  assert.ok(dshRes.undoId);
   assert.equal(deleteCalls.length, 0);
-  assert.ok(state.sessions.some((s) => s.id === dshId));
+  assert.equal(state.sessions.some((s) => s.id === dshId), false);
+  assert.deepEqual(state.pendingDeleteSessionIds, [dshId]);
+  assert.equal(state.lastPendingDelete?.sessionId, dshId);
 
-  // 2. ACP session permanently deleted, state cleaned, activeSessionId reconciled
+  // Undo restores DSH session cleanly without touching disk
+  const undone = await actions.undoDeleteSession(dshRes.undoId);
+  assert.equal(undone, true);
+  assert.equal(deleteCalls.length, 0);
+  assert.equal(state.sessions.some((s) => s.id === dshId), true);
+  assert.deepEqual(state.pendingDeleteSessionIds, []);
+  assert.equal(state.lastPendingDelete, null);
+
+  // 2. ACP session deleted & flushed commits to backend, cleans state, reconciles activeSessionId
   const acpRes = await actions.deleteSession!(acpId);
-  assert.deepEqual(acpRes, { ok: true });
+  assert.equal(acpRes.ok, true);
+  assert.ok(acpRes.undoId);
+  assert.equal(state.sessions.some((s) => s.id === acpId), false);
+  assert.equal(state.activeSessionId, dshId);
+  await actions.flushPendingDeletes();
   assert.deepEqual(deleteCalls, [{ nodeId: "local", sessionId: acpId }]);
   assert.deepEqual(stoppedPolls, [acpId]);
-  assert.equal(
-    state.sessions.some((s) => s.id === acpId),
-    false,
-  );
   assert.equal(state.messagesBySession[acpId], undefined);
   assert.equal(state.lastUndoArchive, null);
-  assert.equal(state.activeSessionId, dshId);
 
-  // 3. Mock bridge deleteSession: rejects DSH, deletes ACP
+  // 3. Mock bridge deleteSession supports BOTH DSH and ACP with undo + flush
   const mock = createMockBridge("normal");
   const mockDsh = await mock.deleteSession!("s-arch-1");
-  assert.equal(mockDsh.ok, false);
-  assert.equal(mockDsh.code, "UNSUPPORTED");
-  const mockAcp = await mock.deleteSession!("acp-agy-arch-1");
+  assert.equal(mockDsh.ok, true);
+  assert.ok(mockDsh.undoId);
+  assert.equal(await mock.undoDeleteSession!(mockDsh.undoId), true);
+  const mockAcp = await mock.deleteSession!("acp-agy-arch-1", { immediate: true });
   assert.deepEqual(mockAcp, { ok: true });
   const mockSnap = await mock.getSnapshot();
   assert.equal(
@@ -3691,6 +3702,7 @@ test("deleteSession permanently deletes ACP sessions via unified api.sessions.de
     false,
   );
   assert.equal(mockSnap.messagesBySession["acp-agy-arch-1"], undefined);
+  mock.dispose?.();
 });
 
 test("createAcpSessionPoller materializes persisted user message_chunk events, deduplicates against optimistic user bubbles, and keeps archived ACP sessions read-only", async () => {
@@ -4149,7 +4161,7 @@ test("archiveSession, restoreSession, and deleteSession cascade across DSH and A
   assert.equal(acpParent.archived, true);
   assert.equal(acpChild.archived, true);
 
-  const acpDel = await actions.deleteSession("acp-agy-p1");
+  const acpDel = await actions.deleteSession("acp-agy-p1", { immediate: true });
   assert.equal(acpDel.ok, true);
   assert.deepEqual(acpDeleteCalls, ["acp-agy-p1"]);
   assert.equal(state.sessions.some((s) => s.id === "acp-agy-p1"), false);

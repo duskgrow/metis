@@ -29,7 +29,6 @@ Metis 底层组合的 DeepSeek Harness 运行时与各外部智能体引擎已�
 ```text
 $METIS_HOME/work/
 ├── ledger.sqlite               # 单一薄真相账本（SQLite Schema v4，WAL + FTS5 trigram）
-├── packs.json                  # 内置能力包安装状态（默认仅启用 code_workspace）
 ├── artifacts/<sha256[0..2]>/<sha256>  # 不可变二进制安全内容寻址制品仓（CAS）
 ├── sidecar/                    # engine_reuse 瞬态只读便签问答隔离目录（0o700，零工具硬沙箱）
 └── scratch/                    # 零工作区正式 Work Run（shaping / learning / life）执行隔离目录
@@ -107,7 +106,7 @@ $METIS_HOME/work/
 - **四级节律与审阅背压**：支持 `L0` 静默、`L1` 主动拉取、`L2` 定时 Digest、`L3` 限量安灯；当待人工审阅数量达到阈值（默认 `8`）时，审阅背压阀自动暂停上游 `execute` 派发，空闲算力转入只读审计或图谱保鲜。
 - **玻璃箱三层渐进披露**：
   - **L1 速览**：徽标、标题、单行增量摘要、风险与可逆性、置信度与一键动作；
-  - **L2 0ms 本地展开**：依据说明、被否决备选与权衡、语义变更块、验证回执、只读机器自证验收契约（`acceptanceChecks`：由 `deriveWorkAcceptanceChecks` 结合显式核验与新鲜通过的 `proof`/`review` 产物诚实推导 `verified | attention | pending`，主观/视觉/人工确认项标为 `attention` 而不伪造通过，并与真实拆分的 `children` 子事项彻底分离）以及自然中文显缝盲区（`seamfulBlindspots`：仅在 `review`/`blocked` 态检查缺失验收准则与自动化验证产物，避免构想期伪告警；过期产物与锚点漂移随时提示）；
+  - **L2 0ms 本地展开**：依据说明、被否决备选与权衡、语义变更块、验证回执、只读机器自证验收契约（`acceptanceChecks`：由 `deriveWorkAcceptanceChecks` 结合显式核验与新鲜通过的 `proof`/`review` 产物诚实推导 `verified | attention | pending`，主观/视觉/人工确认项标为 `attention` 而不伪造通过，并与真实拆分的 `children` 子事项彻底分离）以及自然中文显缝盲区（`seamfulBlindspots`：仅在 `review`/`blocked` 态检查缺失验收准则与自动化验证产物，避免立项期伪告警；过期产物与锚点漂移随时提示）；
   - **L3 原始真相穿透**：按需拉取有界 CAS 制品原文、不可变 `Event` 轨迹与工作区真实 Diff；
   - **防误触确认摩擦（`intentionalFriction`）**：高危不可逆决策以及 `compost`、`supersede`、`resolve_conflict` 等破坏性动作均由服务端强制校验显式确认（`frictionAck` / 完整检查清单），未确认直接返回 HTTP `400`（`INTENTIONAL_FRICTION_REQUIRED`）。
 
@@ -154,10 +153,10 @@ $METIS_HOME/work/
 
 | 方法与精确路径 | 职责 |
 | --- | --- |
-| `GET /api/metis/work/bridge` | 返回事项账本聚合快照：运行态统计、6 槽统一待处理交互（事项分歧/待确认 + 实时会话权限/提问/表单）、依赖事项簇、独立事项、对话关联映射与已启用能力包 |
+| `GET /api/metis/work/bridge` | 返回事项账本聚合快照：运行态统计、6 槽统一待处理交互（事项分歧/待确认 + 实时会话权限/提问/表单）、依赖事项簇、独立事项与对话关联映射（`installedPacks` 固定返回只读空数组兼容旧端） |
 | `POST /api/metis/work/bind` | 绑定或解绑真实 Metis 对话与目标事项（零迁移复用 `subscriptions` 表；新建绑定对话优先在 `POST /api/metis/sessions` 携带 `workId` 原子预绑定，由执行上下文注入通道在首轮/状态转移/变更时按需投递 `<METIS_EXECUTION_CONTEXT>`，不污染静态系统提示词） |
 | `GET / POST /api/metis/work/coordinator` | 历史兼容保留路由（读取或更新旧协调器引用），新端不再依赖 |
-| `GET / POST /api/metis/work/packs` | 查询或按需启停内置能力包（`code_workspace` / `spaced_review` / `recurring_habits`），原子落盘至 `$METIS_HOME/work/packs.json` |
+| `GET /api/metis/work/packs` | 只读向后兼容路由（固定返回空数组 `[]`；历史写接口 `POST` 已退役返回 `410 Gone`） |
 | `GET /api/metis/work/digest` | 获取摘要、状态计数、审阅背压、就绪队列、冲突/待确认卡片、活跃 `Run` 与并发槽状态 |
 | `GET /api/metis/work/items` | 按状态、项目、节律、Lens、陈旧标记或关键词筛选工作项，默认附带预编译决策卡 |
 | `POST /api/metis/work/items` | 创建工作项（支持零工作区立项；携带 `intakeMode: 'fast_capture'` 时显式 `skipDedup: true` 乐观落盘 `shaping` 并在启用 `L1-Decision` 时异步触发 CAS 非破坏分拣） |
@@ -202,14 +201,12 @@ $METIS_HOME/work/
 
 - **无头主机友好的唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work 能力（`apps/server/src/cli.ts`）。宿主启动时在 `$METIS_HOME/host/server.json` 记录监听 `host`/`port` 并维护 `0o600` 本机专属 Ed25519 凭证 `$METIS_HOME/host/cli-device.json`；CLI 通过进程存活探测 + `<= 500 ms` `/metis/health` 探针确认宿主在线后，统一经签名 HTTP 接口写入并触发 `WorkHostEventBus` 实时广播（在线鉴权或业务报错直接透传失败，绝不静默旁路直写），仅在宿主离线或运行 `metis work mcp` 时回退直连 `$METIS_HOME/work/ledger.sqlite`。
 - **可扩展宏观/微观双栏工作台与四层下钻（L0–L3）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌、组件复用优先与渐进披露原则（详见 [ADR 0015](./decisions/0015-metis-chief-v2-work-os-control-plane.md) 与 [ADR 0016](./decisions/0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)）：
-  1. **L0 宏观工作台（`WorkLedgerView`，接入 `/api/metis/work/stream` 实时流与诚实四态 `Autopilot` 胶囊）**：顶栏提供诚实四态 `Autopilot` 胶囊（`自动调度已暂停` 灰点 / `自动推进中 (N)` 脉冲绿点 / `自动调度待命` 静态绿点 / **`默认人工把关` 中性空心点**，零自动事项绝不误亮绿点）与 **`列表 | 看板 | 图谱 | 透镜`** 切换——默认着陆紧凑可扫视的 **`列表`**（附 5 步微进度条与 `liveExecution` 实时态），一键切至 6 列冷热分层 **`看板`**（`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`）、零第三方依赖的原生交互式 SVG 分层 DAG **`图谱`**（`<WorkInteractiveDag />` + 同项目聚簇框 + 上下游因果高亮 + `<MermaidDiagram>` 导出）以及三套用户态 **`透镜`**；
-  2. **L1 统一微观右侧抽屉（`WorkStageDrawer`）**：在列表、看板或图谱中选中任意事项，右侧展开基于共享原子组件体系（`WorkSharedSections.tsx`）构建的单一阶段自适应抽屉——顶部复用 `WorkStageBar` 呈现 **5 步主线轨 + 3 旁路/终态**、自证摘要芯片与 `ExecutionLease` 隔离微标；内容区以扁平无嵌套的 `WorkInlineDecisionStrip`（含 `ready` / `stage_ready` 移交条与 `review / auditing` 审查态）承载关键决策，按当前阶段优先级自动排布只读自证 `验收标准`、原地按阶段手风琴分组的 `阶段产物`、`子事项` 进度与 `方案说明`；底部通过统一阶段主动作裁决器 `resolveWorkStagePrimaryAction` 驱动显式**阶段交接**（已有只读 `planner`/`explorer` 会话不再遮蔽「定稿并移交执行 →」「移交编排执行 →」「补建编排执行 →」主按钮，并在 Git 仓库提供轻量 `[隔离分支]` 勾选），`···` 菜单提供单项三档自治切换（`人工把关 / 自动推进 / 纯手动`）；
-  3. **L2 事项聚焦主页（`WorkItemHomeView`）**：点击 `展开详情` 或双击进入响应式双栏主页——顶部复用 `WorkStageBar(variant="page")` 与统一阶段交接主按钮（未绑目录时原地展开紧凑工作区选择条，不抛裸 `400`），左主栏与右侧抽屉 100% 复用同一套阶段自适应共享组件；右信息栏的关联会话区为每条顶层对话呈现角色微标签，并将补充对话升级为与阶段交接彻底解耦的显式角色拆分按钮 **`+ 新建对话 · <推荐角色> ▾`**（动态列出节点全部可用内置与自定义角色及 `读写`/`只读` 微标，新建补充对话绝不篡改事项阶段），同栏承载逻辑目录与活跃/已释放 `execution_leases` 状态、带 `source` 溯源标注的 1 跳交互式邻域子图、不可变审计轨迹与 `(hostId, effectiveWorkCwd)` 审阅入口；
-  4. **L3 深度执行会话、执行上下文胶囊与单一互斥右停靠栏（`ConversationPane` + `ThreadHeader` + `SubagentInstrumentBar`）**：草稿态与已物化绑定会话均展示完整四层可点击返回面包屑（`全局总览 › <项目> › <事项> › <会话 ▾>`），配合 `workbenchNavStack` 精确还原 L0 视口；`ThreadHeader` 正下方常驻 **`35px` 单行 `WorkStageBar(variant="thread")`**，右中部零双框内嵌 **`WorkContextCapsule` / `WorkContextPopover`**（透明展示 `<METIS_EXECUTION_CONTEXT>` 首轮待注入/已同步版本/阶段变更待同步状态、字节预算、段落芯片与按需缓存的注入原文预览）；当 `stage_ready` 就绪时在输入区上方锚定扁平单行交接引导条（含可选 `[隔离分支]` 与 `移交编排执行 →`）；右侧以**单一互斥停靠槽（`事项` | `文件与改动`）**承载 `WorkStageDrawer` 与 `InspectorPane` 切换（窄视口 `<= 1080px` 自动转为浮层抽屉）；子代理经 `agent_spawn(work_id)` 自动继承父级 `workId` 并在 `SubagentInstrumentBar` 全程透明可钻取。
+  1. **L0 宏观工作台（`WorkLedgerView`，接入 `/api/metis/work/stream` 实时流与诚实四态 `Autopilot` 胶囊）**：统一 `<Compass />` 图标，顶栏提供诚实四态 `Autopilot` 胶囊（`自动调度已暂停` 灰点 / `自动推进中 (N)` 脉冲绿点 / `自动调度待命` 静态绿点 / **`默认人工把关` 中性空心点**，零自动事项绝不误亮绿点）与 **`列表 | 看板 | 图谱 | 透镜`** 切换——默认着陆紧凑可扫视的 **`列表`**（活跃事项置顶、终态默认折叠至 `已完成与归档事项 (N)` 并按 40 条分页展开，每行附 5 步微进度条、`liveExecution` 实时态与条件 `[⑂ branch]` Worktree 微标），一键切至 6 列冷热分层 **`看板`**（`立项(冷) | 就绪 | 执行 | 阻塞 | 验收 | 终态(冷)`，终态列默认折叠为窄竖轨，卡片采用 2 行高密度布局与独立列滚动）、零第三方依赖的原生交互式 SVG 分层 DAG **`图谱`**（`<WorkInteractiveDag />` + 同项目聚簇框 + 上下游因果高亮 + `<MermaidDiagram>` 导出）以及三套用户态 **`透镜`**；
+  2. **L1 统一微观右侧抽屉（`WorkStageDrawer`）**：在列表、看板或图谱中选中任意事项，右侧展开基于共享原子组件体系（`WorkSharedSections.tsx`）构建的单一阶段自适应抽屉——头部精简至最多 3 枚高价值芯片，顶部复用 `WorkStageBar` 呈现 **5 步主线轨 + 3 旁路/终态**、自证摘要芯片与 `[⑂ branch]` 隔离微标；内容区以扁平无嵌套的 `WorkInlineDecisionStrip` 承载关键决策，按当前阶段优先级自动排布只读自证 `验收标准`、原地按阶段手风琴分组的 `阶段产物`、`子事项` 进度与 `方案说明`，并直接提供 Git Worktree 分支/脏树状态与一键动作（`进入执行对话` / `查看文件与 Diff` / 终态 `回收隔离 Worktree`）；底部通过统一阶段主动作裁决器 `resolveWorkStagePrimaryAction` 驱动显式**阶段交接**，`···` 菜单提供单项三档自治切换；
+  3. **L2 事项聚焦主页（`WorkItemHomeView`）**：点击 `展开详情` 或双击进入响应式双栏主页——顶部复用 `WorkStageBar(variant="page")` 与统一阶段交接主按钮（未绑目录时原地展开紧凑工作区选择条，不抛裸 `400`），左主栏与右侧抽屉 100% 复用同一套阶段自适应共享组件；右信息栏的关联会话区为每条顶层对话呈现角色微标签，并将补充对话升级为与阶段交接彻底解耦的显式角色拆分按钮 **`+ 新建对话 · <推荐角色> ▾`**（动态列出节点全部可用内置与自定义角色及 `读写`/`只读` 微标，新建补充对话绝不篡改事项阶段），同栏承载一等公民 Worktree 执行环境卡（分支、干净/脏树与一键回收）、逻辑目录与活跃/已释放 `execution_leases` 状态、带 `source` 溯源标注的 1 跳交互式邻域子图、不可变审计轨迹与 `(hostId, effectiveWorkCwd)` 审阅入口；
+  4. **L3 深度执行会话、执行上下文胶囊、子代理实时调度条与单一统一右停靠栏（`ConversationPane` + `SessionSubagentStrip` + `WorkbenchRightDock`）**：草稿态与已物化绑定会话的层级定位统一归属全局 `TopBar` 5 级交互面包屑，配合 `workbenchNavStack` 精确还原 L0 视口；`ThreadHeader` 专注执行目录/Worktree/分支与交付操作，正下方常驻 **`35px` 单行 `WorkStageBar(variant="thread")`**（内嵌 `WorkContextCapsule` / `WorkContextPopover`）与条件 **`<SessionSubagentStrip />`**（实时呈现运行中/待拍板/已完成子代理调度并支持一键钻取与停止）；当 `stage_ready` 就绪时在输入区上方锚定扁平单行交接引导条（含可选 `[隔离分支]` 与 `移交编排执行 →`）；右侧以**单一物理容器 `<WorkbenchRightDock>`** 统一承载 `事项`（`WorkStageDrawer`）与 `文件与改动`（嵌入式 `InspectorPane`）零跳变切换（窄视口 `<= 1080px` 自动转为浮层抽屉）；子代理经 `agent_spawn(work_id)` 自动继承父级 `workId`，并在 `SubagentInstrumentBar` 提供同父兄弟子代理快速步进器。
 - **非模态随手唤起（`Mod+J`）与可停靠便签问答（`Mod+Shift+J`）**：任意画布按 `Mod+J` 唤起无遮罩顶部悬浮 `QuickSummonBar`（绝不关闭 `InspectorPane`），支持 `记一笔`（`fast_capture` 乐观落盘 + 5 秒硬化 `UndoToast` + 图片自动存为 CAS `media` 产物）、**`派后台`（收敛为极简二段起点模式：`先出方案`（默认，`架构规划 planner → shaping`）与 `只读调研`（`探索调研员 explorer → active`），移除「直接执行」与隔离分支开关——隔离分支按需在「移交编排执行」交接入口勾选；需零立项直接动手时直接新建独立对话即可）**与 `随便问`（移交视口安全的 `SidecarAskPane`，支持 `停止`、最近 30 条便签切换与一键 `转为事项`）；底栏展示真实键位提示，三类意图均复用主输入区的图片附件管线。
-- **内置能力包（按需启停，未来插件化）**：支持从事项账本或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
-  - 关闭**代码工作区**后，侧栏与工作台自动隐藏「文件」「变更」面板标签与底部「终端」入口（保留「文档/产物」视图），适配纯知识整理或非编程工作流；
-  - 开启**间隔复习**或**周期习惯**后，对应事项主页即时呈现复习评分条（忘了 / 有点难 / 记住了 / 很熟）或每日打卡条（今天完成 / 今天跳过），保持主界面零冗余噪音。
+- **原生代码工作区能力**：代码工作区审阅能力（`变更`、`文件`、`底部终端` 与事项目录挂载）作为存在有效工作目录（`cwd`）时的内置原生能力常开，不再额外引入开关式能力包门控。
 
 ### 5.3 三大零表用户态 Lens（Learning / Life / Evolution）
 

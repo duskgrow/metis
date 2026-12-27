@@ -1,13 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  Archive,
   Copy,
   CornerLeftUp,
+  FolderPlus,
   GitFork,
   Pencil,
   RotateCcw,
   Square,
+  Trash2,
 } from "lucide-react";
+import { isInternalMetisControlCwd } from "../bridge/path-utils";
 import type { SessionRuntimeCapabilities } from "../bridge/session-runtime";
 import type { SessionItem } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
@@ -36,8 +38,11 @@ interface SessionContextMenuProps {
   onFork: (session: SessionItem) => void;
   onExportMarkdown?: (session: SessionItem) => void;
   onStopRun: (session: SessionItem) => void;
-  onArchive: (session: SessionItem) => void;
-  onRestore: (session: SessionItem) => void;
+  onDelete?: (session: SessionItem) => void;
+  /** @deprecated Prefer `onDelete`. Retained for Wave-2 caller compatibility. */
+  onArchive?: (session: SessionItem) => void;
+  onRestore?: (session: SessionItem) => void;
+  onRegisterWorkspace?: (session: SessionItem) => void;
   onJumpToParent?: (parentSessionId: string) => void;
 }
 
@@ -49,8 +54,10 @@ export function SessionContextMenu({
   onRename,
   onFork,
   onStopRun,
+  onDelete,
   onArchive,
   onRestore,
+  onRegisterWorkspace,
   onJumpToParent,
 }: SessionContextMenuProps) {
   useRegisterOverlay(true);
@@ -203,6 +210,23 @@ export function SessionContextMenu({
         </span>
       </button>
 
+      {onRegisterWorkspace &&
+        session.cwd &&
+        !isInternalMetisControlCwd(session.cwd) && (
+          <button
+            type="button"
+            role="menuitem"
+            className="popover-item"
+            data-testid="session-ctx-register-workspace"
+            onClick={() => run(() => onRegisterWorkspace(session))}
+          >
+            <span className="menu-item-label">
+              <FolderPlus size={13} />
+              <span>将该目录注册为工作区</span>
+            </span>
+          </button>
+        )}
+
       <div className="popover-sep" role="separator" />
 
       {isBusy && !session.archived && (
@@ -219,7 +243,7 @@ export function SessionContextMenu({
         </button>
       )}
 
-      {session.archived ? (
+      {session.archived && onRestore ? (
         <button
           type="button"
           role="menuitem"
@@ -232,16 +256,17 @@ export function SessionContextMenu({
           </span>
           <kbd className="kbd mono">E</kbd>
         </button>
-      ) : !isAttachedSubagent ? (
+      ) : !isAttachedSubagent && (onDelete || onArchive) ? (
         <button
           type="button"
           role="menuitem"
-          className={`popover-item ${isBusy ? "danger" : ""}`}
-          onClick={() => run(() => onArchive(session))}
+          className="popover-item danger"
+          data-testid="session-ctx-delete"
+          onClick={() => run(() => (onDelete ?? onArchive)?.(session))}
         >
           <span className="menu-item-label">
-            <Archive size={13} />
-            <span>归档会话</span>
+            <Trash2 size={13} />
+            <span>删除对话</span>
           </span>
           <kbd className="kbd mono">E</kbd>
         </button>

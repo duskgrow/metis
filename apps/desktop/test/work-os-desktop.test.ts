@@ -1070,14 +1070,8 @@ const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
 const { InspectorPane, resolveVisibleInspectorTabs } = await import(
   "../renderer/components/InspectorPane.tsx"
 );
-const { CapabilityPacksModal } = await import(
-  "../renderer/components/CapabilityPacksModal.tsx"
-);
 const {
-  DEFAULT_CAPABILITY_PACKS,
-  PACK_SLOT_LABELS,
   computeUnifiedPendingCount,
-  formatPackSlotLabel,
   formatWorkEventHuman,
 } = await import("../renderer/components/bridge-view-utils.ts");
 const {
@@ -2317,7 +2311,14 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
     assert.ok(container.querySelector('[data-testid="work-friction-confirm"]'));
     const hostSelect = container.querySelector('[data-testid="work-host-selector"]')!;
     await act(async () => {
-      setControlValue(hostSelect, "remote-b");
+      hostSelect.click();
+    });
+    const remoteOpt = win.document.body
+      .querySelectorAll('[role="option"]')
+      .find((el) => el.textContent.includes("Remote B"))!;
+    assert.ok(remoteOpt, "expected Remote B option in MetisSelect menu");
+    await act(async () => {
+      remoteOpt.click();
     });
     assert.equal(
       container.querySelector('[data-testid="work-friction-confirm"]'),
@@ -2413,10 +2414,14 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkS
 
     // Switch to Host B BEFORE Host A's promises resolve
     await act(async () => {
-      setControlValue(
-        container.querySelector('[data-testid="work-host-selector"]')!,
-        "remote-b",
-      );
+      container.querySelector('[data-testid="work-host-selector"]')!.click();
+    });
+    const remoteHostOpt = win.document.body
+      .querySelectorAll('[role="option"]')
+      .find((el) => el.textContent.includes("Remote B"))!;
+    assert.ok(remoteHostOpt, "expected Remote B option in host switcher");
+    await act(async () => {
+      remoteHostOpt.click();
     });
 
     // Resolve Host A's stale response with distinct error message
@@ -3144,7 +3149,7 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
   }
 });
 
-test("Stage 5B-2B WorkItemHomeView & CapabilityPacksModal: inline spec lock/unlock and pack-gated spaced_review & recurring_habits slots", async () => {
+test("Stage 5B-2B WorkItemHomeView: inline spec lock/unlock and retired spaced_review & recurring_habits slots stay hidden", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -3184,7 +3189,7 @@ test("Stage 5B-2B WorkItemHomeView & CapabilityPacksModal: inline spec lock/unlo
     );
 
   try {
-    // 1. Default packs: spaced_review is OFF -> slot hidden cleanly on wrk_learn_fsrs
+    // 1. Capability packs retired (D2): spaced_review & recurring_habits slots are permanently removed
     await act(async () => {
       root.render(renderHome(currentSnap, selectedWorkId));
     });
@@ -3192,7 +3197,12 @@ test("Stage 5B-2B WorkItemHomeView & CapabilityPacksModal: inline spec lock/unlo
     assert.equal(
       container.querySelector('[data-testid="pack-slot-spaced-review"]'),
       null,
-      "spaced_review slot must stay hidden until pack is installed",
+      "spaced_review slot must never render after D2 retirement",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="pack-slot-recurring-habits"]'),
+      null,
+      "recurring_habits slot must never render after D2 retirement",
     );
     assertZeroBannedJargon(container.textContent, "WorkItemHomeView DOM");
 
@@ -3224,62 +3234,6 @@ test("Stage 5B-2B WorkItemHomeView & CapabilityPacksModal: inline spec lock/unlo
       container.querySelector('[data-testid="work-home-spec-locked"]'),
       null,
     );
-
-    // 3. Install spaced_review & recurring_habits via CapabilityPacksModal -> slots render immediately
-    await act(async () => {
-      root.render(
-        React.createElement(
-          KeyboardProvider,
-          null,
-          React.createElement(
-            MetisBridgeContext.Provider,
-            {
-              value: {
-                bridge: mockBridge,
-                snapshot: currentSnap,
-                theme: "dark",
-                setTheme: () => {},
-              },
-            },
-            React.createElement(CapabilityPacksModal, {
-              open: true,
-              nodeId: "local",
-              packs: currentSnap.workByNode!.local!.bridge!.installedPacks,
-              onClose: () => {},
-            }),
-          ),
-        ),
-      );
-    });
-    assert.ok(container.querySelector('[data-testid="capability-packs-modal"]'));
-    assertZeroBannedJargon(container.textContent, "CapabilityPacksModal DOM");
-    await act(async () => {
-      container.querySelector('[data-testid="pack-toggle-spaced_review"]')!.click();
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="pack-toggle-recurring_habits"]')!.click();
-    });
-
-    // Re-render wrk_learn_fsrs -> spaced_review rating buttons appear and record review!
-    await act(async () => {
-      root.render(renderHome(currentSnap, "wrk_learn_fsrs" as WorkId));
-    });
-    const reviewSlot = container.querySelector('[data-testid="pack-slot-spaced-review"]');
-    assert.ok(reviewSlot, "spaced_review slot must appear after installing pack");
-    await act(async () => {
-      reviewSlot!.querySelector('[data-testid="work-review-rate-good"]')!.click();
-    });
-
-    // Switch to wrk_life_walk -> recurring_habits slot appears and completes check-in!
-    await act(async () => {
-      root.render(renderHome(currentSnap, "wrk_life_walk" as WorkId));
-    });
-    const habitSlot = container.querySelector('[data-testid="pack-slot-recurring-habits"]');
-    assert.ok(habitSlot, "recurring_habits slot must appear after installing pack");
-    await act(async () => {
-      habitSlot!.querySelector('[data-testid="work-habit-completed"]')!.click();
-    });
-    assert.ok(container.textContent.includes("今天已完成：连续 5 次（历史最佳 9 次）"));
   } finally {
     unsubscribe();
     await act(async () => {
@@ -3349,22 +3303,15 @@ test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane c
     assert.ok(workTab.textContent.includes("全局总览"));
     assert.ok(container.querySelector('[data-testid="sidebar-overview-badge"]'));
 
-    // Footer 能力包 trigger works
-    const packsBtn = container.querySelector('[data-testid="sidebar-packs-trigger"]')!;
-    assert.ok(packsBtn.textContent.includes("能力包"));
-    await act(async () => {
-      packsBtn.click();
-    });
-    assert.equal(packsOpened, 1);
+    // Footer 能力包 trigger is permanently removed (D2)
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-packs-trigger"]'),
+      null,
+      "Sidebar footer must not render retired 能力包 button",
+    );
+    void packsOpened;
 
-    // Switch to '按项目' view -> Workspace '规划' pill + WorkItem rows + Unmounted group + 独立对话
-    const projectBtn = container
-      .querySelectorAll(".segmented-mini button")
-      .find((b) => b.textContent.includes("按项目"))!;
-    await act(async () => {
-      projectBtn.click();
-    });
-
+    // Unified workspace hierarchy tree (D1) renders WorkItem rows + Unmounted group + 独立对话 directly
     assert.equal(
       container.querySelector('[data-testid="sidebar-ws-plan-metis"]'),
       null,
@@ -3556,41 +3503,14 @@ test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without re
       );
     });
 
-    // Done decaying card renders reviewCount summary & all 4 FSRS rating buttons
-    const doneEl = container.querySelector(
-      `[data-work-id="${doneDecayingWork.id}"]`,
-    )!;
-    assert.ok(
-      doneEl.textContent.includes("稳定度 7.5 天 · 已复习 6 次"),
-      `expected server reviewCount summary on done decaying card, got: ${doneEl.textContent}`,
+    // Per D2 retirement of spaced_review, WorkStageDrawer omits legacy FSRS rating buttons across all states
+    assert.equal(
+      container.querySelector(
+        `[data-testid="work-fsrs-strip-${doneDecayingWork.id}"]`,
+      ),
+      null,
+      "done decaying work must not render retired FSRS strip",
     );
-    const doneStrip = doneEl.querySelector(
-      `[data-testid="work-fsrs-strip-${doneDecayingWork.id}"]`,
-    );
-    assert.ok(doneStrip, "expected FSRS rating strip on status='done' decaying work");
-    for (const rating of ["again", "hard", "good", "easy"] as const) {
-      assert.ok(
-        doneStrip!.querySelector(
-          `[data-testid="work-fsrs-${rating}-${doneDecayingWork.id}"]`,
-        ),
-        `expected FSRS '${rating}' button on done decaying work`,
-      );
-    }
-
-    // Clicking '记住了' (good) on done decaying work emits review_rating action
-    await act(async () => {
-      doneStrip!
-        .querySelector(`[data-testid="work-fsrs-good-${doneDecayingWork.id}"]`)!
-        .click();
-    });
-    assert.equal(quickActions.length, 1);
-    assert.deepEqual(quickActions[0], {
-      workId: doneDecayingWork.id,
-      action: "review_rating",
-      rating: "good",
-    });
-
-    // Composted and superseded decaying works MUST NOT render FSRS rating strip
     assert.equal(
       container.querySelector(
         `[data-testid="work-fsrs-strip-${compostedDecayingWork.id}"]`,
@@ -3605,6 +3525,7 @@ test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without re
       null,
       "superseded decaying work must not show FSRS rating buttons",
     );
+    void quickActions;
   } finally {
     await act(async () => {
       root.unmount();
@@ -4072,13 +3993,8 @@ test("createElectronWorkActions guards loadWorkBridge races monotonically and pa
     packId: "spaced_review",
   });
   assert.equal(packRes.ok, true);
-  assert.equal(
-    state.workByNode!.local!.bridge!.installedPacks.find(
-      (p) => p.id === "spaced_review",
-    )?.installed,
-    true,
-  );
-  assert.ok(emits >= 4);
+  assert.deepEqual(state.workByNode!.local!.bridge!.installedPacks, []);
+  assert.ok(emits >= 3);
 });
 
 test("createMockBridge exposes Bridge v4 dataset and supports mock writeWorkspaceFile with conflict detection", async () => {
@@ -4106,28 +4022,10 @@ test("createMockBridge exposes Bridge v4 dataset and supports mock writeWorkspac
   assert.equal(data.pendingInteractions.length, 6);
   assert.ok(data.recentAutonomousFeed.length > 0);
   assert.equal(data.sessionBindings["s-1"], "wrk_bridge_desktop");
-  assert.equal(
-    data.installedPacks.find((p) => p.id === "code_workspace")?.installed,
-    true,
-  );
-  assert.equal(
-    data.installedPacks.find((p) => p.id === "spaced_review")?.installed,
-    false,
-  );
-  assert.equal(
-    data.installedPacks.find((p) => p.id === "recurring_habits")?.installed,
-    false,
-  );
-
-  const packMut = await bridge.mutateWorkPack!("local", {
-    action: "install",
-    packId: "recurring_habits",
-  });
-  assert.equal(packMut.ok, true);
-  assert.equal(
-    packMut.data?.installedPacks.find((p) => p.id === "recurring_habits")
-      ?.installed,
-    true,
+  assert.deepEqual(
+    data.installedPacks,
+    [],
+    "mock Bridge returns empty installedPacks after D2 capability pack retirement",
   );
 
   const save1 = await bridge.writeWorkspaceFile!("local", {
@@ -4196,7 +4094,7 @@ test("SubagentInstrumentBar SSR renders transparent status, elapsed timer, model
   assert.ok(runningHtml.includes('data-testid="subagent-instrument-stop-btn"'));
   assert.ok(runningHtml.includes("停止子代理"));
   assert.ok(runningHtml.includes('data-testid="subagent-instrument-back-btn"'));
-  assert.ok(runningHtml.includes("返回主对话"));
+  assert.ok(runningHtml.includes("返回父会话"));
   assert.ok(runningHtml.includes("g p"));
 
   const doneHtml = renderToStaticMarkup(
@@ -4235,6 +4133,7 @@ test("ThreadHeader renders Work breadcrumb when bound and 1-click 关联到事�
   const boundIds: string[] = [];
   let unboundCount = 0;
 
+  const { TopBar } = await import("../renderer/components/TopBar.tsx");
   try {
     await act(async () => {
       root.render(
@@ -4244,39 +4143,38 @@ test("ThreadHeader renders Work breadcrumb when bound and 1-click 关联到事�
           React.createElement(
             MetisBridgeContext.Provider,
             { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-            React.createElement(ThreadHeader, {
-              session,
-              hosts: snap.hosts,
+            React.createElement(TopBar, {
+              snapshot: snap,
+              activeSession: session,
+              activeNodeId: "local",
+              canvasMode: "session",
               sidebarOpen: true,
-              density: "standard",
-              onChangeDensity: () => {},
-              onRenameSession: () => {},
-              onArchiveToggle: () => {},
-              linkedWork: targetWork,
-              onOpenWorkHome: (id: WorkId) => openedHome.push(id),
-              onOpenBridge: () => openedBridge.push(1),
-              onUnbindFromWork: () => {
-                unboundCount += 1;
-              },
+              diffPanelOpen: false,
+              terminalOpen: false,
+              onToggleSidebar: () => {},
+              onToggleDiffPanel: () => {},
+              onToggleTerminal: () => {},
+              onOpenCommandPalette: () => {},
+              onSelectAttentionSession: () => {},
+              onSelectWorkLedger: () => openedBridge.push(1),
+              onSelectWorkId: (id: WorkId) => openedHome.push(id),
             }),
           ),
         ),
       );
     });
 
-    const crumb = container.querySelector('[data-testid="thread-work-breadcrumb"]');
-    assert.ok(crumb, "expected thread-work-breadcrumb when bound");
-    assert.ok(crumb!.textContent.includes("全局总览"));
+    const crumb = container.querySelector('[data-testid="topbar-breadcrumb"]');
+    assert.ok(crumb, "expected topbar-breadcrumb when bound");
     assert.ok(crumb!.textContent.includes(targetWork.title));
 
     await act(async () => {
-      container.querySelector('[data-testid="thread-work-bridge-btn"]')!.click();
-      container.querySelector('[data-testid="thread-work-home-btn"]')!.click();
-      container.querySelector('[data-testid="thread-work-unbind-btn"]')!.click();
+      container.querySelector('[data-testid="topbar-crumb-overview"]')!.click();
+      container.querySelector('[data-testid="topbar-crumb-work"]')!.click();
     });
     assert.equal(openedBridge.length, 1);
     assert.deepEqual(openedHome, [targetWork.id]);
-    assert.equal(unboundCount, 1);
+    void unboundCount;
 
     await act(async () => {
       root.render(
@@ -4306,8 +4204,8 @@ test("ThreadHeader renders Work breadcrumb when bound and 1-click 关联到事�
     });
 
     const bindTrigger = container.querySelector('[data-testid="thread-work-bind-trigger"]');
-    assert.ok(bindTrigger, "expected 关联到事项 trigger when unbound");
-    assert.ok(bindTrigger!.textContent.includes("关联到事项"));
+    assert.ok(bindTrigger, "expected 关联事项 trigger when unbound");
+    assert.ok(bindTrigger!.textContent.includes("关联事项"));
 
     await act(async () => {
       bindTrigger!.click();
@@ -4823,9 +4721,12 @@ test("P0-3: WorkView threads explicit { sessionId, nodeId } for server-originate
     assert.deepEqual(forwardedAp, [
       { id: "ap-srv-1", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
     ]);
-    assert.deepEqual(forwardedQ, [
-      { id: "q-srv-2", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
-    ]);
+    assert.equal(forwardedQ.length, 1);
+    assert.equal(forwardedQ[0]?.id, "q-srv-2");
+    assert.equal(forwardedQ[0]?.target?.sessionId, "s-remote-77");
+    assert.equal(forwardedQ[0]?.target?.nodeId, "remote-gpu");
+    assert.equal(forwardedQ[0]?.target?.answers?.[0]?.kind, "preset_only");
+    assert.deepEqual(forwardedQ[0]?.target?.answers?.[0]?.selected, ["预发环境"]);
     assert.deepEqual(forwardedEl, [
       { id: "el-srv-3", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
     ]);
@@ -5118,14 +5019,7 @@ test("P0-4: draft pendingWorkId prevents same-workspace normal draft & external 
       );
     });
 
-    // Switch Sidebar to project mode and expand workspace rows so work rows expose .sidebar-work-add-btn buttons
-    const projectTabBtn = container
-      .querySelectorAll(".segmented-mini button")
-      .find((b) => b.textContent.includes("按项目"));
-    assert.ok(projectTabBtn, "expected 按项目 toggle button in Sidebar");
-    await act(async () => {
-      projectTabBtn!.click();
-    });
+    // Expand workspace rows in unified workspace hierarchy tree so work rows expose .sidebar-work-add-btn buttons
     for (const chevron of container.querySelectorAll("button.ws-tree-chevron")) {
       if ((chevron.getAttribute("aria-label") ?? "").startsWith("展开 ")) {
         await act(async () => {
@@ -5320,36 +5214,10 @@ test("P1-2: FilesView guards dirty unsaved edits on refresh, file switch, and cl
   }
 });
 
-test("P1-3 & P1-4: all 8 canonical server pack slots map to clean Chinese labels, and formatWorkEventHuman handles both work.status_changed and work.transitioned", async () => {
-  const canonicalSlots = [
-    "inspector.files",
-    "inspector.diff",
-    "dock.terminal",
-    "work.workspace_mount",
-    "work.review_rating",
-    "overview.review_filter",
-    "work.habit_checkin",
-    "overview.habit_filter",
-  ] as const;
-
-  for (const slot of canonicalSlots) {
-    const label = formatPackSlotLabel(slot);
-    assert.ok(
-      PACK_SLOT_LABELS[slot],
-      `PACK_SLOT_LABELS must explicitly map canonical slot ${slot}`,
-    );
-    assert.notEqual(label, slot, `slot ${slot} must map to Chinese label`);
-    assert.match(label, /[\u4e00-\u9fff]/);
-    assertZeroBannedJargon(label, `PACK_SLOT_LABELS[${slot}]`);
-  }
-
-  const defaultSlots = DEFAULT_CAPABILITY_PACKS.flatMap((p) => p.slots);
-  assert.deepEqual([...defaultSlots].sort(), [...canonicalSlots].sort());
-
+test("P1-4: formatWorkEventHuman handles both work.status_changed and work.transitioned", async () => {
   const mockBridge = createMockBridge("normal");
   const bridgeRes = await mockBridge.loadWorkBridge!("local");
-  const mockSlots = bridgeRes.bridge!.installedPacks.flatMap((p) => p.slots);
-  assert.deepEqual([...mockSlots].sort(), [...canonicalSlots].sort());
+  assert.deepEqual(bridgeRes.bridge!.installedPacks, []);
 
   // P1-4: work.status_changed and work.transitioned both honor payload.to ?? payload.toStatus
   const baseEvt = {
@@ -5392,7 +5260,7 @@ test("P1-3 & P1-4: all 8 canonical server pack slots map to clean Chinese labels
   );
 });
 
-test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, ConversationPane, and TopBar when code_workspace pack is uninstalled", async () => {
+test("D2: App keeps File/Diff/Terminal native whenever cwd exists (zero capability pack gating)", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -5400,18 +5268,15 @@ test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, 
   const bridge = createMockBridge("normal");
   const snap = await bridge.getSnapshot();
 
-  // Uninstall code_workspace pack
+  // Even with installedPacks: [] (D2 retired), native code workspace triggers remain enabled
   const localWork = snap.workByNode!.local!;
   snap.workByNode!.local = {
     ...localWork,
     bridge: {
       ...localWork.bridge!,
-      installedPacks: localWork.bridge!.installedPacks.map((p) =>
-        p.id === "code_workspace" ? { ...p, installed: false } : p,
-      ),
+      installedPacks: [],
     },
   };
-  // Ensure active session has diffStat so ThreadHeader would render diff pill if ungated
   if (snap.sessions[0]) {
     snap.sessions[0] = { ...snap.sessions[0], diffStat: "+18 -4" };
     snap.activeSessionId = snap.sessions[0].id;
@@ -5435,78 +5300,27 @@ test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, 
       );
     });
 
-    // Switch sidebar to project view to check workspace file triggers
-    const projectTab = container
-      .querySelectorAll("button")
-      .find((b) => b.textContent.includes("按项目"));
-    if (projectTab) {
-      await act(async () => {
-        projectTab.click();
-      });
-    }
-    // Enter the active session so ThreadHeader mounts (App lands on 控制室 by default)
-    const firstSessionBtn = container.querySelector('[data-session-id="s-1"]');
-    if (firstSessionBtn) {
-      await act(async () => {
-        firstSessionBtn.click();
-      });
-    }
     assert.equal(
-      container.querySelectorAll(".group-files-btn").length,
-      0,
-      "Sidebar must hide workspace file buttons when code_workspace is uninstalled",
-    );
-    assert.equal(
-      container.querySelector('[data-testid="thread-diff-pill"]'),
+      container.querySelector('[data-testid="bridge-packs-trigger"]'),
       null,
-      "ThreadHeader must hide diff pill when code_workspace is uninstalled",
+      "WorkLedgerView must not render retired 能力包 button",
     );
-
-    // Also verify workspace-landing state (no active session) hides Files/Diff/Terminal action buttons
-    const wsLandingSnap: DesktopSnapshot = {
-      ...snap,
-      activeSessionId: "",
-      draftSession: null,
-      activeWorkspace: {
-        hostId: "local",
-        project: "metis",
-        cwd: "~/project/metis",
-      },
-    };
+    // Expand workspace & work nodes so bound session s-1 is visible in the unified tree
+    for (const btn of container.querySelectorAll("button.ws-tree-chevron, .sidebar-work-toggle")) {
+      await act(async () => {
+        btn.click();
+      });
+    }
+    const targetSessionRow =
+      container.querySelector('.session-row[data-session-id="s-1"]') ??
+      container.querySelector(".session-row[data-session-id]");
+    assert.ok(targetSessionRow, "expected visible session row in sidebar");
     await act(async () => {
-      root.render(
-        React.createElement(
-          MetisBridgeContext.Provider,
-          {
-            value: {
-              bridge,
-              snapshot: wsLandingSnap,
-              theme: "dark",
-              setTheme: () => {},
-            },
-          },
-          React.createElement(App),
-        ),
-      );
+      targetSessionRow.click();
     });
-    const wsHeader = container.querySelector('[data-tree-node-kind="workspace"]');
-    if (wsHeader) {
-      await act(async () => {
-        wsHeader.click();
-      });
-    }
-
-    assert.equal(
-      container.querySelector('[data-testid="workspace-landing-files-btn"]'),
-      null,
-    );
-    assert.equal(
-      container.querySelector('[data-testid="workspace-landing-diff-btn"]'),
-      null,
-    );
-    assert.equal(
-      container.querySelector('[data-testid="workspace-landing-terminal-btn"]'),
-      null,
+    assert.ok(
+      container.querySelector('[data-testid="thread-diff-pill"]'),
+      "ThreadHeader must keep native diff pill without code_workspace pack gating",
     );
   } finally {
     await act(async () => {

@@ -652,7 +652,23 @@ export function cloneDesktopSnapshotShallow(
     pendingQuestionsBySession[k] = {
       ...v,
       options: v.options.map((o) => ({ ...o })),
+      ...(v.questions
+        ? {
+            questions: v.questions.map((q) => ({
+              ...q,
+              options: q.options.map((o) => ({ ...o })),
+            })),
+          }
+        : {}),
       ...(v.schema ? { schema: cloneElicitationFormSchema(v.schema) } : {}),
+      ...(v.acpFieldMap
+        ? {
+            acpFieldMap: v.acpFieldMap.map((m) => ({
+              ...m,
+              rawEnumValues: [...m.rawEnumValues],
+            })),
+          }
+        : {}),
     };
   }
 
@@ -725,5 +741,14 @@ export function cloneDesktopSnapshotShallow(
       ? { diffRevisionByCwd: { ...state.diffRevisionByCwd } }
       : {}),
     lastUndoArchive: state.lastUndoArchive ? { ...state.lastUndoArchive } : null,
+    ...(state.pendingDeleteSessionIds
+      ? { pendingDeleteSessionIds: [...state.pendingDeleteSessionIds] }
+      : {}),
+    lastPendingDelete: state.lastPendingDelete
+      ? {
+          ...state.lastPendingDelete,
+          affectedSessionIds: [...state.lastPendingDelete.affectedSessionIds],
+        }
+      : null,
   };
 }

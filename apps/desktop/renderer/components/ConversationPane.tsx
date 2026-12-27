@@ -53,6 +53,7 @@ import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
 import { isHostConnecting } from "./host-status-utils";
 import {
   resolveUniqueWorkspaceFilePath,
+  sameWorkspacePath,
   workspaceGitKey,
   type OpenFileReferenceOptions,
   type ParsedFileReference,
@@ -95,11 +96,6 @@ import type {
 import type { DiffCommentPayload } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
 import { formatBinding, getCommandPrimaryBinding } from "../keyboard/registry";
-import {
-  DeleteAcpSessionsModal,
-  isAcpSession as isAcpArchivedSession,
-  isSessionCwdMissing,
-} from "./ArchiveView";
 import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
 import { StreamScrollAnchorContext } from "./CollapsibleSpineBlock";
 import type { FoldSignal } from "./ToolTimeline";
@@ -151,6 +147,10 @@ import {
   type SelectionPopoverAction,
 } from "./SelectionPopover";
 import { SessionPlanStrip } from "./SessionPlanStrip";
+import {
+  SessionSubagentStrip,
+  collectChildSubagents,
+} from "./SessionSubagentStrip";
 import { getSelectionRect } from "./selection-utils";
 import {
   createScrollFollowState,
@@ -1517,7 +1517,6 @@ export function ConversationPane({
   );
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [rewindModal, setRewindModal] = useState<{
     readonly cursorId: string;
     readonly messageId: string;
@@ -1561,6 +1560,20 @@ export function ConversationPane({
   sessionIdRef.current = sessionId;
   const sessionsRef = useRef(snapshot.sessions);
   sessionsRef.current = snapshot.sessions;
+  const childSubagents = useMemo(
+    () =>
+      session && session.origin !== "subagent"
+        ? collectChildSubagents(session.id, snapshot.sessions)
+        : [],
+    [session, snapshot.sessions],
+  );
+  const siblingSubagents = useMemo(
+    () =>
+      session && session.origin === "subagent" && session.parentSessionId
+        ? collectChildSubagents(session.parentSessionId, snapshot.sessions)
+        : [],
+    [session, snapshot.sessions],
+  );
   const sessionHostId = session?.hostId ?? "";
   const sessionCwd = session?.cwd ?? "";
   const nodeWorkState = sessionHostId
@@ -1975,10 +1988,24 @@ export function ConversationPane({
   );
   const isArchived = Boolean(session && !session.isDraft && session.archived);
   const isArchivedCwdMissing = Boolean(
-    isArchived && session && isSessionCwdMissing(session, snapshot),
-  );
-  const isArchivedAcp = Boolean(
-    isArchived && session && isAcpArchivedSession(session),
+    isArchived &&
+      session &&
+      (() => {
+        if (session.cwdExists === false) return true;
+        if (session.cwdExists === true) return false;
+        const cwd = session.cwd?.trim();
+        if (cwd) {
+          const gitStatus =
+            snapshot.gitStatusByCwd[workspaceGitKey(session.hostId, cwd)];
+          if (gitStatus?.pathExists === false) return true;
+          const host = snapshot.hosts.find((h) => h.id === session.hostId);
+          const matchedEntry = host?.workspaceEntries?.find((e) =>
+            sameWorkspacePath(e.cwd, cwd),
+          );
+          if (matchedEntry?.pathExists === false) return true;
+        }
+        return false;
+      })(),
   );
   const isSubagent = session?.origin === "subagent";
   const isSubagentContinuable = Boolean(
@@ -1989,7 +2016,6 @@ export function ConversationPane({
   useEffect(() => {
     setRestoreError(null);
     setRestoring(false);
-    setDeleteModalOpen(false);
     setRewindModal(null);
     setRewinding(false);
     setRewindError(null);
@@ -3606,20 +3632,15 @@ export function ConversationPane({
       setRestoring(false);
     }
   };
-  const handleConfirmDeleteArchived = async (
-    targets: readonly SessionItem[],
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const target = targets[0];
-    if (!target) return { ok: false, error: "未找到待删除会话" };
+  const handleDeleteArchivedSession = async (target: SessionItem) => {
     const res = onDeleteSession
       ? await onDeleteSession(target.id)
       : bridge.deleteSession
-        ? await bridge.deleteSession(target.id, { force: true })
-        : { ok: false, error: "当前环境不支持永久删除会话" };
+        ? await bridge.deleteSession(target.id)
+        : { ok: false, error: "当前环境不支持删除会话" };
     if (res && typeof res === "object" && res.ok === false) {
-      return { ok: false, error: res.error || "永久删除会话失败" };
+      setRestoreError(res.error || "删除会话失败");
     }
-    return { ok: true };
   };
   const handleSend = async (
     text: string,
@@ -3756,9 +3777,12 @@ export function ConversationPane({
         onRestoreSession={(id) => void handleRestore(id)}
         isArchivedCwdMissing={isArchivedCwdMissing}
         onContinueInMainRepo={onContinueInMainRepo}
-        onRequestDeleteSession={
-          isArchivedAcp && (onDeleteSession || bridge.deleteSession)
-            ? () => setDeleteModalOpen(true)
+        onDeleteSession={
+          onDeleteSession || bridge.deleteSession
+            ? (targetSession) => {
+                if (onDeleteSession) void onDeleteSession(targetSession.id);
+                else void bridge.deleteSession?.(targetSession.id);
+              }
             : undefined
         }
         onExportMarkdown={handleExportMarkdown}
@@ -3879,6 +3903,16 @@ export function ConversationPane({
           onSubmit={handleThreadSendBackSubmit}
         />
       )}
+      {!isSubagent && childSubagents.length > 0 && (
+        <SessionSubagentStrip
+          parentSessionId={session.id}
+          childSubagents={childSubagents}
+          onSelectSubagent={(childId) => {
+            navigateToSession(childId);
+          }}
+          onStopSubagent={(id) => onStopRun(id)}
+        />
+      )}
       {isSubagent && (
         <SubagentInstrumentBar
           session={session}
@@ -3888,6 +3922,10 @@ export function ConversationPane({
                   ?.title
               : undefined
           }
+          siblingSubagents={siblingSubagents}
+          onSelectSibling={(siblingId) => {
+            navigateToSession(siblingId);
+          }}
           onStopSubagent={(id) => onStopRun(id)}
           onReturnToParent={(parentId) => {
             navigateToSession(parentId);
@@ -3991,7 +4029,7 @@ export function ConversationPane({
                 <span>恢复会话</span>
               </button>
             )}
-            {isArchivedAcp && (onDeleteSession || bridge.deleteSession) && (
+            {(onDeleteSession || bridge.deleteSession) && (
               <button
                 type="button"
                 className="archived-banner-delete-btn"
@@ -3999,14 +4037,14 @@ export function ConversationPane({
                 title={
                   hostOffline
                     ? "主机离线，暂无法删除"
-                    : "永久删除此 ACP 会话记录"
+                    : "删除此会话记录（5 秒内可撤销）"
                 }
-                aria-label="永久删除会话"
-                onClick={() => setDeleteModalOpen(true)}
+                aria-label="删除对话"
+                onClick={() => void handleDeleteArchivedSession(session)}
                 data-testid="archived-banner-delete-btn"
               >
                 <Trash2 size={12} aria-hidden="true" />
-                <span>永久删除</span>
+                <span>删除对话</span>
               </button>
             )}
           </div>
@@ -4848,7 +4886,13 @@ export function ConversationPane({
               onResolveApproval={onResolveApproval}
               onAnswerQuestion={onAnswerQuestion}
               onRespondApproval={(id, d, n) => bridge.respondApproval(id, d, n)}
-              onRespondQuestion={(id, a) => bridge.respondQuestion(id, a)}
+              onRespondQuestion={(id, a, target) =>
+                bridge.respondQuestion(id, a, {
+                  sessionId: session.id,
+                  nodeId: session.hostId,
+                  ...target,
+                })
+              }
               onRespondElicitation={
                 bridge.respondElicitation
                   ? (id, r) => bridge.respondElicitation!(id, r)
@@ -5227,14 +5271,6 @@ export function ConversationPane({
               ? () => void handleForkInsteadOfRewind()
               : undefined
           }
-        />
-      )}
-      {deleteModalOpen && isArchivedAcp && (
-        <DeleteAcpSessionsModal
-          title="永久删除此 ACP 会话？"
-          sessions={[session]}
-          onCancel={() => setDeleteModalOpen(false)}
-          onConfirm={handleConfirmDeleteArchived}
         />
       )}
       {remoteExtraDirModal && (

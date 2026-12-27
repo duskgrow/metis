@@ -30,6 +30,7 @@ import type {
 import { isMacPlatform } from "../keyboard/registry";
 import "../styles/settings.css";
 import { ModelSettingsTab } from "./ModelSettingsTab";
+import { MetisSelect } from "./primitives/index";
 import { SchemaForm } from "./SchemaForm";
 import { SettingsEnvironmentTab } from "./SettingsEnvironmentTab";
 import { SettingsRolesTab } from "./SettingsRolesTab";
@@ -1231,21 +1232,20 @@ export function SettingsModal({
                   {snapshot.hosts.length > 1 && (
                     <div className="st-row st-row-top">
                       <span className="st-row-label">目标节点</span>
-                      <select
+                      <MetisSelect
                         className="st-select"
                         aria-label="目标节点"
+                        size="sm"
                         value={effectiveNodeId}
-                        onChange={(e) => {
-                          setNodeId(e.target.value);
+                        options={snapshot.hosts.map((h) => ({
+                          value: h.id,
+                          label: `${h.name} (${formatHostStatusShort(h.status)})`,
+                        }))}
+                        onChange={(nextNodeId) => {
+                          setNodeId(nextNodeId);
                           setActiveNs("");
                         }}
-                      >
-                        {snapshot.hosts.map((h) => (
-                          <option key={h.id} value={h.id}>
-                            {h.name} ({formatHostStatusShort(h.status)})
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
                   )}
                   {schemas.length > 0 && (

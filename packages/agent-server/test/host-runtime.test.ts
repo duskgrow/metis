@@ -1442,6 +1442,7 @@ test('Phase 2: sendPrompt, cancelSession, setConfig, archive, restore, delete ac
   assert.equal(dshRest.status, 200)
   assert.equal(fx.dshArchived.has('dsh-live'), false)
 
+  // Delete on DSH: idle session succeeds, tombstones, hides from listSessions, and returns null on getSessionSummary
   const dshDel = await fx.handler(
     new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionDelete}`, {
       method: 'POST',
@@ -1449,8 +1450,14 @@ test('Phase 2: sendPrompt, cancelSession, setConfig, archive, restore, delete ac
       body: JSON.stringify({ sessionId: 'dsh-live' }),
     }),
   )
-  assert.equal(dshDel.status, 400)
-  assert.equal(((await dshDel.json()) as { code: string }).code, 'UNSUPPORTED_OPERATION')
+  assert.equal(dshDel.status, 200)
+  assert.equal(((await dshDel.json()) as { ok: boolean }).ok, true)
+  assert.equal(await fx.hostRuntime.getSessionSummary('dsh-live'), null)
+  const sessionsAfterDshDel = await fx.hostRuntime.listSessions()
+  assert.equal(
+    sessionsAfterDshDel.sessions.some((s) => s.sessionId === 'dsh-live'),
+    false,
+  )
 
   // Archive / Restore / Delete on ACP
   const acpArch = await fx.handler(
@@ -4062,7 +4069,7 @@ test('createSession rollback and delegation/delete cleanup unbind sessions-meta.
     assert.deepEqual(acpDeletedIds, ['acp-agy-child-1'])
     assert.equal(policyRegistry.getSessionBinding('acp-agy-child-1'), undefined)
 
-    // 3. Delegation adapter DSH deleteSession fallback archives with stopActivity AND unbinds sessions-meta.json
+    // 3. Delegation adapter DSH deleteSession tombstones in sessions-meta.json and hides binding & child
     const dshSpawned = await hostRuntime.createSession({
       provider: 'dsh',
       cwd: '/repo/metis',
@@ -4077,11 +4084,8 @@ test('createSession rollback and delegation/delete cleanup unbind sessions-meta.
     const adapter = createDelegationHostRuntimeAdapter(hostRuntime)
     await adapter.deleteSession!(dshSpawned.sessionId)
     assert.equal(policyRegistry.getSessionBinding(dshSpawned.sessionId), undefined)
+    assert.equal(policyRegistry.isSessionDeleted(dshSpawned.sessionId), true)
     assert.deepEqual(policyRegistry.listChildSessions('dsh-parent'), [])
-    assert.deepEqual(archivedCalls.at(-1), {
-      sessionId: dshSpawned.sessionId,
-      stopActivity: true,
-    })
 
     // 4. Permanent ACP deleteSession unbinds sessions-meta.json AND notifies DSH parent even when engine unbinds internally
     const acpSpawned = await hostRuntime.createSession({

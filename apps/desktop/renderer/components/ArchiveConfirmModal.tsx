@@ -75,7 +75,7 @@ export function ArchiveConfirmModal({
             <AlertTriangle size={16} />
           </span>
           <div className="archive-confirm-titles">
-            <h3 id="archive-confirm-title">停止并归档会话？</h3>
+            <h3 id="archive-confirm-title">停止并删除对话？</h3>
             <p className="archive-confirm-sub">
               {statusSentence(session.status, busySubagentCount)}。
             </p>
@@ -89,8 +89,8 @@ export function ArchiveConfirmModal({
 
         <p className="archive-confirm-note">
           {busySubagentCount > 0
-            ? "归档将先中断当前会话及其子代理任务，对话记录会一并保留在底部「已归档」中，随时可以恢复。"
-            : "归档将先中断当前任务，对话记录会保留在底部「已归档」中，随时可以恢复。"}
+            ? "删除将先中断当前对话及其子代理任务，并在 5 秒撤销窗口期满后彻底清理记录。"
+            : "删除将先中断当前任务，并在 5 秒撤销窗口期满后彻底清理记录。"}
         </p>
 
         <div className="archive-confirm-actions">
@@ -107,10 +107,12 @@ export function ArchiveConfirmModal({
             className="btn-danger"
             onClick={() => onConfirm(session)}
           >
-            停止并归档
+            停止并删除
           </button>
         </div>
       </div>
     </div>
   );
 }
+
+export const DeleteConfirmModal = ArchiveConfirmModal;

@@ -253,7 +253,7 @@ test("WorkStatusMark renders 8 pairwise-distinct glyphs, status classes, active 
 
 test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-utils, ThreadHeader, and ToolCallCards", async () => {
   assert.deepEqual(WORK_STATUS_LABEL, {
-    shaping: "构想",
+    shaping: "立项",
     ready: "待开始",
     active: "进行中",
     blocked: "阻塞",
@@ -398,36 +398,64 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
   assert.equal(homeHtml.includes("work-status-dot"), false);
 
   const session: SessionItem = snap.sessions[0]!;
-  const headerHtml = renderToStaticMarkup(
+  const { TopBar } = await import("../renderer/components/TopBar.tsx");
+  const blockedWork = makeWorkRecord("blocked", "wrk_hdr_blocked");
+  const snapWithBlockedWork: DesktopSnapshot = {
+    ...snap,
+    workByNode: {
+      ...(snap.workByNode ?? {}),
+      [session.hostId]: {
+        status: "ready",
+        works: [blockedWork],
+        bridge: {
+          ...(snap.workByNode?.[session.hostId]?.bridge ?? {}),
+          sessionBindings: {
+            ...(snap.workByNode?.[session.hostId]?.bridge?.sessionBindings ?? {}),
+            [session.id]: blockedWork.id,
+          },
+          connectedClusters: [],
+          standaloneWorks: [],
+          pendingInteractions: [],
+          recentAutonomousFeed: [],
+          coordinatorSessions: {},
+          installedPacks: [],
+        } as unknown as NonNullable<NonNullable<DesktopSnapshot["workByNode"]>[string]>["bridge"],
+      },
+    },
+  };
+  const topBarHtml = renderToStaticMarkup(
     React.createElement(
       KeyboardProvider,
       null,
       React.createElement(
         MetisBridgeContext.Provider,
-        { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-        React.createElement(ThreadHeader, {
-          session,
-          hosts: snap.hosts,
+        {
+          value: {
+            bridge,
+            snapshot: snapWithBlockedWork,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(TopBar, {
+          snapshot: snapWithBlockedWork,
+          activeSession: session,
+          activeNodeId: session.hostId,
+          canvasMode: "session",
           sidebarOpen: true,
-          density: "comfortable",
-          onChangeDensity: () => {},
-          onRenameSession: async () => {},
-          onArchiveToggle: async () => {},
-          onExportMarkdown: () => {},
-          onOpenDiff: () => {},
-          onOpenSettings: () => {},
-          linkedWork: makeWorkRecord("blocked", "wrk_hdr_blocked"),
-          onOpenWorkHome: () => {},
+          diffPanelOpen: false,
+          terminalOpen: false,
+          onToggleSidebar: () => {},
+          onToggleDiffPanel: () => {},
+          onToggleTerminal: () => {},
+          onOpenCommandPalette: () => {},
+          onSelectAttentionSession: () => {},
         }),
       ),
     ),
   );
-  assert.ok(headerHtml.includes('data-work-status="blocked"'));
-  assert.ok(headerHtml.includes("事项-blocked · 阻塞"));
-  assert.ok(
-    headerHtml.includes('aria-label="打开事项：事项-blocked · 阻塞"'),
-    "ThreadHeader linked work breadcrumb must carry status-inclusive aria-label",
-  );
+  assert.ok(topBarHtml.includes('data-work-status="blocked"'));
+  assert.ok(topBarHtml.includes("事项-blocked"));
 });
 
 test("MetisWorkCard preserves distinct tones for ready, review, blocked, active, and done", async () => {

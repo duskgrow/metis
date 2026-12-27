@@ -99,9 +99,15 @@ const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
 const { KeyboardProvider } = await import("../renderer/keyboard/context.tsx");
 const {
   BottomDock,
+  applyQuestionCustomInput,
+  applyQuestionOptionToggle,
   buildQuestionSubmissionAnswer,
+  buildQuestionSubmissionBundle,
   findNextUnansweredQuestionIndex,
+  resolveQuestionCustomPlaceholder,
   resolveQuestionItems,
+  resolveQuestionSubmitCopy,
+  shouldUseSingleColumnQuestionOptions,
 } = await import("../renderer/components/BottomDock.tsx");
 const { PendingEnvelopeCard } = await import(
   "../renderer/components/PendingEnvelopeCard.tsx"
@@ -489,8 +495,9 @@ test("PendingEnvelopeCard renders choice options (submitting label not key), enu
   const formHtml = renderToStaticMarkup(
     React.createElement(PendingEnvelopeCard, { item: formItem }),
   );
-  assert.match(formHtml, /<option value="dev">Development<\/option>/);
-  assert.match(formHtml, /<option value="prod">Production<\/option>/);
+  assert.match(formHtml, /role="combobox"/);
+  assert.match(formHtml, /metis-select-trigger/);
+  assert.doesNotMatch(formHtml, /<select/);
   assert.match(formHtml, /class="bridge-form-chips"/);
   assert.match(formHtml, /Canary Rollout/);
   assert.match(formHtml, /Metrics Export/);
@@ -780,11 +787,16 @@ test("agent-server host-runtime, host-runtime-events, and work-http preserve DSH
         options: ["A"],
         optionDescriptions: { A: "Opt A" },
         answer: "A · Extra",
+        selected: ["A"],
+        custom: "Extra",
+        answerKind: "preset_with_supplement",
       },
       {
         question: "Second?",
         options: ["B"],
         answer: "Custom second",
+        custom: "Custom second",
+        answerKind: "custom_only",
       },
     ],
   });
@@ -1034,4 +1046,326 @@ test("mergeBridgePendingInteractions preserves questions, header, detail, and mu
   assert.equal(liveOnlyItem.payload.detail, "Optional add-ons");
   assert.equal(liveOnlyItem.payload.multiSelect, true);
   assert.equal(liveOnlyItem.payload.questions?.length, 2);
+});
+
+test("AskUser 3-state orthogonal Option + Supplement interaction, single-select deselect, adaptive grid, and dynamic submit copy", () => {
+  // 1. Single-select preserves custom when selecting, and deselects when clicking selected option again
+  let draft = { selected: [] as readonly string[], custom: "Keep SQLite WAL enabled" };
+  draft = applyQuestionOptionToggle(draft, "PostgreSQL", false);
+  assert.deepEqual(draft, {
+    selected: ["PostgreSQL"],
+    custom: "Keep SQLite WAL enabled",
+  });
+  // Typing more custom text keeps selected option intact
+  draft = applyQuestionCustomInput(draft, "Must run in Docker");
+  assert.deepEqual(draft, {
+    selected: ["PostgreSQL"],
+    custom: "Must run in Docker",
+  });
+  // Clicking the already-selected single-select option toggles it OFF for custom-only mode
+  draft = applyQuestionOptionToggle(draft, "PostgreSQL", false);
+  assert.deepEqual(draft, {
+    selected: [],
+    custom: "Must run in Docker",
+  });
+
+  // 2. Multi-select toggles options orthogonally while preserving custom
+  let multiDraft = { selected: ["ESLint"] as readonly string[], custom: "Strict rules" };
+  multiDraft = applyQuestionOptionToggle(multiDraft, "Typecheck", true);
+  assert.deepEqual(multiDraft, {
+    selected: ["ESLint", "Typecheck"],
+    custom: "Strict rules",
+  });
+  multiDraft = applyQuestionOptionToggle(multiDraft, "ESLint", true);
+  assert.deepEqual(multiDraft, {
+    selected: ["Typecheck"],
+    custom: "Strict rules",
+  });
+
+  // 3. Dynamic submit copy across all 4 states
+  assert.deepEqual(resolveQuestionSubmitCopy({ selected: [], custom: "" }, false), {
+    label: "提交选择",
+    canSubmit: false,
+  });
+  assert.deepEqual(
+    resolveQuestionSubmitCopy({ selected: ["A"], custom: "" }, false),
+    { label: "提交选择", canSubmit: true },
+  );
+  assert.deepEqual(
+    resolveQuestionSubmitCopy({ selected: ["A", "B"], custom: "" }, true),
+    { label: "提交选择 (2)", canSubmit: true },
+  );
+  assert.deepEqual(
+    resolveQuestionSubmitCopy({ selected: ["A"], custom: "with TLS" }, false),
+    { label: "提交选择与补充", canSubmit: true },
+  );
+  assert.deepEqual(
+    resolveQuestionSubmitCopy({ selected: [], custom: "Use Redis instead" }, false),
+    { label: "提交自定义回答", canSubmit: true },
+  );
+
+  // 4. Honest dynamic placeholder
+  assert.match(resolveQuestionCustomPlaceholder(true, 1), /补充额外说明或约束/);
+  assert.match(resolveQuestionCustomPlaceholder(true, 0), /不选上方方案，直接输入自定义回答/);
+  assert.equal(resolveQuestionCustomPlaceholder(false, 0), "输入回答…");
+
+  // 5. Adaptive single-column vs compact 2-column grid
+  const shortDetailFree = [
+    { key: "1", label: "是", detail: "" },
+    { key: "2", label: "否", detail: "" },
+  ];
+  assert.equal(shouldUseSingleColumnQuestionOptions(shortDetailFree, 720), false);
+  assert.equal(shouldUseSingleColumnQuestionOptions(shortDetailFree, 500), true);
+  assert.equal(
+    shouldUseSingleColumnQuestionOptions(
+      [
+        { key: "1", label: "Option A", detail: "Has description" },
+        { key: "2", label: "Option B", detail: "" },
+      ],
+      720,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldUseSingleColumnQuestionOptions(
+      [
+        {
+          key: "1",
+          label: "A very long option title that exceeds twenty-six characters",
+          detail: "",
+        },
+        { key: "2", label: "Short", detail: "" },
+      ],
+      720,
+    ),
+    true,
+  );
+
+  // 6. ACP choice submission bundle emits 3-state semantic answers & unambiguous summaryText
+  const acpChoiceQ: PendingQuestion = {
+    id: "acp-q-1",
+    sessionId: "acp-1",
+    prompt: "Pick deployment mode",
+    mode: "choice",
+    source: "acp",
+    options: [
+      { key: "1", label: "Canary", detail: "" },
+      { key: "2", label: "Full", detail: "" },
+    ],
+  };
+  const acpItems = resolveQuestionItems(acpChoiceQ);
+  const bundleB = buildQuestionSubmissionBundle(acpChoiceQ, acpItems, {
+    "acp-q-1": { selected: ["Canary"], custom: "10% traffic only" },
+  });
+  assert.equal(bundleB.answers[0]?.kind, "preset_with_supplement");
+  assert.deepEqual(bundleB.answers[0]?.selected, ["Canary"]);
+  assert.equal(bundleB.answers[0]?.custom, "10% traffic only");
+  assert.match(bundleB.wireAnswer, /\[Selected Option\]: Canary/);
+  assert.match(
+    bundleB.wireAnswer,
+    /\[Additional User Supplement \/ Constraint\]: 10% traffic only/,
+  );
+
+  const bundleC = buildQuestionSubmissionBundle(acpChoiceQ, acpItems, {
+    "acp-q-1": { selected: [], custom: "Skip deploy for now" },
+  });
+  assert.equal(bundleC.answers[0]?.kind, "custom_only");
+  assert.match(
+    bundleC.wireAnswer,
+    /\[Custom Answer — No Preset Option Selected\]: Skip deploy for now/,
+  );
+});
+
+test("AskUserToolCard renders structured { selected, custom, answerKind } receipts and semantic fallback without brittle splitting", () => {
+  // 1. Structured preset_with_supplement receipt (option label itself contains " · ")
+  const structuredTool: ToolCallItem = {
+    id: "tc-structured-1",
+    name: "ask_user",
+    toolKind: "ask_user",
+    summary: "Pick plan",
+    status: "done",
+    durationMs: 420,
+    viewPayload: {
+      kind: "ask_user",
+      questions: [
+        {
+          question: "Pick rollout plan?",
+          options: ["Plan A · Fast", "Plan B · Safe"],
+          selected: ["Plan A · Fast"],
+          custom: "Also run smoke tests",
+          answerKind: "preset_with_supplement",
+          answer: "Plan A · Fast · Also run smoke tests",
+        },
+        {
+          question: "Custom target?",
+          options: ["AWS", "GCP"],
+          custom: "Deploy on bare-metal NixOS",
+          answerKind: "custom_only",
+          answer: "Deploy on bare-metal NixOS",
+        },
+      ],
+    },
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(AskUserToolCard, {
+      tool: structuredTool,
+      isExpanded: true,
+      onToggle: () => {},
+    }),
+  );
+  assert.match(html, /data-answer-kind="preset_with_supplement"/);
+  assert.match(html, /data-answer-kind="custom_only"/);
+  assert.match(html, /data-testid="tool-ask-user-selected-chips"/);
+  assert.match(html, /Plan A · Fast/);
+  assert.match(html, /补充说明/);
+  assert.match(html, /Also run smoke tests/);
+  assert.match(html, /自定义回答/);
+  assert.match(html, /Deploy on bare-metal NixOS/);
+
+  // 2. Semantic modelText fallback when structured selected/custom fields are absent
+  const semanticFallbackTool: ToolCallItem = {
+    id: "tc-semantic-2",
+    name: "ask_user",
+    toolKind: "ask_user",
+    summary: "Semantic fallback",
+    status: "done",
+    durationMs: 210,
+    viewPayload: {
+      kind: "ask_user",
+      questions: [
+        {
+          question: "Choose engine",
+          options: ["DSH", "ACP"],
+          answer:
+            "[Selected Option]: ACP\n[Additional User Supplement / Constraint]: Use codex driver（请以所选选项为基础，同时结合并满足用户的补充说明）",
+        },
+      ],
+    },
+  };
+  const fallbackHtml = renderToStaticMarkup(
+    React.createElement(AskUserToolCard, {
+      tool: semanticFallbackTool,
+      isExpanded: true,
+      onToggle: () => {},
+    }),
+  );
+  assert.match(fallbackHtml, /data-answer-kind="preset_with_supplement"/);
+  assert.match(fallbackHtml, /data-testid="tool-ask-user-selected-chips"/);
+  assert.match(fallbackHtml, /补充说明/);
+  assert.match(fallbackHtml, /Use codex driver/);
+});
+
+test("F1 regression: Control Room PendingEnvelopeCard JSON fallback & semantic prefixes preserve ACP acpFieldMap and DSH selections across states A/B/C", async () => {
+  const {
+    buildAcpElicitationChoiceContent,
+    formatMultiQuestionSemanticPayload,
+    tryExtractChoiceQuestionsFromElicitationSchema,
+  } = await import("../renderer/bridge/ask-question-semantics.ts");
+
+  // 1. Lifted ACP elicitation with synthetic "Other" + paired *_other field
+  const extracted = tryExtractChoiceQuestionsFromElicitationSchema(
+    {
+      type: "object",
+      properties: {
+        env: {
+          type: "string",
+          title: "Target environment",
+          enum: ["Staging", "Prod", "Other"],
+        },
+        env_other: {
+          type: "string",
+          title: "Additional constraints",
+        },
+      },
+      required: ["env"],
+    },
+    "Choose deploy environment",
+  );
+  assert.ok(extracted);
+
+  const liftedQuestion: PendingQuestion = {
+    id: "elic-env-1",
+    sessionId: "acp-agy-1",
+    prompt: extracted.prompt,
+    mode: "choice",
+    source: "acp",
+    options: extracted.options,
+    questions: extracted.questions,
+    acpFieldMap: extracted.acpFieldMap,
+  };
+
+  // State A (preset only) via JSON fallback without explicit answers array
+  const stateAJson = JSON.stringify({
+    answers: [{ id: "env", selected: ["Staging"] }],
+    summary: "[Selected Option]: Staging",
+  });
+  const contentA = buildAcpElicitationChoiceContent({
+    question: liftedQuestion,
+    fallbackAnswerText: stateAJson,
+  });
+  assert.equal(contentA.env, "Staging");
+  assert.equal(contentA.env_other, undefined);
+  assert.equal(contentA.summary, "[Selected Option]: Staging");
+
+  // State B (preset + supplement) via JSON fallback without explicit answers array
+  const stateBJson = JSON.stringify({
+    answers: [{ id: "env", selected: ["Staging"], custom: "Canary 10% first" }],
+    summary:
+      "[Selected Option]: Staging\n[Additional User Supplement / Constraint]: Canary 10% first",
+  });
+  const contentB = buildAcpElicitationChoiceContent({
+    question: liftedQuestion,
+    fallbackAnswerText: stateBJson,
+  });
+  assert.equal(contentB.env, "Staging");
+  assert.equal(contentB.env_other, "Canary 10% first");
+  assert.equal(String(contentB.summary).startsWith("{"), false);
+
+  // State C (custom only) via explicit semantic.answers (as PendingEnvelopeCard now passes)
+  const semanticC = formatMultiQuestionSemanticPayload(extracted.questions, {
+    env: { selected: [], custom: "Deploy to local NixOS VM" },
+  });
+  const contentC = buildAcpElicitationChoiceContent({
+    question: liftedQuestion,
+    answers: semanticC.answers,
+    fallbackAnswerText: JSON.stringify({
+      answers: [{ id: "env", selected: [], custom: "Deploy to local NixOS VM" }],
+      summary: semanticC.summaryText,
+    }),
+  });
+  assert.equal(contentC.env, "Other");
+  assert.equal(contentC.env_other, "Deploy to local NixOS VM");
+  assert.match(String(contentC.summary), /Custom Answer/);
+
+  // 2. DSH normalizeQuestionAnswer handles plain labels AND semantic-prefixed strings
+  const qMeta = [{ id: "env", optionLabels: ["Staging", "Prod"] }];
+  assert.deepEqual(normalizeQuestionAnswer("env", "Staging", qMeta), {
+    answers: [{ id: "env", selected: ["Staging"] }],
+  });
+  assert.deepEqual(
+    normalizeQuestionAnswer("env", "[Selected Option]: Staging", qMeta),
+    {
+      answers: [{ id: "env", selected: ["Staging"] }],
+    },
+  );
+  assert.deepEqual(
+    normalizeQuestionAnswer(
+      "env",
+      "[Selected Option]: Staging\n[Additional User Supplement / Constraint]: Canary 10%",
+      qMeta,
+    ),
+    {
+      answers: [{ id: "env", selected: ["Staging"], custom: "Canary 10%" }],
+    },
+  );
+  assert.deepEqual(
+    normalizeQuestionAnswer(
+      "env",
+      "[Custom Answer — No Preset Option Selected]: Bare metal",
+      qMeta,
+    ),
+    {
+      answers: [{ id: "env", selected: [], custom: "Bare metal" }],
+    },
+  );
 });

@@ -14,6 +14,7 @@ import {
   WorkInteractiveDag,
   type WorkDagViewport,
 } from "./WorkInteractiveDag";
+import { MetisCheckbox, MetisSelect, type MetisSelectOption } from "./primitives/index";
 import { WorkStatusMark } from "./WorkStatusMark";
 import {
   WORK_STATUS_LABEL,
@@ -80,33 +81,36 @@ export function WorkGraphView({
   const edges = graph?.edges ?? [];
   const mermaidCode = graph?.mermaid?.trim() ?? "";
 
+  const projectOptions = useMemo<readonly MetisSelectOption<string>[]>(
+    () => [
+      { value: "", label: "全部项目" },
+      ...projects.map((p) => ({ value: p, label: p })),
+    ],
+    [projects],
+  );
+
   return (
     <div className="work-graph-view" data-testid="work-graph-view">
       <div className="work-graph-toolbar">
         <div className="work-graph-controls">
-          <label className="work-inline-select-wrap">
+          <div className="work-inline-select-wrap">
             <span className="work-toolbar-label">项目范围</span>
-            <select
+            <MetisSelect
+              size="xs"
               className="work-select-mini"
-              aria-label="图谱项目筛选"
+              ariaLabel="图谱项目筛选"
               value={projectFilter}
-              onChange={(e) => onChangeProject(e.target.value)}
-              data-testid="work-graph-project-filter"
-            >
-              <option value="">全部项目</option>
-              {projects.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={projectOptions}
+              onChange={(next) => onChangeProject(next)}
+              testId="work-graph-project-filter"
+            />
+          </div>
 
           <label className="work-toggle-check">
-            <input
-              type="checkbox"
+            <MetisCheckbox
               checked={includeTerminal}
-              onChange={(e) => onToggleTerminal(e.target.checked)}
+              onChange={(checked) => onToggleTerminal(checked)}
+              ariaLabel="含已结束节点"
             />
             <span>含已结束节点</span>
           </label>

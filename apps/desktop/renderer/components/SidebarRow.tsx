@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Archive,
   ChevronDown,
   ChevronRight,
   GitFork,
   MoreHorizontal,
   PenLine,
   RotateCcw,
+  Trash2,
 } from "lucide-react";
 import {
   deriveDesktopSubagentPresentation,
@@ -36,7 +36,7 @@ interface SidebarRowProps {
   isCursor?: boolean;
   isPrimaryFocus?: boolean;
   isPeeking?: boolean;
-  groupBy: SessionGroupBy;
+  groupBy?: SessionGroupBy;
   inWorktreeSubnode?: boolean;
   subagentSummary?: SubagentSummary;
   subagentExpanded?: boolean;
@@ -48,8 +48,10 @@ interface SidebarRowProps {
   isDragOver: boolean;
   onSelect: (id: string) => void;
   onFocusRow?: (id: string) => void;
-  onRequestArchive: (session: SessionItem) => void;
-  onRestore: (session: SessionItem) => void;
+  onRequestDelete?: (session: SessionItem) => void;
+  /** @deprecated Prefer `onRequestDelete`. */
+  onRequestArchive?: (session: SessionItem) => void;
+  onRestore?: (session: SessionItem) => void;
   onFork?: (session: SessionItem) => void;
   liveNowMs?: number;
   onStartRename: (id: string) => void;
@@ -208,7 +210,7 @@ export function SidebarRow({
   isCursor = false,
   isPrimaryFocus = false,
   isPeeking = false,
-  groupBy,
+  groupBy = "project",
   inWorktreeSubnode = false,
   subagentSummary,
   subagentExpanded = false,
@@ -220,6 +222,7 @@ export function SidebarRow({
   isDragOver,
   onSelect,
   onFocusRow,
+  onRequestDelete,
   onRequestArchive,
   onRestore,
   liveNowMs,
@@ -639,7 +642,7 @@ export function SidebarRow({
               effectiveSubagentError,
               true,
             )}
-          {session.archived ? (
+          {session.archived && onRestore ? (
             <button
               type="button"
               className="icon-btn icon-btn-sm"
@@ -654,20 +657,23 @@ export function SidebarRow({
             >
               <RotateCcw size={13} />
             </button>
-          ) : !isBusy && !isSubagentChildRow ? (
+          ) : !isBusy &&
+            !isSubagentChildRow &&
+            (onRequestDelete || onRequestArchive) ? (
             <button
               type="button"
-              className="icon-btn icon-btn-sm"
+              className="icon-btn icon-btn-sm session-row-delete-btn"
+              data-testid="session-row-delete-btn"
               onClick={(e) => {
                 e.stopPropagation();
                 clearPeekTimer();
                 onHidePeek(session.id);
-                onRequestArchive(session);
+                (onRequestDelete ?? onRequestArchive)?.(session);
               }}
-              aria-label="归档会话"
-              title="归档"
+              aria-label="删除对话"
+              title="删除对话"
             >
-              <Archive size={13} />
+              <Trash2 size={13} />
             </button>
           ) : null}
           <button

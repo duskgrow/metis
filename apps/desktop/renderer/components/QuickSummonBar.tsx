@@ -33,6 +33,7 @@ import {
   useOptionalKeyboard,
   useRegisterQuickSummon,
 } from '../keyboard/context'
+import { MetisSelect } from './primitives/index'
 import type {
   ActiveWorkspaceContext,
   FastSlotIntent,
@@ -1345,7 +1346,7 @@ export function QuickSummonBar({
       <div className="qs-context-bar" data-testid="quick-summon-context-bar">
         {mode === 'capture' && (
           <div className="qs-pill-group">
-            <label
+            <div
               className={`qs-pill qs-select-pill${
                 suggestedWorkspaceMatch ? ' is-suggested' : ''
               }`}
@@ -1353,24 +1354,28 @@ export function QuickSummonBar({
             >
               <Folder size={12} aria-hidden="true" />
               <span className="qs-pill-prefix">项目</span>
-              <select
+              <MetisSelect
                 className="qs-select"
+                variant="inline"
+                size="xs"
+                minMenuWidth={180}
+                matchTriggerWidth={false}
                 aria-label="选择归属项目"
                 data-testid="quick-summon-project-select"
                 value={selectedProjectKey ?? ''}
-                onChange={(e) => {
-                  setSelectedProjectKey(e.target.value || null)
+                options={[
+                  { value: '', label: '未绑定项目' },
+                  ...projectOptions.map((proj) => ({
+                    value: proj,
+                    label: proj,
+                  })),
+                ]}
+                onChange={(nextProj) => {
+                  setSelectedProjectKey(nextProj || null)
                   setSlotSuggestion(null)
                 }}
-              >
-                <option value="">未绑定项目</option>
-                {projectOptions.map((proj) => (
-                  <option key={proj} value={proj}>
-                    {proj}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
 
             {suggestedWorkspaceMatch && (
               <button
@@ -1388,7 +1393,7 @@ export function QuickSummonBar({
 
         {mode === 'dispatch' && (
           <div className="qs-pill-group">
-            <label
+            <div
               className={`qs-pill qs-select-pill${
                 isSelectedNodeOffline ? ' is-offline' : ''
               }`}
@@ -1396,25 +1401,27 @@ export function QuickSummonBar({
             >
               <Server size={12} aria-hidden="true" />
               <span className="qs-pill-prefix">节点</span>
-              <select
+              <MetisSelect
                 className="qs-select"
+                variant="inline"
+                size="xs"
+                minMenuWidth={180}
+                matchTriggerWidth={false}
                 aria-label="选择目标节点"
                 data-testid="quick-summon-node-select"
                 value={effectiveNodeId}
-                onChange={(e) => {
-                  setSelectedNodeId(e.target.value)
+                options={hosts.map((host) => ({
+                  value: host.id,
+                  label: `${host.name}（${isHostStatusText(host)}）`,
+                }))}
+                onChange={(nextNodeId) => {
+                  setSelectedNodeId(nextNodeId)
                   setInlineError(null)
                 }}
-              >
-                {hosts.map((host) => (
-                  <option key={host.id} value={host.id}>
-                    {host.name}（{isHostStatusText(host)}）
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
 
-            <label
+            <div
               className={`qs-pill qs-select-pill${
                 suggestedWorkspaceMatch ? ' is-suggested' : ''
               }`}
@@ -1422,28 +1429,30 @@ export function QuickSummonBar({
             >
               <Folder size={12} aria-hidden="true" />
               <span className="qs-pill-prefix">工作区</span>
-              <select
+              <MetisSelect
                 className="qs-select"
+                variant="inline"
+                size="xs"
+                minMenuWidth={200}
+                matchTriggerWidth={false}
                 aria-label="选择工作区或 Worktree"
                 data-testid="quick-summon-workspace-select"
                 value={effectiveCwd}
                 disabled={workspaceOptions.length === 0}
-                onChange={(e) => {
-                  setSelectedCwd(e.target.value)
+                options={
+                  workspaceOptions.length === 0
+                    ? [{ value: '', label: '无可用工作区' }]
+                    : workspaceOptions.map((opt) => ({
+                        value: opt.cwd,
+                        label: opt.label,
+                      }))
+                }
+                onChange={(nextCwd) => {
+                  setSelectedCwd(nextCwd)
                   setSlotSuggestion(null)
                 }}
-              >
-                {workspaceOptions.length === 0 ? (
-                  <option value="">无可用工作区</option>
-                ) : (
-                  workspaceOptions.map((opt) => (
-                    <option key={opt.key} value={opt.cwd}>
-                      {opt.label}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
+              />
+            </div>
 
             <div
               className="qs-start-mode-group"

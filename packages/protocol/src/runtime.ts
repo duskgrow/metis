@@ -2139,6 +2139,9 @@ export type MetisToolViewPayload =
         readonly options?: readonly string[]
         readonly optionDescriptions?: Readonly<Record<string, string>>
         readonly answer?: string
+        readonly selected?: readonly string[]
+        readonly custom?: string
+        readonly answerKind?: HostQuestionAnswerKind
       }[]
     }
   | {
@@ -2604,6 +2607,9 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
         readonly options?: readonly string[]
         readonly optionDescriptions?: Readonly<Record<string, string>>
         readonly answer?: string
+        readonly selected?: readonly string[]
+        readonly custom?: string
+        readonly answerKind?: HostQuestionAnswerKind
       }> = []
       for (const rawQ of value.questions) {
         if (questions.length >= MAX_TOOL_VIEW_ASK_USER_QUESTIONS) break
@@ -2637,11 +2643,32 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
           if (descCount > 0) optionDescriptions = collectedDesc
         }
         const answer = parseViewTrimmedString(rawQ.answer)
+        let selected: string[] | undefined
+        if (Array.isArray(rawQ.selected)) {
+          const collectedSelected: string[] = []
+          for (const item of rawQ.selected) {
+            if (collectedSelected.length >= MAX_TOOL_VIEW_ASK_USER_OPTIONS) break
+            const text = parseViewTrimmedString(item, 512)
+            if (text) collectedSelected.push(text)
+          }
+          if (collectedSelected.length > 0) selected = collectedSelected
+        }
+        const custom = parseViewTrimmedString(rawQ.custom, 4_096)
+        const rawKind = typeof rawQ.answerKind === 'string' ? rawQ.answerKind.trim() : ''
+        const answerKind: HostQuestionAnswerKind | undefined =
+          rawKind === 'preset_only' ||
+          rawKind === 'preset_with_supplement' ||
+          rawKind === 'custom_only'
+            ? rawKind
+            : undefined
         questions.push({
           question,
           ...(options !== undefined ? { options } : {}),
           ...(optionDescriptions !== undefined ? { optionDescriptions } : {}),
           ...(answer !== undefined ? { answer } : {}),
+          ...(selected !== undefined ? { selected } : {}),
+          ...(custom !== undefined ? { custom } : {}),
+          ...(answerKind !== undefined ? { answerKind } : {}),
         })
       }
       if (questions.length === 0) return undefined
@@ -4181,12 +4208,26 @@ export interface MetisQuestionRequestEvent extends MetisSessionEventBase {
   readonly source?: 'dsh' | 'acp'
 }
 
+export type HostQuestionAnswerKind =
+  | 'preset_only'
+  | 'preset_with_supplement'
+  | 'custom_only'
+
+export interface HostQuestionStructuredAnswer {
+  readonly questionId?: string
+  readonly kind?: HostQuestionAnswerKind
+  readonly selected: readonly string[]
+  readonly custom?: string
+  readonly modelText?: string
+}
+
 export interface MetisQuestionResolvedEvent extends MetisSessionEventBase {
   readonly kind: 'question_resolved'
   readonly requestId: string
   readonly action?: MetisElicitationAction
   readonly status?: 'resolved' | 'cancelled' | 'declined' | 'completed'
   readonly content?: Readonly<Record<string, unknown>>
+  readonly answers?: readonly HostQuestionStructuredAnswer[]
   readonly note?: string
 }
 

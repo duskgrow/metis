@@ -4,12 +4,16 @@ import {
   resolveCanonicalRoleId,
   type MetisRoleLabelCatalog,
 } from "@metis/protocol/roles";
+import { workspaceGitKey } from "../bridge/path-utils";
 import type {
+  DesktopSnapshot,
+  SessionItem,
   TurnDeliverable,
   WorkActionType,
   WorkArtifactKind,
   WorkAutonomyLevel,
   WorkCadence,
+  WorkExecutionLeaseDto,
   WorkFrictionClusterKind,
   WorkGlassBoxCardDto,
   WorkHostSnapshotState,
@@ -132,7 +136,7 @@ export const WORK_STAGE_SHORT_LABEL: Readonly<Record<WorkMainlineStage, string>>
 
 /** Canonical Chinese Work status labels (single source of truth across Desktop). */
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
-  shaping: "构想",
+  shaping: "立项",
   ready: "待开始",
   active: "进行中",
   blocked: "阻塞",
@@ -633,4 +637,127 @@ export function buildDeliverablesFromSemanticDiff(
     }
   }
   return out;
+}
+
+export interface WorkWorktreeContext {
+  readonly branchName: string;
+  readonly worktreePath: string;
+  readonly repoRoot?: string;
+  readonly isManaged?: boolean;
+  readonly pathExists?: boolean;
+  readonly dirtyCount?: number;
+  readonly leaseStatus?: string;
+}
+
+function normalizePathForMatch(p: string): string {
+  return p.trim().replace(/\\/g, "/").replace(/\/+$/u, "");
+}
+
+/**
+ * Resolve first-class Git Worktree metadata linked to a Work item from its
+ * leases, bound sessions, and snapshot git/worktree caches.
+ */
+export function resolveWorkWorktreeContext(params: {
+  readonly nodeId: string;
+  readonly work: WorkRecordDto;
+  readonly leases?: readonly WorkExecutionLeaseDto[];
+  readonly boundSessions?: readonly SessionItem[];
+  readonly gitStatusByCwd?: DesktopSnapshot["gitStatusByCwd"];
+  readonly worktreesByRepo?: DesktopSnapshot["worktreesByRepo"];
+}): WorkWorktreeContext | null {
+  const { nodeId, work, leases, boundSessions, gitStatusByCwd, worktreesByRepo } =
+    params;
+
+  const findWorktreeEntry = (targetPath: string) => {
+    const norm = normalizePathForMatch(targetPath);
+    if (!norm || !worktreesByRepo) return null;
+    for (const [key, bucket] of Object.entries(worktreesByRepo)) {
+      if (nodeId && !key.startsWith(`${nodeId}::`)) continue;
+      const hit = bucket.worktrees.find(
+        (wt) => normalizePathForMatch(wt.path) === norm,
+      );
+      if (hit) {
+        return {
+          entry: hit,
+          repoRoot: bucket.repoRoot,
+        };
+      }
+    }
+    return null;
+  };
+
+  const allLeases = leases ?? work.activeLeases ?? [];
+  const wtLease =
+    allLeases.find(
+      (l) => l.status === "active" && l.isolationKind === "git_worktree",
+    ) ?? allLeases.find((l) => l.isolationKind === "git_worktree");
+
+  if (wtLease && wtLease.checkoutPath.trim()) {
+    const wtPath = wtLease.checkoutPath.trim();
+    const gitStatus = gitStatusByCwd?.[workspaceGitKey(nodeId, wtPath)];
+    const wtHit = findWorktreeEntry(wtPath);
+    const branchName =
+      wtLease.refName?.trim() ||
+      wtHit?.entry.branch?.trim() ||
+      gitStatus?.branch?.trim() ||
+      wtPath.split(/[\\/]/).filter(Boolean).pop() ||
+      "worktree";
+    return {
+      branchName,
+      worktreePath: wtPath,
+      ...(wtHit?.repoRoot ?? gitStatus?.mainRepoRoot ?? gitStatus?.repoRoot
+        ? {
+            repoRoot:
+              wtHit?.repoRoot ?? gitStatus?.mainRepoRoot ?? gitStatus?.repoRoot,
+          }
+        : {}),
+      ...(wtHit?.entry.isManaged !== undefined
+        ? { isManaged: wtHit.entry.isManaged }
+        : { isManaged: true }),
+      ...(gitStatus?.pathExists !== undefined
+        ? { pathExists: gitStatus.pathExists }
+        : {}),
+      ...(gitStatus?.dirtyCount !== undefined
+        ? { dirtyCount: gitStatus.dirtyCount }
+        : {}),
+      leaseStatus: wtLease.status,
+    };
+  }
+
+  for (const s of boundSessions ?? []) {
+    const cwd = s.cwd?.trim();
+    if (!cwd) continue;
+    const wtHit = findWorktreeEntry(cwd);
+    const gitStatus = gitStatusByCwd?.[workspaceGitKey(nodeId, cwd)];
+    const isLinkedWorktree =
+      (wtHit && !wtHit.entry.isMain) || gitStatus?.isWorktree === true;
+    if (!isLinkedWorktree) continue;
+    const branchName =
+      wtHit?.entry.branch?.trim() ||
+      gitStatus?.branch?.trim() ||
+      s.branch?.trim() ||
+      cwd.split(/[\\/]/).filter(Boolean).pop() ||
+      "worktree";
+    return {
+      branchName,
+      worktreePath: cwd,
+      ...(wtHit?.repoRoot ?? gitStatus?.mainRepoRoot ?? gitStatus?.repoRoot
+        ? {
+            repoRoot:
+              wtHit?.repoRoot ?? gitStatus?.mainRepoRoot ?? gitStatus?.repoRoot,
+          }
+        : {}),
+      ...(wtHit?.entry.isManaged !== undefined
+        ? { isManaged: wtHit.entry.isManaged }
+        : {}),
+      ...(gitStatus?.pathExists !== undefined
+        ? { pathExists: gitStatus.pathExists }
+        : {}),
+      ...(gitStatus?.dirtyCount !== undefined
+        ? { dirtyCount: gitStatus.dirtyCount }
+        : {}),
+    };
+  }
+
+  return null;
 }

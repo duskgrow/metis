@@ -51,6 +51,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background-color 95ms ease,
     border-color 95ms ease,
@@ -135,6 +136,7 @@
   font-size: 12px;
   font-weight: 550;
   cursor: pointer;
+  white-space: nowrap;
   flex-shrink: 0;
   transition: opacity 95ms ease, filter 95ms ease;
 }
@@ -178,6 +180,8 @@
   color: var(--metis-text-secondary);
   font-size: 11.5px;
   max-width: 100%;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     border-color 95ms ease,
     background-color 95ms ease,
@@ -209,14 +213,12 @@
 }
 
 .qs-select {
-  border: none;
-  background: transparent;
   color: var(--metis-text-primary);
-  font-family: var(--metis-font-sans);
   font-size: 11.5px;
   font-weight: 500;
   max-width: 190px;
-  cursor: pointer;
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 .qs-toggle-pill,
@@ -265,6 +267,8 @@
   background: var(--metis-accent-subtle);
   color: var(--metis-text-primary);
   font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -324,6 +328,8 @@
   color: var(--metis-text-primary);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -521,6 +527,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sidecar-action-btn:hover:not(:disabled) {
@@ -671,6 +678,8 @@
   color: var(--metis-text-primary);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 

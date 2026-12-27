@@ -78,6 +78,7 @@ Desktop 由主进程 `HostConnectionController` 统一编排本机、Hub 与 SSH
   hub/                      Metis Hub 持久状态（0600 权限的 session-secret 与节点公钥固定记录）
   host/                     隔离后的底层主机运行时根目录（强制覆盖 DSH_HOME，绝不读写宿主 ~/.dsh）
     server.json             当前 Server 的 presence 运行信息（含监听 host / port / pid，监听成功后写入，优雅退出时删除）
+    node-identity.json      本机持久化节点身份（nodeId / name，保证嵌入与持久服务身份统一并避免重复挂载）
     cli-device.json         无头主机本机专属 CLI Ed25519 鉴权凭证（0o600，供 metis work 在线签名调用宿主 HTTP API）
     fast-model.json         双槽 L1 FastDecisionPort 快模型配置（按需懒创建，0o600，严禁明文 API Key，仅存 apiKeyEnvVar 或 credentialRef）
     permissions.json        宿主级全局权限基线红线配置（MetisGlobalPermissionBaseline）
@@ -91,7 +92,6 @@ Desktop 由主进程 `HostConnectionController` 统一编排本机、Hub 与 SSH
   agents/                   隔离的 Metis 代理扩展/技能目录（强制覆盖 DSH_AGENTS_HOME）
   work/                     内置 Work OS 状态根（对项目目录零侵入，见 ADR 0012 / ADR 0015 / ADR 0016）
     ledger.sqlite           SQLite Schema v4 账本（Work / Run / ExecutionLease / 多模态 Artifact / Event + sidecar_threads / sidecar_messages + FTS5）
-    packs.json              按需启停的内置能力包配置
     artifacts/              不可变二进制安全内容寻址制品仓（CAS）
     sidecar/                engine_reuse 瞬态只读便签推理专属隔离目录（0o700，跳过仓库规则与 .envrc，零工具硬沙箱）
     scratch/                零工作区正式 Work Run 执行隔离目录

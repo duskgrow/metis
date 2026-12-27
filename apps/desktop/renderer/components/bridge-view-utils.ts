@@ -1,8 +1,6 @@
 import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   BridgePendingInteractionDto,
-  CapabilityPackDto,
-  CapabilityPackId,
   DesktopSnapshot,
   PendingApproval,
   PendingQuestion,
@@ -35,74 +33,6 @@ export const BRIDGE_EDITABLE_STATUSES: readonly WorkStatus[] = [
   "review",
   "done",
 ];
-
-export const DEFAULT_CAPABILITY_PACKS: readonly CapabilityPackDto[] = [
-  {
-    id: "code_workspace",
-    name: "代码工作区",
-    description: "在事项主页中关联代码目录、浏览文件、查看改动对比，并支持直接编辑保存。",
-    defaultInstalled: true,
-    installed: true,
-    slots: [
-      "inspector.files",
-      "inspector.diff",
-      "dock.terminal",
-      "work.workspace_mount",
-    ],
-  },
-  {
-    id: "spaced_review",
-    name: "间隔复习",
-    description: "在事项主页中显示记忆复习评分卡（忘了 / 有点难 / 记住了 / 很熟），按记忆规律提醒复习。",
-    defaultInstalled: false,
-    installed: false,
-    slots: ["work.review_rating", "overview.review_filter"],
-  },
-  {
-    id: "recurring_habits",
-    name: "周期习惯",
-    description: "在事项主页中显示温和的周期打卡条（今天完成 / 今天跳过），记录连续完成情况。",
-    defaultInstalled: false,
-    installed: false,
-    slots: ["work.habit_checkin", "overview.habit_filter"],
-  },
-];
-
-export const PACK_SLOT_LABELS: Readonly<Record<string, string>> = {
-  "inspector.files": "工作区文件浏览与编辑",
-  "inspector.diff": "工作区改动对比视图",
-  "dock.terminal": "内置终端面板",
-  "work.workspace_mount": "事项关联本地目录",
-  "work.review_rating": "事项页复习评分卡",
-  "overview.review_filter": "事项账本到期复习筛选",
-  "work.habit_checkin": "事项页周期打卡条",
-  "overview.habit_filter": "事项账本习惯筛选",
-  work_home_files: "工作区文件浏览与编辑",
-  work_home_diff: "工作区改动对比视图",
-  work_home_worktrees: "隔离目录与分支管理",
-  work_cadence_review: "事项页复习评分卡",
-  bridge_review_reminder: "事项账本到期复习筛选",
-  work_cadence_recurring: "事项页周期打卡条",
-  bridge_checkin_reminder: "事项账本习惯筛选",
-};
-
-export function formatPackSlotLabel(slot: string): string {
-  return PACK_SLOT_LABELS[slot] ?? slot;
-}
-
-export function isCapabilityPackInstalled(
-  packs: readonly CapabilityPackDto[] | undefined,
-  packId: CapabilityPackId,
-): boolean {
-  if (!packs || packs.length === 0) {
-    return packId === "code_workspace";
-  }
-  const found = packs.find((p) => p.id === packId);
-  if (!found) {
-    return packId === "code_workspace";
-  }
-  return found.installed;
-}
 
 export function formatBridgeRelativeTime(
   iso: string | undefined,
@@ -712,7 +642,7 @@ export function buildFallbackBridgeResponse(params: {
     recentAutonomousFeed: [],
     sessionBindings: {},
     coordinatorSessions: {},
-    installedPacks: DEFAULT_CAPABILITY_PACKS,
+    installedPacks: [],
   };
 }
 
@@ -984,10 +914,10 @@ export function collectHostWorkMap(
     map.set(w.id, w);
   }
   if (hostState.bridge) {
-    for (const c of hostState.bridge.connectedClusters) {
-      for (const n of c.nodes) map.set(n.work.id, n.work);
+    for (const c of hostState.bridge.connectedClusters ?? []) {
+      for (const n of c.nodes ?? []) map.set(n.work.id, n.work);
     }
-    for (const n of hostState.bridge.standaloneWorks) {
+    for (const n of hostState.bridge.standaloneWorks ?? []) {
       map.set(n.work.id, n.work);
     }
   }

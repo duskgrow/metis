@@ -3088,44 +3088,54 @@ test("v2.1 Full App Conversation In-Flow: 35px WorkStageBar + Single Exclusive R
     )!;
     assert.ok(signalChip);
 
-    // 2. Click signal chip -> opens single right-dock on [事项] tab; InspectorPane MUST NOT be visible!
+    // 2. Click signal chip -> opens unified WorkbenchRightDock on [事项] tab; InspectorPane MUST NOT be visible!
     await act(async () => {
       signalChip.click();
       await Promise.resolve();
     });
-    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+    assert.ok(
+      container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="work"]'),
+    );
     const hiddenInspector = container.querySelector('[data-testid="inspector-pane"]');
     assert.ok(
       !hiddenInspector || hiddenInspector.getAttribute("aria-hidden") === "true",
       "InspectorPane must NEVER render side-by-side with thread WorkStageDrawer",
     );
 
-    // 3. Switch to [文件与改动] tab inside right-dock -> InspectorPane visible, thread-work-dock unmounted!
+    // 3. Switch to [文件与改动] tab inside right-dock -> InspectorPane visible inside same container, work slot unmounted!
     await act(async () => {
       container.querySelector('[data-testid="right-dock-tab-inspector"]')!.click();
       await Promise.resolve();
     });
-    assert.equal(container.querySelector('[data-testid="thread-work-dock"]'), null);
+    assert.equal(
+      container.querySelector('[data-testid="right-dock-slot-work"]'),
+      null,
+    );
+    assert.ok(
+      container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="inspector"]'),
+    );
     const activeInspector = container.querySelector('[data-testid="inspector-pane"]');
     assert.ok(
       activeInspector && activeInspector.getAttribute("aria-hidden") !== "true",
     );
 
-    // 4. Switch back to [事项] tab from InspectorPane's dock tab bar
+    // 4. Switch back to [事项] tab from unified WorkbenchRightDock header bar
     await act(async () => {
-      activeInspector!
+      container
         .querySelector('[data-testid="right-dock-tab-work"]')!
         .click();
       await Promise.resolve();
     });
-    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+    assert.ok(
+      container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="work"]'),
+    );
 
-    // 5. Layered Esc closes thread-work-dock cleanly while staying in ConversationPane
+    // 5. Layered Esc closes workbench-right-dock cleanly while staying in ConversationPane
     await act(async () => {
       win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
       await Promise.resolve();
     });
-    assert.equal(container.querySelector('[data-testid="thread-work-dock"]'), null);
+    assert.equal(container.querySelector('[data-testid="workbench-right-dock"]'), null);
     assert.ok(container.querySelector('[data-testid="work-stage-bar-thread"]'));
   } finally {
     await act(async () => {
@@ -3217,7 +3227,7 @@ test("v2.1 WorkItemHomeView: unified 2-column layout, WorkStageBar replacing <se
     assert.ok(container.textContent.includes("阶段产物"));
     assert.ok(container.textContent.includes("验收标准"));
     assert.ok(container.textContent.includes("主对话与子代理"));
-    assert.ok(container.textContent.includes("工作目录与执行租约"));
+    assert.ok(container.textContent.includes("工作目录与执行环境"));
     assert.ok(container.textContent.includes("流转记录"));
 
     await act(async () => {
@@ -3480,8 +3490,10 @@ test("P0-1 regression: high-risk/irreversible WorkStageBar ✓ 确认通过 & ma
       await Promise.resolve();
       await Promise.resolve();
     });
-    const threadDock = container.querySelector('[data-testid="thread-work-dock"]');
-    assert.ok(threadDock, "expected thread-work-dock open");
+    const threadDock = container.querySelector(
+      '[data-testid="workbench-right-dock"][data-dock-mode="work"]',
+    );
+    assert.ok(threadDock, "expected unified workbench-right-dock open in work mode");
     const conflictStrip = threadDock!.querySelector(
       `[data-testid="work-conflict-strip-${highRiskReviewWork.id}"]`,
     );
@@ -4110,7 +4122,9 @@ test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal
       container.querySelector('[data-testid="thread-work-signal-chip"]')!.click();
       await Promise.resolve();
     });
-    assert.ok(container.querySelector('[data-testid="thread-work-dock"]'));
+    assert.ok(
+      container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="work"]'),
+    );
 
     // Open QuickSummon (Layer 3) via TopBar Metis orb
     await act(async () => {
@@ -4119,10 +4133,10 @@ test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal
     });
     assert.ok(
       container.querySelector('[data-testid="quick-summon-bar"]'),
-      "expected QuickSummon open on top of thread-work-dock",
+      "expected QuickSummon open on top of workbench-right-dock",
     );
 
-    // 1st Esc: MUST dismiss ONLY QuickSummon; thread-work-dock stays open!
+    // 1st Esc: MUST dismiss ONLY QuickSummon; workbench-right-dock stays open!
     await act(async () => {
       win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
       await Promise.resolve();
@@ -4133,11 +4147,11 @@ test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal
       "1st Esc must close QuickSummon",
     );
     assert.ok(
-      container.querySelector('[data-testid="thread-work-dock"]'),
-      "1st Esc must NOT simultaneously close thread-work-dock",
+      container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="work"]'),
+      "1st Esc must NOT simultaneously close workbench-right-dock",
     );
 
-    // Open a modal (WorkSendBackModal via thread WorkStageBar sendback) on top of thread-work-dock
+    // Open a modal (WorkSendBackModal via thread WorkStageBar sendback) on top of workbench-right-dock
     const sendBackTrigger = container.querySelector(
       '[data-testid="work-stage-bar-sendback-trigger-thread"]',
     );
@@ -4150,7 +4164,7 @@ test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal
       });
       assert.ok(
         win.document.body.querySelector('[data-testid="work-sendback-modal"]'),
-        "expected WorkSendBackModal open on top of thread-work-dock",
+        "expected WorkSendBackModal open on top of workbench-right-dock",
       );
       await act(async () => {
         win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
@@ -4162,20 +4176,20 @@ test("P1-3 regression: layered Esc when thread Work dock + QuickSummon (or modal
         "Esc on modal must dismiss only WorkSendBackModal",
       );
       assert.ok(
-        container.querySelector('[data-testid="thread-work-dock"]'),
-        "Esc on modal must leave thread-work-dock open",
+        container.querySelector('[data-testid="workbench-right-dock"][data-dock-mode="work"]'),
+        "Esc on modal must leave workbench-right-dock open",
       );
     }
 
-    // Final Esc: now dismisses thread-work-dock (Layer 5)
+    // Final Esc: now dismisses workbench-right-dock (Layer 5)
     await act(async () => {
       win.dispatchEvent(new MiniEvent("keydown", { bubbles: true, key: "Escape" }));
       await Promise.resolve();
     });
     assert.equal(
-      container.querySelector('[data-testid="thread-work-dock"]'),
+      container.querySelector('[data-testid="workbench-right-dock"]'),
       null,
-      "subsequent Esc must close thread-work-dock",
+      "subsequent Esc must close workbench-right-dock",
     );
   } finally {
     await act(async () => {

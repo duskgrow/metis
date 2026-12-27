@@ -15,6 +15,7 @@ import { mergeFallbackTelemetry } from "./dsh-telemetry";
 import { createElectronExtraActions } from "./electron-actions";
 import { createElectronFastModelActions } from "./electron-provider-actions";
 import {
+  buildAcpElicitationChoiceContent,
   createAcpSessionPoller,
   isAcpProvider,
   isAcpSessionId,
@@ -2749,14 +2750,20 @@ export function createElectronBridge(
         (matched &&
           (matched.source === "acp" ||
             matched.mode === "form" ||
-            matched.mode === "url")) ||
+            matched.mode === "url" ||
+            (matched.acpFieldMap && matched.acpFieldMap.length > 0))) ||
         (!matched && sid && isAcpSessionId(sid) && api.runtime?.sessionQuestion)
       ) {
+        const content = buildAcpElicitationChoiceContent({
+          question: matched,
+          answers: target?.answers,
+          fallbackAnswerText: answer,
+        });
         return await bridge.respondElicitation!(
           itemId,
           {
             action: "accept",
-            content: { answer },
+            content,
           },
           {
             ...(sid ? { sessionId: sid } : {}),
@@ -3171,6 +3178,102 @@ export function createElectronBridge(
         listeners.delete(listener);
       };
     },
+    dispose() {
+      disposeBridgeLifecycle();
+    },
   };
+
+  // Visibility-aware 5-minute resident quota keepalive + beforeunload flush for pending soft-deletes.
+  const QUOTA_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+  const QUOTA_REFOCUS_STALE_MS = 3 * 60 * 1000;
+  let quotaKeepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  let lastQuotaKeepaliveAtMs = Date.now();
+  let bridgeDisposed = false;
+
+  const triggerSilentOnlineHostQuotaRefresh = (): void => {
+    if (bridgeDisposed) return;
+    lastQuotaKeepaliveAtMs = Date.now();
+    for (const host of state.hosts) {
+      if (host.status !== "online" || host.lifecycle === "hidden") continue;
+      void extra.refreshQuota?.(host.id, undefined, "auto")?.catch(() => {});
+    }
+  };
+
+  const stopQuotaKeepaliveTimer = (): void => {
+    if (quotaKeepaliveTimer !== undefined) {
+      clearInterval(quotaKeepaliveTimer);
+      quotaKeepaliveTimer = undefined;
+    }
+  };
+
+  const startQuotaKeepaliveTimer = (): void => {
+    if (bridgeDisposed || quotaKeepaliveTimer !== undefined) return;
+    quotaKeepaliveTimer = setInterval(() => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        stopQuotaKeepaliveTimer();
+        return;
+      }
+      triggerSilentOnlineHostQuotaRefresh();
+    }, QUOTA_KEEPALIVE_INTERVAL_MS);
+    quotaKeepaliveTimer.unref?.();
+  };
+
+  const handleVisibilityChange = (): void => {
+    if (bridgeDisposed || typeof document === "undefined") return;
+    if (document.visibilityState === "hidden") {
+      stopQuotaKeepaliveTimer();
+      return;
+    }
+    startQuotaKeepaliveTimer();
+    if (Date.now() - lastQuotaKeepaliveAtMs > QUOTA_REFOCUS_STALE_MS) {
+      triggerSilentOnlineHostQuotaRefresh();
+    }
+  };
+
+  const handleBeforeUnload = (): void => {
+    void sessionActions.flushPendingDeletes();
+  };
+
+  if (
+    typeof document === "undefined" ||
+    document.visibilityState !== "hidden"
+  ) {
+    startQuotaKeepaliveTimer();
+  }
+  if (
+    typeof document !== "undefined" &&
+    typeof document.addEventListener === "function"
+  ) {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.addEventListener === "function"
+  ) {
+    window.addEventListener("beforeunload", handleBeforeUnload);
+  }
+
+  const disposeBridgeLifecycle = (): void => {
+    if (bridgeDisposed) return;
+    bridgeDisposed = true;
+    stopQuotaKeepaliveTimer();
+    if (
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
+    if (
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    }
+    void sessionActions.flushPendingDeletes();
+  };
+
   return bridge;
 }

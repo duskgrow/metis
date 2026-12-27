@@ -9,7 +9,10 @@ import {
 } from "@metis/dsh-adapter";
 import { DesktopConfigStore } from "./config-store.js";
 import {
+  DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS,
+  fetchLocalHealthIdentity,
   probeLocalPersistentServer,
+  type LocalHealthIdentity,
   type LocalServerPresenceKind,
   type ProbedLocalServer,
 } from "./local-persistent-probe.js";
@@ -57,6 +60,7 @@ export interface LocalServerState {
   readonly mode?: LocalServerMode;
   readonly reusedExternal?: boolean;
   readonly nodeId?: string;
+  readonly hostName?: string;
   readonly nodeKind?: LocalServerPresenceKind;
 }
 
@@ -79,6 +83,11 @@ export interface ManagedLocalNodeOptions {
   readonly probeLocalServer?: (
     metisHome: string,
   ) => Promise<ProbedLocalServer | undefined>;
+  /** Optional health identity probe override for deterministic tests. */
+  readonly fetchLocalHealth?: (
+    originUrl: string,
+    timeoutMs: number,
+  ) => Promise<LocalHealthIdentity | undefined>;
 }
 
 const DEFAULT_STOP_TIMEOUT_MS = 3_000;
@@ -226,6 +235,7 @@ export class PrivateLocalServerManager extends EventEmitter {
       mode: "external-persistent",
       reusedExternal: true,
       nodeId: probed.nodeId,
+      ...(probed.name ? { hostName: probed.name } : {}),
       nodeKind: probed.kind,
     };
   }
@@ -429,13 +439,15 @@ export class PrivateLocalServerManager extends EventEmitter {
         });
       }, timeoutMs);
 
+      let readinessDetected = false;
       const inspectLine = (line: string): void => {
         if (!line) return;
         this.pushLog(line);
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || readinessDetected || settled) return;
         const ready = parseLocalServerReadinessLine(line);
         if (ready) {
-          finish({
+          readinessDetected = true;
+          const baseReady: LocalServerState = {
             phase: "ready",
             ...(ready.authenticatedUrl !== undefined
               ? { authenticatedUrl: ready.authenticatedUrl }
@@ -446,7 +458,29 @@ export class PrivateLocalServerManager extends EventEmitter {
             pid: child.pid,
             mode: "embedded-private",
             reusedExternal: false,
-          });
+          };
+          if (!ready.originUrl) {
+            finish(baseReady);
+            return;
+          }
+          const healthTimeoutMs = Math.min(
+            DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS,
+            this.options.probeTimeoutMs ?? DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS,
+          );
+          const fetchHealth =
+            this.options.fetchLocalHealth ??
+            ((url: string, ms: number) =>
+              fetchLocalHealthIdentity(url, { timeoutMs: ms }));
+          void Promise.resolve(fetchHealth(ready.originUrl, healthTimeoutMs))
+            .catch(() => undefined)
+            .then((health) => {
+              if (generation !== this.generation || settled) return;
+              finish({
+                ...baseReady,
+                ...(health?.nodeId ? { nodeId: health.nodeId } : {}),
+                ...(health?.name ? { hostName: health.name } : {}),
+              });
+            });
         }
       };
 
@@ -525,6 +559,7 @@ export class PrivateLocalServerManager extends EventEmitter {
           next.originUrl !== this.state.originUrl ||
           next.pid !== this.state.pid ||
           next.nodeId !== this.state.nodeId ||
+          next.hostName !== this.state.hostName ||
           next.nodeKind !== this.state.nodeKind
         ) {
           this.setState(next);

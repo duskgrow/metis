@@ -17,6 +17,10 @@ import type {
   HostElicitationFormSchema,
   HostQuestionOption,
 } from "@metis/protocol/runtime";
+import {
+  formatMultiQuestionSemanticPayload,
+  type FormattedSemanticQuestionAnswer,
+} from "../bridge/ask-question-semantics";
 import type { ParsedFileReference } from "../bridge/path-utils";
 import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
@@ -26,12 +30,17 @@ import type {
   WorkId,
 } from "../bridge/types";
 import {
+  applyQuestionCustomInput,
+  applyQuestionOptionToggle,
   buildInitialElicitationValues,
   inspectElicitationUrl,
+  resolveQuestionCustomPlaceholder,
+  resolveQuestionSubmitCopy,
   validateElicitationForm,
   type ElicitationFormValues,
 } from "./elicitation-utils";
 import { MarkdownBody } from "./MarkdownBody";
+import { MetisCheckbox, MetisSelect } from "./primitives/index";
 
 export interface PendingEnvelopeCardProps {
   readonly item: BridgePendingInteractionDto;
@@ -54,6 +63,7 @@ export interface PendingEnvelopeCardProps {
     requestId: string,
     sessionId: string,
     answer: string,
+    answers?: readonly FormattedSemanticQuestionAnswer[],
   ) => void | Promise<void>;
   readonly onRespondElicitation?: (
     requestId: string,
@@ -282,6 +292,10 @@ export function PendingEnvelopeCard({
     }
     if (!allChoicesReady) return;
 
+    const semantic = formatMultiQuestionSemanticPayload(
+      choiceItems,
+      choiceDrafts,
+    );
     const structured = choiceItems.map((q) => {
       const draft = choiceDrafts[q.id];
       const selected = [...(draft?.selected ?? [])];
@@ -302,9 +316,14 @@ export function PendingEnvelopeCard({
         hasBoth ||
         choiceMeta.hasStructuredQuestions;
       if (!needsStructured) {
-        const plain = onlyAns.selected[0] ?? onlyAns.custom ?? "";
+        const plain = onlyAns.selected[0] || onlyAns.custom || "";
         if (!plain) return;
-        void onAnswerQuestion?.(item.payload.requestId, targetSessionId, plain);
+        void onAnswerQuestion?.(
+          item.payload.requestId,
+          targetSessionId,
+          plain,
+          semantic.answers,
+        );
         return;
       }
     }
@@ -312,7 +331,11 @@ export function PendingEnvelopeCard({
     void onAnswerQuestion?.(
       item.payload.requestId,
       targetSessionId,
-      JSON.stringify({ answers: structured }),
+      JSON.stringify({
+        answers: structured,
+        summary: semantic.summaryText,
+      }),
+      semantic.answers,
     );
   };
 
@@ -623,25 +646,13 @@ export function PendingEnvelopeCard({
                             selected: [],
                             custom: "",
                           };
-                          if (activeChoiceItem.multiSelect) {
-                            const has = existing.selected.includes(opt.label);
-                            const nextSelected = has
-                              ? existing.selected.filter((l) => l !== opt.label)
-                              : [...existing.selected, opt.label];
-                            return {
-                              ...prev,
-                              [activeChoiceItem.id]: {
-                                ...existing,
-                                selected: nextSelected,
-                              },
-                            };
-                          }
                           return {
                             ...prev,
-                            [activeChoiceItem.id]: {
-                              selected: [opt.label],
-                              custom: "",
-                            },
+                            [activeChoiceItem.id]: applyQuestionOptionToggle(
+                              existing,
+                              opt.label,
+                              activeChoiceItem.multiSelect,
+                            ),
                           };
                         });
                       }}
@@ -676,13 +687,10 @@ export function PendingEnvelopeCard({
                 <input
                   type="text"
                   className="bridge-inline-input"
-                  placeholder={
-                    activeChoiceItem.options.length > 0
-                      ? activeChoiceItem.multiSelect
-                        ? "补充自定义说明（可选）…"
-                        : "或直接输入你的自定义回复…"
-                      : "输入回复内容后点击发送…"
-                  }
+                  placeholder={resolveQuestionCustomPlaceholder(
+                    activeChoiceItem.options.length > 0,
+                    activeChoiceDraft.selected.length,
+                  )}
                   value={activeChoiceDraft.custom}
                   disabled={busy}
                   onChange={(e) => {
@@ -692,21 +700,12 @@ export function PendingEnvelopeCard({
                         selected: [],
                         custom: "",
                       };
-                      if (activeChoiceItem.multiSelect) {
-                        return {
-                          ...prev,
-                          [activeChoiceItem.id]: {
-                            ...existing,
-                            custom: nextVal,
-                          },
-                        };
-                      }
                       return {
                         ...prev,
-                        [activeChoiceItem.id]: {
-                          selected: nextVal.trim() ? [] : existing.selected,
-                          custom: nextVal,
-                        },
+                        [activeChoiceItem.id]: applyQuestionCustomInput(
+                          existing,
+                          nextVal,
+                        ),
                       };
                     });
                   }}
@@ -816,45 +815,46 @@ export function PendingEnvelopeCard({
                   );
                 }
                 return (
-                  <label key={fieldKey} className="bridge-form-field">
+                  <div key={fieldKey} className="bridge-form-field">
                     <span className="bridge-form-label">
                       {field.title ?? fieldKey}
                       {required && <span className="bridge-form-req">*</span>}
                     </span>
                     {field.type === "boolean" ? (
-                      <span className="bridge-form-check">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(val)}
-                          disabled={busy}
-                          onChange={(e) =>
-                            setFormValues((prev) => ({
-                              ...prev,
-                              [fieldKey]: e.target.checked,
-                            }))
-                          }
-                        />
-                        <span>{field.description ?? "启用"}</span>
-                      </span>
+                      <MetisCheckbox
+                        className="bridge-form-check"
+                        checked={Boolean(val)}
+                        disabled={busy}
+                        label={field.description ?? "启用"}
+                        onChange={(checked) =>
+                          setFormValues((prev) => ({
+                            ...prev,
+                            [fieldKey]: checked,
+                          }))
+                        }
+                      />
                     ) : field.enum && field.enum.length > 0 ? (
-                      <select
+                      <MetisSelect
+                        size="sm"
                         className="work-select-input"
                         value={typeof val === "string" ? val : ""}
                         disabled={busy}
-                        onChange={(e) =>
+                        placeholder="请选择…"
+                        ariaLabel={field.title ?? fieldKey}
+                        options={[
+                          { value: "", label: "请选择…" },
+                          ...field.enum.map((opt, optIdx) => ({
+                            value: opt,
+                            label: field.enumNames?.[optIdx] ?? opt,
+                          })),
+                        ]}
+                        onChange={(nextVal) =>
                           setFormValues((prev) => ({
                             ...prev,
-                            [fieldKey]: e.target.value,
+                            [fieldKey]: nextVal,
                           }))
                         }
-                      >
-                        <option value="">请选择…</option>
-                        {field.enum.map((opt, optIdx) => (
-                          <option key={opt} value={opt}>
-                            {field.enumNames?.[optIdx] ?? opt}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     ) : (
                       <input
                         type={
@@ -879,7 +879,7 @@ export function PendingEnvelopeCard({
                       />
                     )}
                     {err && <span className="bridge-form-error">{err}</span>}
-                  </label>
+                  </div>
                 );
               })}
             </div>
@@ -1025,9 +1025,10 @@ export function PendingEnvelopeCard({
                     ? "前往对话回复"
                     : isChoiceBatch
                       ? "提交全部"
-                      : activeChoiceItem?.multiSelect
-                        ? "提交选择"
-                        : "发送回复"}
+                      : resolveQuestionSubmitCopy(
+                          activeChoiceDraft,
+                          Boolean(activeChoiceItem?.multiSelect),
+                        ).label}
                 </button>
               )}
             </>

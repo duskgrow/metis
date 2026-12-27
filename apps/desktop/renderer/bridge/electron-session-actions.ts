@@ -177,7 +177,11 @@ export interface ElectronSessionActionDeps {
     workId: WorkId,
     opts?: { readonly alreadyBound?: boolean },
   ) => Promise<void> | void;
+  /** Undo grace window for soft-delete before backend commit (default 5_000 ms). */
+  readonly deleteUndoWindowMs?: number;
 }
+
+export const DEFAULT_DELETE_UNDO_WINDOW_MS = 5_000;
 
 export type ElectronSessionActions = Pick<
   RendererBridge,
@@ -203,7 +207,12 @@ export type ElectronSessionActions = Pick<
   | "sendMessage"
   | "setPermissionMode"
 > &
-  Required<Pick<RendererBridge, "createMaterializedSession">>;
+  Required<
+    Pick<
+      RendererBridge,
+      "createMaterializedSession" | "undoDeleteSession" | "flushPendingDeletes"
+    >
+  >;
 
 type MutableSessionArchiveFields = {
   archived: boolean;
@@ -880,6 +889,183 @@ export function createElectronSessionActions(
   const runtimeRegistry =
     deps.runtimeRegistry ??
     createDefaultSessionRuntimeRegistry({ api, acpPoller });
+  const deleteUndoWindowMs =
+    typeof deps.deleteUndoWindowMs === "number" &&
+    Number.isFinite(deps.deleteUndoWindowMs) &&
+    deps.deleteUndoWindowMs >= 0
+      ? Math.floor(deps.deleteUndoWindowMs)
+      : DEFAULT_DELETE_UNDO_WINDOW_MS;
+
+  interface PendingDeleteRecord {
+    readonly undoId: string;
+    readonly sessionId: string;
+    readonly nodeId: string;
+    readonly title: string;
+    readonly descendantIds: readonly string[];
+    readonly affectedIds: readonly string[];
+    readonly force?: boolean;
+    readonly expiresAtMs: number;
+    readonly wasActive: boolean;
+    readonly previousActiveSessionId: string | null;
+    readonly removedSessions: readonly { readonly index: number; readonly session: SessionItem }[];
+    readonly removedSubagentChildrenByParent: ReadonlyMap<
+      string,
+      readonly NonNullable<SessionItem["subagentChildren"]>[number][]
+    >;
+    readonly adapter: ReturnType<typeof runtimeRegistry.adapterForSession>;
+    timer?: ReturnType<typeof setTimeout>;
+  }
+
+  let deleteUndoSeq = 0;
+  const pendingDeletes = new Map<string, PendingDeleteRecord>();
+  const committingDeleteIds = new Set<string>();
+
+  const syncPendingDeleteState = (): void => {
+    const ids = new Set<string>(committingDeleteIds);
+    let latest: PendingDeleteRecord | undefined;
+    for (const rec of pendingDeletes.values()) {
+      for (const sid of rec.affectedIds) ids.add(sid);
+      latest = rec;
+    }
+    state.pendingDeleteSessionIds = ids.size > 0 ? Array.from(ids) : [];
+    state.lastPendingDelete = latest
+      ? {
+          undoId: latest.undoId,
+          sessionId: latest.sessionId,
+          hostId: latest.nodeId,
+          title: latest.title,
+          affectedSessionIds: [...latest.affectedIds],
+          ...(latest.force ? { force: true } : {}),
+          expiresAtMs: latest.expiresAtMs,
+          wasActive: latest.wasActive,
+          previousActiveSessionId: latest.previousActiveSessionId,
+        }
+      : null;
+  };
+
+  const finalizeDeletedSessionArtifacts = (
+    nodeId: string,
+    affectedSet: ReadonlySet<string>,
+  ): void => {
+    for (const id of affectedSet) {
+      delete state.messagesBySession[id];
+      if (state.historyStatusBySession) {
+        delete state.historyStatusBySession[id];
+      }
+      delete state.pendingApprovalsBySession[id];
+      delete state.pendingQuestionsBySession[id];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[id];
+      }
+      if (state.commandsBySessionKey) {
+        delete state.commandsBySessionKey[id];
+      }
+      clearSessionErrorsOnState(state, id, { includeAction: true });
+    }
+    deps.onSessionsDeleted?.(nodeId, Array.from(affectedSet));
+    if (
+      state.lastUndoArchive &&
+      affectedSet.has(state.lastUndoArchive.sessionId)
+    ) {
+      state.lastUndoArchive = null;
+    }
+  };
+
+  const restoreRemovedSessions = (record: PendingDeleteRecord): void => {
+    const existingIds = new Set(state.sessions.map((s) => s.id));
+    const nextSessions = [...state.sessions];
+    const sortedRestores = [...record.removedSessions].sort(
+      (a, b) => a.index - b.index,
+    );
+    for (const { index, session } of sortedRestores) {
+      if (existingIds.has(session.id)) continue;
+      const clampedIdx = Math.max(0, Math.min(index, nextSessions.length));
+      nextSessions.splice(clampedIdx, 0, session);
+      existingIds.add(session.id);
+    }
+    for (let i = 0; i < nextSessions.length; i += 1) {
+      const sess = nextSessions[i]!;
+      const restoredChildren = record.removedSubagentChildrenByParent.get(sess.id);
+      if (!restoredChildren || restoredChildren.length === 0) continue;
+      const prevChildren = sess.subagentChildren ?? [];
+      const childIds = new Set(prevChildren.map((c) => c.id));
+      const merged = [
+        ...prevChildren,
+        ...restoredChildren.filter((c) => !childIds.has(c.id)),
+      ];
+      nextSessions[i] = { ...sess, subagentChildren: merged };
+    }
+    state.sessions = nextSessions;
+    if (record.wasActive) {
+      state.activeSessionId = record.sessionId;
+    }
+  };
+
+  const commitPendingDeleteRecord = async (
+    record: PendingDeleteRecord,
+  ): Promise<{ readonly ok: boolean; readonly code?: string; readonly error?: string }> => {
+    if (record.timer !== undefined) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    pendingDeletes.delete(record.undoId);
+    for (const sid of record.affectedIds) {
+      committingDeleteIds.add(sid);
+    }
+    syncPendingDeleteState();
+    emit();
+
+    const res = await record.adapter.deleteTree?.(
+      record.nodeId,
+      record.sessionId,
+      record.descendantIds,
+      record.force ? { force: true } : undefined,
+    );
+    const dataRec =
+      res?.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : undefined;
+    const code =
+      res?.code ??
+      (typeof dataRec?.code === "string" ? dataRec.code : undefined);
+    const isAlreadyGone = code === "SESSION_NOT_FOUND" || code === "NOT_FOUND";
+    const succeeded = Boolean(res?.ok && dataRec?.ok !== false) || isAlreadyGone;
+
+    for (const sid of record.affectedIds) {
+      committingDeleteIds.delete(sid);
+    }
+
+    if (!succeeded) {
+      const rawErr =
+        res?.error ??
+        (typeof dataRec?.error === "string" ? dataRec.error : undefined);
+      restoreRemovedSessions(record);
+      syncPendingDeleteState();
+      if (code !== "SESSION_BUSY") {
+        recordError(res, "删除对话失败");
+      }
+      emit();
+      return {
+        ok: false,
+        ...(code ? { code } : {}),
+        error: rawErr ? formatUserError(rawErr) : "删除对话失败",
+      };
+    }
+
+    const preStopped = new Set<string>(record.affectedIds);
+    const affectedSet = new Set<string>([
+      ...record.affectedIds,
+      ...extractAffectedSessionIds(dataRec),
+    ]);
+    const extraStop = Array.from(affectedSet).filter((id) => !preStopped.has(id));
+    if (extraStop.length > 0) {
+      record.adapter.stopTracking?.(extraStop);
+    }
+    finalizeDeletedSessionArtifacts(record.nodeId, affectedSet);
+    syncPendingDeleteState();
+    emit();
+    return { ok: true };
+  };
 
   const setSessionActionError = (
     sessionId: string,
@@ -1995,7 +2181,7 @@ export function createElectronSessionActions(
         return {
           ok: false,
           code: "UNSUPPORTED",
-          error: "原生会话暂不支持永久删除，请保留在已归档中",
+          error: "当前会话引擎暂不支持删除对话",
         };
       }
       const nodeId = target?.hostId ?? nodeIdFor(sessionId);
@@ -2014,49 +2200,135 @@ export function createElectronSessionActions(
         return {
           ok: false,
           code: "SESSION_BUSY",
-          error: "会话正在运行，请先停止或确认强制删除",
+          requiresConfirm: true,
+          error: "会话正在运行，请先停止或确认删除",
         };
       }
-      const res = await adapter.deleteTree(
-        nodeId,
-        sessionId,
-        descendantIds,
-        opts,
-      );
-      const dataRec =
-        res?.data && typeof res.data === "object" && !Array.isArray(res.data)
-          ? (res.data as Record<string, unknown>)
-          : undefined;
-      if (!res?.ok || dataRec?.ok === false) {
-        const code =
-          res?.code ??
-          (typeof dataRec?.code === "string" ? dataRec.code : undefined);
-        const rawErr =
-          res?.error ??
-          (typeof dataRec?.error === "string" ? dataRec.error : undefined);
-        if (code !== "SESSION_BUSY") {
-          recordError(res, "永久删除外部引擎会话失败");
+
+      if (opts?.immediate === true) {
+        const res = await adapter.deleteTree(
+          nodeId,
+          sessionId,
+          descendantIds,
+          opts,
+        );
+        const dataRec =
+          res?.data && typeof res.data === "object" && !Array.isArray(res.data)
+            ? (res.data as Record<string, unknown>)
+            : undefined;
+        if (!res?.ok || dataRec?.ok === false) {
+          const code =
+            res?.code ??
+            (typeof dataRec?.code === "string" ? dataRec.code : undefined);
+          const rawErr =
+            res?.error ??
+            (typeof dataRec?.error === "string" ? dataRec.error : undefined);
+          if (code !== "SESSION_BUSY") {
+            recordError(res, "删除对话失败");
+          }
+          return {
+            ok: false,
+            ...(code ? { code } : {}),
+            error: rawErr ? formatUserError(rawErr) : "删除对话失败",
+          };
         }
-        return {
-          ok: false,
-          ...(code ? { code } : {}),
-          error: rawErr ? formatUserError(rawErr) : "永久删除外部引擎会话失败",
-        };
+        const preStoppedDeleteIds = new Set<string>([sessionId, ...descendantIds]);
+        const affectedSet = new Set<string>([
+          sessionId,
+          ...descendantIds,
+          ...extractAffectedSessionIds(dataRec),
+        ]);
+        const extraDeleteStop = Array.from(affectedSet).filter(
+          (id) => !preStoppedDeleteIds.has(id),
+        );
+        if (extraDeleteStop.length > 0) {
+          adapter.stopTracking?.(extraDeleteStop);
+        }
+        const prevSessions = [...state.sessions];
+        state.sessions = state.sessions
+          .filter((s) => !affectedSet.has(s.id))
+          .map((s) => {
+            if (!s.subagentChildren?.some((c) => affectedSet.has(c.id))) {
+              return s;
+            }
+            return {
+              ...s,
+              subagentChildren: s.subagentChildren.filter(
+                (c) => !affectedSet.has(c.id),
+              ),
+            };
+          });
+        finalizeDeletedSessionArtifacts(nodeId, affectedSet);
+        const transition = reconcileActiveSession(state, {
+          affectedSessionIds: affectedSet,
+          prevSessions,
+        });
+        if (transition.changed && transition.nextActiveSession) {
+          clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
+        }
+        emit();
+        if (transition.changed) {
+          if (onActiveSessionTransition) {
+            onActiveSessionTransition(transition);
+          } else {
+            const next = transition.nextActiveSession;
+            if (next) {
+              void followActive(next.hostId, next.id);
+              if (next.hostId && next.cwd) {
+                onGitRefresh?.(next.hostId, next.cwd, next.id);
+              }
+            }
+          }
+        }
+        return { ok: true };
       }
-      const preStoppedDeleteIds = new Set<string>([sessionId, ...descendantIds]);
-      const affectedSet = new Set<string>([
-        sessionId,
-        ...descendantIds,
-        ...extractAffectedSessionIds(dataRec),
-      ]);
-      const extraDeleteStop = Array.from(affectedSet).filter(
-        (id) => !preStoppedDeleteIds.has(id),
-      );
-      if (extraDeleteStop.length > 0) {
-        adapter.stopTracking?.(extraDeleteStop);
-      }
+
+      // 5-second undoable soft-delete: hide immediately from state & switch smoothly;
+      // commit backend deletion when the undo timer expires or on window unload.
+      const affectedIds = [sessionId, ...descendantIds];
+      const affectedSet = new Set<string>(affectedIds);
       const prevSessions = [...state.sessions];
-      state.sessions = state.sessions
+      const forceStopRunning = Boolean(
+        opts?.force && isSubtreeBusy(state.sessions, sessionId),
+      );
+      const removedSessions: Array<{ readonly index: number; readonly session: SessionItem }> = [];
+      const removedSubagentChildrenByParent = new Map<
+        string,
+        readonly NonNullable<SessionItem["subagentChildren"]>[number][]
+      >();
+
+      prevSessions.forEach((sess, index) => {
+        if (affectedSet.has(sess.id)) {
+          const isBusy =
+            sess.status === "running" ||
+            sess.status === "approval" ||
+            sess.status === "question";
+          if (forceStopRunning && isBusy) {
+            const sessAdapter = runtimeRegistry.adapterForSession(sess.id, sess);
+            void sessAdapter.stopSession(sess.hostId || nodeId, sess.id, sess);
+            delete state.pendingApprovalsBySession[sess.id];
+            delete state.pendingQuestionsBySession[sess.id];
+            removedSessions.push({
+              index,
+              session: { ...sess, status: "idle" },
+            });
+          } else {
+            removedSessions.push({ index, session: sess });
+          }
+        } else if (sess.subagentChildren?.some((c) => affectedSet.has(c.id))) {
+          removedSubagentChildrenByParent.set(
+            sess.id,
+            sess.subagentChildren.filter((c) => affectedSet.has(c.id)),
+          );
+        }
+      });
+
+      const previousActiveSessionId = state.activeSessionId;
+      const wasActive = Boolean(
+        previousActiveSessionId && affectedSet.has(previousActiveSessionId),
+      );
+
+      state.sessions = prevSessions
         .filter((s) => !affectedSet.has(s.id))
         .map((s) => {
           if (!s.subagentChildren?.some((c) => affectedSet.has(c.id))) {
@@ -2069,28 +2341,7 @@ export function createElectronSessionActions(
             ),
           };
         });
-      for (const id of affectedSet) {
-        delete state.messagesBySession[id];
-        if (state.historyStatusBySession) {
-          delete state.historyStatusBySession[id];
-        }
-        delete state.pendingApprovalsBySession[id];
-        delete state.pendingQuestionsBySession[id];
-        if (state.queuedMessagesBySession) {
-          delete state.queuedMessagesBySession[id];
-        }
-        if (state.commandsBySessionKey) {
-          delete state.commandsBySessionKey[id];
-        }
-        clearSessionErrorsOnState(state, id, { includeAction: true });
-      }
-      deps.onSessionsDeleted?.(nodeId, Array.from(affectedSet));
-      if (
-        state.lastUndoArchive &&
-        affectedSet.has(state.lastUndoArchive.sessionId)
-      ) {
-        state.lastUndoArchive = null;
-      }
+
       const transition = reconcileActiveSession(state, {
         affectedSessionIds: affectedSet,
         prevSessions,
@@ -2098,7 +2349,33 @@ export function createElectronSessionActions(
       if (transition.changed && transition.nextActiveSession) {
         clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
+
+      deleteUndoSeq += 1;
+      const undoId = `del-${Date.now()}-${deleteUndoSeq}`;
+      const record: PendingDeleteRecord = {
+        undoId,
+        sessionId,
+        nodeId,
+        title: target?.title || "未命名对话",
+        descendantIds,
+        affectedIds,
+        ...(opts?.force ? { force: true } : {}),
+        expiresAtMs: Date.now() + deleteUndoWindowMs,
+        wasActive,
+        previousActiveSessionId,
+        removedSessions,
+        removedSubagentChildrenByParent,
+        adapter,
+      };
+      pendingDeletes.set(undoId, record);
+      record.timer = setTimeout(() => {
+        void commitPendingDeleteRecord(record);
+      }, deleteUndoWindowMs);
+      record.timer.unref?.();
+
+      syncPendingDeleteState();
       emit();
+
       if (transition.changed) {
         if (onActiveSessionTransition) {
           onActiveSessionTransition(transition);
@@ -2112,7 +2389,44 @@ export function createElectronSessionActions(
           }
         }
       }
-      return { ok: true };
+
+      return { ok: true, undoId };
+    },
+    async undoDeleteSession(undoId) {
+      const targetUndoId = undoId ?? state.lastPendingDelete?.undoId;
+      if (!targetUndoId) return false;
+      const record = pendingDeletes.get(targetUndoId);
+      if (!record) return false;
+      if (record.timer !== undefined) {
+        clearTimeout(record.timer);
+        record.timer = undefined;
+      }
+      pendingDeletes.delete(targetUndoId);
+      restoreRemovedSessions(record);
+      syncPendingDeleteState();
+      emit();
+      if (record.wasActive) {
+        onActiveSessionChanged?.();
+        const restored = state.sessions.find((s) => s.id === record.sessionId);
+        if (restored) {
+          void followActive(restored.hostId, restored.id);
+          if (restored.hostId && restored.cwd) {
+            onGitRefresh?.(restored.hostId, restored.cwd, restored.id);
+          }
+        }
+      }
+      return true;
+    },
+    async flushPendingDeletes() {
+      const active = Array.from(pendingDeletes.values());
+      if (active.length === 0) return;
+      for (const record of active) {
+        if (record.timer !== undefined) {
+          clearTimeout(record.timer);
+          record.timer = undefined;
+        }
+      }
+      await Promise.all(active.map((record) => commitPendingDeleteRecord(record)));
     },
     async undoArchiveSession() {
       const sid = state.lastUndoArchive?.sessionId;

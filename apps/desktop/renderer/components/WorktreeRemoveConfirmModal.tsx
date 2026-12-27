@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useRegisterOverlay } from "../keyboard/context";
+import { MetisCheckbox } from "./primitives/index";
 import "../styles/settings.css";
 
 export interface WorktreeRemoveConfirmModalProps {
@@ -371,16 +372,16 @@ export function WorktreeRemoveConfirmModal({
                     </p>
                   </div>
                 </div>
-                <label className="wt-remove-check-row is-force">
-                  <input
-                    type="checkbox"
-                    checked={externalConfirmed}
-                    disabled={submitting}
-                    onChange={(e) => setExternalConfirmed(e.target.checked)}
-                    data-testid="wt-remove-external-checkbox"
-                  />
-                  <span>我确认删除此外部 Worktree 目录</span>
-                </label>
+                <MetisCheckbox
+                  className="wt-remove-check-row is-force"
+                  tone="danger"
+                  align="top"
+                  checked={externalConfirmed}
+                  disabled={submitting}
+                  onChange={(checked) => setExternalConfirmed(checked)}
+                  data-testid="wt-remove-external-checkbox"
+                  label="我确认删除此外部 Worktree 目录"
+                />
               </div>
             )}
 
@@ -402,72 +403,74 @@ export function WorktreeRemoveConfirmModal({
                       : "检测到未提交改动，强制清理将永久丢弃这些未提交文件。"}
                   </span>
                 </div>
-                <label className="wt-remove-check-row is-force">
-                  <input
-                    type="checkbox"
-                    checked={forceConfirmed}
-                    disabled={submitting}
-                    onChange={(e) => {
-                      setForceConfirmed(e.target.checked);
-                      if (e.target.checked && escalatedDirty) {
-                        setErrorMsg(null);
-                      }
-                    }}
-                    data-testid="wt-remove-force-checkbox"
-                  />
-                  <span>
-                    {dirtyCountText
+                <MetisCheckbox
+                  className="wt-remove-check-row is-force"
+                  tone="danger"
+                  align="top"
+                  checked={forceConfirmed}
+                  disabled={submitting}
+                  onChange={(checked) => {
+                    setForceConfirmed(checked);
+                    if (checked && escalatedDirty) {
+                      setErrorMsg(null);
+                    }
+                  }}
+                  data-testid="wt-remove-force-checkbox"
+                  label={
+                    dirtyCountText
                       ? `我确认丢弃这 ${dirtyCountText}未提交改动并强制移除`
-                      : "我确认丢弃未提交改动并强制移除"}
-                  </span>
-                </label>
+                      : "我确认丢弃未提交改动并强制移除"
+                  }
+                />
               </div>
             )}
 
             {(activeIdleSessionCount > 0 || hasNamedBranch) && (
               <div className="wt-remove-options">
                 {activeIdleSessionCount > 0 && (
-                  <label className="wt-remove-option">
-                    <input
-                      type="checkbox"
-                      checked={archiveSessions}
-                      disabled={submitting}
-                      onChange={(e) => setArchiveSessions(e.target.checked)}
-                      data-testid="wt-remove-archive-checkbox"
-                    />
-                    <span className="wt-remove-option-copy">
+                  <MetisCheckbox
+                    className="wt-remove-option"
+                    align="top"
+                    checked={archiveSessions}
+                    disabled={submitting}
+                    onChange={(checked) => setArchiveSessions(checked)}
+                    data-testid="wt-remove-archive-checkbox"
+                    label={
                       <span className="wt-remove-option-title">
                         同时归档此 Worktree 下的 {activeIdleSessionCount}{" "}
                         条空闲会话
                       </span>
+                    }
+                    description={
                       <span className="wt-remove-option-hint">
                         目录清理后避免残留失效入口，对话记录仍保留在「已归档」中可随时回看
                       </span>
-                    </span>
-                  </label>
+                    }
+                  />
                 )}
 
                 {hasNamedBranch && (
-                  <label className="wt-remove-option">
-                    <input
-                      type="checkbox"
-                      checked={deleteBranch}
-                      disabled={submitting}
-                      onChange={(e) => setDeleteBranch(e.target.checked)}
-                      data-testid="wt-remove-delete-branch-checkbox"
-                    />
-                    <span className="wt-remove-option-copy">
+                  <MetisCheckbox
+                    className="wt-remove-option"
+                    align="top"
+                    checked={deleteBranch}
+                    disabled={submitting}
+                    onChange={(checked) => setDeleteBranch(checked)}
+                    data-testid="wt-remove-delete-branch-checkbox"
+                    label={
                       <span className="wt-remove-option-title">
                         同时尝试删除本地分支{" "}
                         <code className="wt-remove-inline-code mono">
                           {trimmedBranch}
                         </code>
                       </span>
+                    }
+                    description={
                       <span className="wt-remove-option-hint">
                         仅分支已合并或勾选强制清理时生效，默认保留本地分支
                       </span>
-                    </span>
-                  </label>
+                    }
+                  />
                 )}
               </div>
             )}

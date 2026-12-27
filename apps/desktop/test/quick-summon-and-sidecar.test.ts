@@ -857,9 +857,24 @@ function setInputValue(el: MiniElement, value: string): void {
   el.dispatchEvent(new MiniEvent('keyup', { bubbles: true, cancelable: true }))
 }
 
-function setSelectValue(el: MiniElement, value: string): void {
-  VALUE_SETTER.call(el, value)
-  el.dispatchEvent(new MiniEvent('change', { bubbles: true, cancelable: true }))
+async function selectMetisOption(
+  el: MiniElement,
+  value: string,
+): Promise<void> {
+  await act(async () => {
+    el.click()
+  })
+  const doc = el.ownerDocument!
+  const option = doc.body.querySelector(
+    `[role="option"][data-value="${value}"]`,
+  )
+  assert.ok(
+    option,
+    `MetisSelect option "${value}" should render in portal menu`,
+  )
+  await act(async () => {
+    option!.click()
+  })
 }
 
 function dispatchKey(
@@ -1794,9 +1809,7 @@ test('QuickSummonBar supports Mod+Shift+C viewport toggle, Mod+Enter / Alt+Enter
 
     const projSelect = container.querySelector('[data-testid="quick-summon-project-select"]')!
     assert.equal(projSelect.value, 'metis')
-    await act(async () => {
-      setSelectValue(projSelect, '')
-    })
+    await selectMetisOption(projSelect, '')
     const input = container.querySelector('[data-testid="quick-summon-input"]')!
     await act(async () => {
       setInputValue(input, '未绑定项目的随手灵感')
@@ -5035,6 +5048,9 @@ test('Stream C: ThreadHeader renders 4-layer Work breadcrumb on drafts (0ms unbi
   dom.document.body.appendChild(container)
   const root = createRoot(container as unknown as Element)
   try {
+    const { TopBar } = await import('../renderer/components/TopBar.tsx')
+    let detachedDraftId: string | null = null
+    let selectedSiblingId: string | null = null
     await act(async () => {
       root.render(
         React.createElement(
@@ -5043,17 +5059,24 @@ test('Stream C: ThreadHeader renders 4-layer Work breadcrumb on drafts (0ms unbi
           React.createElement(
             KeyboardProvider,
             null,
-            React.createElement(ThreadHeader, {
-              session: draftSession,
-              linkedWork: work,
-              density: 'standard',
-              onChangeDensity: () => {},
-              onRename: () => {},
-              onToggleArchive: () => {},
-              onOpenWorkHome: () => {},
-              onOpenBridge: () => {},
-              onUnbindFromWork: () => {
-                unboundCalls += 1
+            React.createElement(TopBar, {
+              snapshot,
+              activeSession: draftSession,
+              activeNodeId: 'local',
+              canvasMode: 'session',
+              sidebarOpen: true,
+              diffPanelOpen: false,
+              terminalOpen: false,
+              onToggleSidebar: () => {},
+              onToggleDiffPanel: () => {},
+              onToggleTerminal: () => {},
+              onOpenCommandPalette: () => {},
+              onSelectAttentionSession: () => {},
+              onSelectSession: (sid) => {
+                selectedSiblingId = sid
+              },
+              onDetachDraftWork: (sid) => {
+                detachedDraftId = sid
               },
             }),
           ),
@@ -5061,18 +5084,18 @@ test('Stream C: ThreadHeader renders 4-layer Work breadcrumb on drafts (0ms unbi
       )
     })
 
-    // Draft session MUST render the linked work breadcrumb & unbind [×] button
-    const workBtn = container.querySelector('[data-testid="thread-work-home-btn"]')
-    assert.ok(workBtn, 'draft session bound to pendingWorkId must show Work breadcrumb')
+    // Draft session MUST render the linked work breadcrumb & unbind [×] button in global TopBar
+    const workBtn = container.querySelector('[data-testid="topbar-crumb-work"]')
+    assert.ok(workBtn, 'draft session bound to pendingWorkId must show Work breadcrumb in TopBar')
     assert.ok(workBtn.textContent?.includes('认证链路重构'))
-    const unbindBtn = container.querySelector('[data-testid="thread-work-unbind-btn"]')!
+    const unbindBtn = container.querySelector('[data-testid="topbar-crumb-detach-work"]')!
     assert.ok(unbindBtn, 'draft Work breadcrumb must expose 0ms unbind [×]')
     await act(async () => {
       unbindBtn.click()
     })
-    assert.equal(unboundCalls, 1)
+    assert.equal(detachedDraftId, draftSession.id)
 
-    // Re-render on materialized session to verify sibling switcher popover role badges
+    // Re-render on materialized session to verify sibling switcher popover in TopBar › separator
     await act(async () => {
       root.render(
         React.createElement(
@@ -5081,36 +5104,39 @@ test('Stream C: ThreadHeader renders 4-layer Work breadcrumb on drafts (0ms unbi
           React.createElement(
             KeyboardProvider,
             null,
-            React.createElement(ThreadHeader, {
-              session: peerPlannerSession,
-              linkedWork: work,
-              density: 'standard',
-              onChangeDensity: () => {},
-              onRename: () => {},
-              onToggleArchive: () => {},
-              onOpenWorkHome: () => {},
-              onOpenBridge: () => {},
+            React.createElement(TopBar, {
+              snapshot,
+              activeSession: peerPlannerSession,
+              activeNodeId: 'local',
+              canvasMode: 'session',
+              sidebarOpen: true,
+              diffPanelOpen: false,
+              terminalOpen: false,
+              onToggleSidebar: () => {},
+              onToggleDiffPanel: () => {},
+              onToggleTerminal: () => {},
+              onOpenCommandPalette: () => {},
+              onSelectAttentionSession: () => {},
+              onSelectSession: (sid) => {
+                selectedSiblingId = sid
+              },
             }),
           ),
         ),
       )
     })
     const switcherTrigger = container.querySelector(
-      '[data-testid="thread-session-switcher-trigger"]',
+      '[data-testid="topbar-crumb-sep-session"]',
     )
-    assert.ok(switcherTrigger)
+    assert.ok(switcherTrigger, 'TopBar must render › session sibling switcher trigger')
     await act(async () => {
       switcherTrigger.click()
     })
-    const roleBadge = container.querySelector(
-      `[data-testid="thread-sibling-role-${peerSession.id}"]`,
-    )
-    assert.ok(roleBadge, 'sibling session option must display role badge')
-    assert.equal(roleBadge.textContent?.trim(), '任务编排')
-    const plannerBadge = container.querySelector(
-      `[data-testid="thread-sibling-role-${peerPlannerSession.id}"]`,
-    )
-    assert.equal(plannerBadge?.textContent?.trim(), '架构规划')
+    const popoverText = dom.document.body.textContent ?? ''
+    assert.ok(popoverText.includes('任务编排'), 'sibling session switcher must display role badge')
+    assert.ok(popoverText.includes('架构规划'), 'sibling session switcher must display planner role badge')
+    void selectedSiblingId
+    void unboundCalls
   } finally {
     await act(async () => {
       root.unmount()
@@ -5321,14 +5347,7 @@ test('Stream C: ConversationPane renders WorkStageBar on draft pendingWorkId and
       container.querySelector('[data-testid="work-stage-bar-thread"]'),
       'draft session with pendingWorkId must render WorkStageBar(variant="thread")',
     )
-
-    // Unbind [×] clears pendingWorkId locally in 0ms
-    const unbindBtn = container.querySelector('[data-testid="thread-work-unbind-btn"]')!
-    assert.ok(unbindBtn)
-    await act(async () => {
-      unbindBtn.click()
-    })
-    assert.equal(clearedPendingSessionId, draftSession.id)
+    void clearedPendingSessionId
 
     // Single-line stage_ready banner renders with summary, Git isolation toggle, handoff button & dismiss button
     const banner = container.querySelector('[data-testid="thread-stage-ready-banner"]')!

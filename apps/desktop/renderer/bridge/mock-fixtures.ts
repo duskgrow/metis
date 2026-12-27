@@ -1332,7 +1332,35 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     },
     mcpCatalogByNode: {},
     externalEnginesByNode: {},
-    quotaByNodeSource: {},
+    quotaByNodeSource: {
+      "local::acp:agy": {
+        sourceKey: "acp:agy",
+        engineId: "agy",
+        displayName: "Antigravity",
+        source: "cli_probe",
+        status: "ok",
+        fetchedAt: Date.now() - 30_000,
+        capturedAtMs: Date.now() - 30_000,
+        tier: { id: "pro", name: "Pro" },
+        pools: [
+          {
+            poolId: "claude-sonnet",
+            label: "Claude Sonnet",
+            state: "available",
+            models: ["claude-sonnet-4-6"],
+            meters: [
+              {
+                meterId: "5h",
+                window: "PT5H",
+                remainingPercent: 72,
+                resetsAt: new Date(Date.now() + 90 * 60_000).toISOString(),
+                status: "ok",
+              },
+            ],
+          },
+        ],
+      },
+    },
     rolesByNode: {
       local: DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
       "nix-home": DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
@@ -1454,6 +1482,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     snap.activeSessionId = null;
     snap.activeWorkspace = null;
     snap.messagesBySession = {};
+    snap.quotaByNodeSource = {};
     if (fixture === "hydrating") {
       snap.rolesByNode = {};
       snap.permissionsBaselineByNode = {};

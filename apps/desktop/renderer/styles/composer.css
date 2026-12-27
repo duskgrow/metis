@@ -1,6 +1,6 @@
 /* Editorial Conversation Stream, Floating Composer, Model Picker & Single-Slot Bottom Dock */
 .thread-header {
-  height: 44px;
+  height: 40px;
   padding: 0 16px;
   border-bottom: 1px solid var(--metis-border-subtle);
   display: flex;
@@ -12,6 +12,11 @@
   z-index: 25;
   container-type: inline-size;
   container-name: thread-header;
+}
+.thread-header.is-compact {
+  height: 32px;
+  border-bottom-color: var(--metis-border-hairline, var(--metis-border-subtle));
+  background: transparent;
 }
 .thread-header-left {
   flex: 1 1 0;
@@ -160,6 +165,7 @@
   color: var(--metis-text-muted);
   border: 1px solid var(--metis-border-subtle);
   background: var(--metis-bg-hover);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .thread-header-divider {
@@ -1026,6 +1032,7 @@
   gap: 5px;
   white-space: nowrap;
   flex-shrink: 0;
+  flex-shrink: 0;
   transition:
     background-color 95ms ease,
     border-color 95ms ease,
@@ -1067,6 +1074,7 @@
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+  flex-shrink: 0;
   flex-shrink: 0;
   transition:
     background-color 95ms ease,
@@ -1196,6 +1204,7 @@
   color: var(--metis-text-muted);
   font-size: 11px;
   white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background-color 95ms ease,
     border-color 95ms ease,
@@ -1361,6 +1370,7 @@
   color: var(--metis-text-muted);
   font-size: 11px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .subagent-instrument-model-text {
   max-width: 150px;
@@ -1414,6 +1424,382 @@
   color: var(--metis-text-muted);
   background: var(--metis-bg-surface);
   border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Subagent inline sibling stepper ([◀ [s] 2/3 [▶ ]s]) */
+.subagent-sibling-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 3px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-canvas);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.subagent-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--metis-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.subagent-stepper-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.subagent-stepper-pos {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-text-secondary);
+  padding: 0 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* In-session live Subagent Dispatch Strip (32px single-row + expandable drawer) */
+.session-subagent-strip-wrap {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-bg-surface) 92%, var(--metis-bg-canvas));
+}
+.session-subagent-strip-wrap.is-running {
+  background: color-mix(in oklch, var(--metis-status-working) 5%, var(--metis-bg-surface));
+}
+.session-subagent-strip-wrap.is-waiting {
+  background: color-mix(in oklch, var(--metis-status-approval) 7%, var(--metis-bg-surface));
+}
+.session-subagent-strip-wrap.is-error {
+  background: color-mix(in oklch, var(--metis-status-danger) 6%, var(--metis-bg-surface));
+}
+.session-subagent-strip {
+  height: 32px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.subagent-strip-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-canvas);
+  color: var(--metis-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.subagent-strip-summary:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.subagent-strip-summary.is-running {
+  color: var(--metis-status-working);
+  border-color: color-mix(in oklch, var(--metis-status-working) 34%, transparent);
+}
+.subagent-strip-summary.is-waiting {
+  color: var(--metis-status-approval);
+  border-color: color-mix(in oklch, var(--metis-status-approval) 42%, transparent);
+}
+.subagent-strip-summary.is-error {
+  color: var(--metis-status-danger);
+  border-color: color-mix(in oklch, var(--metis-status-danger) 36%, transparent);
+}
+.subagent-strip-summary.is-settled {
+  color: var(--metis-text-secondary);
+}
+.subagent-strip-summary-icon {
+  flex-shrink: 0;
+}
+.subagent-strip-summary-dot,
+.subagent-strip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--metis-text-muted);
+}
+.subagent-strip-summary-dot.is-running,
+.subagent-strip-dot.is-running {
+  background: var(--metis-status-working);
+  animation: metis-subagent-pulse 1.6s ease-in-out infinite;
+}
+.subagent-strip-summary-dot.is-waiting,
+.subagent-strip-dot.is-waiting {
+  background: var(--metis-status-approval);
+  animation: metis-subagent-pulse 1.3s ease-in-out infinite;
+}
+.subagent-strip-dot.is-stopped {
+  background: var(--metis-text-muted);
+}
+.subagent-strip-glyph.is-done {
+  color: var(--metis-status-online);
+  flex-shrink: 0;
+}
+.subagent-strip-glyph.is-error {
+  color: var(--metis-status-danger);
+  flex-shrink: 0;
+}
+@keyframes metis-subagent-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+.session-subagent-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.session-subagent-chips::-webkit-scrollbar {
+  display: none;
+}
+.subagent-strip-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: var(--metis-bg-canvas);
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  transition:
+    border-color 95ms ease,
+    background-color 95ms ease;
+}
+.subagent-strip-chip-wrap:hover {
+  border-color: var(--metis-border-strong);
+  background: var(--metis-bg-hover);
+}
+.subagent-strip-chip-wrap.is-running {
+  border-color: color-mix(in oklch, var(--metis-status-working) 30%, var(--metis-border-subtle));
+}
+.subagent-strip-chip-wrap.is-waiting {
+  border-color: color-mix(in oklch, var(--metis-status-approval) 40%, var(--metis-border-subtle));
+}
+.subagent-strip-chip-wrap.is-error {
+  border-color: color-mix(in oklch, var(--metis-status-danger) 35%, var(--metis-border-subtle));
+}
+.subagent-strip-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 7px;
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.subagent-strip-chip-role {
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-strip-chip-sep {
+  color: var(--metis-text-muted);
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+.subagent-strip-chip-task {
+  color: var(--metis-text-secondary);
+  max-width: 160px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subagent-strip-elapsed {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-strip-chip-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 100%;
+  border-left: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  color: var(--metis-text-muted);
+  opacity: 0;
+  flex-shrink: 0;
+  transition:
+    opacity 110ms ease,
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.subagent-strip-chip-wrap:hover .subagent-strip-chip-stop,
+.subagent-strip-chip-wrap:focus-within .subagent-strip-chip-stop {
+  opacity: 1;
+}
+.subagent-strip-chip-stop:hover {
+  background: color-mix(in oklch, var(--metis-status-danger) 14%, transparent);
+  color: var(--metis-status-danger);
+}
+.subagent-strip-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-strip-toggle-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.session-subagent-drawer {
+  padding: 6px 14px 8px;
+  border-top: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.subagent-drawer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.subagent-drawer-row-main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  font-size: 12px;
+  color: var(--metis-text-primary);
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease;
+}
+.subagent-drawer-row-main:hover {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-hairline, var(--metis-border-subtle));
+}
+.subagent-drawer-bot {
+  flex-shrink: 0;
+  color: var(--metis-accent);
+}
+.subagent-drawer-role {
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-drawer-task {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--metis-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subagent-drawer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+}
+.subagent-drawer-status.is-running {
+  color: var(--metis-status-working);
+}
+.subagent-drawer-status.is-waiting {
+  color: var(--metis-status-approval);
+}
+.subagent-drawer-status.is-error {
+  color: var(--metis-status-danger);
+}
+.subagent-drawer-status.is-done {
+  color: var(--metis-status-online);
+}
+.subagent-drawer-meta,
+.subagent-drawer-tokens {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-drawer-jump {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+.subagent-drawer-row-main:hover .subagent-drawer-jump {
+  opacity: 1;
+  color: var(--metis-text-primary);
+}
+.subagent-drawer-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in oklch, var(--metis-status-danger) 32%, transparent);
+  background: color-mix(in oklch, var(--metis-status-danger) 8%, var(--metis-bg-canvas));
+  color: var(--metis-status-danger);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.subagent-drawer-stop-btn:hover {
+  background: color-mix(in oklch, var(--metis-status-danger) 16%, var(--metis-bg-canvas));
 }
 
 /* Container-aware narrow canvas degradation */
@@ -3362,6 +3748,8 @@
   border-radius: 5px;
   color: var(--metis-text-secondary);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .dock-fold-btn:hover {
   background: var(--metis-bg-hover);
@@ -3369,27 +3757,76 @@
 }
 .dock-options {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.dock-options.is-single-col {
+  grid-template-columns: minmax(0, 1fr);
+}
+.dock-options.is-two-col {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
 }
 .dock-option {
-  padding: 8px 10px;
+  padding: 8px 11px;
   border-radius: 8px;
   border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
   background: var(--metis-bg-canvas);
   text-align: left;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 9px;
   font-size: 12.5px;
+  min-width: 0;
+  transition:
+    border-color 110ms ease,
+    background-color 110ms ease,
+    box-shadow 110ms ease;
+}
+.dock-option:hover {
+  border-color: color-mix(in oklch, var(--metis-accent) 48%, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-accent) 6%, var(--metis-bg-canvas));
+}
+.dock-option.selected {
+  border-color: color-mix(in oklch, var(--metis-accent) 68%, var(--metis-border-subtle));
+  background: var(--metis-accent-subtle);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--metis-accent) 18%, transparent);
+}
+.dock-opt-radio {
+  position: relative;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 1.5px solid var(--metis-border-strong);
+  background: var(--metis-bg-surface);
+  flex-shrink: 0;
   transition:
     border-color 110ms ease,
     background-color 110ms ease;
 }
-.dock-option:hover,
-.dock-option.selected {
+.dock-opt-radio.is-selected {
   border-color: var(--metis-accent);
-  background: var(--metis-accent-subtle);
+  background: var(--metis-accent);
+}
+.dock-opt-radio.is-selected::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 999px;
+  background: var(--metis-accent-fg);
+}
+.dock-opt-kbd {
+  margin-left: auto;
+  margin-top: 1px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.dock-q-custom-wrap {
+  gap: 6px;
+}
+.dock-q-custom-icon {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
 }
 .dock-head {
   display: flex;
@@ -3423,29 +3860,31 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 0;
   min-width: 0;
 }
 .dock-opt-label {
   font-weight: 500;
   color: var(--metis-text-primary);
+  word-break: break-word;
 }
 .dock-opt-detail {
   font-size: 11.5px;
   color: var(--metis-text-muted);
+  line-height: 1.4;
+  word-break: break-word;
 }
 .dock-opt-check {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-top: 1px;
-  border-radius: 5px;
-  border: 1px solid var(--metis-border-strong);
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1.5px solid var(--metis-border-strong);
   background: var(--metis-bg-surface);
   color: var(--metis-text-muted);
-  font-family: var(--metis-font-mono);
-  font-size: 10.5px;
   flex-shrink: 0;
   transition:
     border-color 110ms ease,
@@ -3469,6 +3908,8 @@
   color: var(--metis-text-secondary);
   font-size: 10.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .dock-q-mode-badge {
   border-color: color-mix(in oklch, var(--metis-accent) 40%, var(--metis-border-subtle));
@@ -3493,6 +3934,8 @@
   color: var(--metis-text-secondary);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     border-color 110ms ease,
     background-color 110ms ease,
@@ -4921,6 +5364,8 @@
   background: var(--metis-bg-canvas);
   color: var(--metis-text-secondary);
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     border-color 110ms ease,
     background-color 110ms ease,
@@ -5368,6 +5813,8 @@
   color: var(--metis-text-secondary);
   font-size: 10.5px;
   line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
   transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
@@ -5703,6 +6150,7 @@ button.thread-extra-dirs-pill:hover {
   color: var(--metis-text-muted);
   font-size: 11px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .rpc-override-dot {
   width: 5px;
@@ -6014,7 +6462,9 @@ button.thread-extra-dirs-pill:hover {
     transition: none;
   }
   .elicitation-spin,
-  .session-option-spin {
+  .session-option-spin,
+  .subagent-strip-summary-dot,
+  .subagent-strip-dot {
     animation: none;
   }
 }

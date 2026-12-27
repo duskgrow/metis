@@ -1647,20 +1647,24 @@ export interface WorkEvolveResponse {
 // Metis Bridge v4: Control Room, Session Bindings, Coordinators & Packs
 // ---------------------------------------------------------------------------
 
+/** @deprecated Capability packs have been retired; code workspace is built-in. Kept for Wave 1-2 compatibility. */
 export const WORK_CAPABILITY_PACK_IDS = [
   'code_workspace',
   'spaced_review',
   'recurring_habits',
 ] as const
 
+/** @deprecated Capability packs have been retired; code workspace is built-in. */
 export type CapabilityPackId = (typeof WORK_CAPABILITY_PACK_IDS)[number]
 
+/** @deprecated Capability packs have been retired; code workspace is built-in. */
 export function parseCapabilityPackId(value: unknown): CapabilityPackId | undefined {
   if (typeof value !== 'string') return undefined
   const normalized = value.trim().toLowerCase()
   return WORK_CAPABILITY_PACK_IDS.find((id) => id === normalized)
 }
 
+/** @deprecated Capability packs have been retired; code workspace is built-in. */
 export interface CapabilityPackDto {
   readonly id: CapabilityPackId
   readonly name: string
@@ -1847,6 +1851,7 @@ export interface WorkBridgeResponse {
   readonly recentAutonomousFeed: readonly WorkBridgeFeedItemDto[]
   readonly sessionBindings: Readonly<Record<string, WorkId>>
   readonly coordinatorSessions: Readonly<Record<string, string>>
+  /** @deprecated Capability packs have been retired; always returned as an empty array by current hosts. */
   readonly installedPacks: readonly CapabilityPackDto[]
 }
 
@@ -1890,11 +1895,13 @@ export interface WorkCoordinatorResponse {
 }
 
 // 22. GET / POST /api/metis/work/packs
+/** @deprecated Capability packs have been retired; POST /api/metis/work/packs returns 410 Gone. */
 export interface WorkPacksMutateRequest {
   readonly action: 'install' | 'uninstall'
   readonly packId: CapabilityPackId
 }
 
+/** @deprecated Capability packs have been retired; GET /api/metis/work/packs returns empty `installedPacks: []`. */
 export interface WorkPacksResponse {
   readonly ok: true
   readonly action?: 'install' | 'uninstall'

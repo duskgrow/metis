@@ -5,20 +5,21 @@ import {
   ArrowUpRight,
   Bot,
   Check,
-  CheckCircle2,
   Clock,
   ExternalLink,
+  FileDiff,
   FilePlus2,
   FolderGit2,
   FolderMinus,
   GitBranch,
+  GitFork,
   MessageSquareText,
   MoreHorizontal,
   Play,
   RefreshCw,
   RotateCcw,
-  SkipForward,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { formatDurationMs } from "@metis/client-core/presentation";
@@ -39,21 +40,21 @@ import type {
   WorkAskQuoteContextDto,
   WorkAutonomyLevel,
   WorkConflictResolution,
-  WorkDecayingReviewRating,
   WorkDecompositionProposalDto,
   WorkDetailResponse,
   WorkEdgeDto,
   WorkGlassBoxCardDto,
   WorkId,
-  WorkLifeCheckInOutcome,
   WorkRecordDto,
   WorkTriageRequest,
   WorkWorkspaceDriverKind,
   WorkspaceEntry,
 } from "../bridge/types";
+import { MetisCheckbox, MetisSelect } from "./primitives/index";
 import { SelectionPopover } from "./SelectionPopover";
 import { useLiveElapsedMs } from "./useLiveElapsedMs";
 import { WorkStatusMark } from "./WorkStatusMark";
+import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 import {
   WorkAcceptanceSection,
   WorkInlineDecisionStrip,
@@ -75,16 +76,13 @@ import { MAX_SNIPPET_CHARS, getSelectionRect } from "./selection-utils";
 import {
   WORK_ARTIFACT_KIND_LABEL,
   WORK_AUTONOMY_LABEL,
-  WORK_CADENCE_LABEL,
   WORK_ISOLATION_LABEL,
   WORK_LIVE_EXECUTION_LABEL,
   WORK_RISK_LABEL,
   WORK_STATUS_LABEL,
-  formatFsrsSummary,
-  formatLifeRhythmSummary,
   formatWorkRoleLabel,
-  isEvolutionMetaWork,
   isWorkTerminal,
+  resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
@@ -104,6 +102,7 @@ export interface WorkStageDrawerProps {
   readonly effectiveCwd?: string;
   readonly codeWorkspaceEnabled?: boolean;
   readonly inThread?: boolean;
+  readonly embeddedInRightDock?: boolean;
   readonly busy?: boolean;
   readonly refreshSeq?: number;
   readonly onClose?: () => void;
@@ -131,10 +130,6 @@ export interface WorkStageDrawerProps {
     readonly autonomy?: WorkAutonomyLevel;
     readonly traits?: Readonly<Record<string, unknown>>;
   }) => Promise<void>;
-  readonly onLifeCheckIn?: (
-    workId: WorkId,
-    outcome: WorkLifeCheckInOutcome,
-  ) => Promise<void>;
   readonly onRequestFriction: (
     action: "approve" | "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
@@ -180,17 +175,6 @@ export interface WorkStageDrawerProps {
 }
 
 export type WorkGlassCardProps = WorkStageDrawerProps;
-
-const FSRS_BUTTONS: ReadonlyArray<{
-  readonly rating: WorkDecayingReviewRating;
-  readonly label: string;
-  readonly tone: string;
-}> = [
-  { rating: "again", label: "忘了", tone: "danger" },
-  { rating: "hard", label: "吃力", tone: "warn" },
-  { rating: "good", label: "记住了", tone: "ok" },
-  { rating: "easy", label: "秒答", tone: "accent" },
-];
 
 const ADD_ARTIFACT_KINDS: readonly WorkArtifactKind[] = [
   "lesson",
@@ -350,6 +334,7 @@ export function WorkStageDrawer({
   effectiveCwd: propEffectiveCwd,
   codeWorkspaceEnabled = true,
   inThread = false,
+  embeddedInRightDock = false,
   busy = false,
   refreshSeq = 0,
   onClose,
@@ -361,7 +346,6 @@ export function WorkStageDrawer({
   onDispatchWork,
   onTriageWork,
   onUpdateWork,
-  onLifeCheckIn,
   onRequestFriction,
   onMountWorkspace,
   onInheritHeritage,
@@ -408,6 +392,7 @@ export function WorkStageDrawer({
   const [inheritOpen, setInheritOpen] = useState(false);
   const [inheritTargetId, setInheritTargetId] = useState<string>("__new__");
   const [localBusy, setLocalBusy] = useState(false);
+  const [worktreeRemoveOpen, setWorktreeRemoveOpen] = useState(false);
 
   const [selectionPop, setSelectionPop] = useState<{
     rect: DOMRect;
@@ -426,6 +411,7 @@ export function WorkStageDrawer({
     setArtifactFormOpen(false);
     setMountFormOpen(false);
     setInheritOpen(false);
+    setWorktreeRemoveOpen(false);
     setSelectionPop(null);
     setFocusedArt(null);
   }, [propWork.id]);
@@ -651,8 +637,6 @@ export function WorkStageDrawer({
   }, [work.id, work.status]);
 
   const isConflict = card.kind === "conflict";
-  const isStale = work.traits.stale === true;
-  const isMetaWork = isEvolutionMetaWork(work);
   const terminal = isWorkTerminal(work.status);
   const liveExec = work.liveExecution ?? null;
   const liveState = liveExec?.state ?? "idle";
@@ -679,22 +663,29 @@ export function WorkStageDrawer({
     [activeDetail?.leases, work.activeLeases],
   );
 
+  const worktreeCtx = useMemo(
+    () =>
+      resolveWorkWorktreeContext({
+        nodeId,
+        work,
+        leases: activeDetail?.leases ?? work.activeLeases,
+        boundSessions,
+        gitStatusByCwd: snapshot?.gitStatusByCwd,
+        worktreesByRepo: snapshot?.worktreesByRepo,
+      }),
+    [
+      activeDetail?.leases,
+      boundSessions,
+      nodeId,
+      snapshot?.gitStatusByCwd,
+      snapshot?.worktreesByRepo,
+      work,
+    ],
+  );
+
   const activeInheritTargets = useMemo(
     () => allWorks.filter((w) => w.id !== work.id && !isWorkTerminal(w.status)),
     [allWorks, work.id],
-  );
-
-  const fsrsMeta = useMemo(
-    () =>
-      work.cadence === "decaying" ? formatFsrsSummary(work.cadenceState) : "",
-    [work.cadence, work.cadenceState],
-  );
-  const lifeMeta = useMemo(
-    () =>
-      work.cadence === "recurring"
-        ? formatLifeRhythmSummary(work.cadenceState)
-        : "",
-    [work.cadence, work.cadenceState],
   );
 
   const runsCount = activeDetail?.runs.length ?? card.l3.runIds.length;
@@ -964,11 +955,135 @@ export function WorkStageDrawer({
     );
   };
 
+  const worktreeBusySessions = useMemo(
+    () =>
+      worktreeCtx
+        ? (snapshot?.sessions ?? allSessions).filter(
+            (s) =>
+              !s.archived &&
+              s.cwd?.trim() === worktreeCtx.worktreePath &&
+              (s.status === "running" ||
+                s.status === "approval" ||
+                s.status === "question"),
+          )
+        : [],
+    [allSessions, snapshot?.sessions, worktreeCtx],
+  );
+  const worktreeIdleSessionsCount = useMemo(
+    () =>
+      worktreeCtx
+        ? (snapshot?.sessions ?? allSessions).filter(
+            (s) =>
+              !s.archived &&
+              s.cwd?.trim() === worktreeCtx.worktreePath &&
+              s.status !== "running" &&
+              s.status !== "approval" &&
+              s.status !== "question",
+          ).length
+        : 0,
+    [allSessions, snapshot?.sessions, worktreeCtx],
+  );
+  const worktreeHostName = useMemo(
+    () =>
+      snapshot?.hosts.find((h) => h.id === nodeId)?.name ?? nodeId ?? "本机",
+    [nodeId, snapshot?.hosts],
+  );
+
+  // Build at most 3 high-value header micro-tags (status, non-default autonomy / high risk, worktree branch)
+  const headerMicroTags = useMemo(() => {
+    const tags: Array<{
+      readonly key: string;
+      readonly className: string;
+      readonly label: string;
+      readonly title?: string;
+      readonly isWorktree?: boolean;
+    }> = [
+      {
+        key: "status",
+        className: `work-micro-tag status-${work.status}`,
+        label: isConflict ? card.l1.badge : WORK_STATUS_LABEL[work.status],
+      },
+    ];
+    if (work.autonomy !== "observe") {
+      tags.push({
+        key: "autonomy",
+        className: `work-micro-tag autonomy-${work.autonomy}`,
+        label: WORK_AUTONOMY_LABEL[work.autonomy],
+      });
+    } else if (
+      card.l1.risk === "high" ||
+      card.l1.risk === "critical" ||
+      !card.l1.reversible
+    ) {
+      tags.push({
+        key: "risk",
+        className: "work-micro-tag tone-danger",
+        label: `${WORK_RISK_LABEL[card.l1.risk]}${!card.l1.reversible ? " · 不可逆" : ""}`,
+      });
+    }
+    if (worktreeCtx && tags.length < 3) {
+      tags.push({
+        key: "worktree",
+        className: "work-micro-tag work-worktree-chip mono",
+        label: worktreeCtx.branchName,
+        title: `隔离 Worktree: ${worktreeCtx.worktreePath}`,
+        isWorktree: true,
+      });
+    } else if (activeLeases[0] && tags.length < 3) {
+      tags.push({
+        key: "lease",
+        className: "work-micro-tag tone-muted mono",
+        label: WORK_ISOLATION_LABEL[activeLeases[0].isolationKind],
+        title: activeLeases[0].checkoutPath,
+      });
+    }
+    return tags.slice(0, 3);
+  }, [
+    activeLeases,
+    card.l1.badge,
+    card.l1.reversible,
+    card.l1.risk,
+    isConflict,
+    work.autonomy,
+    work.status,
+    worktreeCtx,
+  ]);
+
+  const inheritOptions = useMemo(
+    () => [
+      { value: "__new__", label: "基于本项经验创建新事项…" },
+      ...activeInheritTargets.map((t) => ({
+        value: t.id,
+        label: `注入到：${t.title}`,
+      })),
+    ],
+    [activeInheritTargets],
+  );
+
+  const artifactKindOptions = useMemo(
+    () =>
+      ADD_ARTIFACT_KINDS.map((k) => ({
+        value: k,
+        label: WORK_ARTIFACT_KIND_LABEL[k],
+      })),
+    [],
+  );
+
+  const mountDriverOptions = useMemo(
+    () => [
+      { value: "git" as WorkWorkspaceDriverKind, label: "Git 仓库" },
+      { value: "folder" as WorkWorkspaceDriverKind, label: "普通目录" },
+    ],
+    [],
+  );
+
   return (
     <aside
       className={`work-stage-drawer status-${work.status}${
         isConflict ? " tone-conflict" : ""
-      }${inThread ? " is-in-thread" : ""}`}
+      }${inThread ? " is-in-thread" : ""}${
+        embeddedInRightDock ? " is-embedded-right-dock" : ""
+      }`}
       role="region"
       aria-label={`事项详情：${work.title}`}
       data-testid="work-stage-drawer"
@@ -984,71 +1099,50 @@ export function WorkStageDrawer({
               {work.title}
             </h3>
           </div>
-          <div className="work-stage-header-btns">
-            {onOpenHome && (
-              <button
-                type="button"
-                className="work-icon-btn"
-                onClick={() => onOpenHome(work.id)}
-                aria-label="打开完整事项主页"
-                title="打开完整事项主页"
-                data-testid="work-stage-open-home"
-              >
-                <ExternalLink size={13} />
-              </button>
-            )}
-            {onClose && !inThread && (
-              <button
-                type="button"
-                className="work-icon-btn"
-                onClick={onClose}
-                aria-label="关闭右侧详情抽屉"
-                title="关闭 (Esc)"
-                data-testid="work-stage-drawer-close"
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
+          {!embeddedInRightDock && (
+            <div className="work-stage-header-btns">
+              {onOpenHome && (
+                <button
+                  type="button"
+                  className="work-icon-btn"
+                  onClick={() => onOpenHome(work.id)}
+                  aria-label="打开完整事项主页"
+                  title="打开完整事项主页"
+                  data-testid="work-stage-open-home"
+                >
+                  <ExternalLink size={13} />
+                </button>
+              )}
+              {onClose && !inThread && (
+                <button
+                  type="button"
+                  className="work-icon-btn"
+                  onClick={onClose}
+                  aria-label="关闭右侧详情抽屉"
+                  title="关闭 (Esc)"
+                  data-testid="work-stage-drawer-close"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="work-stage-tags">
-          <span className="work-micro-tag tone-muted mono">
-            {work.projectKey || "未绑定目录"}
-          </span>
-          <span className={`work-micro-tag status-${work.status}`}>
-            {isConflict ? card.l1.badge : WORK_STATUS_LABEL[work.status]}
-          </span>
-          <span className={`work-micro-tag autonomy-${work.autonomy}`}>
-            {WORK_AUTONOMY_LABEL[work.autonomy]}
-          </span>
-          {work.cadence !== "once" && (
-            <span className={`work-micro-tag cadence-${work.cadence}`}>
-              {WORK_CADENCE_LABEL[work.cadence]}
-            </span>
-          )}
-          {isMetaWork && (
-            <span className="work-micro-tag lens-evolution">流程改进</span>
-          )}
-          {(card.l1.risk === "high" ||
-            card.l1.risk === "critical" ||
-            !card.l1.reversible) && (
-            <span className="work-micro-tag tone-danger">
-              {WORK_RISK_LABEL[card.l1.risk]}
-              {!card.l1.reversible ? " · 不可逆" : ""}
-            </span>
-          )}
-          {isStale && (
-            <span className="work-micro-tag tone-degraded">依据待核对</span>
-          )}
-          {activeLeases[0] && (
+          {headerMicroTags.map((tag) => (
             <span
-              className="work-micro-tag tone-muted mono"
-              title={activeLeases[0].checkoutPath}
+              key={tag.key}
+              className={tag.className}
+              title={tag.title}
+              data-testid={
+                tag.isWorktree ? "work-stage-worktree-chip" : undefined
+              }
             >
-              {WORK_ISOLATION_LABEL[activeLeases[0].isolationKind]}
+              {tag.isWorktree && <GitFork size={10} aria-hidden="true" />}
+              <span>{tag.label}</span>
             </span>
-          )}
+          ))}
         </div>
       </header>
 
@@ -1096,8 +1190,6 @@ export function WorkStageDrawer({
           hasConcurrentInPlaceWritePeer={hasConcurrentInPlaceWritePeer}
           showActions={!inThread}
           busy={isBusy}
-          fsrsMeta={fsrsMeta}
-          lifeMeta={lifeMeta}
           onApprove={handleApproveReview}
           onOpenSendBack={(mode) =>
             setSendBackModal({ open: true, mode, criterion: null })
@@ -1145,19 +1237,14 @@ export function WorkStageDrawer({
         {inheritOpen &&
           (work.status === "composted" || work.status === "superseded") && (
             <div className="work-inline-panel">
-              <select
+              <MetisSelect
+                size="sm"
                 className="work-select-input"
-                aria-label="选择复用历史经验的目标事项"
+                ariaLabel="选择复用历史经验的目标事项"
                 value={inheritTargetId}
-                onChange={(e) => setInheritTargetId(e.target.value)}
-              >
-                <option value="__new__">基于本项经验创建新事项…</option>
-                {activeInheritTargets.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    注入到：{t.title}
-                  </option>
-                ))}
-              </select>
+                options={inheritOptions}
+                onChange={(next) => setInheritTargetId(next)}
+              />
               <button
                 type="button"
                 className="work-btn work-btn-xs work-btn-primary"
@@ -1169,6 +1256,77 @@ export function WorkStageDrawer({
               </button>
             </div>
           )}
+
+        {/* First-Class Git Worktree Environment Card */}
+        {worktreeCtx && (
+          <section
+            className="wk-worktree-env-card"
+            data-testid="work-stage-worktree-section"
+          >
+            <div className="wk-worktree-env-head">
+              <span className="wk-worktree-env-branch mono" title={worktreeCtx.worktreePath}>
+                <GitFork size={12} aria-hidden="true" />
+                <span className="is-truncate">{worktreeCtx.branchName}</span>
+              </span>
+              <span
+                className={`work-micro-tag ${
+                  typeof worktreeCtx.dirtyCount === "number" &&
+                  worktreeCtx.dirtyCount > 0
+                    ? "tone-degraded"
+                    : "tone-ok"
+                }`}
+              >
+                {typeof worktreeCtx.dirtyCount === "number"
+                  ? worktreeCtx.dirtyCount > 0
+                    ? `${worktreeCtx.dirtyCount} 处未提交改动`
+                    : "工作树干净"
+                  : "隔离分支"}
+              </span>
+            </div>
+            <div className="wk-worktree-env-actions">
+              {primaryTakeoverSession && onSelectSession && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  onClick={openSessionTarget}
+                  data-testid="work-wt-open-session"
+                >
+                  <ArrowUpRight size={11} aria-hidden="true" />
+                  <span>进入执行对话</span>
+                </button>
+              )}
+              {onOpenWorkInspector && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  onClick={() =>
+                    onOpenWorkInspector({
+                      hostId: nodeId,
+                      cwd: worktreeCtx.worktreePath,
+                      project: work.projectKey ?? undefined,
+                      tab: "diff",
+                    })
+                  }
+                  data-testid="work-wt-open-diff"
+                >
+                  <FileDiff size={11} aria-hidden="true" />
+                  <span>查看文件与 Diff</span>
+                </button>
+              )}
+              {terminal && typeof bridge.removeWorkspaceWorktree === "function" && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-danger-soft"
+                  onClick={() => setWorktreeRemoveOpen(true)}
+                  data-testid="work-wt-recycle-btn"
+                >
+                  <Trash2 size={11} aria-hidden="true" />
+                  <span>回收隔离 Worktree</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* Contextual Live Session Strip (only when not already inside the live thread) */}
         {!inThread && (isLiveRunning || primaryTakeoverSession?.status === "running") && (
@@ -1336,76 +1494,6 @@ export function WorkStageDrawer({
           </section>
         )}
 
-        {/* Inline Memory Rating for Decaying Works */}
-        {work.cadence === "decaying" &&
-          work.status !== "composted" &&
-          work.status !== "superseded" && (
-            <div
-              className="work-fsrs-strip"
-              data-testid={`work-fsrs-strip-${work.id}`}
-            >
-              <div className="work-fsrs-label">
-                <Sparkles size={12} aria-hidden="true" />
-                <span>间隔复习评分</span>
-                {fsrsMeta && <span className="mono tnum">({fsrsMeta})</span>}
-              </div>
-              <div className="work-fsrs-buttons">
-                {FSRS_BUTTONS.map((btn) => (
-                  <button
-                    key={btn.rating}
-                    type="button"
-                    disabled={isBusy}
-                    className={`work-fsrs-btn tone-${btn.tone}`}
-                    onClick={() =>
-                      void onQuickAction({
-                        workId: work.id,
-                        action: "review_rating",
-                        rating: btn.rating,
-                      })
-                    }
-                    data-testid={`work-fsrs-${btn.rating}-${work.id}`}
-                  >
-                    {btn.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-        {/* Inline Recurring Habit Check-in */}
-        {work.cadence === "recurring" &&
-          onLifeCheckIn &&
-          work.status !== "composted" &&
-          work.status !== "superseded" && (
-            <div className="work-stage-life-strip">
-              <span className="work-muted-hint">
-                {lifeMeta || "周期节律打卡"}
-              </span>
-              <div className="work-stage-life-btns">
-                <button
-                  type="button"
-                  className="work-btn work-btn-xs work-btn-primary"
-                  disabled={isBusy}
-                  onClick={() => void onLifeCheckIn(work.id, "completed")}
-                  data-testid={`work-life-complete-${work.id}`}
-                >
-                  <CheckCircle2 size={11} aria-hidden="true" />
-                  <span>打卡完成</span>
-                </button>
-                <button
-                  type="button"
-                  className="work-btn work-btn-xs work-btn-secondary"
-                  disabled={isBusy}
-                  onClick={() => void onLifeCheckIn(work.id, "skipped")}
-                  data-testid={`work-life-skip-${work.id}`}
-                >
-                  <SkipForward size={11} aria-hidden="true" />
-                  <span>温和跳过</span>
-                </button>
-              </div>
-            </div>
-          )}
-
         {/* Stage-Aware Priority-Ordered Shared Sections */}
         {sectionOrder.map((secKey) => renderOrderedSection(secKey))}
 
@@ -1445,20 +1533,14 @@ export function WorkStageDrawer({
         {artifactFormOpen && (
           <div className="work-inline-panel stacked">
             <div className="work-inline-row">
-              <select
+              <MetisSelect
+                size="xs"
                 className="work-select-mini"
-                aria-label="产物类型"
+                ariaLabel="产物类型"
                 value={artifactKind}
-                onChange={(e) =>
-                  setArtifactKind(e.target.value as WorkArtifactKind)
-                }
-              >
-                {ADD_ARTIFACT_KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {WORK_ARTIFACT_KIND_LABEL[k]}
-                  </option>
-                ))}
-              </select>
+                options={artifactKindOptions}
+                onChange={(next) => setArtifactKind(next as WorkArtifactKind)}
+              />
               <input
                 type="text"
                 className="work-text-input"
@@ -1498,17 +1580,16 @@ export function WorkStageDrawer({
         {mountFormOpen && (
           <div className="work-inline-panel stacked">
             <div className="work-inline-row">
-              <select
+              <MetisSelect
+                size="xs"
                 className="work-select-mini"
-                aria-label="工作区类型"
+                ariaLabel="工作区类型"
                 value={mountDriver}
-                onChange={(e) =>
-                  setMountDriver(e.target.value as WorkWorkspaceDriverKind)
+                options={mountDriverOptions}
+                onChange={(next) =>
+                  setMountDriver(next as WorkWorkspaceDriverKind)
                 }
-              >
-                <option value="git">Git 仓库</option>
-                <option value="folder">普通目录</option>
-              </select>
+              />
               <input
                 type="text"
                 className="work-text-input mono"
@@ -1572,26 +1653,10 @@ export function WorkStageDrawer({
         )}
       </div>
 
-      {/* 4. Single Clean Action Footer */}
+      {/* 4. Single Clean Action Footer (omitted in thread dock; top header owns expand-to-home) */}
+      {!inThread && (
       <footer className="work-stage-footer" data-testid="work-stage-footer">
-        {inThread ? (
-          <>
-            <span className="wk-sec-hint">
-              顺序已按「{WORK_STATUS_LABEL[work.status]}」自动置顶关键信息
-            </span>
-            {onOpenHome && (
-              <button
-                type="button"
-                className="work-btn work-btn-xs work-btn-secondary"
-                onClick={() => onOpenHome(work.id)}
-                data-testid="work-thread-dock-open-home"
-              >
-                <span>完整详情</span>
-                <ArrowUpRight size={11} aria-hidden="true" />
-              </button>
-            )}
-          </>
-        ) : (
+        {
           (() => {
             const drawerAction = resolveWorkStagePrimaryAction({
               work,
@@ -1648,12 +1713,12 @@ export function WorkStageDrawer({
                           }
                           data-testid="work-stage-footer-isolation-toggle"
                         >
-                          <input
-                            type="checkbox"
+                          <MetisCheckbox
                             checked={footerIsolateChecked}
-                            onChange={(e) =>
-                              setFooterIsolateChecked(e.target.checked)
+                            onChange={(checked) =>
+                              setFooterIsolateChecked(checked)
                             }
+                            ariaLabel="隔离分支"
                           />
                           <GitBranch size={10} aria-hidden="true" />
                           <span>隔离分支</span>
@@ -1890,17 +1955,6 @@ export function WorkStageDrawer({
                       <span>重新打开</span>
                     </button>
                   )}
-
-                  {onOpenHome && (
-                    <button
-                      type="button"
-                      className="work-btn work-btn-xs work-btn-secondary"
-                      onClick={() => onOpenHome(work.id)}
-                      data-testid="work-stage-footer-open-home"
-                    >
-                      完整详情
-                    </button>
-                  )}
                 </div>
 
                 {/* Overflow ··· Menu for Low-Frequency Operations */}
@@ -2047,8 +2101,9 @@ export function WorkStageDrawer({
               </>
             );
           })()
-        )}
+        }
       </footer>
+      )}
 
       {/* Unified 2-way Send-Back Modal */}
       <WorkSendBackModal
@@ -2062,6 +2117,57 @@ export function WorkStageDrawer({
         }
         onSubmit={handleSendBackSubmit}
       />
+
+      {worktreeRemoveOpen &&
+        worktreeCtx &&
+        typeof bridge.removeWorkspaceWorktree === "function" && (
+        <WorktreeRemoveConfirmModal
+          hostId={nodeId}
+          hostName={worktreeHostName}
+          worktreePath={worktreeCtx.worktreePath}
+          repoRoot={worktreeCtx.repoRoot}
+          branch={worktreeCtx.branchName}
+          isManaged={worktreeCtx.isManaged}
+          pathExists={worktreeCtx.pathExists}
+          dirtyCount={worktreeCtx.dirtyCount}
+          activeIdleSessionCount={worktreeIdleSessionsCount}
+          activeBusySessionCount={worktreeBusySessions.length}
+          onProbeStatus={
+            typeof bridge.refreshWorkspaceGit === "function"
+              ? () => {
+                  void bridge.refreshWorkspaceGit(
+                    nodeId,
+                    worktreeCtx.worktreePath,
+                  );
+                }
+              : undefined
+          }
+          onJumpToBusySession={
+            worktreeBusySessions[0] && onSelectSession
+              ? () => {
+                  setWorktreeRemoveOpen(false);
+                  onSelectSession(worktreeBusySessions[0]!.id, nodeId);
+                }
+              : undefined
+          }
+          onConfirm={async (opts) => {
+            const res = await bridge.removeWorkspaceWorktree(
+              nodeId,
+              worktreeCtx.worktreePath,
+              opts,
+            );
+            if (res.ok) {
+              setWorktreeRemoveOpen(false);
+              setFeedbackNotice({
+                tone: "info",
+                text: `已回收隔离 Worktree (${worktreeCtx.branchName})`,
+              });
+            }
+            return res;
+          }}
+          onClose={() => setWorktreeRemoveOpen(false)}
+        />
+      )}
     </aside>
   );
 }

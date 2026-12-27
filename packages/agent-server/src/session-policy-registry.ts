@@ -70,6 +70,7 @@ export interface PersistedSessionMetaEntry {
   readonly lastDeliveryUpdatedAtMs?: number
   readonly workAllowedMcpVerbs?: readonly string[]
   readonly allowWorkspaceWrite?: boolean
+  readonly deletedAtMs?: number
   readonly updatedAtMs?: number
 }
 
@@ -102,6 +103,8 @@ export interface SessionPolicyBinding {
   /** In-memory only: optional delegated turn prompt append; NEVER persisted. */
   readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy
+  /** Persisted deletion tombstone timestamp (ms) for append-only DSH sessions. */
+  readonly deletedAtMs?: number
 }
 
 export interface BindSessionRoleInput {
@@ -779,13 +782,20 @@ export class MetisSessionPolicyRegistry {
                 allowWorkspaceWrite: allowWorkspaceWrite === true,
               }
             : undefined
+        const deletedAtMs =
+          typeof rawEntry.deletedAtMs === 'number' &&
+          Number.isFinite(rawEntry.deletedAtMs) &&
+          rawEntry.deletedAtMs > 0
+            ? rawEntry.deletedAtMs
+            : undefined
         if (
           !roleId &&
           !onAsk &&
           !dshWorkPolicy &&
           !origin &&
           !parentSessionId &&
-          !workId
+          !workId &&
+          deletedAtMs === undefined
         ) {
           continue
         }
@@ -811,6 +821,7 @@ export class MetisSessionPolicyRegistry {
           ...(lastDeliveryByteLength !== undefined ? { lastDeliveryByteLength } : {}),
           ...(lastDeliveryUpdatedAtMs !== undefined ? { lastDeliveryUpdatedAtMs } : {}),
           ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
+          ...(deletedAtMs !== undefined ? { deletedAtMs } : {}),
         })
       } catch (entryErr) {
         console.warn(
@@ -865,6 +876,7 @@ export class MetisSessionPolicyRegistry {
               allowWorkspaceWrite: binding.dshWorkPolicy.allowWorkspaceWrite,
             }
           : {}),
+        ...(binding.deletedAtMs !== undefined ? { deletedAtMs: binding.deletedAtMs } : {}),
         updatedAtMs: ts,
       }
       sessions[sessionId] = entry
@@ -1277,7 +1289,9 @@ export class MetisSessionPolicyRegistry {
 
   getSessionBinding(sessionId: string): SessionPolicyBinding | undefined {
     this.ensureLoaded()
-    return this.bindings.get(sessionId)
+    const binding = this.bindings.get(sessionId)
+    if (!binding || binding.deletedAtMs !== undefined) return undefined
+    return binding
   }
 
   hasPersistedMetaFile(): boolean {
@@ -1291,6 +1305,7 @@ export class MetisSessionPolicyRegistry {
     this.ensureLoaded()
     const ids: string[] = []
     for (const [sessionId, binding] of this.bindings.entries()) {
+      if (binding.deletedAtMs !== undefined) continue
       if (
         binding.origin === 'sidecar' ||
         (binding.cwd !== undefined && isMetisWorkSidecarPath(binding.cwd, this.metisHome))
@@ -1325,6 +1340,77 @@ export class MetisSessionPolicyRegistry {
     if (hadBinding || hadGrants) {
       this.emitPolicyChanged(sessionId)
     }
+  }
+
+  /**
+   * Persist a deletion tombstone (`deletedAtMs`) for a session (primarily append-only DSH sessions)
+   * so `listSessions` and `getSessionSummary` consistently hide it across restarts.
+   */
+  markSessionDeleted(sessionId: string, deletedAtMs: number = this.now()): boolean {
+    const id = optStr(sessionId)
+    if (!id) return false
+    this.ensureLoaded()
+    const ts = Number.isFinite(deletedAtMs) && deletedAtMs > 0 ? deletedAtMs : this.now()
+    const existing = this.bindings.get(id)
+    this.bindings.set(id, {
+      ...(existing ?? { sessionId: id }),
+      sessionId: id,
+      deletedAtMs: ts,
+    })
+    this.grants.delete(id)
+    this.persist()
+    this.emitPolicyChanged(id)
+    return true
+  }
+
+  /**
+   * Remove a persisted deletion tombstone (`deletedAtMs`), restoring the session's visibility.
+   * Returns `true` if a tombstone existed and was cleared.
+   */
+  restoreDeletedSession(sessionId: string): boolean {
+    const id = optStr(sessionId)
+    if (!id) return false
+    this.ensureLoaded()
+    const existing = this.bindings.get(id)
+    if (!existing || existing.deletedAtMs === undefined) return false
+    const { deletedAtMs: _removed, ...rest } = existing
+    const hasRemainingMeta = Boolean(
+      rest.roleId ||
+        rest.onAsk ||
+        rest.dshWorkPolicy ||
+        rest.origin ||
+        rest.parentSessionId ||
+        rest.workId,
+    )
+    if (hasRemainingMeta) {
+      this.bindings.set(id, rest)
+    } else {
+      this.bindings.delete(id)
+    }
+    this.persist()
+    this.emitPolicyChanged(id)
+    return true
+  }
+
+  /** Check whether a session has been tombstoned as deleted in `sessions-meta.json`. */
+  isSessionDeleted(sessionId: string): boolean {
+    const id = optStr(sessionId)
+    if (!id) return false
+    this.ensureLoaded()
+    return this.bindings.get(id)?.deletedAtMs !== undefined
+  }
+
+  /** Return all currently tombstoned session IDs. */
+  listDeletedSessionIds(): readonly string[] {
+    if (!this.loadedFromDisk && !existsSync(this.metaFilePath)) {
+      return []
+    }
+    this.ensureLoaded()
+    const ids: string[] = []
+    for (const [sessionId, binding] of this.bindings.entries()) {
+      if (binding.deletedAtMs !== undefined) ids.push(sessionId)
+    }
+    return ids
   }
 
   listGrants(sessionId: string): readonly MetisSessionGrant[] {

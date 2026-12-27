@@ -9,7 +9,11 @@ import {
   Server,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
-import { normalizeWorkspacePath, pathBaseName } from "../bridge/path-utils";
+import {
+  isInternalMetisControlCwd,
+  normalizeWorkspacePath,
+  pathBaseName,
+} from "../bridge/path-utils";
 import type { HostNode } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 import { RemoteDirModal } from "./RemoteDirModal";
@@ -33,21 +37,20 @@ interface HostScopeHeaderProps {
 
 function getSelectableProjects(host: HostNode): string[] {
   if (host.workspaceEntries) {
+    const validEntries = host.workspaceEntries.filter(
+      (entry) =>
+        entry.isManagedWorktree !== true && !isInternalMetisControlCwd(entry.cwd),
+    );
     const primaryCwds = new Set<string>();
-    for (const entry of host.workspaceEntries) {
-      if (
-        entry.isManagedWorktree !== true &&
-        entry.isWorktree !== true &&
-        entry.cwd
-      ) {
+    for (const entry of validEntries) {
+      if (entry.isWorktree !== true && entry.cwd) {
         const norm = normalizeWorkspacePath(entry.cwd);
         if (norm) primaryCwds.add(norm);
       }
     }
     const seen = new Set<string>();
     const projects: string[] = [];
-    for (const entry of host.workspaceEntries) {
-      if (entry.isManagedWorktree === true) continue;
+    for (const entry of validEntries) {
       const mainRoot = entry.mainRepoRoot?.trim();
       if (
         entry.isWorktree === true &&
@@ -148,6 +151,10 @@ export function HostScopeHeader({
     }
     void finishAddWorkspace(host.id);
   };
+
+  if (activeHosts.length <= 1) {
+    return null;
+  }
 
   return (
     <div className="host-scope-row host-scope-surface" ref={rootRef}>

@@ -383,7 +383,8 @@ test("BottomDock form elicitation renders shallow JSON schema controls and valid
   assert.match(html, /data-testid="elicitation-form-dock"/);
   assert.match(html, /dock-card elicitation/);
   assert.match(html, /role="radiogroup"/); // enum <= 4 chips
-  assert.match(html, /<select/); // enum > 4 select
+  assert.match(html, /role="combobox"/); // enum > 4 MetisSelect combobox
+  assert.doesNotMatch(html, /<select/); // zero native <select> elements
   assert.match(html, /type="password"/); // password field
   assert.match(html, /aria-label="显示内容"/); // reveal eye toggle
   assert.match(html, /type="number" class="dock-input tnum"/); // tabular-nums number

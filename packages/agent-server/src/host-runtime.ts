@@ -235,7 +235,7 @@ export const DSH_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsQueue: true,
   supportsSteer: true,
   supportsFork: true,
-  supportsDelete: false,
+  supportsDelete: true,
   supportsResume: true,
   supportsQuestions: true,
   supportsPermissionModes: true,
@@ -2744,6 +2744,69 @@ function mergeKnownMcpServers(
   return out
 }
 
+/**
+ * Scan the underlying DSH `workspaceRegistry` and remove any lingering workspace
+ * records whose `path`/`cwd` hits `isMetisInternalControlPath` (e.g. legacy
+ * `work/chief`, `work/scratch`, `work/sidecar`, `acp-cwd`, `acp-overlay`, `host`).
+ * Safe & idempotent: returns the list of pruned workspace IDs.
+ */
+export async function pruneInternalWorkspacesFromDshRegistry(
+  ctx: DshHostContextLike,
+  metisHome?: string,
+): Promise<readonly string[]> {
+  const prunedIds: string[] = []
+  try {
+    const wsRegistry = readCtxService<DshWorkspaceRegistryLike>(ctx, 'workspaceRegistry')
+    const wsController = readCtxService<DshWorkspaceControllerLike>(ctx, 'workspaceController')
+    const wsSnap = typeof wsRegistry?.snapshot === 'function' ? wsRegistry.snapshot() : undefined
+    const wsItems: readonly DshWorkspaceItemLike[] =
+      typeof wsRegistry?.list === 'function'
+        ? (wsRegistry.list() ?? [])
+        : Array.isArray(wsRegistry?.items)
+          ? wsRegistry.items
+          : Array.isArray(wsRegistry?.workspaces)
+            ? wsRegistry.workspaces
+            : Array.isArray(wsSnap?.items)
+              ? wsSnap.items
+              : []
+    for (const item of wsItems) {
+      const entryPath = optStr(item.path) ?? optStr(item.cwd)
+      const entryId = optStr(item.id) ?? optStr(item.workspaceId)
+      if (!entryId || !entryPath) continue
+      if (!isMetisInternalControlPath(entryPath, metisHome)) continue
+      let attempted = false
+      if (typeof wsController?.delete === 'function') {
+        attempted = true
+        await Promise.resolve(wsController.delete({ workspaceId: entryId, id: entryId })).catch(() => {})
+      } else if (typeof wsController?.removeWorkspace === 'function') {
+        attempted = true
+        await Promise.resolve(wsController.removeWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
+      } else if (typeof wsController?.deleteWorkspace === 'function') {
+        attempted = true
+        await Promise.resolve(wsController.deleteWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
+      } else if (typeof wsRegistry?.delete === 'function') {
+        attempted = true
+        await Promise.resolve(wsRegistry.delete(entryId)).catch(() => {})
+      } else if (typeof wsRegistry?.removeWorkspace === 'function') {
+        attempted = true
+        await Promise.resolve(wsRegistry.removeWorkspace(entryId)).catch(() => {})
+      } else if (typeof wsRegistry?.deleteWorkspace === 'function') {
+        attempted = true
+        await Promise.resolve(wsRegistry.deleteWorkspace(entryId)).catch(() => {})
+      } else if (typeof wsRegistry?.remove === 'function') {
+        attempted = true
+        await Promise.resolve(wsRegistry.remove(entryId)).catch(() => {})
+      }
+      if (attempted) {
+        prunedIds.push(entryId)
+      }
+    }
+  } catch {
+    // Best-effort self-healing only; RPC gateway and client normalizers also strip internal paths.
+  }
+  return prunedIds
+}
+
 export function createDshEngineRuntime(
   ctx: DshHostContextLike,
   options: CreateDshEngineRuntimeOptions = {},
@@ -2756,6 +2819,13 @@ export function createDshEngineRuntime(
   const dshSidecarOverlayOpts: SidecarIsolationOverlayOptions = {
     ...(effectiveMetisHome ? { metisHome: effectiveMetisHome } : {}),
   }
+  const deletedDshSessionIds = new Set<string>()
+  const isDshSessionDeleted = (sessionId: string): boolean =>
+    deletedDshSessionIds.has(sessionId) ||
+    Boolean(options.sessionPolicyRegistry?.isSessionDeleted(sessionId))
+  // Best-effort startup self-healing: prune any historical internal control workspaces
+  // (e.g. `work/chief`, `work/scratch`) left in DSH's workspace registry.
+  void pruneInternalWorkspacesFromDshRegistry(ctx, effectiveMetisHome).catch(() => {})
   const syntheticArtifactUpdates = new Map<
     string,
     {
@@ -2943,6 +3013,7 @@ export function createDshEngineRuntime(
       const wsId = optStr(item.id) ?? optStr(item.workspaceId)
       if (!wsId) continue
       const wsPath = optStr(item.path) ?? optStr(item.cwd)
+      if (wsPath && isMetisInternalControlPath(wsPath, effectiveMetisHome)) continue
       if (wsPath) workspaceIdByPath.set(wsPath, wsId)
       if (Array.isArray(item.sessionIds)) {
         for (const sid of item.sessionIds) {
@@ -3032,7 +3103,9 @@ export function createDshEngineRuntime(
 
     if (typeof controller?.list === 'function') {
       const result = await controller.list({}, new AbortController().signal)
-      const items = result?.items ?? []
+      const items = (result?.items ?? []).filter(
+        (item) => !isDshSessionDeleted(item.sessionId),
+      )
       const mapped = items.map((item): HostSessionSummary => {
         const live = agents?.get?.(item.sessionId)
         const liveSession = readLiveAgentSession(live)
@@ -3219,7 +3292,7 @@ export function createDshEngineRuntime(
     const out: HostSessionSummary[] = []
     for (const agent of liveList) {
       const summary = buildPassiveSummaryFromLiveAgent(agent, wsIndex)
-      if (summary) out.push(summary)
+      if (summary && !isDshSessionDeleted(summary.sessionId)) out.push(summary)
     }
     return out
   }
@@ -3227,6 +3300,7 @@ export function createDshEngineRuntime(
   async function getDshSessionSummaryPassive(
     sessionId: string,
   ): Promise<HostSessionSummary | undefined> {
+    if (isDshSessionDeleted(sessionId)) return undefined
     const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
     if (typeof controller?.list === 'function') {
       const sessions = await listDshSessionsPassive()
@@ -3728,44 +3802,7 @@ export function createDshEngineRuntime(
         isInternalControlCwd ||
         (boundCwd && isMetisInternalControlPath(boundCwd, effectiveMetisHome))
       ) {
-        try {
-          const wsRegistry = readCtxService<DshWorkspaceRegistryLike>(ctx, 'workspaceRegistry')
-          const wsController = readCtxService<DshWorkspaceControllerLike>(ctx, 'workspaceController')
-          const wsSnap = typeof wsRegistry?.snapshot === 'function' ? wsRegistry.snapshot() : undefined
-          const wsItems: readonly DshWorkspaceItemLike[] =
-            typeof wsRegistry?.list === 'function'
-              ? (wsRegistry.list() ?? [])
-              : Array.isArray(wsRegistry?.items)
-                ? wsRegistry.items
-                : Array.isArray(wsRegistry?.workspaces)
-                  ? wsRegistry.workspaces
-                  : Array.isArray(wsSnap?.items)
-                    ? wsSnap.items
-                    : []
-          for (const item of wsItems) {
-            const entryPath = optStr(item.path) ?? optStr(item.cwd)
-            const entryId = optStr(item.id) ?? optStr(item.workspaceId)
-            if (!entryId || !entryPath) continue
-            if (!isMetisInternalControlPath(entryPath, effectiveMetisHome)) continue
-            if (typeof wsController?.delete === 'function') {
-              await Promise.resolve(wsController.delete({ workspaceId: entryId, id: entryId })).catch(() => {})
-            } else if (typeof wsController?.removeWorkspace === 'function') {
-              await Promise.resolve(wsController.removeWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
-            } else if (typeof wsController?.deleteWorkspace === 'function') {
-              await Promise.resolve(wsController.deleteWorkspace({ workspaceId: entryId, id: entryId })).catch(() => {})
-            } else if (typeof wsRegistry?.delete === 'function') {
-              await Promise.resolve(wsRegistry.delete(entryId)).catch(() => {})
-            } else if (typeof wsRegistry?.removeWorkspace === 'function') {
-              await Promise.resolve(wsRegistry.removeWorkspace(entryId)).catch(() => {})
-            } else if (typeof wsRegistry?.deleteWorkspace === 'function') {
-              await Promise.resolve(wsRegistry.deleteWorkspace(entryId)).catch(() => {})
-            } else if (typeof wsRegistry?.remove === 'function') {
-              await Promise.resolve(wsRegistry.remove(entryId)).catch(() => {})
-            }
-          }
-        } catch {
-          // Best-effort cleanup only; RPC gateway and client normalizers also strip internal workspaces.
-        }
+        await pruneInternalWorkspacesFromDshRegistry(ctx, effectiveMetisHome)
       }
 
       if (
@@ -4519,16 +4556,78 @@ export function createDshEngineRuntime(
     },
 
     async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
-      syntheticArtifactUpdates.delete(req.sessionId)
-      syntheticSystemNotices.delete(req.sessionId)
-      syntheticSubagentUpdates.delete(req.sessionId)
-      lastObservedSeqBySession.delete(req.sessionId)
-      pendingDelegatedInitialPrompts.delete(req.sessionId)
-      throw new HostRuntimeError(
-        400,
-        'UNSUPPORTED_OPERATION',
-        '内置运行时会话暂不支持永久删除，请使用归档',
-      )
+      const targetId = req.sessionId
+      const existing = await getDshSessionSummaryPassive(targetId)
+      const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(targetId)
+      const isRunning =
+        existing?.state === 'running' ||
+        existing?.state === 'approval' ||
+        existing?.state === 'question' ||
+        liveAgent?.status === 'running'
+      if (isRunning && !req.force) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_BUSY',
+          `会话 ${targetId} 正在运行，请先停止或传入 force=true 确认删除`,
+        )
+      }
+
+      const affectedIds = new Set<string>([targetId])
+      if (existing?.subagentChildren) {
+        for (const child of existing.subagentChildren) {
+          if (child.id) affectedIds.add(child.id)
+        }
+      }
+      if (options.sessionPolicyRegistry) {
+        const queue: string[] = [targetId]
+        while (queue.length > 0) {
+          const cur = queue.shift()!
+          for (const child of options.sessionPolicyRegistry.listChildSessions(cur)) {
+            if (!affectedIds.has(child.sessionId)) {
+              affectedIds.add(child.sessionId)
+              queue.push(child.sessionId)
+            }
+          }
+        }
+      }
+
+      const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+      const subagents = readCtxService<DshSubagentsLike>(ctx, 'subagents')
+      const agents = readCtxService<DshAgentsLike>(ctx, 'agents')
+      for (const sid of affectedIds) {
+        const agent = agents?.get?.(sid)
+        const active =
+          sid === targetId
+            ? isRunning
+            : agent?.status === 'running'
+        if (active) {
+          if (typeof controller?.cancel === 'function') {
+            await Promise.resolve(controller.cancel({ sessionId: sid })).catch(() => {})
+          }
+          if (sid !== targetId && typeof subagents?.interruptByUser === 'function') {
+            await Promise.resolve(subagents.interruptByUser(sid)).catch(() => {})
+          }
+        }
+      }
+
+      const deletedAtMs = Date.now()
+      for (const sid of affectedIds) {
+        syntheticArtifactUpdates.delete(sid)
+        syntheticSystemNotices.delete(sid)
+        syntheticSubagentUpdates.delete(sid)
+        lastObservedSeqBySession.delete(sid)
+        pendingDelegatedInitialPrompts.delete(sid)
+        deletedDshSessionIds.add(sid)
+        options.sessionPolicyRegistry?.markSessionDeleted(sid, deletedAtMs)
+        eventBus?.notify(sid)
+      }
+
+      const affectedList = [...affectedIds]
+      return {
+        ok: true,
+        sessionId: targetId,
+        ...(affectedList.length > 0 ? { affectedSessionIds: affectedList } : {}),
+      }
     },
 
     async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
@@ -4736,6 +4835,9 @@ export function createDshEngineRuntime(
       _signal?: AbortSignal,
       internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
     ): Promise<HostSessionEventsResponse> {
+      if (isDshSessionDeleted(query.sessionId)) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `会话 ${query.sessionId} 已被删除`)
+      }
       const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(query.sessionId)
       const liveSession = readLiveAgentSession(liveAgent)
@@ -7741,7 +7843,9 @@ export class MetisHostRuntime {
     for (const sessionId of ids) {
       try {
         await this.deleteSession({ sessionId, force: true })
-        this.sessionPolicyRegistry?.unbindSession(sessionId)
+        if (!this.sessionPolicyRegistry?.isSessionDeleted(sessionId)) {
+          this.sessionPolicyRegistry?.unbindSession(sessionId)
+        }
         swept += 1
       } catch {
         // Built-in DSH runtime rejects hard delete (`UNSUPPORTED_OPERATION`); fall back to
@@ -8296,7 +8400,10 @@ export class MetisHostRuntime {
     const chunks = await Promise.all(this.runtimes.map((runtime) => runtime.listSessions()))
     const rawSummaries: HostSessionSummary[] = []
     for (const chunk of chunks) {
-      rawSummaries.push(...chunk)
+      for (const item of chunk) {
+        if (this.sessionPolicyRegistry?.isSessionDeleted(item.sessionId)) continue
+        rawSummaries.push(item)
+      }
     }
     const sidecarOverlayOpts = this.getSidecarIsolationOverlayOptions()
     const overlaid = await Promise.all(
@@ -8322,6 +8429,7 @@ export class MetisHostRuntime {
   }
 
   async getSessionSummary(sessionId: string): Promise<HostSessionSummary | null> {
+    if (this.sessionPolicyRegistry?.isSessionDeleted(sessionId)) return null
     const runtime = this.runtimes.find((candidate) => candidate.ownsSession(sessionId))
     if (!runtime) return null
     let summary: HostSessionSummary | undefined
@@ -9013,6 +9121,15 @@ export class MetisHostRuntime {
         prevParentIds.add(snapParent)
       }
     }
+    if (this.workSessionBridge?.unbindSessionWorkBinding) {
+      for (const sid of deletedIds) {
+        try {
+          this.workSessionBridge.unbindSessionWorkBinding(sid)
+        } catch {
+          // Best-effort Work unbind cleanup after session deletion.
+        }
+      }
+    }
     if (this.sessionPolicyRegistry) {
       for (const sid of deletedIds) {
         const pid = this.sessionPolicyRegistry.getSessionBinding(sid)?.parentSessionId
@@ -9020,7 +9137,10 @@ export class MetisHostRuntime {
       }
       for (const sid of deletedIds) {
         try {
-          this.sessionPolicyRegistry.unbindSession(sid)
+          // Preserve DSH deletion tombstones (`deletedAtMs`); physically deleted ACP sessions unbind cleanly.
+          if (!this.sessionPolicyRegistry.isSessionDeleted(sid)) {
+            this.sessionPolicyRegistry.unbindSession(sid)
+          }
         } catch {
           // Best-effort metadata cleanup after engine deletion succeeded.
         }

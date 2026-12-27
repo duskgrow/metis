@@ -12,17 +12,24 @@ import {
   Globe,
   HelpCircle,
   Loader2,
+  PenLine,
   ShieldAlert,
   ShieldCheck,
   X,
 } from "lucide-react";
 import type { HostElicitationFieldSchema } from "@metis/protocol/runtime";
+import {
+  formatMultiQuestionSemanticPayload,
+  type FormattedSemanticQuestionAnswer,
+  type QuestionAnswerDraft,
+} from "../bridge/ask-question-semantics";
 import { useMetisBridge } from "../bridge/context";
 import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   ApprovalDecision,
   ElicitationReplyPayload,
   PendingApproval,
+  PendingInteractionTarget,
   PendingQuestion,
 } from "../bridge/types";
 import type { PendingQuestionItem } from "../bridge/types-session";
@@ -35,13 +42,27 @@ import {
 } from "../keyboard/registry";
 import { findNextPendingAttention } from "./attention-summary";
 import {
+  applyQuestionCustomInput,
+  applyQuestionOptionToggle,
   buildInitialElicitationValues,
   hasElicitationFormInput,
   inspectElicitationUrl,
+  resolveQuestionCustomPlaceholder,
+  resolveQuestionSubmitCopy,
+  shouldUseSingleColumnQuestionOptions,
   validateElicitationForm,
   type ElicitationFormValues,
 } from "./elicitation-utils";
+import { MetisSelect, MetisSwitch } from "./primitives/index";
 import { HighlightedDiffView, buildDualGutterDiffRows } from "./ToolCallCards";
+
+export {
+  applyQuestionCustomInput,
+  applyQuestionOptionToggle,
+  resolveQuestionCustomPlaceholder,
+  resolveQuestionSubmitCopy,
+  shouldUseSingleColumnQuestionOptions,
+};
 
 function inferDiffLanguagePath(unifiedDiff: string): string | undefined {
   const match = /^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/m.exec(unifiedDiff);
@@ -70,6 +91,7 @@ interface BottomDockProps {
   onRespondQuestion?: (
     id: string,
     answer: string,
+    target?: PendingInteractionTarget,
   ) => void | Promise<void | boolean>;
   onRespondElicitation?: (
     id: string,
@@ -102,10 +124,7 @@ function resolveStringInputType(
   return "text";
 }
 
-interface DraftQuestionAnswer {
-  readonly selected: readonly string[];
-  readonly custom: string;
-}
+type DraftQuestionAnswer = QuestionAnswerDraft;
 
 export function resolveQuestionItems(
   question: PendingQuestion | null,
@@ -161,11 +180,30 @@ export function findNextUnansweredQuestionIndex(
   );
 }
 
-export function buildQuestionSubmissionAnswer(
+export interface QuestionSubmissionBundle {
+  readonly wireAnswer: string;
+  readonly answers: readonly FormattedSemanticQuestionAnswer[];
+  readonly summaryText: string;
+}
+
+export function buildQuestionSubmissionBundle(
   question: PendingQuestion,
   items: readonly PendingQuestionItem[],
   answersById: Readonly<Record<string, DraftQuestionAnswer>>,
-): string {
+): QuestionSubmissionBundle {
+  const semantic = formatMultiQuestionSemanticPayload(items, answersById);
+  const isAcpChannel =
+    question.source === "acp" ||
+    Boolean(question.acpFieldMap && question.acpFieldMap.length > 0);
+
+  if (isAcpChannel) {
+    return {
+      wireAnswer: semantic.summaryText,
+      answers: semantic.answers,
+      summaryText: semantic.summaryText,
+    };
+  }
+
   const structuredAnswers = items.map((item) => {
     const draft = answersById[item.id];
     const selected = [...(draft?.selected ?? [])];
@@ -185,11 +223,28 @@ export function buildQuestionSubmissionAnswer(
       question.source === "dsh" ||
       Boolean(question.questions && question.questions.length > 0);
     if (!firstItem.multiSelect && !hasBoth && !needsStructuredDsh) {
-      return firstAns.selected[0] ?? firstAns.custom ?? "";
+      return {
+        wireAnswer:
+          semantic.summaryText || firstAns.selected[0] || firstAns.custom || "",
+        answers: semantic.answers,
+        summaryText: semantic.summaryText,
+      };
     }
   }
 
-  return JSON.stringify({ answers: structuredAnswers });
+  return {
+    wireAnswer: JSON.stringify({ answers: structuredAnswers }),
+    answers: semantic.answers,
+    summaryText: semantic.summaryText,
+  };
+}
+
+export function buildQuestionSubmissionAnswer(
+  question: PendingQuestion,
+  items: readonly PendingQuestionItem[],
+  answersById: Readonly<Record<string, DraftQuestionAnswer>>,
+): string {
+  return buildQuestionSubmissionBundle(question, items, answersById).wireAnswer;
 }
 
 export function BottomDock({
@@ -232,11 +287,29 @@ export function BottomDock({
   const [externalOpenError, setExternalOpenError] = useState<string | null>(
     null,
   );
+  const [dockWidth, setDockWidth] = useState<number | undefined>(undefined);
 
   const submittingRef = useRef<string | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
   const redirectInputRef = useRef<HTMLInputElement | null>(null);
   const customInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = (w: number) => {
+      if (w > 0) setDockWidth(Math.round(w));
+    };
+    updateWidth(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) updateWidth(entry.contentRect.width);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [approval?.id, question?.id]);
 
   const questionItems = useMemo(
     () => resolveQuestionItems(question),
@@ -357,16 +430,27 @@ export function BottomDock({
     }
   };
 
-  const submitQuestion = async (id: string, answer: string) => {
+  const submitQuestion = async (
+    id: string,
+    answer: string,
+    answers?: readonly FormattedSemanticQuestionAnswer[],
+  ) => {
     if (submittingRef.current === id) return;
     const s = stateRef.current;
     const sessionId = s.question?.sessionId;
     submittingRef.current = id;
     setSubmittingId(id);
     setSubmittingDecision("submit");
+    const target: PendingInteractionTarget | undefined =
+      sessionId || (answers && answers.length > 0)
+        ? {
+            ...(sessionId ? { sessionId } : {}),
+            ...(answers && answers.length > 0 ? { answers } : {}),
+          }
+        : undefined;
     try {
       const res = await (s.onRespondQuestion
-        ? s.onRespondQuestion(id, answer)
+        ? s.onRespondQuestion(id, answer, target)
         : s.onAnswerQuestion(id, answer));
       if (res === false) {
         if (submittingRef.current === id) {
@@ -573,19 +657,13 @@ export function BottomDock({
         if (!cur) return;
         setAnswersById((prev) => {
           const existing = prev[cur.id] ?? { selected: [], custom: "" };
-          if (cur.multiSelect) {
-            const has = existing.selected.includes(opt.label);
-            const nextSelected = has
-              ? existing.selected.filter((l) => l !== opt.label)
-              : [...existing.selected, opt.label];
-            return {
-              ...prev,
-              [cur.id]: { ...existing, selected: nextSelected },
-            };
-          }
           return {
             ...prev,
-            [cur.id]: { selected: [opt.label], custom: "" },
+            [cur.id]: applyQuestionOptionToggle(
+              existing,
+              opt.label,
+              Boolean(cur.multiSelect),
+            ),
           };
         });
       },
@@ -599,12 +677,12 @@ export function BottomDock({
           isQuestionDraftAnswered(s.answersById[item.id]),
         );
         if (allReady) {
-          const payload = buildQuestionSubmissionAnswer(
+          const bundle = buildQuestionSubmissionBundle(
             s.question,
             s.questionItems,
             s.answersById,
           );
-          void submitQuestion(s.question.id, payload);
+          void submitQuestion(s.question.id, bundle.wireAnswer, bundle.answers);
           return;
         }
         if (s.questionItems.length > 1) {
@@ -945,18 +1023,15 @@ export function BottomDock({
                           </span>
                         )}
                       </div>
-                      <button
+                      <MetisSwitch
                         id={fieldId}
-                        type="button"
-                        role="switch"
-                        aria-checked={checked}
-                        aria-label={label}
+                        checked={checked}
                         disabled={isSubmitting}
-                        className={`elicitation-switch${checked ? " is-on" : ""}`}
-                        onClick={() => updateFieldValue(key, !checked)}
-                      >
-                        <span className="elicitation-switch-thumb" />
-                      </button>
+                        ariaLabel={label}
+                        onChange={(nextChecked) =>
+                          updateFieldValue(key, nextChecked)
+                        }
+                      />
                     </div>
                   );
                 }
@@ -1043,20 +1118,21 @@ export function BottomDock({
                           {field.description}
                         </div>
                       )}
-                      <select
+                      <MetisSelect
                         id={fieldId}
+                        size="md"
                         className={`elicitation-select${error ? " has-error" : ""}`}
                         value={selected}
                         disabled={isSubmitting}
-                        onChange={(e) => updateFieldValue(key, e.target.value)}
-                      >
-                        <option value="">请选择…</option>
-                        {field.enum.map((optVal, idx) => (
-                          <option key={optVal} value={optVal}>
-                            {field.enumNames?.[idx] ?? optVal}
-                          </option>
-                        ))}
-                      </select>
+                        placeholder="请选择…"
+                        ariaLabel={label}
+                        options={field.enum.map((optVal, idx) => ({
+                          value: optVal,
+                          label: field.enumNames?.[idx] ?? optVal,
+                        }))}
+                        onChange={(nextVal) => updateFieldValue(key, nextVal)}
+                        testId={`elicitation-select-${key}`}
+                      />
                       {error && (
                         <div className="elicitation-field-error" role="alert">
                           {error}
@@ -1590,19 +1666,13 @@ export function BottomDock({
           selected: [],
           custom: "",
         };
-        if (isMultiSelect) {
-          const has = existing.selected.includes(label);
-          const nextSelected = has
-            ? existing.selected.filter((item) => item !== label)
-            : [...existing.selected, label];
-          return {
-            ...prev,
-            [activeQuestionItem.id]: { ...existing, selected: nextSelected },
-          };
-        }
         return {
           ...prev,
-          [activeQuestionItem.id]: { selected: [label], custom: "" },
+          [activeQuestionItem.id]: applyQuestionOptionToggle(
+            existing,
+            label,
+            isMultiSelect,
+          ),
         };
       });
     };
@@ -1613,37 +1683,32 @@ export function BottomDock({
           selected: [],
           custom: "",
         };
-        if (isMultiSelect) {
-          return {
-            ...prev,
-            [activeQuestionItem.id]: { ...existing, custom: val },
-          };
-        }
         return {
           ...prev,
-          [activeQuestionItem.id]: {
-            selected: val.trim() ? [] : existing.selected,
-            custom: val,
-          },
+          [activeQuestionItem.id]: applyQuestionCustomInput(existing, val),
         };
       });
     };
 
     const handleSubmitAll = () => {
       if (!allAnswered || isSubmitting) return;
-      const payload = buildQuestionSubmissionAnswer(
+      const bundle = buildQuestionSubmissionBundle(
         question,
         questionItems,
         answersById,
       );
-      void submitQuestion(question.id, payload);
+      void submitQuestion(question.id, bundle.wireAnswer, bundle.answers);
     };
 
-    const singleSubmitLabel = isMultiSelect
-      ? activeDraft.selected.length > 0
-        ? `提交选择 (${activeDraft.selected.length})`
-        : "提交选择"
-      : "提交回答";
+    const useSingleColumn = shouldUseSingleColumnQuestionOptions(
+      activeOptions,
+      dockWidth,
+    );
+    const submitState = resolveQuestionSubmitCopy(activeDraft, isMultiSelect);
+    const customPlaceholder = resolveQuestionCustomPlaceholder(
+      hasOptions,
+      activeDraft.selected.length,
+    );
 
     return (
       <div
@@ -1741,9 +1806,10 @@ export function BottomDock({
           <>
             {hasOptions && (
               <div
-                className="dock-options"
+                className={`dock-options ${useSingleColumn ? "is-single-col" : "is-two-col"}`}
                 role={isMultiSelect ? "group" : "radiogroup"}
                 aria-label={activeQuestionItem.question}
+                data-layout={useSingleColumn ? "single-col" : "two-col"}
               >
                 {activeOptions.map((opt) => {
                   const isSelected = activeDraft.selected.includes(opt.label);
@@ -1762,10 +1828,13 @@ export function BottomDock({
                           className={`dock-opt-check${isSelected ? " checked" : ""}`}
                           aria-hidden="true"
                         >
-                          {isSelected ? <Check size={11} /> : opt.key}
+                          {isSelected ? <Check size={11} /> : null}
                         </span>
                       ) : (
-                        <span className="kbd mono">{opt.key}</span>
+                        <span
+                          className={`dock-opt-radio${isSelected ? " is-selected" : ""}`}
+                          aria-hidden="true"
+                        />
                       )}
                       <span className="dock-opt-copy">
                         <span className="dock-opt-label">{opt.label}</span>
@@ -1773,20 +1842,31 @@ export function BottomDock({
                           <span className="dock-opt-detail">{opt.detail}</span>
                         )}
                       </span>
+                      {opt.key && (
+                        <span className="dock-opt-kbd kbd mono" aria-hidden="true">
+                          {opt.key}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
               </div>
             )}
 
-            <div className="dock-actions">
-              <div className="dock-input-wrap">
+            <div className="dock-actions dock-q-actions">
+              <div className="dock-input-wrap dock-q-custom-wrap">
+                <PenLine
+                  size={13}
+                  className="dock-q-custom-icon"
+                  aria-hidden="true"
+                />
                 <input
                   ref={customInputRef}
                   type="text"
                   className="dock-input"
                   value={activeDraft.custom}
                   disabled={isSubmitting}
+                  data-testid="question-custom-input"
                   onChange={(e) => updateCustomInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1816,13 +1896,7 @@ export function BottomDock({
                       }
                     }
                   }}
-                  placeholder={
-                    hasOptions
-                      ? isMultiSelect
-                        ? "补充自定义说明（可选）…"
-                        : "或输入自定义回答…"
-                      : "输入回答…"
-                  }
+                  placeholder={customPlaceholder}
                 />
                 <span className="kbd mono" title="按 O 聚焦自定义回答">
                   O
@@ -1868,7 +1942,7 @@ export function BottomDock({
                     ? "提交中…"
                     : isBatch
                       ? `提交全部 (${answeredCount}/${questionItems.length})`
-                      : singleSubmitLabel}
+                      : submitState.label}
                 </span>
                 <kbd className="dock-kbd">↵</kbd>
               </button>

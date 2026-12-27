@@ -26,6 +26,7 @@ import type {
   WorkspaceGitWorktreesResult,
 } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import { MetisCheckbox } from "./primitives/index";
 import "../styles/settings.css";
 
 export interface WorktreeCreateModalProps {
@@ -862,16 +863,14 @@ export function WorktreeCreateModal({
           </div>
         )}
 
-        <label className="wt-create-session-check">
-          <input
-            type="checkbox"
-            checked={openSession}
-            disabled={submitting}
-            onChange={(e) => setOpenSession(e.target.checked)}
-            data-testid="wt-create-open-session-checkbox"
-          />
-          <span>创建后立即新建会话</span>
-        </label>
+        <MetisCheckbox
+          className="wt-create-session-check"
+          checked={openSession}
+          disabled={submitting}
+          onChange={(checked) => setOpenSession(checked)}
+          data-testid="wt-create-open-session-checkbox"
+          label="创建后立即新建会话"
+        />
 
         {errorMsg && (
           <div

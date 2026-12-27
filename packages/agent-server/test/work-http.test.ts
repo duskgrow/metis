@@ -2356,36 +2356,26 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
         'coordinator router runs must never pollute worker activeRuns',
       )
 
-      // 5. Test GET & POST /api/metis/work/packs (install, uninstall, 400 on unknown packId)
+      // 5. Test GET & POST /api/metis/work/packs (retired: GET returns [], POST returns 410 Gone)
       const packsInitial = await fetchJson<WorkPacksResponse>(handler, METIS_WORK_ROUTES.packs)
       assert.equal(packsInitial.status, 200)
-      assert.equal(
-        packsInitial.body.installedPacks.find((p) => p.id === 'code_workspace')?.installed,
-        true,
-      )
-      assert.equal(
-        packsInitial.body.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
-        false,
-      )
+      assert.deepEqual(packsInitial.body.installedPacks, [])
 
-      const packInstall = await fetchJson<WorkPacksResponse>(
+      const packInstall = await fetchJson<WorkErrorResponse>(
         handler,
         METIS_WORK_ROUTES.packs,
         postJson({ action: 'install', packId: 'spaced_review' }),
       )
-      assert.equal(packInstall.status, 200)
-      assert.equal(
-        packInstall.body.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
-        true,
-      )
+      assert.equal(packInstall.status, 410)
+      assert.equal(packInstall.body.code, 'ERR_CAPABILITY_PACKS_RETIRED')
 
       const badPack = await fetchJson<WorkErrorResponse>(
         handler,
         METIS_WORK_ROUTES.packs,
         postJson({ action: 'install', packId: 'nonexistent_pack' }),
       )
-      assert.equal(badPack.status, 400)
-      assert.equal(badPack.body.code, 'ERR_INVALID_INPUT')
+      assert.equal(badPack.status, 410)
+      assert.equal(badPack.body.code, 'ERR_CAPABILITY_PACKS_RETIRED')
 
       // 6. Test GET /api/metis/work/bridge unified snapshot
       const bridgeRes = await fetchJson<WorkBridgeResponse>(handler, METIS_WORK_ROUTES.bridge)
@@ -2457,10 +2447,7 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
         global: 'sess_copilot_global_2',
         'workspace:metis': 'sess_copilot_metis_1',
       })
-      assert.equal(
-        bridge.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
-        true,
-      )
+      assert.deepEqual(bridge.installedPacks, [])
       assert.ok(bridge.recentAutonomousFeed.length > 0)
       assert.ok(bridge.recentAutonomousFeed.length <= 20)
       for (const item of bridge.recentAutonomousFeed) {

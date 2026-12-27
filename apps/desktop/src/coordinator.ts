@@ -146,13 +146,15 @@ export function buildDesktopNodeList(params: {
   readonly hubNodes: readonly NodeDescriptor[]
 }): DesktopNodeItem[] {
   const items: DesktopNodeItem[] = []
-  const localReusedNodeId =
+  const localKnownNodeId =
     params.config.enableLocalPrivate
-    && params.localState.phase === 'ready'
-    && params.localState.reusedExternal === true
     && typeof params.localState.nodeId === 'string'
     && params.localState.nodeId.trim().length > 0
       ? params.localState.nodeId.trim()
+      : undefined
+  const matchedHubLocal =
+    localKnownNodeId !== undefined
+      ? params.hubNodes.find((remote) => remote.nodeId === localKnownNodeId)
       : undefined
 
   if (params.config.enableLocalPrivate) {
@@ -167,9 +169,13 @@ export function buildDesktopNodeList(params: {
     const localTags = params.localState.reusedExternal
       ? ['local', params.localState.nodeKind ?? 'persistent']
       : ['local', 'private']
+    const localDisplayName =
+      matchedHubLocal?.name?.trim()
+      || params.localState.hostName?.trim()
+      || 'This Machine (Local)'
     items.push({
       id: 'local-private',
-      name: 'This Machine (Local)',
+      name: localDisplayName,
       kind: 'local-private',
       platform: process.platform,
       status,
@@ -182,7 +188,7 @@ export function buildDesktopNodeList(params: {
 
   const hubBase = params.config.hubUrl?.replace(/\/+$/, '')
   for (const remote of params.hubNodes) {
-    if (localReusedNodeId !== undefined && remote.nodeId === localReusedNodeId) {
+    if (localKnownNodeId !== undefined && remote.nodeId === localKnownNodeId) {
       continue
     }
     items.push({

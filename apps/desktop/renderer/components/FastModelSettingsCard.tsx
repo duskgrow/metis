@@ -10,6 +10,7 @@ import type {
   HostStatus,
 } from "../bridge/types";
 import { formatHostStatusFull, isHostConnecting } from "./host-status-utils";
+import { MetisCheckbox, MetisSelect } from "./primitives/index";
 
 export interface FastModelSettingsCardProps {
   readonly nodeId: string;
@@ -393,26 +394,26 @@ function EndpointProfileFields({
           {draft.credentialMode === "ref" && (
             <div className="st-field-stack" style={{ gap: "6px" }}>
               {availableCredentialRefs.length > 0 && (
-                <select
+                <MetisSelect
                   className="st-select st-field-grow mono"
                   data-testid={`fast-model-${scope}-cred-ref-select`}
                   aria-label={`${title} 已配置凭证引用`}
+                  size="sm"
                   disabled={disabled}
                   value={selectedRefInList ? draft.credentialRef.trim() : ""}
-                  onChange={(e) => {
-                    const value = e.target.value;
+                  options={[
+                    { value: "", label: "选择节点已配置凭证…" },
+                    ...availableCredentialRefs.map((ref) => ({
+                      value: ref,
+                      label: ref,
+                    })),
+                  ]}
+                  onChange={(value) => {
                     if (value) {
                       onChange((prev) => ({ ...prev, credentialRef: value }));
                     }
                   }}
-                >
-                  <option value="">选择节点已配置凭证…</option>
-                  {availableCredentialRefs.map((ref) => (
-                    <option key={ref} value={ref}>
-                      {ref}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
               <input
                 id={`${idPrefix}-cred-ref`}
@@ -473,24 +474,23 @@ function EndpointProfileFields({
         />
       </div>
 
-      <label
+      <MetisCheckbox
         className="st-row-inline"
-        style={{ cursor: disabled ? "default" : "pointer", gap: "8px" }}
-      >
-        <input
-          type="checkbox"
-          data-testid={`fast-model-${scope}-allow-private-http`}
-          disabled={disabled}
-          checked={draft.allowPrivateHttp}
-          onChange={(e) => {
-            const checked = e.target.checked;
-            onChange((prev) => ({ ...prev, allowPrivateHttp: checked }));
-          }}
-        />
-        <span className="st-row-desc" style={{ color: "var(--metis-text-secondary)" }}>
-          允许访问本机或局域网 HTTP 推理端点（如 Ollama / vLLM）
-        </span>
-      </label>
+        data-testid={`fast-model-${scope}-allow-private-http`}
+        disabled={disabled}
+        checked={draft.allowPrivateHttp}
+        onChange={(checked) => {
+          onChange((prev) => ({ ...prev, allowPrivateHttp: checked }));
+        }}
+        label={
+          <span
+            className="st-row-desc"
+            style={{ color: "var(--metis-text-secondary)" }}
+          >
+            允许访问本机或局域网 HTTP 推理端点（如 Ollama / vLLM）
+          </span>
+        }
+      />
 
       {isHttpUrl && !draft.allowPrivateHttp && (
         <div className="st-field-warn">
@@ -846,27 +846,25 @@ export function FastModelSettingsCard({
                     )}
                   </div>
                   <div className="st-row-ctrl">
-                    <select
+                    <MetisSelect
                       id="fast-model-decision-tier"
                       className="st-select"
                       data-testid="fast-model-decision-tier"
                       aria-label="意图与收件箱分拣模式"
+                      size="sm"
                       disabled={readOnly}
                       value={draft.decisionTier}
-                      onChange={(e) => {
-                        const nextTier = e.target.value as FastModelTier;
+                      options={DECISION_TIER_OPTIONS.map((opt) => ({
+                        value: opt.value,
+                        label: opt.label,
+                      }))}
+                      onChange={(nextTier) => {
                         updateDraft((prev) => ({
                           ...prev,
                           decisionTier: nextTier,
                         }));
                       }}
-                    >
-                      {DECISION_TIER_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 </div>
 
@@ -888,27 +886,25 @@ export function FastModelSettingsCard({
                     )}
                   </div>
                   <div className="st-row-ctrl">
-                    <select
+                    <MetisSelect
                       id="fast-model-ask-tier"
                       className="st-select"
                       data-testid="fast-model-ask-tier"
                       aria-label="临时便签问答模式"
+                      size="sm"
                       disabled={readOnly}
                       value={draft.askTier}
-                      onChange={(e) => {
-                        const nextTier = e.target.value as FastModelTier;
+                      options={ASK_TIER_OPTIONS.map((opt) => ({
+                        value: opt.value,
+                        label: opt.label,
+                      }))}
+                      onChange={(nextTier) => {
                         updateDraft((prev) => ({
                           ...prev,
                           askTier: nextTier,
                         }));
                       }}
-                    >
-                      {ASK_TIER_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 </div>
               </div>
@@ -954,26 +950,26 @@ export function FastModelSettingsCard({
               {(isEndpointTier(draft.decisionTier) ||
                 draft.decisionUseOverride) && (
                 <div className="st-field-stack" style={{ gap: "8px" }}>
-                  <label
+                  <MetisCheckbox
                     className="st-row-inline"
-                    style={{ cursor: readOnly ? "default" : "pointer", gap: "8px" }}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid="fast-model-decision-override-toggle"
-                      disabled={readOnly}
-                      checked={draft.decisionUseOverride}
-                      onChange={(e) =>
-                        updateDraft((prev) => ({
-                          ...prev,
-                          decisionUseOverride: e.target.checked,
-                        }))
-                      }
-                    />
-                    <span className="st-row-desc" style={{ color: "var(--metis-text-secondary)" }}>
-                      为「意图与收件箱分拣」单独指定端点（覆盖共享配置）
-                    </span>
-                  </label>
+                    data-testid="fast-model-decision-override-toggle"
+                    disabled={readOnly}
+                    checked={draft.decisionUseOverride}
+                    onChange={(checked) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        decisionUseOverride: checked,
+                      }))
+                    }
+                    label={
+                      <span
+                        className="st-row-desc"
+                        style={{ color: "var(--metis-text-secondary)" }}
+                      >
+                        为「意图与收件箱分拣」单独指定端点（覆盖共享配置）
+                      </span>
+                    }
+                  />
                   {draft.decisionUseOverride && (
                     <EndpointProfileFields
                       scope="decision"
@@ -994,26 +990,26 @@ export function FastModelSettingsCard({
 
               {(isEndpointTier(draft.askTier) || draft.askUseOverride) && (
                 <div className="st-field-stack" style={{ gap: "8px" }}>
-                  <label
+                  <MetisCheckbox
                     className="st-row-inline"
-                    style={{ cursor: readOnly ? "default" : "pointer", gap: "8px" }}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid="fast-model-ask-override-toggle"
-                      disabled={readOnly}
-                      checked={draft.askUseOverride}
-                      onChange={(e) =>
-                        updateDraft((prev) => ({
-                          ...prev,
-                          askUseOverride: e.target.checked,
-                        }))
-                      }
-                    />
-                    <span className="st-row-desc" style={{ color: "var(--metis-text-secondary)" }}>
-                      为「临时便签问答」单独指定端点（覆盖共享配置）
-                    </span>
-                  </label>
+                    data-testid="fast-model-ask-override-toggle"
+                    disabled={readOnly}
+                    checked={draft.askUseOverride}
+                    onChange={(checked) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        askUseOverride: checked,
+                      }))
+                    }
+                    label={
+                      <span
+                        className="st-row-desc"
+                        style={{ color: "var(--metis-text-secondary)" }}
+                      >
+                        为「临时便签问答」单独指定端点（覆盖共享配置）
+                      </span>
+                    }
+                  />
                   {draft.askUseOverride && (
                     <EndpointProfileFields
                       scope="ask"

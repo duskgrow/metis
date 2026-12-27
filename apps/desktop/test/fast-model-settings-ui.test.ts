@@ -735,9 +735,24 @@ function setInputValue(el: MiniElement, value: string): void {
   el.dispatchEvent(new MiniEvent("keyup", { bubbles: true, cancelable: true }));
 }
 
-function setSelectValue(el: MiniElement, value: string): void {
-  VALUE_SETTER.call(el, value);
-  el.dispatchEvent(new MiniEvent("change", { bubbles: true, cancelable: true }));
+async function selectMetisOption(
+  el: MiniElement,
+  value: string,
+): Promise<void> {
+  await act(async () => {
+    el.click();
+  });
+  const doc = el.ownerDocument!;
+  const option = doc.body.querySelector(
+    `[role="option"][data-value="${value}"]`,
+  );
+  assert.ok(
+    option,
+    `MetisSelect option "${value}" should render in portal menu`,
+  );
+  await act(async () => {
+    option!.click();
+  });
 }
 
 function toggleCheckbox(el: MiniElement, nextChecked: boolean): void {
@@ -1113,9 +1128,7 @@ test("FastModelSettingsCard interactive flows: defaults, tiers, shared vs overri
     );
 
     // (b) Switch decision.tier -> local: auto-expands sharedProfile, toggle allowPrivateHttp + apiKeyEnvVar + save
-    await act(async () => {
-      setSelectValue(decisionSelect, "local");
-    });
+    await selectMetisOption(decisionSelect, "local");
     const sharedBox = card.querySelector(
       '[data-testid="fast-model-shared-profile"]',
     );
@@ -1176,12 +1189,10 @@ test("FastModelSettingsCard interactive flows: defaults, tiers, shared vs overri
     );
 
     // (c) Enable per-slot profileOverride on ask slot with credentialRef
-    await act(async () => {
-      setSelectValue(
-        card.querySelector('[data-testid="fast-model-ask-tier"]')!,
-        "fast_cloud",
-      );
-    });
+    await selectMetisOption(
+      card.querySelector('[data-testid="fast-model-ask-tier"]')!,
+      "fast_cloud",
+    );
     await act(async () => {
       toggleCheckbox(
         card.querySelector('[data-testid="fast-model-ask-override-toggle"]')!,

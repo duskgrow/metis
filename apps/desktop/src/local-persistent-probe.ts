@@ -3,6 +3,70 @@ import { join } from "node:path";
 import type { NodeHealthSnapshot } from "@metis/protocol";
 
 export const DEFAULT_LOCAL_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS = 1_000;
+
+export interface LocalHealthIdentity {
+  readonly nodeId?: string;
+  readonly name?: string;
+  readonly version?: string;
+}
+
+/**
+ * Fetch `<originUrl>/metis/health` with a short bounded timeout to retrieve the
+ * authoritative local `nodeId` and `name` (works for both reused persistent
+ * servers and Desktop-managed `embedded-private` instances).
+ */
+export async function fetchLocalHealthIdentity(
+  originUrl: string,
+  options?: {
+    readonly timeoutMs?: number;
+    readonly fetchImpl?: typeof fetch;
+  },
+): Promise<LocalHealthIdentity | undefined> {
+  const base = originUrl.trim().replace(/\/+$/, "");
+  if (!base) return undefined;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetchImpl(`${base}/metis/health`, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return undefined;
+
+    const payload = (await res.json()) as Partial<NodeHealthSnapshot>;
+    if (!isRecord(payload) || payload.ok !== true) return undefined;
+
+    const nodeId =
+      typeof payload.nodeId === "string" && payload.nodeId.trim().length > 0
+        ? payload.nodeId.trim()
+        : undefined;
+    const name =
+      typeof payload.name === "string" && payload.name.trim().length > 0
+        ? payload.name.trim()
+        : undefined;
+    const version =
+      typeof payload.metisVersion === "string" &&
+      payload.metisVersion.trim().length > 0
+        ? payload.metisVersion.trim()
+        : undefined;
+
+    return {
+      ...(nodeId !== undefined ? { nodeId } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(version !== undefined ? { version } : {}),
+    };
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export type LocalServerPresenceKind = "persistent" | "private" | "ephemeral";
 

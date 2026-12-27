@@ -440,6 +440,7 @@
 .work-micro-tag {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   height: 19px;
   padding: 0 6px;
   border-radius: var(--metis-radius-sm);
@@ -448,6 +449,26 @@
   border: 1px solid var(--metis-border-hairline);
   background: var(--metis-bg-canvas);
   color: var(--metis-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.work-micro-tag.tone-ok {
+  color: var(--metis-status-online);
+  border-color: color-mix(in oklch, var(--metis-status-online) 38%, transparent);
+  background: color-mix(in oklch, var(--metis-status-online) 10%, transparent);
+}
+
+.work-micro-tag.work-worktree-chip {
+  color: var(--metis-accent);
+  border-color: color-mix(in oklch, var(--metis-accent) 36%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+  max-width: 170px;
+}
+
+.work-micro-tag.work-worktree-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -889,6 +910,7 @@
   border-radius: var(--metis-radius-sm);
   font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background-color 90ms ease,
     border-color 90ms ease,
@@ -1118,6 +1140,8 @@
   color: var(--metis-text-muted);
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .work-graph-list {
@@ -2155,6 +2179,8 @@
   font-weight: 600;
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--metis-bg-surface);
   color: var(--metis-text-secondary);
   border: 1px solid var(--metis-border-hairline);
@@ -4032,6 +4058,8 @@
   font-size: 11.5px;
   font-weight: 500;
   color: var(--metis-text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bridge-pill-status.status-shaping,
@@ -4550,112 +4578,46 @@
   padding-top: 4px;
 }
 
-/* CapabilityPacksModal */
-.bridge-packs-modal {
-  width: min(560px, 94vw);
-  border-radius: var(--metis-radius-lg);
-  border: 1px solid var(--metis-border-strong);
-  background: var(--metis-bg-elevated);
-  box-shadow: var(--metis-shadow-popover);
+/* First-class Git Worktree Environment Card (WorkStageDrawer & WorkItemHomeView) */
+.wk-worktree-env-card {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-}
-
-.bridge-packs-icon {
-  color: var(--metis-accent);
-}
-
-.bridge-packs-intro {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--metis-text-secondary);
-}
-
-.bridge-packs-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.bridge-pack-card {
-  padding: 12px 14px;
+  gap: 8px;
+  padding: 9px 10px;
   border-radius: var(--metis-radius-md);
-  border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-surface);
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 26%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-accent) 5%, var(--metis-bg-surface));
 }
 
-.bridge-pack-card.is-installed {
-  border-color: color-mix(in oklch, var(--metis-accent) 44%, var(--metis-border-subtle));
-}
-
-.bridge-pack-main {
-  flex: 1 1 auto;
-  min-width: 0;
+.wk-worktree-env-head {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.bridge-pack-head {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
-.bridge-pack-name {
-  font-size: 13.5px;
+.wk-worktree-env-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 12px;
   font-weight: 600;
   color: var(--metis-text-primary);
 }
 
-.bridge-pack-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 6px;
-  border-radius: var(--metis-radius-sm);
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--metis-status-online);
-  background: color-mix(in oklch, var(--metis-status-online) 12%, transparent);
+.wk-worktree-env-branch > svg {
+  color: var(--metis-accent);
+  flex-shrink: 0;
 }
 
-.bridge-pack-default {
-  font-size: 10.5px;
-  color: var(--metis-text-muted);
-}
-
-.bridge-pack-desc {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--metis-text-secondary);
-}
-
-.bridge-pack-slots {
+.wk-worktree-env-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 2px;
-}
-
-.bridge-pack-slot-chip {
-  padding: 2px 6px;
-  border-radius: var(--metis-radius-sm);
-  border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-canvas);
-  font-size: 11px;
-  color: var(--metis-text-muted);
-}
-
-.bridge-pack-action {
-  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
 }
 
 @media (max-width: 1080px) {

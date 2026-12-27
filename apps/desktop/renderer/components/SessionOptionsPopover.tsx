@@ -7,6 +7,7 @@ import {
 } from "@metis/client-core/config-options";
 import type { HostSessionConfigOption } from "@metis/protocol/runtime";
 import { useRegisterOverlay } from "../keyboard/context";
+import { MetisSelect } from "./primitives/index";
 
 export interface SessionOptionsPopoverProps {
   readonly sessionId: string;
@@ -315,22 +316,22 @@ export function SessionOptionsPopover({
                           })}
                         </div>
                       ) : (
-                        <select
+                        <MetisSelect
                           className="session-option-select"
                           aria-label={opt.name}
+                          size="sm"
                           value={String(opt.currentValue)}
                           disabled={disabled || saving}
-                          onChange={(e) =>
-                            void applyOption(opt.id, e.target.value)
-                          }
+                          options={choices.map((choice) => ({
+                            value: choice.value,
+                            label: choice.name,
+                            ...(choice.description
+                              ? { description: choice.description }
+                              : {}),
+                          }))}
+                          onChange={(nextVal) => void applyOption(opt.id, nextVal)}
                           data-testid={`session-option-select-${opt.id}`}
-                        >
-                          {choices.map((choice) => (
-                            <option key={choice.value} value={choice.value}>
-                              {choice.name}
-                            </option>
-                          ))}
-                        </select>
+                        />
                       )}
                     </div>
                   )}

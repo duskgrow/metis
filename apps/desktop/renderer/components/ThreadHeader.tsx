@@ -2,14 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
-  Archive,
-  ArrowLeft,
-  Bot,
   Check,
   ChevronDown,
-  ChevronRight,
   Copy,
-  CornerUpRight,
   Download,
   FileDiff,
   FileText,
@@ -18,16 +13,12 @@ import {
   FolderPlus,
   GitBranch,
   GitFork,
-  Layers,
   Link2,
   MoreHorizontal,
-  RotateCcw,
-  Server,
   SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
-import { formatMetisRoleLabel } from "@metis/protocol/roles";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpSessionId } from "../bridge/electron-acp";
 import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
@@ -39,11 +30,6 @@ import {
   workspaceGitKey,
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
-import {
-  formatHostStatusFull,
-  hostStatusDotClass,
-  isHostConnecting,
-} from "./host-status-utils";
 import type {
   DraftGitConfig,
   HostNode,
@@ -56,7 +42,6 @@ import type {
   WorkspaceGitWorktreeEntry,
 } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
-import { isAcpSession, isSessionCwdMissing } from "./ArchiveView";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { resolveForkParentSessionId } from "./fork-rewind-utils";
 import type { SettingsTab } from "./SettingsModal";
@@ -70,23 +55,30 @@ import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 import { WorkStatusMark } from "./WorkStatusMark";
 import { WORK_STATUS_LABEL } from "./work-view-utils";
 
-interface ThreadHeaderProps {
+export interface ThreadHeaderProps {
   session: SessionItem;
   hosts?: readonly HostNode[];
   gitStatus?: WorkspaceGitStatus;
-  sidebarOpen: boolean;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns global navigation. */
+  sidebarOpen?: boolean;
   diffPanelOpen?: boolean;
   artifactsPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
   density: ReadingDensity;
   onChangeDensity: (d: ReadingDensity) => void;
-  onRenameSession: (id: string, title: string) => void;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns session rename. */
+  onRenameSession?: (id: string, title: string) => void;
   onSelectSession?: (id: string) => void;
-  onArchiveToggle: (id: string) => void;
+  /** @deprecated Kept optional for Wave-2 compatibility; replaced by delete conversation. */
+  onArchiveToggle?: (id: string) => void;
+  /** @deprecated Kept optional for Wave-2 compatibility. */
   onRestoreSession?: (id: string) => void;
+  /** @deprecated Kept optional for Wave-2 compatibility. */
   isArchivedCwdMissing?: boolean;
+  /** @deprecated Kept optional for Wave-2 compatibility. */
   onContinueInMainRepo?: (session: SessionItem) => void;
   onRequestDeleteSession?: (session: SessionItem) => void;
+  onDeleteSession?: (session: SessionItem) => void;
   onExportMarkdown?: (id: string) => void;
   onOpenDiff?: () => void;
   onOpenArtifacts?: () => void;
@@ -112,12 +104,17 @@ interface ThreadHeaderProps {
     cwd?: string;
   }) => Promise<{ ok: boolean; error?: string; code?: string }>;
   onAcknowledgeBranchDrift?: () => void;
+  /** Bound Work record (used solely to hide the unbound `[🔗 关联事项]` quick trigger). */
   linkedWork?: WorkRecordDto | null;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns overview/work navigation. */
   onOpenWorkHome?: (workId: WorkId) => void;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns overview navigation. */
   onOpenBridge?: () => void;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns project navigation. */
   onFocusProjectInGraph?: (projectKey: string) => void;
   availableWorks?: readonly WorkRecordDto[];
   onBindToWork?: (workId: WorkId) => void | Promise<void>;
+  /** @deprecated Kept optional for Wave-2 compatibility; TopBar owns unbind. */
   onUnbindFromWork?: () => void | Promise<void>;
 }
 
@@ -126,7 +123,6 @@ type HeaderPopover =
   | "branch"
   | "plain-ws"
   | "work-bind"
-  | "siblings"
   | "menu"
   | null;
 
@@ -134,19 +130,14 @@ export function ThreadHeader({
   session,
   hosts = [],
   gitStatus,
-  sidebarOpen,
   diffPanelOpen = false,
   artifactsPanelOpen = false,
   workspaceHighlightNonce = 0,
   density,
   onChangeDensity,
-  onRenameSession,
   onSelectSession,
-  onArchiveToggle,
-  onRestoreSession,
-  isArchivedCwdMissing,
-  onContinueInMainRepo,
   onRequestDeleteSession,
+  onDeleteSession,
   onExportMarkdown,
   onOpenDiff,
   onOpenArtifacts,
@@ -160,16 +151,10 @@ export function ThreadHeader({
   onCheckoutBranch,
   onAcknowledgeBranchDrift,
   linkedWork = null,
-  onOpenWorkHome,
-  onOpenBridge,
-  onFocusProjectInGraph,
   availableWorks,
   onBindToWork,
-  onUnbindFromWork,
 }: ThreadHeaderProps) {
   const { bridge, snapshot } = useMetisBridge();
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
   const [openPicker, setOpenPicker] = useState<HeaderPopover>(null);
   const [workBindBusy, setWorkBindBusy] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -189,7 +174,6 @@ export function ThreadHeader({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plainWsRef = useRef<HTMLDivElement | null>(null);
   const workBindRef = useRef<HTMLDivElement | null>(null);
-  const siblingsRef = useRef<HTMLDivElement | null>(null);
   const wtTriggerRef = useRef<HTMLButtonElement | null>(null);
   const branchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const wtReqSeqRef = useRef(0);
@@ -214,7 +198,6 @@ export function ThreadHeader({
   );
 
   useEffect(() => {
-    setEditingTitle(false);
     setOpenPicker(null);
     setCopiedPath(false);
     setRemoveTargetWt(null);
@@ -253,8 +236,7 @@ export function ThreadHeader({
     if (
       openPicker !== "menu" &&
       openPicker !== "plain-ws" &&
-      openPicker !== "work-bind" &&
-      openPicker !== "siblings"
+      openPicker !== "work-bind"
     ) {
       return;
     }
@@ -278,12 +260,6 @@ export function ThreadHeader({
         !workBindRef.current.contains(target)
       ) {
         setOpenPicker(null);
-      } else if (
-        openPicker === "siblings" &&
-        siblingsRef.current &&
-        !siblingsRef.current.contains(target)
-      ) {
-        setOpenPicker(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -305,6 +281,7 @@ export function ThreadHeader({
   const isDraft = Boolean(session.isDraft);
   const isArchived = Boolean(!isDraft && session.archived);
   const isSubagent = session.origin === "subagent";
+
   const bindableWorks = useMemo(() => {
     const rank: Readonly<Record<WorkStatus, number>> = {
       active: 0,
@@ -324,6 +301,7 @@ export function ThreadHeader({
           b.priorityScore - a.priorityScore,
       );
   }, [availableWorks]);
+
   const handleSelectBindWork = useCallback(
     async (workId: WorkId) => {
       if (!onBindToWork || workBindBusy) return;
@@ -337,25 +315,7 @@ export function ThreadHeader({
     },
     [onBindToWork, workBindBusy],
   );
-  const handleUnbindWork = useCallback(async () => {
-    if (!onUnbindFromWork || workBindBusy) return;
-    setWorkBindBusy(true);
-    try {
-      await onUnbindFromWork();
-    } finally {
-      setWorkBindBusy(false);
-    }
-  }, [onUnbindFromWork, workBindBusy]);
-  const isSubagentContinuable =
-    isSubagent && session.subagentMode === "continuable";
-  const parentSession = useMemo(
-    () =>
-      isSubagent && session.parentSessionId
-        ? (snapshot?.sessions.find((s) => s.id === session.parentSessionId) ??
-          null)
-        : null,
-    [isSubagent, session.parentSessionId, snapshot?.sessions],
-  );
+
   const forkParentSessionId = useMemo(
     () => resolveForkParentSessionId(session),
     [session],
@@ -367,16 +327,12 @@ export function ThreadHeader({
         : null,
     [forkParentSessionId, snapshot?.sessions],
   );
+
   const isGitRepo = gitStatus
     ? gitStatus.isGitRepo
     : Boolean(session.branch?.trim());
   const isWorktree = Boolean(session.isWorktree || gitStatus?.isWorktree);
   const draftMode = session.draftGit?.mode ?? "local";
-
-  useEffect(() => {
-    if (!isArchived && !isSubagent) return;
-    setEditingTitle(false);
-  }, [isArchived, isSubagent]);
 
   const toggleHeaderPicker = useCallback((next: "worktree" | "branch") => {
     setOpenPicker((cur) => (cur === next ? null : next));
@@ -809,26 +765,6 @@ export function ThreadHeader({
     : null;
   const artifactCount =
     session.artifactCount ?? session.artifacts?.length ?? 0;
-  const remoteStatusClass =
-    sessionHost?.status === "offline"
-      ? "offline"
-      : sessionHost?.status === "degraded"
-        ? "degraded"
-        : isHostConnecting(sessionHost?.status)
-          ? "connecting"
-          : "";
-
-  const startRename = () => {
-    if (isDraft || isArchived) return;
-    setTitleDraft(session.title);
-    setEditingTitle(true);
-  };
-
-  const commitRename = () => {
-    setEditingTitle(false);
-    const next = titleDraft.trim();
-    if (next && next !== session.title) onRenameSession(session.id, next);
-  };
 
   const triggerExport = () => {
     onExportMarkdown?.(session.id);
@@ -840,6 +776,26 @@ export function ThreadHeader({
       setExported(false);
     }, 1500);
     setOpenPicker(null);
+  };
+
+  const canDeleteConversation =
+    !isDraft &&
+    !isSubagent &&
+    Boolean(onDeleteSession || onRequestDeleteSession || bridge.deleteSession);
+
+  const handleDeleteConversation = () => {
+    setOpenPicker(null);
+    if (onDeleteSession) {
+      onDeleteSession(session);
+      return;
+    }
+    if (onRequestDeleteSession) {
+      onRequestDeleteSession(session);
+      return;
+    }
+    if (bridge.deleteSession) {
+      void bridge.deleteSession(session.id);
+    }
   };
 
   const handleCopyPath = useCallback(async (targetPath: string) => {
@@ -1082,522 +1038,35 @@ export function ThreadHeader({
     effectiveDirtyCount,
   ]);
 
-  // Sibling & subagent switcher candidates aligned with g p / [ s / ] s
-  const siblingSwitchCandidates = useMemo(() => {
-    const allSessions = (snapshot?.sessions ?? []).filter(
-      (s) => !s.archived && !s.isDraft && s.origin !== "sidecar",
-    );
-    const items: Array<{
-      readonly id: string;
-      readonly title: string;
-      readonly status: SessionItem["status"];
-      readonly relation: "parent" | "sibling" | "subagent" | "work_peer";
-      readonly roleId?: string;
-      readonly roleName?: string;
-      readonly shortcut?: string;
-    }> = [];
-    const seen = new Set<string>();
-
-    const push = (
-      s: SessionItem,
-      relation: "parent" | "sibling" | "subagent" | "work_peer",
-      shortcut?: string,
-    ) => {
-      if (seen.has(s.id)) return;
-      seen.add(s.id);
-      items.push({
-        id: s.id,
-        title: s.subagentLabel || s.subagentName || s.title,
-        status: s.status,
-        relation,
-        ...(s.roleId ? { roleId: s.roleId } : {}),
-        ...(s.roleName ? { roleName: s.roleName } : {}),
-        ...(shortcut ? { shortcut } : {}),
-      });
-    };
-
-    if (isSubagent && session.parentSessionId) {
-      if (parentSession) push(parentSession, "parent", "g p");
-      const peers = allSessions.filter(
-        (s) =>
-          s.origin === "subagent" &&
-          s.parentSessionId === session.parentSessionId,
-      );
-      for (const peer of peers) {
-        push(peer, "sibling", peer.id === session.id ? undefined : "[ s / ] s");
-      }
-    } else {
-      const children = allSessions.filter(
-        (s) => s.origin === "subagent" && s.parentSessionId === session.id,
-      );
-      for (const child of children) push(child, "subagent");
-
-      if (linkedWork) {
-        const bindings =
-          snapshot?.workByNode?.[session.hostId]?.bridge?.sessionBindings ?? {};
-        for (const s of allSessions) {
-          if (s.origin === "subagent") continue;
-          if (
-            bindings[s.id] === linkedWork.id ||
-            s.workId === linkedWork.id ||
-            s.pendingWorkId === linkedWork.id
-          ) {
-            push(s, "work_peer");
-          }
-        }
-      } else {
-        const sameProject = allSessions
-          .filter(
-            (s) =>
-              s.origin !== "subagent" &&
-              s.hostId === session.hostId &&
-              s.project === session.project,
-          )
-          .slice(0, 8);
-        for (const peer of sameProject) push(peer, "sibling");
-      }
-    }
-    return items;
-  }, [
-    isSubagent,
-    linkedWork,
-    parentSession,
-    session.hostId,
-    session.id,
-    session.parentSessionId,
-    session.project,
-    snapshot?.sessions,
-    snapshot?.workByNode,
-  ]);
-
-  const handleJumpSession = useCallback(
-    (targetId: string) => {
-      setOpenPicker(null);
-      if (targetId === session.id) return;
-      if (onSelectSession) onSelectSession(targetId);
-      else void bridge.selectSession(targetId);
-    },
-    [bridge, onSelectSession, session.id],
+  const showBindWorkButton = Boolean(
+    !isDraft &&
+      !isSubagent &&
+      !linkedWork &&
+      !isArchived &&
+      bindableWorks.length > 0 &&
+      onBindToWork,
   );
+  const showForkPill = Boolean(!isDraft && !isSubagent && forkParentSessionId);
+  const showDiffPill = Boolean(diffStatText && onOpenDiff);
+  const showArtifactPill = artifactCount > 0;
 
-  const crumbProjectLabel =
-    linkedWork?.projectKey?.trim() || mainProjectName || "";
+  // Plain non-Git independent sessions without delivery signals degrade to an ultra-compact bar
+  const isUltraCompact =
+    !isGitRepo &&
+    !isSubagent &&
+    !showDiffPill &&
+    !showArtifactPill &&
+    !showForkPill &&
+    attachedAdditionalDirs.length === 0 &&
+    !showBindWorkButton;
 
   return (
-    <div className="thread-header thread-header-surface">
+    <div
+      className={`thread-header thread-header-surface${isUltraCompact ? " is-compact" : ""}`}
+      data-testid="thread-header"
+      data-compact={isUltraCompact ? "true" : undefined}
+    >
       <div className="thread-header-left">
-        {/* 4-Level Return Breadcrumb: 全局总览 › <项目> [› <事项>] › <会话 ▾> */}
-        {(onOpenBridge || onFocusProjectInGraph || linkedWork) && (
-          <nav
-            className="thread-work-crumb thread-four-level-crumb"
-            aria-label="会话层级导航"
-            data-testid={
-              linkedWork ? "thread-work-breadcrumb" : "thread-nav-breadcrumb"
-            }
-          >
-            <button
-              type="button"
-              className="thread-work-crumb-root"
-              onClick={() => {
-                if (onOpenBridge) onOpenBridge();
-                else if (linkedWork) onOpenWorkHome?.(linkedWork.id);
-              }}
-              title="返回全局总览 (g m)"
-              data-testid="thread-work-bridge-btn"
-            >
-              <Layers size={11} aria-hidden="true" />
-              <span>全局总览</span>
-            </button>
-
-            {crumbProjectLabel && (
-              <>
-                <ChevronRight
-                  size={11}
-                  className="thread-work-crumb-sep"
-                  aria-hidden="true"
-                />
-                <button
-                  type="button"
-                  className="thread-work-crumb-project"
-                  onClick={() => {
-                    if (onFocusProjectInGraph) {
-                      onFocusProjectInGraph(crumbProjectLabel);
-                    } else if (onOpenBridge) {
-                      onOpenBridge();
-                    }
-                  }}
-                  title={`在全局图谱中聚焦「${crumbProjectLabel}」`}
-                  data-testid="thread-crumb-project-btn"
-                >
-                  <span>{crumbProjectLabel}</span>
-                </button>
-              </>
-            )}
-
-            {linkedWork && (
-              <>
-                <ChevronRight
-                  size={11}
-                  className="thread-work-crumb-sep"
-                  aria-hidden="true"
-                />
-                <button
-                  type="button"
-                  className="thread-work-crumb-title"
-                  onClick={() => {
-                    if (onOpenWorkHome) onOpenWorkHome(linkedWork.id);
-                    else onOpenBridge?.();
-                  }}
-                  title={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
-                  aria-label={`打开事项：${linkedWork.title} · ${WORK_STATUS_LABEL[linkedWork.status]}`}
-                  data-testid="thread-work-home-btn"
-                >
-                  <WorkStatusMark
-                    status={linkedWork.status}
-                    size={11}
-                    pulse={false}
-                    decorative
-                  />
-                  <span>{linkedWork.title}</span>
-                </button>
-                {!isSubagent && onUnbindFromWork && (
-                  <button
-                    type="button"
-                    className="thread-work-crumb-unbind"
-                    disabled={workBindBusy}
-                    onClick={() => void handleUnbindWork()}
-                    aria-label="取消关联"
-                    title={isDraft ? "取消事项关联，转为独立草稿" : "取消关联到事项"}
-                    data-testid="thread-work-unbind-btn"
-                  >
-                    <X size={10} aria-hidden="true" />
-                  </button>
-                )}
-              </>
-            )}
-
-            <ChevronRight
-              size={11}
-              className="thread-work-crumb-sep"
-              aria-hidden="true"
-            />
-          </nav>
-        )}
-
-        {isDraft ? (
-          <>
-            <span className="thread-title-btn thread-title-draft">新会话</span>
-            <span
-              className="thread-fork-pill thread-draft-pill mono"
-              title="发送首条消息后创建持久会话"
-            >
-              <span>草稿</span>
-            </span>
-          </>
-        ) : isSubagent ? (
-          <>
-            <div
-              className="thread-subagent-crumb"
-              data-testid="thread-subagent-breadcrumb"
-            >
-              {session.parentSessionId && (
-                <>
-                  <button
-                    type="button"
-                    className="thread-subagent-parent-btn"
-                    onClick={() => {
-                      const parentId = session.parentSessionId;
-                      if (!parentId) return;
-                      if (onSelectSession) onSelectSession(parentId);
-                      else void bridge.selectSession(parentId);
-                    }}
-                    title="返回父会话 (g p)"
-                    data-testid="thread-subagent-parent-link"
-                  >
-                    <ArrowLeft size={11} aria-hidden="true" />
-                    <span className="thread-subagent-parent-title">
-                      {parentSession?.title || "父会话"}
-                    </span>
-                  </button>
-                  <ChevronRight
-                    size={12}
-                    className="thread-subagent-sep"
-                    aria-hidden="true"
-                  />
-                </>
-              )}
-              <span
-                className="thread-title-btn thread-title-readonly thread-subagent-title"
-                title={session.subagentLabel || session.title}
-                data-testid="thread-subagent-title"
-              >
-                {session.subagentLabel || session.title}
-              </span>
-            </div>
-            <span
-              className={`thread-fork-pill thread-subagent-pill ${
-                isSubagentContinuable ? "is-continuable" : "is-readonly"
-              }`}
-              title={
-                isSubagentContinuable
-                  ? "可续聊子代理：可直接发送后续指令"
-                  : "一次性子代理：仅支持只读查看"
-              }
-              data-testid="thread-subagent-mode-pill"
-            >
-              <Bot size={10} aria-hidden="true" />
-              <span>
-                {isSubagentContinuable ? "子代理 · 可续聊" : "子代理 · 只读"}
-              </span>
-            </span>
-            {isArchived && (
-              <span
-                className="thread-fork-pill thread-archived-pill"
-                title="此会话已归档，当前为只读模式"
-                data-testid="thread-archived-pill"
-              >
-                <Archive size={10} aria-hidden="true" />
-                <span>已归档</span>
-              </span>
-            )}
-          </>
-        ) : isArchived ? (
-          <>
-            <span
-              className="thread-title-btn thread-title-readonly"
-              title={session.title}
-            >
-              {session.title}
-            </span>
-            <span
-              className="thread-fork-pill thread-archived-pill"
-              title="此会话已归档，当前为只读模式"
-              data-testid="thread-archived-pill"
-            >
-              <Archive size={10} aria-hidden="true" />
-              <span>已归档</span>
-            </span>
-          </>
-        ) : editingTitle ? (
-          <input
-            className="thread-title-input"
-            value={titleDraft}
-            autoFocus
-            onChange={(e) => setTitleDraft(e.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter") {
-                e.preventDefault();
-                e.stopPropagation();
-                commitRename();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                setEditingTitle(false);
-              }
-            }}
-          />
-        ) : (
-          <button
-            type="button"
-            className="thread-title-btn"
-            onClick={startRename}
-            title="点击重命名"
-          >
-            {session.title}
-          </button>
-        )}
-
-        {/* Sibling / Subagent Switcher (<会话 ▾>) aligned with g p / [ s / ] s */}
-        {!isDraft && siblingSwitchCandidates.length > 1 && (
-          <div className="pop-anchor thread-siblings-anchor" ref={siblingsRef}>
-            <button
-              type="button"
-              className={`thread-siblings-trigger${openPicker === "siblings" ? " open" : ""}`}
-              onClick={() =>
-                setOpenPicker((v) => (v === "siblings" ? null : "siblings"))
-              }
-              aria-expanded={openPicker === "siblings"}
-              aria-haspopup="dialog"
-              aria-label="切换同事项或子代理会话"
-              title="切换关联会话 / 子代理 (g p · [ s · ] s)"
-              data-testid="thread-session-switcher-trigger"
-            >
-              <ChevronDown size={11} aria-hidden="true" />
-            </button>
-            {openPicker === "siblings" && (
-              <div
-                className="popover-menu drop-down thread-siblings-popover"
-                role="dialog"
-                aria-label="切换关联会话与子代理"
-                data-testid="thread-session-switcher-popover"
-              >
-                <div className="popover-label">
-                  {isSubagent
-                    ? "父会话与同级子代理"
-                    : linkedWork
-                      ? `「${linkedWork.title}」关联会话`
-                      : "同项目会话"}
-                </div>
-                <div className="thread-work-bind-list">
-                  {siblingSwitchCandidates.map((cand) => {
-                    const isCurrent = cand.id === session.id;
-                    const roleLabel = formatMetisRoleLabel(
-                      cand.roleId,
-                      cand.roleName ?? snapshot?.rolesByNode?.[session.hostId],
-                    );
-                    return (
-                      <button
-                        key={cand.id}
-                        type="button"
-                        className={`popover-item thread-work-bind-option${
-                          isCurrent ? " is-current" : ""
-                        }`}
-                        onClick={() => handleJumpSession(cand.id)}
-                        data-testid={`thread-sibling-option-${cand.id}`}
-                      >
-                        <span
-                          className={`bridge-session-dot is-${cand.status}`}
-                          aria-hidden="true"
-                        />
-                        <span className="thread-work-bind-option-title">
-                          {cand.relation === "subagent" ? `↳ ${cand.title}` : cand.title}
-                        </span>
-                        {roleLabel && (
-                          <span
-                            className="thread-sibling-role-badge"
-                            data-testid={`thread-sibling-role-${cand.id}`}
-                          >
-                            {roleLabel}
-                          </span>
-                        )}
-                        {isCurrent ? (
-                          <span className="work-muted-hint">当前</span>
-                        ) : cand.shortcut ? (
-                          <kbd className="kbd mono">{cand.shortcut}</kbd>
-                        ) : cand.relation === "parent" ? (
-                          <span className="work-muted-hint">父会话</span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {!isDraft && !isSubagent && forkParentSessionId &&
-          (forkParentSession ? (
-            <button
-              type="button"
-              className="thread-fork-pill thread-fork-pill-link mono"
-              data-testid="thread-fork-lineage-btn"
-              title={
-                forkParentSession.archived
-                  ? `返回分叉父会话（已归档）：${forkParentSession.title}`
-                  : `返回分叉父会话：${forkParentSession.title}`
-              }
-              aria-label={
-                forkParentSession.archived
-                  ? `返回分叉父会话（已归档）：${forkParentSession.title}`
-                  : `返回分叉父会话：${forkParentSession.title}`
-              }
-              onClick={() => {
-                if (onSelectSession) onSelectSession(forkParentSession.id);
-                else void bridge.selectSession(forkParentSession.id);
-              }}
-            >
-              <GitFork size={11} aria-hidden="true" />
-              <span>
-                Fork
-                {session.forkedAtSeq !== undefined
-                  ? ` #${session.forkedAtSeq}`
-                  : ""}
-              </span>
-            </button>
-          ) : (
-            <span
-              className="thread-fork-pill thread-fork-pill-missing mono"
-              data-testid="thread-fork-lineage-missing"
-              title="原会话已删除"
-            >
-              <GitFork size={11} aria-hidden="true" />
-              <span>
-                Fork
-                {session.forkedAtSeq !== undefined
-                  ? ` #${session.forkedAtSeq}`
-                  : ""}
-              </span>
-            </span>
-          ))}
-
-        {!isDraft &&
-          !isSubagent &&
-          !linkedWork &&
-          !isArchived &&
-          bindableWorks.length > 0 &&
-          onBindToWork ? (
-          <div className="pop-anchor thread-work-bind-anchor" ref={workBindRef}>
-            <button
-              type="button"
-              className={`thread-work-bind-btn${openPicker === "work-bind" ? " open" : ""}`}
-              onClick={() =>
-                setOpenPicker((v) => (v === "work-bind" ? null : "work-bind"))
-              }
-              aria-expanded={openPicker === "work-bind"}
-              aria-haspopup="dialog"
-              aria-label="关联到事项"
-              title="将当前对话关联到已有事项"
-              data-testid="thread-work-bind-trigger"
-            >
-              <Link2 size={11} aria-hidden="true" />
-              <span>关联到事项</span>
-              <ChevronDown size={10} className="thread-ws-chevron" aria-hidden="true" />
-            </button>
-            {openPicker === "work-bind" && (
-              <div
-                className="popover-menu drop-down thread-work-popover"
-                role="dialog"
-                aria-label="关联到事项"
-                data-testid="thread-work-bind-popover"
-              >
-                <div className="popover-label">选择要关联的事项</div>
-                <div className="thread-work-bind-list">
-                  {bindableWorks.map((w) => (
-                    <button
-                      key={w.id}
-                      type="button"
-                      className="popover-item thread-work-bind-option"
-                      disabled={workBindBusy}
-                      onClick={() => void handleSelectBindWork(w.id)}
-                      data-testid={`thread-work-bind-option-${w.id}`}
-                    >
-                      <WorkStatusMark
-                        status={w.status}
-                        size={12}
-                        pulse={false}
-                        decorative
-                      />
-                      <span className="thread-work-bind-option-title">
-                        {w.title}
-                      </span>
-                      <span
-                        className={`thread-work-bind-option-status status-${w.status}`}
-                      >
-                        {WORK_STATUS_LABEL[w.status] ?? w.status}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        ) : null}
-
-        <span className="thread-header-divider" aria-hidden="true" />
-
         {isSubagent ? (
           <span
             className="thread-ws-readonly"
@@ -2022,35 +1491,113 @@ export function ThreadHeader({
             )}
           </div>
         )}
+
+        {showForkPill &&
+          (forkParentSession ? (
+            <button
+              type="button"
+              className="thread-fork-pill thread-fork-pill-link mono"
+              data-testid="thread-fork-lineage-btn"
+              title={`返回分叉父会话：${forkParentSession.title}`}
+              aria-label={`返回分叉父会话：${forkParentSession.title}`}
+              onClick={() => {
+                if (onSelectSession) onSelectSession(forkParentSession.id);
+                else void bridge.selectSession(forkParentSession.id);
+              }}
+            >
+              <GitFork size={11} aria-hidden="true" />
+              <span>
+                Fork
+                {session.forkedAtSeq !== undefined
+                  ? ` #${session.forkedAtSeq}`
+                  : ""}
+              </span>
+            </button>
+          ) : (
+            <span
+              className="thread-fork-pill thread-fork-pill-missing mono"
+              data-testid="thread-fork-lineage-missing"
+              title="原会话已删除"
+            >
+              <GitFork size={11} aria-hidden="true" />
+              <span>
+                Fork
+                {session.forkedAtSeq !== undefined
+                  ? ` #${session.forkedAtSeq}`
+                  : ""}
+              </span>
+            </span>
+          ))}
+
+        {showBindWorkButton && (
+          <div className="pop-anchor thread-work-bind-anchor" ref={workBindRef}>
+            <button
+              type="button"
+              className={`thread-work-bind-btn${openPicker === "work-bind" ? " open" : ""}`}
+              onClick={() =>
+                setOpenPicker((v) => (v === "work-bind" ? null : "work-bind"))
+              }
+              aria-expanded={openPicker === "work-bind"}
+              aria-haspopup="dialog"
+              aria-label="关联事项"
+              title="将当前对话关联到已有事项"
+              data-testid="thread-work-bind-trigger"
+            >
+              <Link2 size={11} aria-hidden="true" />
+              <span>关联事项</span>
+              <ChevronDown
+                size={10}
+                className="thread-ws-chevron"
+                aria-hidden="true"
+              />
+            </button>
+            {openPicker === "work-bind" && (
+              <div
+                className="popover-menu drop-down thread-work-popover"
+                role="dialog"
+                aria-label="关联事项"
+                data-testid="thread-work-bind-popover"
+              >
+                <div className="popover-label">选择要关联的事项</div>
+                <div className="thread-work-bind-list">
+                  {bindableWorks.map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      className="popover-item thread-work-bind-option"
+                      disabled={workBindBusy}
+                      onClick={() => void handleSelectBindWork(w.id)}
+                      data-testid={`thread-work-bind-option-${w.id}`}
+                    >
+                      <WorkStatusMark
+                        status={w.status}
+                        size={12}
+                        pulse={false}
+                        decorative
+                      />
+                      <span className="thread-work-bind-option-title">
+                        {w.title}
+                      </span>
+                      <span
+                        className={`thread-work-bind-option-status status-${w.status}`}
+                      >
+                        {WORK_STATUS_LABEL[w.status] ?? w.status}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="thread-header-right">
-        {session.isRemote && (
-          <span
-            className={`thread-remote-chip ${remoteStatusClass}`}
-            title={
-              sessionHost && sessionHost.status !== "online"
-                ? `${session.hostName} · ${formatHostStatusFull(sessionHost.status)}`
-                : `远程节点 · ${session.hostName}`
-            }
-            data-testid="thread-remote-chip"
-          >
-            {sessionHost && sessionHost.status !== "online" && (
-              <span
-                className={`status-dot ${hostStatusDotClass(sessionHost.status)}`}
-                aria-hidden="true"
-              />
-            )}
-            <Server size={11} className="thread-remote-icon" />
-            <span className="thread-remote-name">{session.hostName}</span>
-          </span>
-        )}
-
-        {diffStatText && onOpenDiff && (
+        {showDiffPill && (
           <button
             type="button"
             className={`thread-diff-pill mono ${diffPanelOpen ? "active" : ""}`}
-            onClick={() => onOpenDiff()}
+            onClick={() => onOpenDiff?.()}
             aria-label={`查看变更 ${diffStatText}`}
             aria-pressed={diffPanelOpen}
             title="打开 Diff 面板"
@@ -2068,7 +1615,7 @@ export function ThreadHeader({
           </button>
         )}
 
-        {artifactCount > 0 && (
+        {showArtifactPill && (
           <button
             type="button"
             className={`thread-artifact-pill ${artifactsPanelOpen ? "active" : ""}`}
@@ -2101,12 +1648,16 @@ export function ThreadHeader({
             onClick={() => setOpenPicker((v) => (v === "menu" ? null : "menu"))}
             aria-expanded={openPicker === "menu"}
             aria-label="当前会话视图与导出菜单"
-            title={isDraft ? "显示密度" : "显示密度与导出"}
+            title={isDraft ? "显示密度" : "显示密度、导出与操作"}
+            data-testid="thread-more-menu-btn"
           >
             <MoreHorizontal size={15} />
           </button>
           {openPicker === "menu" && (
-            <div className="popover-menu drop-down align-right">
+            <div
+              className="popover-menu drop-down align-right"
+              data-testid="thread-more-menu"
+            >
               <div className="popover-label">显示密度</div>
               {(
                 [
@@ -2135,129 +1686,35 @@ export function ThreadHeader({
                     type="button"
                     className="popover-item"
                     onClick={triggerExport}
+                    data-testid="thread-menu-export-md"
                   >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <Download size={13} />{" "}
-                      {exported ? "已导出 Markdown" : "导出 Markdown"}
+                    <span className="menu-item-label">
+                      <Download size={13} aria-hidden="true" />
+                      <span>
+                        {exported ? "已导出 Markdown" : "导出 Markdown"}
+                      </span>
                     </span>
                   </button>
-                  {!isSubagent && (isArchived || !sidebarOpen) && (
+                  {canDeleteConversation && (
                     <>
                       <div className="popover-sep" />
-                      {isArchived ? (
-                        (isArchivedCwdMissing ??
-                        (snapshot
-                          ? isSessionCwdMissing(session, snapshot)
-                          : false)) ? (
-                          <button
-                            type="button"
-                            className="popover-item"
-                            disabled={isHostOffline || !onContinueInMainRepo}
-                            title={
-                              isHostOffline
-                                ? "节点离线，重连后可在主仓新建会话"
-                                : "在主仓库新建草稿会话继续"
-                            }
-                            onClick={() => {
-                              onContinueInMainRepo?.(session);
-                              setOpenPicker(null);
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <CornerUpRight size={13} /> 在主仓新建会话
-                            </span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="popover-item"
-                            disabled={isHostOffline}
-                            title={
-                              isHostOffline
-                                ? "节点离线，重连后可恢复会话"
-                                : undefined
-                            }
-                            onClick={() => {
-                              if (onRestoreSession)
-                                onRestoreSession(session.id);
-                              else onArchiveToggle(session.id);
-                              setOpenPicker(null);
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <RotateCcw size={13} /> 恢复会话
-                            </span>
-                          </button>
-                        )
-                      ) : (
-                        <button
-                          type="button"
-                          className="popover-item"
-                          onClick={() => {
-                            onArchiveToggle(session.id);
-                            setOpenPicker(null);
-                          }}
-                        >
-                          <span
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 6,
-                            }}
-                          >
-                            <Archive size={13} /> 归档会话
-                          </span>
-                        </button>
-                      )}
-                      {isArchived &&
-                        isAcpSession(session) &&
-                        onRequestDeleteSession && (
-                          <>
-                            <div className="popover-sep" />
-                            <button
-                              type="button"
-                              className="popover-item archive-menu-danger"
-                              disabled={isHostOffline}
-                              title={
-                                isHostOffline
-                                  ? "主机离线，暂无法删除"
-                                  : "永久删除此 ACP 会话记录"
-                              }
-                              onClick={() => {
-                                setOpenPicker(null);
-                                onRequestDeleteSession(session);
-                              }}
-                            >
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                }}
-                              >
-                                <Trash2 size={13} /> 永久删除会话…
-                              </span>
-                            </button>
-                          </>
-                        )}
+                      <button
+                        type="button"
+                        className="popover-item archive-menu-danger"
+                        disabled={isHostOffline}
+                        title={
+                          isHostOffline
+                            ? "主机离线，暂无法删除对话"
+                            : "删除当前对话（5 秒内可撤销）"
+                        }
+                        onClick={handleDeleteConversation}
+                        data-testid="thread-menu-delete-session"
+                      >
+                        <span className="menu-item-label">
+                          <Trash2 size={13} aria-hidden="true" />
+                          <span>删除对话</span>
+                        </span>
+                      </button>
                     </>
                   )}
                 </>

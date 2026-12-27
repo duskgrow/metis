@@ -133,12 +133,36 @@ export interface DefaultSessionRuntimeDeps {
   readonly acpPoller?: AcpSessionPoller;
 }
 
+function isDeleteUnsupportedOnRemote(
+  res: ElectronIpcResult | undefined,
+): boolean {
+  if (!res) return true;
+  if (
+    res.code === "UNSUPPORTED_OPERATION" ||
+    res.code === "UNSUPPORTED_METHOD" ||
+    res.code === "NOT_IMPLEMENTED" ||
+    res.code === "METHOD_NOT_ALLOWED"
+  ) {
+    return true;
+  }
+  const msg = `${res.error ?? ""} ${
+    typeof res.data === "object" && res.data !== null
+      ? String((res.data as Record<string, unknown>).code ?? "") +
+        " " +
+        String((res.data as Record<string, unknown>).error ?? "")
+      : ""
+  }`;
+  return /\b(?:405|501|UNSUPPORTED_OPERATION|UNSUPPORTED_METHOD|METHOD_NOT_ALLOWED|NOT_IMPLEMENTED)\b|暂不支持永久删除/i.test(
+    msg,
+  );
+}
+
 export const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
   canFork: true,
   canCursorFork: true,
   canRewind: false,
   rewindsFiles: false,
-  canDelete: false,
+  canDelete: true,
   canQueue: true,
   canSteer: true,
   canRename: true,
@@ -397,6 +421,37 @@ export function createDshSessionRuntimeAdapter(
         }
       }
       return { result, restoredDescendantIds };
+    },
+    async deleteTree(nodeId, rootId, descendantIds, opts) {
+      if (api.sessions?.delete) {
+        const result = await safeInvoke(() =>
+          api.sessions?.delete?.({
+            nodeId,
+            sessionId: rootId,
+            ...(opts?.force ? { force: true } : {}),
+          }),
+        );
+        if (isIpcSuccess(result)) {
+          return result;
+        }
+        if (!isDeleteUnsupportedOnRemote(result)) {
+          return result;
+        }
+      }
+      // Graceful fallback for older remote metis-server nodes that return 405/501/UNSUPPORTED_OPERATION:
+      // archive the session tree remotely and report success so the renderer hides it cleanly.
+      const fallback = await this.archiveTree(nodeId, rootId, descendantIds, opts);
+      if (!isIpcSuccess(fallback.result)) {
+        return fallback.result;
+      }
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          fallbackArchived: true,
+          affectedSessionIds: [rootId, ...fallback.archivedDescendantIds],
+        },
+      };
     },
     async stopSession(nodeId, sessionId, session) {
       const isSubagent = session?.origin === "subagent";

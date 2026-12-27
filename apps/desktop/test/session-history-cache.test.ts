@@ -929,7 +929,7 @@ test("4. Bridge Integration: cached ACP session opens in 0ms and polls ONLY sinc
         now: () => 50_000,
       }),
     );
-    const delRes = await bridge.deleteSession?.("acp-agy-cached");
+    const delRes = await bridge.deleteSession?.("acp-agy-cached", { immediate: true });
     assert.equal(delRes?.ok, true);
     await flushMicrotasks();
     await flushDiskOps();

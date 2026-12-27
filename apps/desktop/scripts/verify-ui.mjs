@@ -23,7 +23,7 @@ const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
 const LANDMARKS = ['[data-testid="topbar"]', '[data-testid="sidebar"]', '[data-testid="main-pane"]', '[data-testid="global-statusbar"]']
 const BANNED_JARGON = [
-  '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
+  '构想', '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
   'MetaWork', '聚簇', '双环', '自演化', '玻璃箱', '只读问答', 'work_mutate',
   '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '制品', '锚点', '遗产',
   'Jarvis', '贾维斯', '管家', '工作幕僚',
@@ -101,6 +101,101 @@ async function resolveElectronBinary() {
   try { const mod = await import('electron'); return typeof mod.default === 'string' && existsSync(mod.default) ? mod.default : null } catch { return null }
 }
 
+async function detectVerticalStackingAndOverflow(page) {
+  return page.evaluate(() => {
+    const violations = []
+    const MULTI_LINE_CARD_SEL = [
+      '.ledger-board-card',
+      '.ledger-board-col',
+      '.dock-option',
+      '.bridge-choice-pill',
+      '.bridge-pending-card',
+      '.work-stage-drawer',
+      '.ledger-list-row',
+      '.ledger-row-main',
+      '.sidebar-work-main',
+      '.work-graph-node-item',
+      '.bridge-session-link',
+      '.metis-picker-item',
+      '.work-stage-menu-item',
+      '.wk-split-menu-item',
+      '.quick-summon-item',
+      '.cmd-item',
+    ].join(', ')
+
+    const rawSelectCount = document.querySelectorAll('select').length
+    if (rawSelectCount > 0) {
+      violations.push(`raw <select> element detected in DOM (count=${rawSelectCount})`)
+    }
+
+    const candidates = document.querySelectorAll(
+      'button, [role="tab"], [class*="pill"], [class*="badge"], [class*="chip"]',
+    )
+    for (const el of candidates) {
+      if (!(el instanceof HTMLElement)) continue
+      const style = getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+      if (style.writingMode && style.writingMode.startsWith('vertical')) continue
+      const rect = el.getBoundingClientRect()
+      if (rect.width < 4 || rect.height < 4) continue
+      // Skip elements outside viewport or inside hidden containers
+      if (rect.right < 0 || rect.bottom < 0 || rect.left > window.innerWidth || rect.top > window.innerHeight) continue
+      if (el.matches(MULTI_LINE_CARD_SEL)) continue
+
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
+      if (!text) continue
+
+      const fontSize = Number.parseFloat(style.fontSize) || 12
+      const rawLineHeight = Number.parseFloat(style.lineHeight)
+      const lineHeight = Number.isFinite(rawLineHeight) ? rawLineHeight : fontSize * 1.35
+
+      // 1. Detect unintended single-char vertical CJK wrapping
+      const hasMultiCjk = /[\u4e00-\u9fff]{2,}/.test(text)
+      if (hasMultiCjk && rect.height > lineHeight * 1.8 && rect.width < fontSize * 2.5) {
+        const desc = `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}("${text.slice(0, 20)}")`
+        violations.push(`vertical-stacking: ${desc} rect=${Math.round(rect.width)}x${Math.round(rect.height)} font=${fontSize} lh=${Math.round(lineHeight)}`)
+      }
+
+      // 2. Detect clipped horizontal text overflow on non-truncating buttons/tabs/pills/badges/chips
+      const allowsTruncate =
+        style.textOverflow === 'ellipsis' ||
+        el.classList.contains('is-truncate') ||
+        Boolean(el.querySelector('.is-truncate, [class*="title"], [class*="label"]')) ||
+        style.overflowX === 'auto' ||
+        style.overflowX === 'scroll'
+      if (!allowsTruncate && el.scrollWidth > el.clientWidth + 2) {
+        const desc = `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}("${text.slice(0, 24)}")`
+        violations.push(`text-overflow: ${desc} scrollW=${el.scrollWidth} > clientW=${el.clientWidth}`)
+      }
+    }
+    return violations
+  })
+}
+
+async function openSessionFromSidebar(page, sessionId) {
+  const sidebar = page.locator('[data-testid="sidebar"]')
+  let target = sidebar.locator(`.session-row[data-session-id="${sessionId}"]`).first()
+  if (!(await target.isVisible().catch(() => false))) {
+    const wsExpanders = sidebar.locator('button.ws-tree-chevron[aria-label^="展开"]')
+    const wsCount = await wsExpanders.count()
+    for (let i = 0; i < wsCount; i += 1) {
+      const btn = wsExpanders.nth(i)
+      if (await btn.isVisible().catch(() => false)) await btn.click()
+    }
+    const workExpanders = sidebar.locator('.sidebar-work-toggle')
+    const workCount = await workExpanders.count()
+    for (let i = 0; i < workCount; i += 1) {
+      if (await target.isVisible().catch(() => false)) break
+      const btn = workExpanders.nth(i)
+      if (await btn.isVisible().catch(() => false)) await btn.click()
+    }
+  }
+  if (!(await target.isVisible().catch(() => false))) {
+    target = sidebar.locator(`[data-session-id="${sessionId}"]`).first()
+  }
+  await target.click()
+}
+
 async function verifyMatrix(page, baseUrl) {
   const captured = [], failures = []
   for (const vp of VIEWPORTS) {
@@ -119,10 +214,13 @@ async function verifyMatrix(page, baseUrl) {
           themeAttr: document.documentElement.dataset.theme,
           missing: selectors.filter((s) => !document.querySelector(s)),
         }), LANDMARKS)
+        const layoutViolations = await detectVerticalStackingAndOverflow(page)
         page.off('pageerror', onErr); page.off('console', onCon)
         const file = join(SNAPSHOT_DIR, `${fixture}-${theme}-${vp.name}.png`)
         await page.screenshot({ path: file }); captured.push(file)
-        if (pageErrors.length || consoleErrors.length || check.overflow || check.missing.length || check.themeAttr !== theme) failures.push({ case: `${fixture}/${theme}/${vp.name}`, pageErrors, consoleErrors, ...check })
+        if (pageErrors.length || consoleErrors.length || check.overflow || check.missing.length || check.themeAttr !== theme || layoutViolations.length) {
+          failures.push({ case: `${fixture}/${theme}/${vp.name}`, pageErrors, consoleErrors, ...check, layoutViolations })
+        }
       }
     }
   }
@@ -148,14 +246,7 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await quickNewMenu.waitFor({ state: 'hidden', timeout: 5000 })
 
     // Enter an existing session from the unified Sidebar for ConversationPane interactive checks
-    const sidebarSessionRow = page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first()
-    if (!(await sidebarSessionRow.isVisible().catch(() => false))) {
-      const expandBtn = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
-      if (await expandBtn.isVisible().catch(() => false)) {
-        await expandBtn.click()
-      }
-    }
-    await sidebarSessionRow.click()
+    await openSessionFromSidebar(page, 's-1')
     const mainPane = page.locator('[data-testid="main-pane"]')
     await mainPane.locator('[data-testid="conversation-pane"], .composer-textarea').first().waitFor({ state: 'visible', timeout: 5000 })
 
@@ -213,12 +304,12 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     const effortTitleAfter = await profileBtn.getAttribute('title')
     if (levelsCount !== 5 || effortTextAfter !== 'xhigh' || !effortTitleAfter?.includes('xhigh')) assertions.push(`model/effort switch failed: levels=${levelsCount}, label=${effortTextAfter}, title=${effortTitleAfter}`)
 
-    // 4. GlobalStatusBar (Host Health popover, Theme toggle, '?' Shortcut Sheet + Esc, NO session TPS/缓存 in bottom bar)
+    // 4. GlobalStatusBar (Emergency-only Host chip hidden when all hosts online, Theme toggle, '?' Shortcut Sheet + Esc, NO session TPS/缓存 in bottom bar)
     const sb = page.locator('[data-testid="global-statusbar"]'), sbText = (await sb.textContent()) ?? ''
     if (sbText.includes('TPS') || sbText.includes('tok/s') || sbText.includes('缓存 ') || (await sb.locator('button[aria-label^="上下文占用"]').count()) > 0) assertions.push(`global statusbar leaked session telemetry: ${sbText}`)
-    await sb.locator('button[aria-label="节点健康状态"]').click()
-    const hostPop = sb.locator('[role="dialog"][aria-label="节点列表"]'); await hostPop.waitFor({ state: 'visible', timeout: 5000 })
-    await page.keyboard.press('Escape'); await hostPop.waitFor({ state: 'hidden', timeout: 5000 })
+    const healthyHostBtnCount = await sb.locator('[data-testid="sb-host-alert-slot"]').count()
+    if (healthyHostBtnCount > 0) assertions.push(`global statusbar must hide host chip when all hosts are healthy/online, found count=${healthyHostBtnCount}`)
+    await sb.locator('[data-testid="sb-quota-slot"]').waitFor({ state: 'visible', timeout: 5000 })
     const themeBtn = sb.locator('button[aria-label="切换明暗主题"]')
     await themeBtn.click(); const themeLight = await page.evaluate(() => document.documentElement.dataset.theme)
     await themeBtn.click(); const themeBack = await page.evaluate(() => document.documentElement.dataset.theme)
@@ -227,11 +318,15 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     const sheet = page.locator('.shortcut-sheet'); await sheet.waitFor({ state: 'visible', timeout: 5000 })
     await page.keyboard.press('Escape'); await sheet.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 5. TopBar Diff/Files inspector + full-width toggle + Terminal dock
+    // 5. TopBar Diff/Files unified WorkbenchRightDock + full-width toggle + Terminal dock
     await page.click('button[aria-label="切换 Diff / 文件面板"]')
+    const rightDock = page.locator('[data-testid="workbench-right-dock"]')
+    await rightDock.waitFor({ state: 'visible', timeout: 5000 })
     const inspector = page.locator('[data-testid="inspector-pane"]'); await inspector.waitFor({ state: 'visible', timeout: 5000 })
-    await inspector.locator('button[role="tab"][data-testid="inspector-tab-files"]').click(); await page.click('[data-testid="inspector-fullwidth-toggle"]')
-    await inspector.locator('button[aria-label="关闭审阅面板"]').click(); await inspector.waitFor({ state: 'hidden', timeout: 5000 })
+    await rightDock.locator('button[role="tab"][data-testid="inspector-tab-files"]').click()
+    await rightDock.locator('[data-testid="right-dock-fullwidth"]').click()
+    await rightDock.locator('[data-testid="right-dock-close"]').click()
+    await rightDock.waitFor({ state: 'hidden', timeout: 5000 })
     await page.click('button[aria-label="切换底部终端"]')
     const termDock = page.locator('.terminal-dock'); await termDock.waitFor({ state: 'visible', timeout: 5000 })
     await termDock.locator('button[aria-label="收起底部终端"]').click(); await termDock.waitFor({ state: 'hidden', timeout: 5000 })
@@ -315,7 +410,7 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
     await page.waitForSelector('[data-testid="sidebar"]', { timeout: 10000 })
 
     // Open session s-1 which carries the pending choice question in ?fixture=question
-    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    await openSessionFromSidebar(page, 's-1')
     const questionDock = page.locator('[data-testid="question-dock"]')
     await questionDock.waitFor({ state: 'visible', timeout: 5000 })
 
@@ -327,7 +422,8 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
     await submitBtn.waitFor({ state: 'visible', timeout: 5000 })
     if (!(await submitBtn.isDisabled())) assertions.push('question dock submit button should start disabled before selecting an option')
 
-    // Click an option button and verify selection enables submission
+    // 3-state Option + Supplement verification:
+    // State A: Click an option -> aria-checked="true", submit says "提交选择"
     const targetOption = optionButtons.nth(1)
     const expectedLabel = (await targetOption.locator('.dock-opt-label').textContent())?.trim() ?? ''
     await targetOption.click()
@@ -335,7 +431,32 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
     if (checkedAttr !== 'true') assertions.push(`clicked question option was not marked aria-checked="true" (got ${checkedAttr})`)
     if (await submitBtn.isDisabled()) assertions.push('question dock submit button remained disabled after clicking an option')
 
-    // Submit the selected option and verify dock resolves into receipt + composer
+    // State B: Type supplement text -> option stays checked (NO mutual clear!), submit says "提交选择与补充"
+    const customInput = questionDock.locator('input.dock-input').first()
+    await customInput.fill('保留灰度回滚开关')
+    if ((await targetOption.getAttribute('aria-checked')) !== 'true') {
+      assertions.push('typing supplement cleared selected single-select option (violates 3-state AskUser invariant)')
+    }
+    const submitLabelB = (await submitBtn.textContent())?.trim() ?? ''
+    if (!submitLabelB.includes('提交选择与补充')) {
+      assertions.push(`expected submit button copy "提交选择与补充" in State B, got "${submitLabelB}"`)
+    }
+
+    // State C: Click selected option again to deselect -> supplement remains, submit says "提交自定义回答"
+    await targetOption.click()
+    if ((await targetOption.getAttribute('aria-checked')) !== 'false') {
+      assertions.push('clicking selected single-select option did not toggle it off to State C')
+    }
+    if ((await customInput.inputValue()) !== '保留灰度回滚开关') {
+      assertions.push('deselecting option unexpectedly cleared supplement input')
+    }
+    const submitLabelC = (await submitBtn.textContent())?.trim() ?? ''
+    if (!submitLabelC.includes('提交自定义回答')) {
+      assertions.push(`expected submit button copy "提交自定义回答" in State C, got "${submitLabelC}"`)
+    }
+
+    // Re-select option + keep supplement (State B) and submit -> verify receipt
+    await targetOption.click()
     await submitBtn.click()
     await questionDock.waitFor({ state: 'hidden', timeout: 5000 })
     await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
@@ -343,6 +464,8 @@ async function verifyQuestionDockSmoke(page, baseUrl) {
     if (!expectedLabel || !mainText.includes(expectedLabel)) {
       assertions.push(`question submission receipt missing selected label "${expectedLabel}"`)
     }
+    const qLayoutViolations = await detectVerticalStackingAndOverflow(page)
+    if (qLayoutViolations.length > 0) assertions.push(`question dock layout violations: ${qLayoutViolations.join('; ')}`)
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
     if (overflow) assertions.push('horizontal overflow detected during question dock smoke')
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
@@ -409,11 +532,58 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
     await page.locator('[data-testid="ledger-list-view"]').waitFor({ state: 'visible', timeout: 10000 })
 
+    // Sidebar cleanliness (D1/D2): no 已归档, no 能力包, no 按项目/按状态, no native <select>
+    const sidebarClean = await page.evaluate(() => {
+      const sbText = document.querySelector('[data-testid="sidebar"]')?.textContent ?? ''
+      const ledgerText = document.querySelector('[data-testid="work-ledger-view"]')?.textContent ?? ''
+      return {
+        hasArchive: sbText.includes('已归档'),
+        hasPacks: sbText.includes('能力包') || ledgerText.includes('能力包'),
+        hasLegacyGroupBy: sbText.includes('按项目') || sbText.includes('按状态'),
+        rawSelects: document.querySelectorAll('select').length,
+      }
+    })
+    if (sidebarClean.hasArchive || sidebarClean.hasPacks || sidebarClean.hasLegacyGroupBy || sidebarClean.rawSelects > 0) {
+      assertions.push(`sidebar/ledger D1/D2 cleanliness violation: ${JSON.stringify(sidebarClean)}`)
+    }
+
     // Progressive Sidebar: workspaces start collapsed at 1-level depth
     const collapsedWorkspaceCount = await page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').count()
     if (collapsedWorkspaceCount < 1) {
       assertions.push(`progressive sidebar expected collapsed workspaces by default, got ${collapsedWorkspaceCount}`)
     }
+
+    // Resident subscription quota on WorkLedgerView (overview, no active session)
+    const sbQuota = page.locator('[data-testid="global-statusbar"] [data-testid="sb-quota-slot"]')
+    await sbQuota.waitFor({ state: 'visible', timeout: 5000 })
+
+    // Frame-0 Draft Work Placement: click '+' on a Work row -> draft appears immediately inside that Work's subtree (NOT in 独立对话)
+    const firstWsExpander = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
+    await firstWsExpander.click()
+    const addWorkSessionBtn = page.locator('[data-testid="sidebar-work-add-session-wrk_review_ipc"]')
+    await addWorkSessionBtn.waitFor({ state: 'visible', timeout: 5000 })
+    await addWorkSessionBtn.click()
+    await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const frame0DraftCheck = await page.evaluate(() => {
+      const workSessions = document.querySelector('[data-testid="sidebar-work-sessions-wrk_review_ipc"]')
+      const workDraftRow = workSessions?.querySelector('.session-row[data-draft="true"]')
+      const unboundGroup = document.querySelector('[data-testid="sidebar-unbound-sessions-metis"]')
+      const unboundDraftRow = unboundGroup?.querySelector('.session-row[data-draft="true"]')
+      const quotaVisibleOnDraft = Boolean(document.querySelector('[data-testid="global-statusbar"] [data-testid="sb-quota-slot"]'))
+      return {
+        hasWorkGroup: Boolean(workSessions),
+        draftInWork: Boolean(workDraftRow),
+        draftInUnbound: Boolean(unboundDraftRow),
+        quotaVisibleOnDraft,
+      }
+    })
+    if (!frame0DraftCheck.draftInWork || frame0DraftCheck.draftInUnbound || !frame0DraftCheck.quotaVisibleOnDraft) {
+      assertions.push(`frame-0 draft Work placement / resident quota check failed: ${JSON.stringify(frame0DraftCheck)}`)
+    }
+    // Return to WorkLedgerView via TopBar overview crumb
+    await page.locator('[data-testid="topbar-crumb-overview"]').click()
+    await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="ledger-list-view"]').waitFor({ state: 'visible', timeout: 5000 })
 
     // List row click -> opens unified right WorkStageDrawer with shared WorkStageBar & in-place stage artifacts
     const listRow = page.locator('[data-testid="ledger-list-row-wrk_bridge_desktop"]')
@@ -434,6 +604,8 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     }, BANNED_JARGON)
     if (listDrawerCheck.overflow) assertions.push('work-stage-drawer (list split) horizontal overflow at dark/1440x900')
     if (listDrawerCheck.jargon.length > 0) assertions.push(`work-stage-drawer leaked banned copy: ${listDrawerCheck.jargon.join(', ')}`)
+    const listDrawerLayoutViolations = await detectVerticalStackingAndOverflow(page)
+    if (listDrawerLayoutViolations.length > 0) assertions.push(`work-stage-drawer layout violations: ${listDrawerLayoutViolations.join('; ')}`)
     const nestedPendingCount = await stageDrawer.locator('[data-pending-id]').count()
     if (nestedPendingCount > 0) assertions.push(`v2.1 WorkStageDrawer must NOT nest PendingEnvelopeCard, found count=${nestedPendingCount}`)
     const accCheckboxesInDrawer = await stageDrawer.locator('[data-testid="work-stage-acceptance"] input[type="checkbox"]').count()
@@ -479,6 +651,8 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     }, BANNED_JARGON)
     if (boardCheck.overflow) assertions.push('ledger-board-view horizontal overflow at dark/1440x900')
     if (boardCheck.jargon.length > 0) assertions.push(`ledger-board-view leaked banned copy: ${boardCheck.jargon.join(', ')}`)
+    const boardLayoutViolations = await detectVerticalStackingAndOverflow(page)
+    if (boardLayoutViolations.length > 0) assertions.push(`ledger-board-view layout violations: ${boardLayoutViolations.join('; ')}`)
     const boardSnap = join(SNAPSHOT_DIR, 'work-ledger-board-dark-1440x900.png')
     await page.screenshot({ path: boardSnap }); captured.push(boardSnap)
 
@@ -552,35 +726,43 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     }, BANNED_JARGON)
     if (homeCheck.overflow) assertions.push('work-item-home-view horizontal overflow at dark/1440x900')
     if (homeCheck.jargon.length > 0) assertions.push(`work-item-home-view leaked banned copy: ${homeCheck.jargon.join(', ')}`)
+    const homeLayoutViolations = await detectVerticalStackingAndOverflow(page)
+    if (homeLayoutViolations.length > 0) assertions.push(`work-item-home-view layout violations: ${homeLayoutViolations.join('; ')}`)
 
-    // Open sessionless InspectorPane directly from L2 WorkItemHomeView
+    // Open sessionless InspectorPane inside unified WorkbenchRightDock directly from L2 WorkItemHomeView
     await home.locator('[data-testid="work-home-open-inspector"]').click()
+    const rightDock = page.locator('[data-testid="workbench-right-dock"]')
+    await rightDock.waitFor({ state: 'visible', timeout: 5000 })
     const inspector = page.locator('[data-testid="inspector-pane"]')
     await inspector.waitFor({ state: 'visible', timeout: 5000 })
-    await inspector.locator('[data-testid="inspector-tab-diff"]').waitFor({ state: 'visible', timeout: 5000 })
-    await inspector.locator('[data-testid="inspector-tab-files"]').waitFor({ state: 'visible', timeout: 5000 })
-    const sessionlessArtifactsCount = await inspector.locator('[data-testid="inspector-tab-artifacts"]').count()
+    await rightDock.locator('[data-testid="inspector-tab-diff"]').waitFor({ state: 'visible', timeout: 5000 })
+    await rightDock.locator('[data-testid="inspector-tab-files"]').waitFor({ state: 'visible', timeout: 5000 })
+    const sessionlessArtifactsCount = await rightDock.locator('[data-testid="inspector-tab-artifacts"]').count()
     if (sessionlessArtifactsCount > 0) {
       assertions.push(`sessionless InspectorPane on L2 should hide artifacts tab, got count=${sessionlessArtifactsCount}`)
     }
     const homeInspFile = join(SNAPSHOT_DIR, 'work-home-l2-inspector-dark-1440x900.png')
     await page.screenshot({ path: homeInspFile }); captured.push(homeInspFile)
-    await inspector.locator('button[aria-label="关闭审阅面板"]').click()
-    await inspector.waitFor({ state: 'hidden', timeout: 5000 })
+    await rightDock.locator('[data-testid="right-dock-close"]').click()
+    await rightDock.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // Drill down from L2 to L3 bound session -> verify 4-level breadcrumb
+    // Drill down from L2 to L3 bound session -> verify global TopBar 5-level interactive breadcrumb
     await home.locator('[data-testid="work-home-sessions-section"] .bridge-session-link').first().click()
     await page.locator('[data-testid="main-pane"] .composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
-    const bridgeCrumbText = (await page.locator('[data-testid="thread-work-bridge-btn"]').textContent()) ?? ''
-    if (!bridgeCrumbText.includes('全局总览')) {
-      assertions.push(`L3 ThreadHeader breadcrumb expected 全局总览, got: ${bridgeCrumbText}`)
-    }
-    await page.locator('[data-testid="thread-work-breadcrumb"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="thread-crumb-project-btn"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="thread-work-home-btn"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="main-pane"] .thread-title-btn').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="topbar-breadcrumb"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="topbar-crumb-overview"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="topbar-crumb-project"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="topbar-crumb-work"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="topbar-crumb-session"]').waitFor({ state: 'visible', timeout: 5000 })
+    // Click › separator between Project and Work to verify searchable sibling switcher popover opens & closes on Esc
+    const workSep = page.locator('[data-testid="topbar-crumb-sep-work"]')
+    await workSep.click()
+    const pickerPop = page.locator('[data-testid="topbar-picker-work"]')
+    await pickerPop.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await pickerPop.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // v2.1 In-Conversation Flow: 35px WorkStageBar + Single Exclusive Right-Dock ([事项] | [文件与改动]) + Dark/Light/Narrow snapshots
+    // Unified WorkbenchRightDock: 35px WorkStageBar + Single Container ([事项] | [文件与改动]) with 0px width/button jump!
     const threadStageBar = page.locator('[data-testid="work-stage-bar-thread"]')
     await threadStageBar.waitFor({ state: 'visible', timeout: 5000 })
     const threadBarBox = await threadStageBar.boundingBox()
@@ -589,32 +771,60 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     }
     const signalChip = page.locator('[data-testid="thread-work-signal-chip"]')
     await signalChip.click()
-    const threadWorkDock = page.locator('[data-testid="thread-work-dock"]')
-    await threadWorkDock.waitFor({ state: 'visible', timeout: 5000 })
-    const dualSideBySide = await page.evaluate(() => {
-      const dock = document.querySelector('[data-testid="thread-work-dock"]')
-      const insp = document.querySelector('[data-testid="inspector-pane"]')
-      const dockVis = Boolean(dock && dock.getBoundingClientRect().width > 0)
-      const inspVis = Boolean(insp && insp.getAttribute('aria-hidden') !== 'true' && insp.getBoundingClientRect().width > 0)
-      return dockVis && inspVis
+    await rightDock.waitFor({ state: 'visible', timeout: 5000 })
+    const dockModeWork = await rightDock.getAttribute('data-dock-mode')
+    if (dockModeWork !== 'work') assertions.push(`expected workbench-right-dock data-dock-mode="work", got ${dockModeWork}`)
+    const workMetrics = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')?.getBoundingClientRect()
+      const fullBtn = document.querySelector('[data-testid="right-dock-fullwidth"]')?.getBoundingClientRect()
+      const closeBtn = document.querySelector('[data-testid="right-dock-close"]')?.getBoundingClientRect()
+      const tabBars = document.querySelectorAll('[data-testid="right-dock-tabs-bar"]').length
+      const workSlotVis = Boolean(document.querySelector('[data-testid="right-dock-slot-work"]')?.getBoundingClientRect().width)
+      const inspSlot = document.querySelector('[data-testid="right-dock-slot-inspector"]')
+      const inspSlotVis = Boolean(inspSlot && getComputedStyle(inspSlot).display !== 'none')
+      return { dock, fullBtn, closeBtn, tabBars, workSlotVis, inspSlotVis }
     })
-    if (dualSideBySide) assertions.push('v2.1 thread-work-dock and inspector-pane must NEVER render side-by-side simultaneously')
+    if (workMetrics.workSlotVis && workMetrics.inspSlotVis) {
+      assertions.push('WorkbenchRightDock must NEVER render work and inspector slots side-by-side simultaneously')
+    }
+    if (workMetrics.tabBars !== 1) {
+      assertions.push(`WorkbenchRightDock expected exactly 1 unified top bar, got ${workMetrics.tabBars}`)
+    }
     const threadDockDarkSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-dark-1440x900.png')
     await page.screenshot({ path: threadDockDarkSnap }); captured.push(threadDockDarkSnap)
 
-    // Switch single right-dock from [事项] -> [文件与改动] -> back to [事项]
-    await threadWorkDock.locator('[data-testid="right-dock-tab-inspector"]').click()
+    // Switch single WorkbenchRightDock from [事项] -> [文件与改动] -> assert 0px width & action button jump!
+    await rightDock.locator('[data-testid="right-dock-tab-inspector"]').click()
     await inspector.waitFor({ state: 'visible', timeout: 5000 })
-    await threadWorkDock.waitFor({ state: 'hidden', timeout: 5000 })
-    await inspector.locator('[data-testid="right-dock-tab-work"]').click()
-    await threadWorkDock.waitFor({ state: 'visible', timeout: 5000 })
-    await inspector.waitFor({ state: 'hidden', timeout: 5000 })
+    const inspMetrics = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')?.getBoundingClientRect()
+      const fullBtn = document.querySelector('[data-testid="right-dock-fullwidth"]')?.getBoundingClientRect()
+      const closeBtn = document.querySelector('[data-testid="right-dock-close"]')?.getBoundingClientRect()
+      const tabBars = document.querySelectorAll('[data-testid="right-dock-tabs-bar"]').length
+      return { dock, fullBtn, closeBtn, tabBars }
+    })
+    const jumpDiffs = [
+      Math.abs((workMetrics.dock?.width ?? 0) - (inspMetrics.dock?.width ?? 0)),
+      Math.abs((workMetrics.fullBtn?.x ?? 0) - (inspMetrics.fullBtn?.x ?? 0)),
+      Math.abs((workMetrics.fullBtn?.y ?? 0) - (inspMetrics.fullBtn?.y ?? 0)),
+      Math.abs((workMetrics.closeBtn?.x ?? 0) - (inspMetrics.closeBtn?.x ?? 0)),
+      Math.abs((workMetrics.closeBtn?.y ?? 0) - (inspMetrics.closeBtn?.y ?? 0)),
+    ]
+    if (Math.max(...jumpDiffs) > 1 || inspMetrics.tabBars !== 1) {
+      assertions.push(`WorkbenchRightDock width/button jump detected between 事项 & 文件与改动: diffs=${JSON.stringify(jumpDiffs)} tabBars=${inspMetrics.tabBars}`)
+    }
 
-    // Narrow 960x720 overlay verification (zero horizontal overflow)
+    // Switch back to [事项]
+    await rightDock.locator('[data-testid="right-dock-tab-work"]').click()
+    await rightDock.locator('[data-testid="right-dock-slot-work"]').waitFor({ state: 'visible', timeout: 5000 })
+
+    // Narrow 960x720 overlay verification (zero horizontal overflow + zero vertical stacking)
     await page.setViewportSize({ width: 960, height: 720 })
     await page.waitForTimeout(80)
     const narrowDockOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (narrowDockOverflow) assertions.push('v2.1 thread-work-dock horizontal overflow at dark/960x720')
+    if (narrowDockOverflow) assertions.push('v2.1 workbench-right-dock horizontal overflow at dark/960x720')
+    const narrowDockLayoutViolations = await detectVerticalStackingAndOverflow(page)
+    if (narrowDockLayoutViolations.length > 0) assertions.push(`960x720 thread+dock layout violations: ${narrowDockLayoutViolations.join('; ')}`)
     const threadDockNarrowSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-dark-960x720.png')
     await page.screenshot({ path: threadDockNarrowSnap }); captured.push(threadDockNarrowSnap)
 
@@ -626,9 +836,9 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.screenshot({ path: threadDockLightSnap }); captured.push(threadDockLightSnap)
     await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
 
-    // Esc closes thread-work-dock cleanly without leaving session
+    // Esc closes WorkbenchRightDock cleanly without leaving session
     await page.keyboard.press('Escape')
-    await threadWorkDock.waitFor({ state: 'hidden', timeout: 5000 })
+    await rightDock.waitFor({ state: 'hidden', timeout: 5000 })
     await threadStageBar.waitFor({ state: 'visible', timeout: 5000 })
 
     // Mod+[ pops workbenchNavStack twice (L3 -> L2 -> L0) and restores memorized L0 zoom
@@ -650,14 +860,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.locator('[data-testid="ledger-list-view"]', { hasText: '记一个无需代码目录的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
 
     // Phase 4 E2E #1: Mod+J opens QuickSummonBar non-modally, native Tab traverses without trap, Esc restores exact prior focus
-    const s1InSidebar = page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first()
-    if (!(await s1InSidebar.isVisible().catch(() => false))) {
-      const expandBtn = page.locator('[data-testid="sidebar"] button.ws-tree-chevron[aria-label^="展开"]').first()
-      if (await expandBtn.isVisible().catch(() => false)) {
-        await expandBtn.click()
-      }
-    }
-    await s1InSidebar.click()
+    await openSessionFromSidebar(page, 's-1')
     const composerTa = page.locator('[data-testid="main-pane"] .composer-textarea')
     await composerTa.waitFor({ state: 'visible', timeout: 5000 })
     await composerTa.focus()
@@ -809,6 +1012,10 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     for (const fx of ['empty', 'offline', 'hydrating', 'approval', 'question']) {
       await page.goto(`${baseUrl}/?fixture=${fx}&theme=dark`, { waitUntil: 'networkidle' })
       await page.locator('[data-testid="work-ledger-view"]').waitFor({ state: 'visible', timeout: 10000 })
+      if (fx === 'offline') {
+        const offlineHostBtn = page.locator('[data-testid="global-statusbar"] [data-testid="sb-host-alert-slot"]')
+        await offlineHostBtn.waitFor({ state: 'visible', timeout: 5000 })
+      }
     }
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
   return { pageErrors, consoleErrors, assertions, captured }

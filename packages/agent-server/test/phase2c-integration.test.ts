@@ -1399,23 +1399,20 @@ describe('Phase 2C full integration wiring', () => {
       })
       assert.equal(fourthPoll.events.length, 0)
 
-      // deleteSession on DSH clears syntheticArtifactUpdates entry before throwing UNSUPPORTED_OPERATION
+      // deleteSession on DSH succeeds, clears syntheticArtifactUpdates, and tombstones the session (404 on events)
+      const delRes = await dshRuntime.deleteSession({ sessionId: 'dsh-art-1' })
+      assert.equal(delRes.ok, true)
       await assert.rejects(
-        () => dshRuntime.deleteSession({ sessionId: 'dsh-art-1' }),
+        () =>
+          dshRuntime.getSessionEvents({
+            sessionId: 'dsh-art-1',
+            sinceSeq: 0,
+          }),
         (err: unknown) =>
           typeof err === 'object' &&
           err !== null &&
           'code' in err &&
-          (err as { code: unknown }).code === 'UNSUPPORTED_OPERATION',
-      )
-      const afterDeletePoll = await dshRuntime.getSessionEvents({
-        sessionId: 'dsh-art-1',
-        sinceSeq: 0,
-      })
-      assert.equal(
-        afterDeletePoll.events.some((e) => e.kind === 'artifact_update'),
-        false,
-        'expected deleteSession to clear DSH syntheticArtifactUpdates entry',
+          (err as { code: unknown }).code === 'SESSION_NOT_FOUND',
       )
 
       // m2: hostRuntime.deleteSession invokes delegationService.forgetSession(sessionId)

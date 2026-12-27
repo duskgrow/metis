@@ -14,6 +14,7 @@ import type {
   ExternalEngineInfo,
   ExternalQuotaSnapshot,
   HostEngineAuthStatus,
+  HostNode,
   SessionItem,
 } from "./types";
 
@@ -86,6 +87,176 @@ export function resolveSessionQuotaSourceKey(
     }
   }
   return undefined;
+}
+
+export interface ResidentQuotaEntry {
+  readonly nodeId: string;
+  readonly hostName: string;
+  readonly isLocalHost: boolean;
+  readonly isActiveHost: boolean;
+  readonly sourceKey: string;
+  readonly displayName: string;
+  readonly snapshot: ProviderQuotaSnapshot;
+  readonly minRemainingPercent?: number;
+  readonly isLow: boolean;
+  readonly isExhausted: boolean;
+  readonly isAuthRequired: boolean;
+}
+
+export interface ResolveResidentQuotaParams {
+  readonly quotaByNodeSource?: Readonly<Record<string, ProviderQuotaSnapshot>>;
+  readonly activeHostId?: string | null;
+  readonly hosts: readonly Pick<HostNode, "id" | "name" | "isLocal" | "status">[];
+  readonly sessions: readonly Pick<
+    SessionItem,
+    "id" | "hostId" | "status" | "archived"
+  >[];
+  /** Threshold below or equal to which remaining quota is considered low (default 20). */
+  readonly lowThresholdPercent?: number;
+}
+
+function computeMinRemainingPercent(
+  snapshot: ProviderQuotaSnapshot,
+): number | undefined {
+  let minRemaining: number | undefined;
+  for (const pool of snapshot.pools) {
+    if (pool.informational) continue;
+    for (const meter of pool.meters) {
+      if (meter.status === "unavailable") continue;
+      const rem =
+        typeof meter.remainingPercent === "number" &&
+        Number.isFinite(meter.remainingPercent)
+          ? clampPct(meter.remainingPercent)
+          : typeof meter.usedPercent === "number" &&
+              Number.isFinite(meter.usedPercent)
+            ? clampPct(100 - meter.usedPercent)
+            : undefined;
+      if (rem !== undefined && (minRemaining === undefined || rem < minRemaining)) {
+        minRemaining = rem;
+      }
+    }
+  }
+  return minRemaining;
+}
+
+/**
+ * Resolve resident subscription quota entries for the global status bar,
+ * decoupled from `activeSession`:
+ *   1. Active host's ready / degraded / low / auth_required / ineligible snapshots
+ *      (preserving cached numeric pools while refreshing).
+ *   2. Remote hosts' low (<= 20%) or exhausted quota snapshots whenever those
+ *      remote hosts have active running/pending sessions.
+ */
+export function resolveResidentQuotaEntries(
+  params: ResolveResidentQuotaParams,
+): readonly ResidentQuotaEntry[] {
+  const { quotaByNodeSource, hosts, sessions } = params;
+  if (!quotaByNodeSource) return [];
+  const lowThreshold =
+    typeof params.lowThresholdPercent === "number" &&
+    Number.isFinite(params.lowThresholdPercent)
+      ? params.lowThresholdPercent
+      : 20;
+
+  const hostById = new Map<
+    string,
+    Pick<HostNode, "id" | "name" | "isLocal" | "status">
+  >();
+  for (const host of hosts) {
+    hostById.set(host.id, host);
+  }
+
+  const resolvedActiveHostId =
+    (params.activeHostId && hostById.has(params.activeHostId)
+      ? params.activeHostId
+      : undefined) ??
+    hosts.find((h) => h.isLocal)?.id ??
+    hosts.find((h) => h.status === "online")?.id ??
+    hosts[0]?.id;
+
+  const busyRemoteHostIds = new Set<string>();
+  for (const sess of sessions) {
+    if (sess.archived || !sess.hostId) continue;
+    if (
+      sess.status === "running" ||
+      sess.status === "approval" ||
+      sess.status === "question"
+    ) {
+      busyRemoteHostIds.add(sess.hostId);
+    }
+  }
+
+  const entries: ResidentQuotaEntry[] = [];
+  for (const [compositeKey, snapshot] of Object.entries(quotaByNodeSource)) {
+    const sepIdx = compositeKey.indexOf("::");
+    if (sepIdx <= 0) continue;
+    const nodeId = compositeKey.slice(0, sepIdx);
+    const sourceKey =
+      snapshot.sourceKey?.trim() || compositeKey.slice(sepIdx + 2);
+    if (!nodeId || !sourceKey) continue;
+
+    const host = hostById.get(nodeId);
+    const isActiveHost = nodeId === resolvedActiveHostId;
+    const minRemainingPercent = computeMinRemainingPercent(snapshot);
+    const isExhausted =
+      snapshot.pools.some((p) => !p.informational && p.state === "exhausted") ||
+      (minRemainingPercent !== undefined && minRemainingPercent <= 0);
+    const isLow =
+      isExhausted ||
+      (minRemainingPercent !== undefined && minRemainingPercent <= lowThreshold);
+    const isAuthRequired =
+      snapshot.status === "auth_required" || snapshot.status === "ineligible";
+    const hasNumericCache = minRemainingPercent !== undefined;
+
+    if (isActiveHost) {
+      const isReadyOrActionable =
+        snapshot.status === "ok" ||
+        snapshot.status === "degraded" ||
+        isAuthRequired ||
+        hasNumericCache;
+      if (!isReadyOrActionable) continue;
+      // Never surface an empty ok/degraded snapshot with zero measurable pools unless auth_required.
+      if (!isAuthRequired && !hasNumericCache && !isExhausted) continue;
+    } else {
+      if (!busyRemoteHostIds.has(nodeId)) continue;
+      if (!isLow) continue;
+    }
+
+    entries.push({
+      nodeId,
+      hostName: host?.name ?? nodeId,
+      isLocalHost: Boolean(host?.isLocal),
+      isActiveHost,
+      sourceKey,
+      displayName: snapshot.displayName?.trim() || snapshot.engineId || sourceKey,
+      snapshot,
+      ...(minRemainingPercent !== undefined ? { minRemainingPercent } : {}),
+      isLow,
+      isExhausted,
+      isAuthRequired,
+    });
+  }
+
+  const urgencyRank = (entry: ResidentQuotaEntry): number => {
+    if (entry.isExhausted) return 0;
+    if (entry.isAuthRequired) return 1;
+    if (entry.isLow) return 2;
+    return 3;
+  };
+
+  entries.sort((a, b) => {
+    if (a.isActiveHost !== b.isActiveHost) return a.isActiveHost ? -1 : 1;
+    const rankDiff = urgencyRank(a) - urgencyRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const remA = a.minRemainingPercent ?? Number.POSITIVE_INFINITY;
+    const remB = b.minRemainingPercent ?? Number.POSITIVE_INFINITY;
+    if (remA !== remB) return remA - remB;
+    const keyDiff = a.sourceKey.localeCompare(b.sourceKey);
+    if (keyDiff !== 0) return keyDiff;
+    return a.nodeId.localeCompare(b.nodeId);
+  });
+
+  return entries;
 }
 
 export function resolveSessionQuotaSnapshot(
@@ -421,15 +592,36 @@ export function upsertNodeQuotaSnapshot(
   }
   const key = quotaNodeSourceKey(nodeId, snapshot.sourceKey);
   const prev = state.quotaByNodeSource[key];
+  let effectiveSnapshot = snapshot;
+  if (
+    prev &&
+    prev.pools.length > 0 &&
+    snapshot.refreshing === true &&
+    snapshot.pools.length === 0 &&
+    snapshot.status === "unavailable"
+  ) {
+    effectiveSnapshot = {
+      ...snapshot,
+      status: prev.status,
+      pools: prev.pools,
+      ...(prev.tier && !snapshot.tier ? { tier: prev.tier } : {}),
+      ...(prev.capturedAtMs !== undefined && snapshot.capturedAtMs === undefined
+        ? { capturedAtMs: prev.capturedAtMs }
+        : {}),
+    };
+  }
   if (prev && opts?.onlyIfNewer) {
     const prevTs = Math.max(prev.fetchedAt ?? 0, prev.capturedAtMs ?? 0);
-    const nextTs = Math.max(snapshot.fetchedAt ?? 0, snapshot.capturedAtMs ?? 0);
+    const nextTs = Math.max(
+      effectiveSnapshot.fetchedAt ?? 0,
+      effectiveSnapshot.capturedAtMs ?? 0,
+    );
     if (nextTs <= prevTs) return false;
   }
-  if (prev && JSON.stringify(prev) === JSON.stringify(snapshot)) {
+  if (prev && JSON.stringify(prev) === JSON.stringify(effectiveSnapshot)) {
     return false;
   }
-  state.quotaByNodeSource[key] = snapshot;
+  state.quotaByNodeSource[key] = effectiveSnapshot;
   return true;
 }
 

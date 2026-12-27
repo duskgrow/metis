@@ -1021,18 +1021,12 @@ describe('Phase 1 Slice P1-C: Work write bus, isolation, atomic dispatch, triage
         byCwdDenied,
       )
 
-      // 3. P1-4: sweepStaleSidecarSessions on DSH (where deleteSession throws UNSUPPORTED_OPERATION)
-      //    must fall back to archiveSession({ sessionId, stopActivity: true }) + unbindSession
+      // 3. P1-4: sweepStaleSidecarSessions on DSH deletes & tombstones stale sidecar sessions
+      //    and hides their active bindings in sessions-meta.json
       const swept = await hostRuntime.sweepStaleSidecarSessions()
       assert.equal(swept, 2)
-      assert.deepEqual(
-        archivedSessions
-          .map((entry) => ({ sessionId: entry.sessionId, stopActivity: entry.stopActivity }))
-          .sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
-        [byCwd.sessionId, directSidecar.sessionId]
-          .sort()
-          .map((sessionId) => ({ sessionId, stopActivity: true })),
-      )
+      assert.equal(sessionPolicyRegistry.isSessionDeleted(byCwd.sessionId), true)
+      assert.equal(sessionPolicyRegistry.isSessionDeleted(directSidecar.sessionId), true)
       assert.equal(sessionPolicyRegistry.getSessionBinding(byCwd.sessionId), undefined)
       assert.equal(sessionPolicyRegistry.getSessionBinding(directSidecar.sessionId), undefined)
     } finally {

@@ -122,6 +122,72 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
   let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
   let hydrationApplied = false;
 
+  interface MockPendingDelete {
+    readonly undoId: string;
+    readonly sessionId: string;
+    readonly hostId: string;
+    readonly title: string;
+    readonly affectedIds: readonly string[];
+    readonly force?: boolean;
+    readonly expiresAtMs: number;
+    readonly wasActive: boolean;
+    readonly previousActiveSessionId: string | null;
+    readonly removedSessions: readonly { readonly index: number; readonly session: SessionItem }[];
+    readonly removedSubagentChildrenByParent: ReadonlyMap<
+      string,
+      readonly NonNullable<SessionItem["subagentChildren"]>[number][]
+    >;
+    timer?: ReturnType<typeof setTimeout>;
+  }
+  const mockPendingDeletes = new Map<string, MockPendingDelete>();
+
+  const syncMockPendingDeleteState = (): void => {
+    const ids = new Set<string>();
+    let latest: MockPendingDelete | undefined;
+    for (const rec of mockPendingDeletes.values()) {
+      for (const sid of rec.affectedIds) ids.add(sid);
+      latest = rec;
+    }
+    state.pendingDeleteSessionIds = ids.size > 0 ? Array.from(ids) : [];
+    state.lastPendingDelete = latest
+      ? {
+          undoId: latest.undoId,
+          sessionId: latest.sessionId,
+          hostId: latest.hostId,
+          title: latest.title,
+          affectedSessionIds: [...latest.affectedIds],
+          ...(latest.force ? { force: true } : {}),
+          expiresAtMs: latest.expiresAtMs,
+          wasActive: latest.wasActive,
+          previousActiveSessionId: latest.previousActiveSessionId,
+        }
+      : null;
+  };
+
+  const commitMockPendingDelete = (rec: MockPendingDelete): void => {
+    if (rec.timer !== undefined) {
+      clearTimeout(rec.timer);
+      rec.timer = undefined;
+    }
+    mockPendingDeletes.delete(rec.undoId);
+    for (const id of rec.affectedIds) {
+      delete state.messagesBySession[id];
+      delete state.pendingApprovalsBySession[id];
+      delete state.pendingQuestionsBySession[id];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[id];
+      }
+    }
+    if (
+      state.lastUndoArchive &&
+      rec.affectedIds.includes(state.lastUndoArchive.sessionId)
+    ) {
+      state.lastUndoArchive = null;
+    }
+    syncMockPendingDeleteState();
+    emit();
+  };
+
   const emit = (): void => {
     recomputeHostCounts(state);
     const copy = structuredClone(state);
@@ -641,13 +707,6 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       return { ok: true };
     },
     async deleteSession(sessionId, opts) {
-      if (!isAcpSessionId(sessionId)) {
-        return {
-          ok: false,
-          code: "UNSUPPORTED",
-          error: "原生会话暂不支持永久删除，请保留在已归档中",
-        };
-      }
       const target = state.sessions.find((s) => s.id === sessionId);
       if (!target) {
         return {
@@ -660,16 +719,56 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         return {
           ok: false,
           code: "SESSION_BUSY",
-          error: "会话正在运行，请先停止或确认强制删除",
+          requiresConfirm: true,
+          error: "会话正在运行，请先停止或确认删除",
         };
       }
       const descendantIds = collectSubagentDescendantIds(
         state.sessions,
         sessionId,
       );
-      const affectedSet = new Set<string>([sessionId, ...descendantIds]);
+      const affectedIds = [sessionId, ...descendantIds];
+      const affectedSet = new Set<string>(affectedIds);
       const prevSessions = [...state.sessions];
-      state.sessions = state.sessions
+      const forceStopRunning = Boolean(
+        opts?.force && isSubtreeBusy(state.sessions, sessionId),
+      );
+      const removedSessions: Array<{ readonly index: number; readonly session: SessionItem }> = [];
+      const removedSubagentChildrenByParent = new Map<
+        string,
+        readonly NonNullable<SessionItem["subagentChildren"]>[number][]
+      >();
+
+      prevSessions.forEach((sess, index) => {
+        if (affectedSet.has(sess.id)) {
+          const isBusy =
+            sess.status === "running" ||
+            sess.status === "approval" ||
+            sess.status === "question";
+          if (forceStopRunning && isBusy) {
+            delete state.pendingApprovalsBySession[sess.id];
+            delete state.pendingQuestionsBySession[sess.id];
+            removedSessions.push({
+              index,
+              session: { ...sess, status: "idle" },
+            });
+          } else {
+            removedSessions.push({ index, session: sess });
+          }
+        } else if (sess.subagentChildren?.some((c) => affectedSet.has(c.id))) {
+          removedSubagentChildrenByParent.set(
+            sess.id,
+            sess.subagentChildren.filter((c) => affectedSet.has(c.id)),
+          );
+        }
+      });
+
+      const previousActiveSessionId = state.activeSessionId;
+      const wasActive = Boolean(
+        previousActiveSessionId && affectedSet.has(previousActiveSessionId),
+      );
+
+      state.sessions = prevSessions
         .filter((s) => !affectedSet.has(s.id))
         .map((s) => {
           if (!s.subagentChildren?.some((c) => affectedSet.has(c.id))) {
@@ -682,20 +781,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
             ),
           };
         });
-      for (const id of affectedSet) {
-        delete state.messagesBySession[id];
-        delete state.pendingApprovalsBySession[id];
-        delete state.pendingQuestionsBySession[id];
-        if (state.queuedMessagesBySession) {
-          delete state.queuedMessagesBySession[id];
-        }
-      }
-      if (
-        state.lastUndoArchive &&
-        affectedSet.has(state.lastUndoArchive.sessionId)
-      ) {
-        state.lastUndoArchive = null;
-      }
+
       const transition = reconcileActiveSession(state, {
         affectedSessionIds: affectedSet,
         prevSessions,
@@ -703,8 +789,92 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (transition.changed && transition.nextActiveSession) {
         clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
+
+      if (opts?.immediate === true) {
+        for (const id of affectedSet) {
+          delete state.messagesBySession[id];
+          delete state.pendingApprovalsBySession[id];
+          delete state.pendingQuestionsBySession[id];
+          if (state.queuedMessagesBySession) {
+            delete state.queuedMessagesBySession[id];
+          }
+        }
+        if (
+          state.lastUndoArchive &&
+          affectedSet.has(state.lastUndoArchive.sessionId)
+        ) {
+          state.lastUndoArchive = null;
+        }
+        emit();
+        return { ok: true };
+      }
+
+      const undoId = nextId("del");
+      const rec: MockPendingDelete = {
+        undoId,
+        sessionId,
+        hostId: target.hostId,
+        title: target.title || "未命名对话",
+        affectedIds,
+        ...(opts?.force ? { force: true } : {}),
+        expiresAtMs: Date.now() + 5_000,
+        wasActive,
+        previousActiveSessionId,
+        removedSessions,
+        removedSubagentChildrenByParent,
+      };
+      mockPendingDeletes.set(undoId, rec);
+      rec.timer = setTimeout(() => commitMockPendingDelete(rec), 5_000);
+      rec.timer.unref?.();
+      syncMockPendingDeleteState();
       emit();
-      return { ok: true };
+      return { ok: true, undoId };
+    },
+    async undoDeleteSession(undoId) {
+      const targetUndoId = undoId ?? state.lastPendingDelete?.undoId;
+      if (!targetUndoId) return false;
+      const rec = mockPendingDeletes.get(targetUndoId);
+      if (!rec) return false;
+      if (rec.timer !== undefined) {
+        clearTimeout(rec.timer);
+        rec.timer = undefined;
+      }
+      mockPendingDeletes.delete(targetUndoId);
+      const existingIds = new Set(state.sessions.map((s) => s.id));
+      const nextSessions = [...state.sessions];
+      for (const { index, session } of [...rec.removedSessions].sort(
+        (a, b) => a.index - b.index,
+      )) {
+        if (existingIds.has(session.id)) continue;
+        nextSessions.splice(Math.max(0, Math.min(index, nextSessions.length)), 0, session);
+        existingIds.add(session.id);
+      }
+      for (let i = 0; i < nextSessions.length; i += 1) {
+        const sess = nextSessions[i]!;
+        const restoredChildren = rec.removedSubagentChildrenByParent.get(sess.id);
+        if (!restoredChildren || restoredChildren.length === 0) continue;
+        const prevChildren = sess.subagentChildren ?? [];
+        const childIds = new Set(prevChildren.map((c) => c.id));
+        nextSessions[i] = {
+          ...sess,
+          subagentChildren: [
+            ...prevChildren,
+            ...restoredChildren.filter((c) => !childIds.has(c.id)),
+          ],
+        };
+      }
+      state.sessions = nextSessions;
+      if (rec.wasActive) {
+        state.activeSessionId = rec.sessionId;
+      }
+      syncMockPendingDeleteState();
+      emit();
+      return true;
+    },
+    async flushPendingDeletes() {
+      for (const rec of Array.from(mockPendingDeletes.values())) {
+        commitMockPendingDelete(rec);
+      }
     },
     async undoArchiveSession() {
       const sid = state.lastUndoArchive?.sessionId;
@@ -1931,6 +2101,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       return () => {
         listeners.delete(listener);
       };
+    },
+    dispose() {
+      if (hydrationTimer !== undefined) {
+        clearTimeout(hydrationTimer);
+        hydrationTimer = undefined;
+      }
+      for (const rec of Array.from(mockPendingDeletes.values())) {
+        commitMockPendingDelete(rec);
+      }
     },
   };
   return bridge;

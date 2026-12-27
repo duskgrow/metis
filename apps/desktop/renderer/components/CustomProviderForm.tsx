@@ -5,6 +5,7 @@ import type {
   ConfigurableProviderInfo,
   CustomProviderWireApi,
 } from "../bridge/types";
+import { MetisSelect } from "./primitives/index";
 
 export interface CustomProviderFormProps {
   nodeId: string;
@@ -228,18 +229,18 @@ export function CustomProviderForm({
         <label className="st-field-label" htmlFor="cp-api">
           接口协议
         </label>
-        <select
+        <MetisSelect
           id="cp-api"
           className="st-select st-field-grow"
+          aria-label="接口协议"
+          size="sm"
           value={api}
-          onChange={(e) => setApi(e.target.value as CustomProviderWireApi)}
-        >
-          {API_OPTIONS.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
+          options={API_OPTIONS.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+          }))}
+          onChange={(nextApi) => setApi(nextApi)}
+        />
         <label className="st-field-label" htmlFor="cp-url">
           Base URL
         </label>

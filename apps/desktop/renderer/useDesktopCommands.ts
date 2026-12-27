@@ -1,7 +1,10 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import { getExtraSessionConfigOptions } from "@metis/client-core/config-options";
 import { pathBaseName, workspaceGitKey } from "./bridge/path-utils";
-import { resolveSessionQuotaSourceKey } from "./bridge/quota-store";
+import {
+  resolveResidentQuotaEntries,
+  resolveSessionQuotaSourceKey,
+} from "./bridge/quota-store";
 import type {
   CanvasMode,
   DesktopSnapshot,
@@ -41,13 +44,35 @@ import type { CommandDefinition, FocusRegionId } from "./keyboard/types";
 
 const OFF_EFFORT_SET = new Set(["off", "false", "none", "disabled"]);
 
+function hasResidentOrSessionQuota(
+  snapshot: DesktopSnapshot,
+  activeSession: SessionItem | null,
+): boolean {
+  const effectiveHostId =
+    activeSession?.hostId ??
+    snapshot.hosts.find((h) => h.isLocal && h.status === "online")?.id ??
+    snapshot.hosts.find((h) => h.status === "online")?.id ??
+    snapshot.hosts[0]?.id ??
+    null;
+  const resident = resolveResidentQuotaEntries({
+    quotaByNodeSource: snapshot.quotaByNodeSource,
+    activeHostId: effectiveHostId,
+    hosts: snapshot.hosts,
+    sessions: snapshot.sessions,
+  });
+  if (resident.length > 0) return true;
+  return Boolean(
+    resolveSessionQuotaSourceKey(activeSession, snapshot.quotaByNodeSource),
+  );
+}
+
 export interface DesktopCommandBindings {
   bridge: RendererBridge;
   snapshot: DesktopSnapshot;
   activeSession: SessionItem | null;
   activeNodeId: string;
   activeWorkspaceId: string;
-  primaryTab: PrimaryTab | "archive";
+  primaryTab: PrimaryTab;
   canvasMode?: CanvasMode;
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
@@ -69,7 +94,6 @@ export interface DesktopCommandBindings {
   onToggleViewportContext?: () => void;
   onNavBack?: () => void;
   canNavBack?: boolean;
-  toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setInspectorTab?: (tab: InspectorTab) => void;
@@ -492,25 +516,6 @@ export function createDesktopCommands(
         defaultBindings: ["mod+b"],
         inputSafe: true,
         run: () => ref.current.setSidebarOpen((v) => !v),
-      },
-      {
-        id: "view.archive",
-        title: "打开已归档会话",
-        category: "导航",
-        description: "查看、恢复或清理已归档的历史会话",
-        keywords: [
-          "archive",
-          "archived",
-          "history",
-          "restore",
-          "已归档",
-          "归档",
-          "历史",
-          "恢复",
-        ],
-        defaultBindings: ["mod+shift+h"],
-        inputSafe: true,
-        run: () => ref.current.toggleArchiveView?.(),
       },
       {
         id: "session.new",
@@ -1372,19 +1377,17 @@ export function createDesktopCommands(
         ? [
             {
               id: "chord.quota",
-              title: "查看当前引擎配额",
+              title: "查看订阅配额",
               chordLabel: "配额",
               category: "视图" as const,
-              description: "展开或关闭底部状态栏配额详情弹层",
+              description: "展开或关闭底部状态栏常驻订阅配额详情弹层",
               keywords: ["quota", "usage", "limit", "配额", "额度"],
               defaultBindings: ["g q"] as readonly string[],
               when: (ctx: { hasOverlay: boolean }) =>
                 !ctx.hasOverlay &&
-                Boolean(
-                  resolveSessionQuotaSourceKey(
-                    ref.current.activeSession,
-                    ref.current.snapshot.quotaByNodeSource,
-                  ),
+                hasResidentOrSessionQuota(
+                  ref.current.snapshot,
+                  ref.current.activeSession,
                 ),
               run: () => {
                 window.dispatchEvent(
@@ -1586,11 +1589,9 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       !isSubagentSession &&
       (bindings.activeSession.isWorktree || activeGitStatus?.isWorktree),
   );
-  const hasActiveQuota = Boolean(
-    resolveSessionQuotaSourceKey(
-      bindings.activeSession,
-      bindings.snapshot.quotaByNodeSource,
-    ),
+  const hasActiveQuota = hasResidentOrSessionQuota(
+    bindings.snapshot,
+    bindings.activeSession,
   );
   const hasActivePlan = Boolean(
     bindings.activeSession &&

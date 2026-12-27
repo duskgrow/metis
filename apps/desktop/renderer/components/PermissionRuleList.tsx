@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, ShieldAlert, Trash2 } from "lucide-react";
 import type { MetisCapabilityId, MetisPermissionRule } from "../bridge/types";
+import { MetisSelect } from "./primitives/index";
 import {
   EFFECT_OPTIONS,
   MATCH_FIELD_OPTIONS,
@@ -193,25 +194,23 @@ export function PermissionRuleList({
               <div className="st-rule-drawer">
                 <div className="st-field-grid">
                   <label className="st-field-label">能力</label>
-                  <select
+                  <MetisSelect
                     className="st-select st-field-grow"
                     aria-label={`${ariaPrefix}能力`}
+                    size="sm"
                     disabled={readOnly || lockConfigFields}
                     value={row.capability}
-                    onChange={(e) => {
-                      const nextCap = e.target.value as MetisCapabilityId;
+                    options={getCapabilityOptionsForRule(row.capability).map((c) => ({
+                      value: c.id as MetisCapabilityId,
+                      label: c.label === c.id ? c.id : `${c.label} (${c.id})`,
+                    }))}
+                    onChange={(nextCap) => {
                       onUpdate(row.key, {
                         capability: nextCap,
                         matchField: defaultMatchFieldForCapability(nextCap),
                       });
                     }}
-                  >
-                    {getCapabilityOptionsForRule(row.capability).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.label === c.id ? c.id : `${c.label} (${c.id})`}
-                      </option>
-                    ))}
-                  </select>
+                  />
 
                   <span className="st-field-label">权限效果</span>
                   <div className="st-seg" role="group" aria-label={`${ariaPrefix}权限效果`}>
@@ -234,17 +233,19 @@ export function PermissionRuleList({
 
                   <label className="st-field-label">匹配条件</label>
                   <div className="st-inline-form st-field-grow">
-                    <select
+                    <MetisSelect
                       className="st-select st-rule-match-select"
                       aria-label={`${ariaPrefix}匹配类型`}
+                      size="sm"
+                      minMenuWidth={132}
                       disabled={readOnly || lockConfigFields}
                       value={row.matchField}
-                      onChange={(e) => onUpdate(row.key, { matchField: e.target.value as RuleMatchField })}
-                    >
-                      {MATCH_FIELD_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>{opt.label}</option>
-                      ))}
-                    </select>
+                      options={MATCH_FIELD_OPTIONS.map((opt) => ({
+                        value: opt.id as RuleMatchField,
+                        label: opt.label,
+                      }))}
+                      onChange={(nextField) => onUpdate(row.key, { matchField: nextField })}
+                    />
                     <input
                       type="text"
                       className="st-input st-input-grow mono"

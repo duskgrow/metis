@@ -161,6 +161,50 @@ function normalizeSingleAnswerItem(
   };
 }
 
+function parseSemanticPrefixString(
+  raw: string,
+): { readonly selected: string[]; readonly custom?: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const customOnlyPrefix = "[Custom Answer — No Preset Option Selected]:";
+  if (trimmed.startsWith(customOnlyPrefix)) {
+    const custom = trimmed.slice(customOnlyPrefix.length).trim();
+    return custom ? { selected: [], custom } : null;
+  }
+  const singlePrefix = "[Selected Option]:";
+  const multiPrefix = "[Selected Options]:";
+  const supplementMarker = "[Additional User Supplement / Constraint]:";
+  let rest = "";
+  let isMulti = false;
+  if (trimmed.startsWith(singlePrefix)) {
+    rest = trimmed.slice(singlePrefix.length);
+  } else if (trimmed.startsWith(multiPrefix)) {
+    rest = trimmed.slice(multiPrefix.length);
+    isMulti = true;
+  } else {
+    return null;
+  }
+  const suppIdx = rest.indexOf(supplementMarker);
+  const selPart = (suppIdx >= 0 ? rest.slice(0, suppIdx) : rest).trim();
+  const customPart =
+    suppIdx >= 0
+      ? rest.slice(suppIdx + supplementMarker.length).trim()
+      : undefined;
+  const selected = isMulti
+    ? selPart
+        .split(/\s*[,，]\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : selPart
+      ? [selPart]
+      : [];
+  if (selected.length === 0 && !customPart) return null;
+  return {
+    selected,
+    ...(customPart ? { custom: customPart } : {}),
+  };
+}
+
 export function normalizeQuestionAnswer(
   questionId: string,
   rawAnswer: unknown,
@@ -257,9 +301,24 @@ export function normalizeQuestionAnswer(
   }
 
   const text = typeof input === "string" ? input : String(input ?? "");
-  const firstItem: QuestionAnswerItem = firstOptionLabels.includes(text)
-    ? { id: defaultId, selected: [text] }
-    : { id: defaultId, selected: [], ...(text.length > 0 ? { custom: text } : {}) };
+  const semanticParsed = parseSemanticPrefixString(text);
+  let firstItem: QuestionAnswerItem;
+  if (semanticParsed) {
+    const mapped = mapSelectionsForQuestion(
+      semanticParsed.selected,
+      semanticParsed.custom,
+      firstOptionLabels,
+    );
+    firstItem = {
+      id: defaultId,
+      selected: mapped.selected,
+      ...(mapped.custom !== undefined ? { custom: mapped.custom } : {}),
+    };
+  } else {
+    firstItem = firstOptionLabels.includes(text)
+      ? { id: defaultId, selected: [text] }
+      : { id: defaultId, selected: [], ...(text.length > 0 ? { custom: text } : {}) };
+  }
   if (questions.length > 1) {
     return {
       answers: [

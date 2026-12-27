@@ -7,7 +7,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Check, Folder, Maximize2, Minimize2, X } from "lucide-react";
+import { AlertTriangle, Check, Folder, X } from "lucide-react";
 import {
   createDefaultGraphViewportMemory,
   popWorkbenchNavStop,
@@ -25,7 +25,12 @@ import {
 } from "./bridge/composer-drafts";
 import { diffRevisionKey } from "./bridge/dsh-normalizers";
 import { isAcpSessionId } from "./bridge/electron-acp";
-import { computeRootWorkspaceSessionStats } from "./bridge/session-tree";
+import {
+  collectSubagentDescendantIds,
+  computeRootWorkspaceSessionStats,
+  isBusySessionStatus,
+  isSubtreeBusy,
+} from "./bridge/session-tree";
 import { workspaceGitKey } from "./bridge/electron-actions";
 import {
   pathBaseName,
@@ -61,7 +66,6 @@ import type {
   WorkStatus,
 } from "./bridge/types";
 import type { DiffCommentPayload } from "./bridge/types-session";
-import { ArchiveView } from "./components/ArchiveView";
 import {
   OPEN_ARTIFACT_EVENT,
   type FocusedArtifactTarget,
@@ -72,6 +76,7 @@ import {
   type OpenEngineAuthEventDetail,
 } from "./components/auth-display-utils";
 import { findNextPendingAttention } from "./components/attention-summary";
+import { DeleteConfirmModal } from "./components/ArchiveConfirmModal";
 import { ChordHint } from "./components/ChordHint";
 import { CommandPalette } from "./components/CommandPalette";
 import {
@@ -85,6 +90,7 @@ import { GlobalStatusBar } from "./components/GlobalStatusBar";
 import {
   buildFocusedFileTarget,
   InspectorPane,
+  resolveVisibleInspectorTabs,
   type AvailableTurn,
   type FocusedDiffTarget,
   type FocusedFileTarget,
@@ -143,6 +149,7 @@ import {
   type WorkFrictionPayload,
 } from "./components/WorkFrictionConfirm";
 import { WorkStageDrawer } from "./components/WorkGlassCard";
+import { WorkbenchRightDock } from "./components/WorkbenchRightDock";
 import { WORK_STATUS_LABEL } from "./components/work-view-utils";
 import {
   createQueuedCaptureUndoController,
@@ -158,12 +165,9 @@ import {
 } from "./components/WorkLedgerView";
 import { WorktreeCreateModal } from "./components/WorktreeCreateModal";
 import { WorktreeRemoveConfirmModal } from "./components/WorktreeRemoveConfirmModal";
-import { CapabilityPacksModal } from "./components/CapabilityPacksModal";
 import {
-  DEFAULT_CAPABILITY_PACKS,
   collectHostWorkMap,
   extractWorkWorkspaces,
-  isCapabilityPackInstalled,
 } from "./components/bridge-view-utils";
 import {
   KeyboardProvider,
@@ -393,7 +397,6 @@ function DesktopWorkspace({
 }: ShellProps) {
   const { bridge, theme, setTheme } = useMetisBridge();
   const kb = useKeyboard();
-  const [openedArchivedFromView, setOpenedArchivedFromView] = useState(false);
   const primaryTab: PrimaryTab =
     canvasMode === "work_ledger" || canvasMode === "work_item"
       ? "work"
@@ -401,7 +404,6 @@ function DesktopWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [diffOpen, setDiffOpen] = useState(false);
   const [threadWorkDockOpen, setThreadWorkDockOpen] = useState(false);
-  const [threadWorkDockWide, setThreadWorkDockWide] = useState(false);
   const [threadWorkDockRefreshSeq, setThreadWorkDockRefreshSeq] = useState(0);
   const [threadFrictionRequest, setThreadFrictionRequest] = useState<{
     readonly hostId: string;
@@ -521,8 +523,6 @@ function DesktopWorkspace({
   selectedWorkIdRef.current = selectedWorkId;
   const selectedWorkHostIdRef = useRef<string | null>(selectedWorkHostId);
   selectedWorkHostIdRef.current = selectedWorkHostId;
-  const [packsModalOpen, setPacksModalOpen] = useState(false);
-  const [packsNodeId, setPacksNodeId] = useState("");
   const [workspaceHighlightNonce, setWorkspaceHighlightNonce] = useState(0);
   const [dismissedUndoId, setDismissedUndoId] = useState<string | null>(null);
   const commentSeqRef = useRef(0);
@@ -692,31 +692,6 @@ function DesktopWorkspace({
     activeNodeId &&
       snapshot.hosts.find((h) => h.id === activeNodeId)?.status === "online",
   );
-  const activeHostWorkState = activeNodeId
-    ? snapshot.workByNode?.[activeNodeId]
-    : undefined;
-  const activeHostPacks = activeHostWorkState?.bridge?.installedPacks;
-  const codeWorkspaceEnabled = isCapabilityPackInstalled(
-    activeHostPacks,
-    "code_workspace",
-  );
-  const installedPacksCount = useMemo(() => {
-    const packs =
-      activeHostPacks && activeHostPacks.length > 0
-        ? activeHostPacks
-        : DEFAULT_CAPABILITY_PACKS;
-    return packs.filter((p) => p.installed).length;
-  }, [activeHostPacks]);
-  const effectivePacksNodeId =
-    packsNodeId && snapshot.hosts.some((h) => h.id === packsNodeId)
-      ? packsNodeId
-      : activeNodeId;
-  const modalPacks = useMemo(() => {
-    const packs = effectivePacksNodeId
-      ? snapshot.workByNode?.[effectivePacksNodeId]?.bridge?.installedPacks
-      : undefined;
-    return packs && packs.length > 0 ? packs : DEFAULT_CAPABILITY_PACKS;
-  }, [effectivePacksNodeId, snapshot.workByNode]);
   const selectedWorkEntry = useMemo(() => {
     if (!selectedWorkId) return null;
     if (selectedWorkHostId) {
@@ -818,18 +793,6 @@ function DesktopWorkspace({
     if (!boundWorkId) return null;
     return collectHostWorkMap(hostWorkState).get(boundWorkId) ?? null;
   }, [activeSession, snapshot.workByNode]);
-
-  useEffect(() => {
-    if (!codeWorkspaceEnabled) {
-      if (terminalOpen) setTerminalOpen(false);
-      if (inspectorTab !== "artifacts") setInspectorTab("artifacts");
-      if (canvasMode !== "session" && diffOpen) {
-        setDiffOpen(false);
-        setInspectorFull(false);
-        setInspectorOverride(null);
-      }
-    }
-  }, [canvasMode, codeWorkspaceEnabled, diffOpen, inspectorTab, terminalOpen]);
 
   const gitStatusByCwdRef = useRef(snapshot.gitStatusByCwd);
   gitStatusByCwdRef.current = snapshot.gitStatusByCwd;
@@ -1207,7 +1170,6 @@ function DesktopWorkspace({
       if (resolved) {
         threadWorkDockOpenRef.current = false;
         setThreadWorkDockOpen(false);
-        setThreadWorkDockWide(false);
       } else {
         setInspectorFull(false);
         setInspectorOverride(null);
@@ -1228,7 +1190,6 @@ function DesktopWorkspace({
   const closeThreadWorkDock = useCallback(() => {
     threadWorkDockOpenRef.current = false;
     setThreadWorkDockOpen(false);
-    setThreadWorkDockWide(false);
   }, []);
 
   const toggleThreadWorkDock = useCallback(() => {
@@ -1240,18 +1201,15 @@ function DesktopWorkspace({
       setDiffOpen(false);
       setInspectorFull(false);
       setInspectorOverride(null);
-    } else {
-      setThreadWorkDockWide(false);
     }
   }, []);
 
   const switchThreadDockToInspector = useCallback(() => {
     threadWorkDockOpenRef.current = false;
     setThreadWorkDockOpen(false);
-    setThreadWorkDockWide(false);
-    setInspectorTab(codeWorkspaceEnabled ? "diff" : "artifacts");
+    setInspectorTab("diff");
     setDiffOpenScoped(true);
-  }, [codeWorkspaceEnabled, setDiffOpenScoped]);
+  }, [setDiffOpenScoped]);
 
   const effectiveOverviewHostId =
     hostScope !== "all" && snapshot.hosts.some((h) => h.id === hostScope)
@@ -1306,7 +1264,6 @@ function DesktopWorkspace({
 
   const applyNavStop = useCallback(
     (stop: WorkbenchNavStop) => {
-      setOpenedArchivedFromView(false);
       if (stop.layer === "L0_overview") {
         setLedgerTab(stop.ledgerTab);
         setGraphViewport(stop.viewport);
@@ -1360,7 +1317,6 @@ function DesktopWorkspace({
   const openWorkLedger = useCallback(() => {
     setSelectedWorkId(null);
     setSelectedWorkHostId(null);
-    setOpenedArchivedFromView(false);
     setCanvasMode("work_ledger");
     if (effectiveOverviewHostId) {
       if (bridge.loadWorkDigest)
@@ -1397,7 +1353,6 @@ function DesktopWorkspace({
       }
       setSelectedWorkId(workId);
       setSelectedWorkHostId(activeSession?.hostId ?? null);
-      setOpenedArchivedFromView(false);
       setCanvasMode("work_item");
     },
     [activeSession?.hostId, applyNavStop, setCanvasMode],
@@ -1447,7 +1402,6 @@ function DesktopWorkspace({
       setLedgerTab("graph");
       setSelectedWorkId(null);
       setSelectedWorkHostId(null);
-      setOpenedArchivedFromView(false);
       setCanvasMode("work_ledger");
     },
     [hostScope, setCanvasMode],
@@ -1485,13 +1439,11 @@ function DesktopWorkspace({
     setLedgerTab("graph");
     setSelectedWorkId(null);
     setSelectedWorkHostId(null);
-    setOpenedArchivedFromView(false);
     setCanvasMode("work_ledger");
   }, [hostScope, setCanvasMode, snapshot.sessions, snapshot.workByNode]);
 
   const handleOpenWorkInspector = useCallback(
     (target: WorkInspectorTarget) => {
-      if (!codeWorkspaceEnabled) return;
       setInspectorOverride({
         hostId: target.hostId,
         cwd: target.cwd,
@@ -1501,12 +1453,11 @@ function DesktopWorkspace({
       setDiffOpenScoped(true);
       requestAnimationFrame(() => kb.focusRegion("inspector"));
     },
-    [codeWorkspaceEnabled, kb, setDiffOpenScoped],
+    [kb, setDiffOpenScoped],
   );
 
   const selectPrimaryTab = useCallback(
     (tab: PrimaryTab) => {
-      setOpenedArchivedFromView(false);
       if (tab === "work") {
         setCanvasMode(selectedWorkId ? "work_item" : "work_ledger");
         if (effectiveOverviewHostId) {
@@ -1575,7 +1526,6 @@ function DesktopWorkspace({
       }
       setSelectedWorkId(workId);
       setSelectedWorkHostId(resolvedHostId);
-      setOpenedArchivedFromView(false);
       setCanvasMode(workId ? "work_item" : "work_ledger");
       const targetHostId = resolvedHostId || effectiveOverviewHostId;
       if (targetHostId) {
@@ -1594,91 +1544,6 @@ function DesktopWorkspace({
       snapshot.workByNode,
     ],
   );
-  const handleOpenPacks = useCallback(
-    (hostId?: string) => {
-      const target =
-        hostId && snapshot.hosts.some((h) => h.id === hostId)
-          ? hostId
-          : activeNodeId;
-      setCmdOpen(false);
-      setSettingsOpen(false);
-      kb.setShortcutSheetOpen(false);
-      setPacksNodeId(target);
-      setPacksModalOpen(true);
-      if (target && bridge.loadWorkBridge && !snapshot.workByNode?.[target]?.bridge) {
-        void bridge.loadWorkBridge(target);
-      }
-    },
-    [activeNodeId, bridge, kb, setCmdOpen, setSettingsOpen, snapshot.hosts, snapshot.workByNode],
-  );
-  const toggleArchiveView = useCallback(() => {
-    setCanvasMode((cur) => (cur === "archive" ? "work_ledger" : "archive"));
-    setOpenedArchivedFromView(false);
-  }, [setCanvasMode]);
-  const openArchivedSessionFromView = useCallback(
-    (sessionId: string) => {
-      setCanvasMode("session");
-      setOpenedArchivedFromView(true);
-      void bridge.selectSession(sessionId);
-    },
-    [bridge, setCanvasMode],
-  );
-  const returnToArchiveView = useCallback(() => {
-    setOpenedArchivedFromView(false);
-    setCanvasMode("archive");
-  }, [setCanvasMode]);
-
-  useEffect(() => {
-    if (openedArchivedFromView && activeSession && !activeSession.archived) {
-      setOpenedArchivedFromView(false);
-    }
-  }, [activeSession, openedArchivedFromView]);
-
-  useEffect(() => {
-    if (
-      canvasMode !== "session" ||
-      !openedArchivedFromView ||
-      !activeSession?.archived
-    ) {
-      return;
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key !== "Escape") return;
-      if (kb.activeRegion !== "stream") return;
-      if (kb.hasOverlay || kb.shortcutSheetOpen || kb.pendingChord) return;
-      const activeEl = document.activeElement;
-      if (
-        activeEl &&
-        (activeEl.tagName === "INPUT" ||
-          activeEl.tagName === "TEXTAREA" ||
-          activeEl.tagName === "SELECT" ||
-          (activeEl as HTMLElement).isContentEditable)
-      ) {
-        return;
-      }
-      if (
-        document.querySelector(
-          ".modal-backdrop, .popover-menu, .session-context-menu",
-        )
-      ) {
-        return;
-      }
-      e.preventDefault();
-      setOpenedArchivedFromView(false);
-      setCanvasMode("archive");
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    canvasMode,
-    activeSession?.archived,
-    kb.activeRegion,
-    kb.hasOverlay,
-    kb.pendingChord,
-    kb.shortcutSheetOpen,
-    openedArchivedFromView,
-  ]);
 
   const openSettings = useCallback(
     (tab: SettingsTab = "models", provider?: string) => {
@@ -1753,30 +1618,64 @@ function DesktopWorkspace({
     },
     [bridge],
   );
+  const [deleteConfirmSession, setDeleteConfirmSession] =
+    useState<SessionItem | null>(null);
   const handleDeleteSession = useCallback(
     async (
       sessionId: string,
-    ): Promise<{ ok: boolean; code?: string; error?: string }> => {
+      opts?: { readonly force?: boolean },
+    ): Promise<{
+      ok: boolean;
+      code?: string;
+      requiresConfirm?: boolean;
+      error?: string;
+    }> => {
       if (!bridge.deleteSession) {
         return {
           ok: false,
           code: "UNSUPPORTED",
-          error: "当前环境不支持永久删除会话",
+          error: "当前环境不支持删除对话",
         };
       }
-      const res = await bridge.deleteSession(sessionId, { force: true });
-      if (res.ok && openedArchivedFromView && activeSession?.id === sessionId) {
-        setOpenedArchivedFromView(false);
-        setCanvasMode("archive");
+      const target =
+        snapshot.sessions.find((s) => s.id === sessionId) ?? null;
+      if (!opts?.force && target && isSubtreeBusy(snapshot.sessions, sessionId)) {
+        setDeleteConfirmSession(target);
+        return {
+          ok: false,
+          code: "SESSION_BUSY",
+          requiresConfirm: true,
+          error: "会话正在运行，请先停止或确认删除",
+        };
+      }
+      const res = await bridge.deleteSession(
+        sessionId,
+        opts?.force ? { force: true } : undefined,
+      );
+      if (res.requiresConfirm && target) {
+        setDeleteConfirmSession(target);
       }
       return res;
     },
-    [activeSession?.id, bridge, openedArchivedFromView],
+    [bridge, snapshot.sessions],
   );
-  const activeUndoId = snapshot.lastUndoArchive?.undoId ?? null;
-  const handleDismissUndoArchive = useCallback(() => {
+  const activeUndoId =
+    snapshot.lastPendingDelete?.undoId ??
+    snapshot.lastUndoArchive?.undoId ??
+    null;
+  const handleDismissUndo = useCallback(() => {
     if (activeUndoId) setDismissedUndoId(activeUndoId);
   }, [activeUndoId]);
+  const handleUndoDelete = useCallback(
+    (undoId?: string) => {
+      const targetId = undoId ?? snapshot.lastPendingDelete?.undoId;
+      if (targetId) {
+        setDismissedUndoId(targetId);
+      }
+      void bridge.undoDeleteSession?.(targetId);
+    },
+    [bridge, snapshot.lastPendingDelete?.undoId],
+  );
   const handleUndoArchive = useCallback(
     (sessionId?: string) => {
       if (snapshot.lastUndoArchive?.undoId) {
@@ -1913,13 +1812,13 @@ function DesktopWorkspace({
   }, [quickSummonOpen, sidecarOpen, sidecarViewportOverride]);
 
   useEffect(() => {
-    if (snapshot.lastUndoArchive?.undoId) {
+    if (snapshot.lastPendingDelete?.undoId || snapshot.lastUndoArchive?.undoId) {
       setCustomUndoToast((prev) => {
         if (prev) captureUndoControllerRef.current?.dismiss(prev.id);
         return null;
       });
     }
-  }, [snapshot.lastUndoArchive?.undoId]);
+  }, [snapshot.lastPendingDelete?.undoId, snapshot.lastUndoArchive?.undoId]);
 
   const passiveViewportHint = useMemo<SidecarViewportHintDto | null>(() => {
     const workspace =
@@ -2013,8 +1912,7 @@ function DesktopWorkspace({
   );
 
   const isCompactHeight = viewportSize.height < 840;
-  const bothBottomPanesOpen =
-    codeWorkspaceEnabled && terminalOpen && sidecarOpen;
+  const bothBottomPanesOpen = terminalOpen && sidecarOpen;
   const sharedBottomDock = isCompactHeight && bothBottomPanesOpen;
 
   const toggleSidecar = useCallback(() => {
@@ -2152,17 +2050,15 @@ function DesktopWorkspace({
     activeNodeId,
     activeWorkspaceId,
     primaryTab:
-      canvasMode === "archive"
-        ? "archive"
-        : canvasMode === "work_ledger" || canvasMode === "work_item"
-          ? "work"
-          : "sessions",
+      canvasMode === "work_ledger" || canvasMode === "work_item"
+        ? "work"
+        : "sessions",
     canvasMode,
     sidebarOpen,
     diffPanelOpen: diffOpen,
     inspectorTab,
     hasInspectorCwd: Boolean(activeInspectorCwd),
-    codeWorkspaceEnabled,
+    codeWorkspaceEnabled: true,
     terminalOpen,
     hasTerminalSession: Boolean(terminalSessionId),
     sidecarOpen,
@@ -2178,7 +2074,6 @@ function DesktopWorkspace({
     onToggleViewportContext: toggleIncludeViewport,
     onNavBack: handlePopNavStack,
     canNavBack: navStack.length > 0 || canvasMode !== "work_ledger",
-    toggleArchiveView,
     setSidebarOpen,
     setDiffPanelOpen: setDiffOpenScoped,
     setInspectorTab,
@@ -2195,7 +2090,6 @@ function DesktopWorkspace({
   });
 
   const toggleDiff = () => {
-    if (canvasModeRef.current !== "session" && !codeWorkspaceEnabled) return;
     setDiffOpenScoped((open) => !open);
   };
   const openDiffFile = useCallback((path: string, turnSeq?: number) => {
@@ -2277,7 +2171,6 @@ function DesktopWorkspace({
   const handleOpenWorkspaceInspector = useCallback(
     (ctx: ActiveWorkspaceContext, tab: InspectorTab) => {
       if (canvasModeRef.current !== "session") {
-        if (!codeWorkspaceEnabled) return;
         const targetCwd = ctx.worktreePath?.trim() || ctx.cwd?.trim();
         if (targetCwd) {
           setInspectorOverride({
@@ -2297,7 +2190,7 @@ function DesktopWorkspace({
       setDiffOpenScoped(true);
       requestAnimationFrame(() => kb.focusRegion("inspector"));
     },
-    [bridge, codeWorkspaceEnabled, kb, selectPrimaryTab, setDiffOpenScoped],
+    [bridge, kb, selectPrimaryTab, setDiffOpenScoped],
   );
   const handleOpenWorkspaceFiles = useCallback(
     (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "files"),
@@ -2869,14 +2762,8 @@ function DesktopWorkspace({
   useEffect(() => {
     if (canvasMode !== "session" || !activeSessionLinkedWork) {
       if (threadWorkDockOpen) setThreadWorkDockOpen(false);
-      if (threadWorkDockWide) setThreadWorkDockWide(false);
     }
-  }, [
-    activeSessionLinkedWork,
-    canvasMode,
-    threadWorkDockOpen,
-    threadWorkDockWide,
-  ]);
+  }, [activeSessionLinkedWork, canvasMode, threadWorkDockOpen]);
 
   // Register thread Work right-dock at Layer 5 of KeyboardProvider's 9-layer Esc priority stack
   // so modals (Layer 2), QuickSummon (Layer 3), and chords (Layer 4) dismiss first without
@@ -3085,7 +2972,27 @@ function DesktopWorkspace({
     !showThreadWorkDock &&
     (canvasMode === "session"
       ? Boolean(activeInspectorCwd) || inspectorTab === "artifacts"
-      : codeWorkspaceEnabled && Boolean(activeInspectorCwd));
+      : Boolean(activeInspectorCwd));
+  const rightDockHasWork = Boolean(
+    canvasMode === "session" && activeSessionLinkedWork && threadLinkedWorkCard,
+  );
+  const rightDockHasInspector =
+    canvasMode === "session"
+      ? Boolean(activeInspectorCwd) ||
+        (activeSession?.artifacts?.length ?? 0) > 0 ||
+        inspectorTab === "artifacts"
+      : Boolean(activeInspectorCwd);
+  const rightDockOpen =
+    (rightDockHasWork && showThreadWorkDock) ||
+    (rightDockHasInspector && inspectorVisible);
+  const rightDockActiveMode: "work" | "inspector" =
+    rightDockHasWork && showThreadWorkDock ? "work" : "inspector";
+  const rightDockVisibleInspectorTabs = resolveVisibleInspectorTabs(
+    isSessionCanvas ? (activeSession?.artifacts?.length ?? 0) : 0,
+    inspectorTab,
+    true,
+    isSessionCanvas,
+  );
   const effectiveSidecarNodeId =
     sidecarNodeIdOverride ||
     activeInspectorNodeId ||
@@ -3106,6 +3013,17 @@ function DesktopWorkspace({
       kb.isMac,
       "mod+shift+j",
     ) ?? "";
+  const pendingDeleteUndoToast: GenericUndoToastItem | null =
+    snapshot.lastPendingDelete &&
+    dismissedUndoId !== snapshot.lastPendingDelete.undoId
+      ? {
+          id: snapshot.lastPendingDelete.undoId,
+          label: `已删除对话「${snapshot.lastPendingDelete.title}」`,
+          actionLabel: "撤销",
+          testId: "delete-undo-toast",
+          onUndo: () => handleUndoDelete(snapshot.lastPendingDelete?.undoId),
+        }
+      : null;
   const archiveUndoToast: GenericUndoToastItem | null =
     snapshot.lastUndoArchive &&
     dismissedUndoId !== snapshot.lastUndoArchive.undoId
@@ -3117,15 +3035,16 @@ function DesktopWorkspace({
           onUndo: () => handleUndoArchive(snapshot.lastUndoArchive?.sessionId),
         }
       : null;
-  const activeUndoToast = customUndoToast ?? archiveUndoToast;
+  const activeUndoToast =
+    customUndoToast ?? pendingDeleteUndoToast ?? archiveUndoToast;
   const handleDismissActiveUndoToast = useCallback(() => {
     if (customUndoToast) {
       captureUndoControllerRef.current?.dismiss(customUndoToast.id);
       setCustomUndoToast(null);
       return;
     }
-    handleDismissUndoArchive();
-  }, [customUndoToast, handleDismissUndoArchive]);
+    handleDismissUndo();
+  }, [customUndoToast, handleDismissUndo]);
 
   const sidecarVisible =
     sidecarOpen && (!sharedBottomDock || bottomDockActiveTab === "sidecar");
@@ -3167,17 +3086,23 @@ function DesktopWorkspace({
         activeNodeId={activeNodeId}
         canvasMode={canvasMode}
         activeWorkTitle={activeWorkTitle}
+        selectedWorkId={selectedWorkId}
+        selectedWorkHostId={selectedWorkHostId}
+        hostScope={hostScope}
+        focusedProject={
+          canvasMode === "work_ledger"
+            ? graphViewport.projectFilter || null
+            : null
+        }
         sidebarOpen={sidebarOpen}
         inspectorFull={inspectorFull}
         diffPanelOpen={diffOpen}
-        terminalOpen={codeWorkspaceEnabled && terminalOpen}
+        terminalOpen={terminalOpen}
         quickSummonOpen={quickSummonOpen}
-        codeWorkspaceEnabled={codeWorkspaceEnabled}
+        codeWorkspaceEnabled={true}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleDiffPanel={toggleDiff}
-        onToggleTerminal={() => {
-          if (codeWorkspaceEnabled) setTerminalOpen((v) => !v);
-        }}
+        onToggleTerminal={() => setTerminalOpen((v) => !v)}
         onOpenQuickSummon={() => openQuickSummon({ toggle: true })}
         onOpenCommandPalette={() => {
           setSettingsOpen(false);
@@ -3188,6 +3113,24 @@ function DesktopWorkspace({
         onSelectAttentionWork={(workId, hostId) =>
           handleSelectWorkId(workId, hostId)
         }
+        onSelectWorkLedger={openWorkLedger}
+        onChangeHostScope={(scope) => setHostScope(scope)}
+        onSelectProject={(project, hostId) =>
+          handleFocusProjectInGraph(project, { hostId })
+        }
+        onSelectWorkId={(workId, hostId) => handleSelectWorkId(workId, hostId)}
+        onSelectSession={selectSession}
+        onCreateSession={createSession}
+        onCreateWorkSession={(work, cwd, hostId) =>
+          void handleCreateWorkSession(work, cwd, hostId)
+        }
+        onQuickNewWork={() => openQuickSummon({ mode: "capture" })}
+        onPickProjectFolder={pickProjectFolder}
+        onOpenSettings={(tab = "models") => openSettings(tab)}
+        onRenameSession={(id, title) => void bridge.renameSession(id, title)}
+        onDetachDraftWork={(sessionId) => {
+          bridge.setDraftPendingWorkId?.(sessionId, null);
+        }}
       />
       <div
         className={`workspace-body ${sidebarOpen ? "" : "sidebar-collapsed"}`}
@@ -3197,7 +3140,6 @@ function DesktopWorkspace({
             snapshot={snapshot}
             canvasMode={canvasMode}
             primaryTab={primaryTab}
-            archiveViewOpen={canvasMode === "archive"}
             selectedWorkId={selectedWorkId}
             selectedWorkHostId={selectedWorkHostId}
             hostScope={hostScope}
@@ -3220,22 +3162,14 @@ function DesktopWorkspace({
             onCreateWorkSession={(work, cwd, hostId, explicitRoleId) =>
               void handleCreateWorkSession(work, cwd, hostId, explicitRoleId)
             }
-            onOpenPacks={() => handleOpenPacks(activeNodeId)}
-            installedPacksCount={installedPacksCount}
-            onOpenArchiveView={toggleArchiveView}
             onSelectSession={selectSession}
-            onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
-            onDismissUndoArchive={handleDismissUndoArchive}
+            onDeleteSession={(id) => void handleDeleteSession(id)}
             onCreateSession={createSession}
             onCreateSessionInWorktree={handleCreateSessionInWorktree}
             onOpenCreateWorktree={setCreateWorktreeTarget}
             onRequestRemoveWorktree={setRemoveWorktreeTarget}
-            onOpenWorkspaceFiles={
-              codeWorkspaceEnabled ? handleOpenWorkspaceFiles : undefined
-            }
-            onOpenWorkspaceDiff={
-              codeWorkspaceEnabled ? handleOpenWorkspaceDiff : undefined
-            }
+            onOpenWorkspaceFiles={handleOpenWorkspaceFiles}
+            onOpenWorkspaceDiff={handleOpenWorkspaceDiff}
             onPickProjectFolder={pickProjectFolder}
             onFocusComposer={focusComposer}
             onOpenSettings={(tab = "models") => openSettings(tab)}
@@ -3277,7 +3211,6 @@ function DesktopWorkspace({
                   onCreateWorkSession={handleCreateWorkSession}
                   onOpenSubagent={selectSession}
                   onOpenWorkInspector={handleOpenWorkInspector}
-                  onOpenPacks={handleOpenPacks}
                   onAskMetis={handleAskMetisFromWork}
                   onOpenFile={handleOpenReferencedFile}
                   onAnswerPendingQuestion={(id, answer, target) =>
@@ -3292,17 +3225,6 @@ function DesktopWorkspace({
                   onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
                 />
               )}
-              {canvasMode === "archive" && (
-                <ArchiveView
-                  snapshot={snapshot}
-                  onOpenSession={openArchivedSessionFromView}
-                  onRestoreSession={handleRestoreSession}
-                  onContinueInMainRepo={handleContinueInMainRepo}
-                  onDeleteSession={
-                    bridge.deleteSession ? handleDeleteSession : undefined
-                  }
-                />
-              )}
               {canvasMode === "session" && (
                 <ConversationPane
                   snapshot={snapshot}
@@ -3315,8 +3237,6 @@ function DesktopWorkspace({
                   onSelectSession={selectSession}
                   onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
                   onRestoreSession={handleRestoreSession}
-                  openedFromArchive={openedArchivedFromView}
-                  onReturnToArchive={returnToArchiveView}
                   onContinueInMainRepo={handleContinueInMainRepo}
                   onDeleteSession={
                     bridge.deleteSession ? handleDeleteSession : undefined
@@ -3336,19 +3256,13 @@ function DesktopWorkspace({
                   }
                   onAnswerQuestion={(id, a) => bridge.answerQuestion(id, a)}
                   onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-                  onOpenDiffFile={
-                    codeWorkspaceEnabled ? openDiffFile : undefined
-                  }
-                  onOpenDiff={codeWorkspaceEnabled ? openSessionDiff : undefined}
+                  onOpenDiffFile={openDiffFile}
+                  onOpenDiff={openSessionDiff}
                   onOpenArtifacts={openSessionArtifacts}
                   onOpenFile={handleOpenReferencedFile}
-                  onOpenFiles={
-                    codeWorkspaceEnabled ? openSessionFiles : undefined
-                  }
+                  onOpenFiles={openSessionFiles}
                   onBrowseDirectory={handleBrowseDirectory}
-                  onOpenTerminal={
-                    codeWorkspaceEnabled ? openTerminal : undefined
-                  }
+                  onOpenTerminal={openTerminal}
                   onOpenSettings={openSettings}
                   diffPanelOpen={diffOpen && inspectorTab === "diff"}
                   artifactsPanelOpen={diffOpen && inspectorTab === "artifacts"}
@@ -3394,83 +3308,53 @@ function DesktopWorkspace({
                 />
               )}
             </div>
-            {showThreadWorkDock &&
-              activeSessionLinkedWork &&
-              threadLinkedWorkCard && (
-                <aside
-                  className={`thread-right-dock${
-                    threadWorkDockWide ? " is-wide" : ""
-                  }`}
-                  data-testid="thread-work-dock"
-                  aria-label="当前对话关联事项面板"
-                >
-                  <div
-                    className="wk-dock-tabs-bar"
-                    role="tablist"
-                    aria-label="右侧停靠栏视图"
-                    data-testid="right-dock-tabs-bar"
-                  >
-                    <div className="wk-dock-tabs">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={true}
-                        className="wk-dock-tab is-active"
-                        data-testid="right-dock-tab-work"
-                      >
-                        <span
-                          className={`wk-st-dot st-${activeSessionLinkedWork.status}`}
-                          aria-hidden="true"
-                        />
-                        <span>事项</span>
-                      </button>
-                      {(codeWorkspaceEnabled && Boolean(activeInspectorCwd)) ||
-                      (activeSession?.artifacts?.length ?? 0) > 0 ? (
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={false}
-                          className="wk-dock-tab"
-                          onClick={switchThreadDockToInspector}
-                          data-testid="right-dock-tab-inspector"
-                        >
-                          <span>文件与改动</span>
-                        </button>
-                      ) : null}
-                    </div>
-                    <div className="wk-dock-actions">
-                      <button
-                        type="button"
-                        className={`icon-btn icon-btn-sm${
-                          threadWorkDockWide ? " active" : ""
-                        }`}
-                        onClick={() => setThreadWorkDockWide((v) => !v)}
-                        aria-label={
-                          threadWorkDockWide ? "恢复标准宽度" : "展宽右侧栏"
-                        }
-                        title={
-                          threadWorkDockWide ? "恢复标准宽度" : "展宽右侧栏"
-                        }
-                        data-testid="right-dock-widen"
-                      >
-                        {threadWorkDockWide ? (
-                          <Minimize2 size={12} />
-                        ) : (
-                          <Maximize2 size={12} />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn icon-btn-sm"
-                        onClick={closeThreadWorkDock}
-                        aria-label="关闭事项侧栏"
-                        title="关闭 (Esc)"
-                        data-testid="right-dock-close"
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-                  </div>
+            <WorkbenchRightDock
+              open={rightDockOpen}
+              hasWork={rightDockHasWork}
+              workStatus={activeSessionLinkedWork?.status}
+              activeMode={rightDockActiveMode}
+              onChangeMode={(mode) => {
+                if (mode === "work") {
+                  openThreadWorkDock();
+                } else {
+                  switchThreadDockToInspector();
+                }
+              }}
+              inspectorTab={inspectorTab}
+              onChangeInspectorTab={setInspectorTab}
+              visibleInspectorTabs={rightDockVisibleInspectorTabs}
+              hasInspector={rightDockHasInspector}
+              commentCount={comments.length}
+              artifactCount={
+                isSessionCanvas ? (activeSession?.artifacts?.length ?? 0) : 0
+              }
+              hasUnreadArtifacts={
+                isSessionCanvas
+                  ? Boolean(activeSession?.hasUnreadArtifacts)
+                  : false
+              }
+              fullWidth={inspectorFull}
+              onToggleFullWidth={() => setInspectorFull((v) => !v)}
+              onExpandWork={
+                activeSessionLinkedWork
+                  ? () =>
+                      handleSelectWorkId(
+                        activeSessionLinkedWork.id,
+                        threadLinkedWorkHostId,
+                      )
+                  : undefined
+              }
+              onClose={() => {
+                closeThreadWorkDock();
+                setDiffOpen(false);
+                setInspectorFull(false);
+                setInspectorOverride(null);
+              }}
+              keepInspectorMounted={inspectorMounted || diffOpen}
+              workContent={
+                rightDockHasWork &&
+                activeSessionLinkedWork &&
+                threadLinkedWorkCard ? (
                   <WorkStageDrawer
                     nodeId={threadLinkedWorkHostId}
                     work={activeSessionLinkedWork}
@@ -3489,8 +3373,8 @@ function DesktopWorkspace({
                     boundSessions={threadLinkedWorkBoundSessions}
                     allSessions={threadLinkedWorkHostSessions}
                     effectiveCwd={activeInspectorCwd}
-                    codeWorkspaceEnabled={codeWorkspaceEnabled}
                     inThread={true}
+                    embeddedInRightDock={true}
                     refreshSeq={threadWorkDockRefreshSeq}
                     onClose={closeThreadWorkDock}
                     onOpenHome={(wid) =>
@@ -3574,102 +3458,103 @@ function DesktopWorkspace({
                     }
                     onOpenFile={handleOpenReferencedFile}
                   />
-                </aside>
-              )}
-            {(inspectorMounted || diffOpen) && (
-              <InspectorPane
-                visible={inspectorVisible}
-                workDock={
-                  canvasMode === "session" && activeSessionLinkedWork
-                    ? {
-                        status: activeSessionLinkedWork.status,
-                        onSwitchToWork: openThreadWorkDock,
+                ) : null
+              }
+              inspectorContent={
+                inspectorMounted || diffOpen ? (
+                  <InspectorPane
+                    visible={inspectorVisible}
+                    embeddedInRightDock={true}
+                    hidePrimaryTabs={!rightDockHasWork}
+                    nodeId={activeInspectorNodeId}
+                    workspaceId={activeInspectorWorkspaceId}
+                    sessionId={activeInspectorSessionId}
+                    cwd={activeInspectorCwd}
+                    additionalDirectories={
+                      isSessionCanvas
+                        ? activeSession?.additionalDirectories
+                        : undefined
+                    }
+                    isLocalHost={activeInspectorIsLocalHost}
+                    isDraftSession={
+                      isSessionCanvas ? Boolean(activeSession?.isDraft) : false
+                    }
+                    hostName={activeInspectorHostName}
+                    activeTab={inspectorTab}
+                    onChangeTab={setInspectorTab}
+                    diffRevision={activeInspectorDiffRevision}
+                    gitStatusFingerprint={activeInspectorGitStatusFingerprint}
+                    focusedDiffTarget={focusedDiffTarget}
+                    focusedFileTarget={focusedFileTarget}
+                    focusedArtifactTarget={
+                      isSessionCanvas ? focusedArtifactTarget : null
+                    }
+                    artifacts={
+                      isSessionCanvas ? activeSession?.artifacts : undefined
+                    }
+                    hasUnreadArtifacts={
+                      isSessionCanvas
+                        ? Boolean(activeSession?.hasUnreadArtifacts)
+                        : false
+                    }
+                    hostOffline={
+                      !activeInspectorHostOnline && Boolean(activeInspectorNodeId)
+                    }
+                    onMarkArtifactsRead={handleMarkArtifactsRead}
+                    onReturnFocusToCanvas={() => kb.focusRegion("stream")}
+                    availableTurns={isSessionCanvas ? availableTurns : undefined}
+                    inlineComments={comments}
+                    onAddComment={addComment}
+                    onRemoveComment={removeComment}
+                    onSendComments={sendComments}
+                    onCreateSessionWithComments={(_list, formattedMarkdown) => {
+                      const targetHost = activeInspectorNodeId || activeNodeId;
+                      const targetProj =
+                        activeInspectorWorkspaceId || activeWorkspaceId;
+                      if (!targetHost || !targetProj) return;
+                      createSession(targetHost, targetProj);
+                      addComposerAttachment({
+                        id: `review-cmt-${Date.now()}`,
+                        kind: "paste",
+                        label: "代码审阅意见",
+                        content: formattedMarkdown,
+                      });
+                    }}
+                    fullWidth={inspectorFull}
+                    onToggleFullWidth={() => setInspectorFull((v) => !v)}
+                    onAddAttachment={addComposerAttachment}
+                    onOpenFile={handleOpenReferencedFile}
+                    codeWorkspaceEnabled={true}
+                    onFileSelfEdited={(event) => {
+                      if (event.nodeId && event.cwd) {
+                        void bridge.refreshWorkspaceGit(event.nodeId, event.cwd, {
+                          mode: "head",
+                          ...(isSessionCanvas &&
+                          activeSession &&
+                          !activeSession.isDraft
+                            ? { sessionId: activeSession.id }
+                            : {}),
+                        });
                       }
-                    : undefined
-                }
-                nodeId={activeInspectorNodeId}
-                workspaceId={activeInspectorWorkspaceId}
-                sessionId={activeInspectorSessionId}
-                cwd={activeInspectorCwd}
-                additionalDirectories={
-                  isSessionCanvas ? activeSession?.additionalDirectories : undefined
-                }
-                isLocalHost={activeInspectorIsLocalHost}
-                isDraftSession={
-                  isSessionCanvas ? Boolean(activeSession?.isDraft) : false
-                }
-                hostName={activeInspectorHostName}
-                activeTab={inspectorTab}
-                onChangeTab={setInspectorTab}
-                diffRevision={activeInspectorDiffRevision}
-                gitStatusFingerprint={activeInspectorGitStatusFingerprint}
-                focusedDiffTarget={focusedDiffTarget}
-                focusedFileTarget={focusedFileTarget}
-                focusedArtifactTarget={
-                  isSessionCanvas ? focusedArtifactTarget : null
-                }
-                artifacts={isSessionCanvas ? activeSession?.artifacts : undefined}
-                hasUnreadArtifacts={
-                  isSessionCanvas
-                    ? Boolean(activeSession?.hasUnreadArtifacts)
-                    : false
-                }
-                hostOffline={
-                  !activeInspectorHostOnline && Boolean(activeInspectorNodeId)
-                }
-                onMarkArtifactsRead={handleMarkArtifactsRead}
-                onReturnFocusToCanvas={() => kb.focusRegion("stream")}
-                availableTurns={isSessionCanvas ? availableTurns : undefined}
-                inlineComments={comments}
-                onAddComment={addComment}
-                onRemoveComment={removeComment}
-                onSendComments={sendComments}
-                onCreateSessionWithComments={(_list, formattedMarkdown) => {
-                  const targetHost = activeInspectorNodeId || activeNodeId;
-                  const targetProj =
-                    activeInspectorWorkspaceId || activeWorkspaceId;
-                  if (!targetHost || !targetProj) return;
-                  createSession(targetHost, targetProj);
-                  addComposerAttachment({
-                    id: `review-cmt-${Date.now()}`,
-                    kind: "paste",
-                    label: "代码审阅意见",
-                    content: formattedMarkdown,
-                  });
-                }}
-                fullWidth={inspectorFull}
-                onToggleFullWidth={() => setInspectorFull((v) => !v)}
-                onAddAttachment={addComposerAttachment}
-                onOpenFile={handleOpenReferencedFile}
-                codeWorkspaceEnabled={codeWorkspaceEnabled}
-                onFileSelfEdited={(event) => {
-                  if (event.nodeId && event.cwd) {
-                    void bridge.refreshWorkspaceGit(event.nodeId, event.cwd, {
-                      mode: "head",
-                      ...(isSessionCanvas &&
-                      activeSession &&
-                      !activeSession.isDraft
-                        ? { sessionId: activeSession.id }
-                        : {}),
-                    });
-                  }
-                  const fileName = pathBaseName(event.path) || event.path;
-                  setWorktreeNotice({
-                    id: ++worktreeNoticeSeqRef.current,
-                    tone: "info",
-                    message: isSessionCanvas
-                      ? `已保存 ${fileName} 并同步给当前对话`
-                      : `已保存 ${fileName}`,
-                    testId: "file-self-edit-toast",
-                  });
-                }}
-                onClose={() => {
-                  setDiffOpen(false);
-                  setInspectorFull(false);
-                  setInspectorOverride(null);
-                }}
-              />
-            )}
+                      const fileName = pathBaseName(event.path) || event.path;
+                      setWorktreeNotice({
+                        id: ++worktreeNoticeSeqRef.current,
+                        tone: "info",
+                        message: isSessionCanvas
+                          ? `已保存 ${fileName} 并同步给当前对话`
+                          : `已保存 ${fileName}`,
+                        testId: "file-self-edit-toast",
+                      });
+                    }}
+                    onClose={() => {
+                      setDiffOpen(false);
+                      setInspectorFull(false);
+                      setInspectorOverride(null);
+                    }}
+                  />
+                ) : null
+              }
+            />
             {attentionBanner &&
               nextOtherPending &&
               canvasMode === "session" && (
@@ -3791,7 +3676,7 @@ function DesktopWorkspace({
                 </button>
               </div>
             )}
-            {codeWorkspaceEnabled && (terminalMounted || terminalOpen) && (
+            {(terminalMounted || terminalOpen) && (
               <TerminalDock
                 key={activeNodeId || "local"}
                 nodeId={activeNodeId}
@@ -3824,6 +3709,7 @@ function DesktopWorkspace({
           hosts={visibleHosts}
           activeHost={activeHost}
           activeSession={activeSession}
+          sessions={snapshot.sessions}
           inspectorFull={inspectorFull}
           mcpServers={
             activeNodeId ? snapshot.mcpServersByNode[activeNodeId] : undefined
@@ -3862,9 +3748,7 @@ function DesktopWorkspace({
         onSelectWorkspace={handleSelectWorkspace}
         onCreateSession={createSession}
         onToggleDiffPanel={toggleDiff}
-        onToggleTerminal={
-          codeWorkspaceEnabled ? () => setTerminalOpen((v) => !v) : undefined
-        }
+        onToggleTerminal={() => setTerminalOpen((v) => !v)}
         onOpenSettings={() => openSettings("models")}
         onToggleTheme={toggleTheme}
         onOpenShortcuts={openShortcuts}
@@ -4040,6 +3924,11 @@ function DesktopWorkspace({
         <UndoToast
           toast={activeUndoToast}
           onDismiss={handleDismissActiveUndoToast}
+          durationMs={
+            pendingDeleteUndoToast && activeUndoToast === pendingDeleteUndoToast
+              ? 5000
+              : undefined
+          }
           isMac={kb.isMac}
         />
       )}
@@ -4106,17 +3995,23 @@ function DesktopWorkspace({
         onSubmitAsk={handleQuickSummonAsk}
         isMac={kb.isMac}
       />
-      <CapabilityPacksModal
-        open={packsModalOpen}
-        nodeId={effectivePacksNodeId}
-        packs={modalPacks}
-        onClose={() => setPacksModalOpen(false)}
-        onPacksChanged={() => {
-          if (effectivePacksNodeId) {
-            void bridge.loadWorkBridge?.(effectivePacksNodeId);
-          }
-        }}
-      />
+      {deleteConfirmSession && (
+        <DeleteConfirmModal
+          session={deleteConfirmSession}
+          busySubagentCount={collectSubagentDescendantIds(
+            snapshot.sessions,
+            deleteConfirmSession.id,
+          ).filter((id) => {
+            const child = snapshot.sessions.find((s) => s.id === id);
+            return child ? isBusySessionStatus(child.status) : false;
+          }).length}
+          onCancel={() => setDeleteConfirmSession(null)}
+          onConfirm={(target) => {
+            setDeleteConfirmSession(null);
+            void handleDeleteSession(target.id, { force: true });
+          }}
+        />
+      )}
       <ShortcutSheet />
       <ChordHint />
     </div>

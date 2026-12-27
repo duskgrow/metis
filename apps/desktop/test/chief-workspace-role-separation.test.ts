@@ -101,7 +101,6 @@ const { buildFixtureSnapshot } = await import(
 const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
 const { KeyboardProvider } = await import("../renderer/keyboard/context.tsx");
 const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
-const { ArchiveView } = await import("../renderer/components/ArchiveView.tsx");
 const { WorkItemHomeView } = await import(
   "../renderer/components/WorkItemHomeView.tsx"
 );
@@ -373,7 +372,7 @@ test("P1-D: path guards & all 5 normalizers preserve origin='sidecar' while filt
     "legacy fallback must strip Sidecar sessions while preserving user & work/scratch sessions",
   );
 
-  // legacy sessions:list RPC also strips Sidecar sessions while keeping work/scratch
+  // legacy sessions:list RPC strips all internal control path sessions (sidecar, scratch, chief)
   const legacyListRpc = await dispatchNodeRpc(rpcCtx, "sessions:list", {});
   assert.equal(legacyListRpc.ok, true);
   const legacyListIds = (
@@ -381,8 +380,8 @@ test("P1-D: path guards & all 5 normalizers preserve origin='sidecar' while filt
   ).map((i) => i.sessionId);
   assert.deepEqual(
     legacyListIds.sort(),
-    ["dsh-scratch-work", "dsh-user-1"],
-    "sessions:list RPC must filter Sidecar sessions while keeping scratch and user sessions",
+    ["dsh-user-1"],
+    "sessions:list RPC must filter internal control path sessions while keeping user sessions",
   );
 
   // recomputeHostCounts ignores running/approval Sidecar sessions
@@ -615,25 +614,6 @@ test("P1-D: Sidebar, ArchiveView, CommandPalette, WorkItemHomeView, and WorkLedg
     sidebarActiveHtml.includes('data-testid="sidebar-ws-works-scratch"'),
     false,
   );
-
-  // ArchiveView excludes Sidecar while keeping human archived
-  const archiveHtml = renderToStaticMarkup(
-    React.createElement(
-      KeyboardProvider,
-      null,
-      React.createElement(
-        MetisBridgeContext.Provider,
-        { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
-        React.createElement(ArchiveView, {
-          snapshot: snap,
-          onBack: () => {},
-          onSelectSession: () => {},
-        }),
-      ),
-    ),
-  );
-  assert.equal(archiveHtml.includes("SIDECAR_INTERNAL_SECRET"), false);
-  assert.ok(archiveHtml.includes("HUMAN_ARCHIVED"));
 
   // CommandPalette excludes Sidecar
   const paletteHtml = renderToStaticMarkup(

@@ -3,8 +3,8 @@ import {
   Archive,
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   Bot,
-  CalendarCheck,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,6 +13,7 @@ import {
   FolderGit2,
   FolderMinus,
   GitBranch,
+  GitFork,
   History,
   Link2,
   MessageSquarePlus,
@@ -24,6 +25,7 @@ import {
   RotateCcw,
   Sparkles,
   Sprout,
+  Trash2,
   Unlink,
   X,
 } from "lucide-react";
@@ -36,26 +38,25 @@ import type {
   ParsedFileReference,
 } from "../bridge/path-utils";
 import type {
-  CapabilityPackDto,
   SessionItem,
   WorkActionRequest,
   WorkArtifactId,
   WorkBridgeNodeDto,
   WorkBridgeResponse,
   WorkConflictResolution,
-  WorkDecayingReviewRating,
   WorkDetailResponse,
   WorkEdgeDto,
   WorkEdgeKind,
   WorkGlassBoxCardDto,
   WorkId,
-  WorkLifeCheckInOutcome,
   WorkRecordDto,
   WorkStatus,
   WorkspaceEntry,
 } from "../bridge/types";
+import { MetisSelect } from "./primitives/index";
 import { WorkInteractiveDag } from "./WorkInteractiveDag";
 import { WorkStatusMark } from "./WorkStatusMark";
+import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 import {
   WorkAcceptanceSection,
   WorkInlineDecisionStrip,
@@ -77,7 +78,6 @@ import {
   extractWorkWorkspaces,
   formatBridgeRelativeTime,
   formatWorkEventHuman,
-  isCapabilityPackInstalled,
 } from "./bridge-view-utils";
 import {
   WORK_ISOLATION_LABEL,
@@ -92,6 +92,7 @@ import {
   isWorkTerminal,
   listSelectableWorkRoles,
   resolveRecommendedRoleIdForWork,
+  resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
 
@@ -103,7 +104,6 @@ export interface WorkItemHomeViewProps {
   readonly graphEdges?: readonly WorkEdgeDto[];
   readonly sessions: readonly SessionItem[];
   readonly hostWorkspaces: readonly WorkspaceEntry[];
-  readonly installedPacks: readonly CapabilityPackDto[];
   readonly rolesCatalog?: readonly WorkRoleCatalogItem[];
   readonly hasConcurrentInPlaceWritePeer?: boolean;
   readonly onBack: () => void;
@@ -142,16 +142,6 @@ export interface WorkItemHomeViewProps {
   readonly refreshSeq?: number;
 }
 
-const REVIEW_RATING_BUTTONS: ReadonlyArray<{
-  readonly rating: WorkDecayingReviewRating;
-  readonly label: string;
-}> = [
-  { rating: "again", label: "忘了" },
-  { rating: "hard", label: "有点难" },
-  { rating: "good", label: "记住了" },
-  { rating: "easy", label: "很熟" },
-];
-
 const RUN_KIND_LABEL: Readonly<Record<WorkRunKind, string>> = {
   execute: "执行",
   audit: "独立复核",
@@ -174,7 +164,6 @@ export function WorkItemHomeView({
   graphEdges,
   sessions,
   hostWorkspaces,
-  installedPacks,
   rolesCatalog,
   hasConcurrentInPlaceWritePeer = false,
   onBack,
@@ -205,6 +194,7 @@ export function WorkItemHomeView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [worktreeRemoveOpen, setWorktreeRemoveOpen] = useState(false);
 
   // Header overflow menu (replaces legacy status <select> + houses manual override / destructive ops)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -538,19 +528,6 @@ export function WorkItemHomeView({
         workspaceCwd: effectiveWorkCwd,
       }),
     [bridge, nodeId, effectiveWorkCwd],
-  );
-
-  const codeWorkspaceEnabled = isCapabilityPackInstalled(
-    installedPacks,
-    "code_workspace",
-  );
-  const spacedReviewEnabled = isCapabilityPackInstalled(
-    installedPacks,
-    "spaced_review",
-  );
-  const recurringHabitsEnabled = isCapabilityPackInstalled(
-    installedPacks,
-    "recurring_habits",
   );
 
   // Merge bound sessions from bridge bindings + live snapshot sessions, strictly separating
@@ -1484,67 +1461,6 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleReviewRating = async (rating: WorkDecayingReviewRating) => {
-    if (!work) return;
-    await performHomeWorkAction(
-      { workId: work.id, action: "review_rating", rating },
-      "已记录本次记忆复习，已按规律调整下次复习间隔",
-    );
-  };
-
-  const handleRecurringCheckIn = async (outcome: WorkLifeCheckInOutcome) => {
-    if (!work || !bridge.recordWorkLifeCheckIn || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    setBusyAction(`checkin:${outcome}`);
-    setError(null);
-    try {
-      const res = await bridge.recordWorkLifeCheckIn(targetNodeId, {
-        workId: work.id,
-        outcome,
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok || !res.result) {
-        setError(res.error ?? "记录打卡失败");
-        return;
-      }
-      setNotice(
-        outcome === "completed"
-          ? `今天已完成：连续 ${res.result.currentStreak} 次（历史最佳 ${res.result.bestStreak} 次）`
-          : `今天已跳过，历史最佳 ${res.result.bestStreak} 次已保留`,
-      );
-      await loadDetail({ silent: true });
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
-  };
-
-  const handleEnableCadence = async (cadence: "decaying" | "recurring") => {
-    if (!work || !bridge.updateWork || busyAction) return;
-    const targetNodeId = nodeIdRef.current;
-    setBusyAction(`cadence:${cadence}`);
-    setError(null);
-    try {
-      const res = await bridge.updateWork(targetNodeId, {
-        workId: work.id,
-        cadence,
-      });
-      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
-      if (!res.ok) {
-        setError(res.error ?? "开启功能失败");
-        return;
-      }
-      await loadDetail({ silent: true });
-      await onUpdated?.();
-    } finally {
-      if (mountedRef.current && nodeIdRef.current === targetNodeId) {
-        setBusyAction(null);
-      }
-    }
-  };
-
   const openSession = (sid: string) => {
     if (onSelectSession) {
       onSelectSession(sid, nodeId);
@@ -1559,45 +1475,95 @@ export function WorkItemHomeView({
   const linkedCwd = detail?.linkedCwd ?? detail?.mount?.rootPath ?? null;
   const runsCount = detail?.runs.length ?? 0;
 
-  const reviewStats = useMemo(() => {
-    if (!work) return "";
-    const cs = work.cadenceState;
-    const parts: string[] = [];
-    if (typeof cs.stabilityDays === "number" && Number.isFinite(cs.stabilityDays)) {
-      parts.push(`当前记忆间隔约 ${cs.stabilityDays.toFixed(1)} 天`);
-    }
-    const reps =
-      typeof cs.reviewCount === "number"
-        ? cs.reviewCount
-        : typeof cs.reps === "number"
-          ? cs.reps
-          : 0;
-    if (reps > 0) parts.push(`累计复习 ${Math.trunc(reps)} 次`);
-    return parts.join(" · ");
-  }, [work]);
+  const worktreeCtx = useMemo(
+    () =>
+      work
+        ? resolveWorkWorktreeContext({
+            nodeId,
+            work,
+            leases: detail?.leases ?? work.activeLeases,
+            boundSessions: topLevelBoundSessions
+              .map((r) => r.session)
+              .filter((s): s is SessionItem => Boolean(s)),
+            gitStatusByCwd: snapshot?.gitStatusByCwd,
+            worktreesByRepo: snapshot?.worktreesByRepo,
+          })
+        : null,
+    [
+      detail?.leases,
+      nodeId,
+      snapshot?.gitStatusByCwd,
+      snapshot?.worktreesByRepo,
+      topLevelBoundSessions,
+      work,
+    ],
+  );
+  const worktreeBusySessions = useMemo(
+    () =>
+      worktreeCtx
+        ? sessions.filter(
+            (s) =>
+              s.hostId === nodeId &&
+              !s.archived &&
+              s.cwd?.trim() === worktreeCtx.worktreePath &&
+              (s.status === "running" ||
+                s.status === "approval" ||
+                s.status === "question"),
+          )
+        : [],
+    [nodeId, sessions, worktreeCtx],
+  );
+  const worktreeIdleSessionsCount = useMemo(
+    () =>
+      worktreeCtx
+        ? sessions.filter(
+            (s) =>
+              s.hostId === nodeId &&
+              !s.archived &&
+              s.cwd?.trim() === worktreeCtx.worktreePath &&
+              s.status !== "running" &&
+              s.status !== "approval" &&
+              s.status !== "question",
+          ).length
+        : 0,
+    [nodeId, sessions, worktreeCtx],
+  );
+  const worktreeHostName = useMemo(
+    () =>
+      snapshot?.hosts.find((h) => h.id === nodeId)?.name ?? nodeId ?? "本机",
+    [nodeId, snapshot?.hosts],
+  );
 
-  const habitStats = useMemo(() => {
-    if (!work) return "";
-    const cs = work.cadenceState;
-    const streak =
-      typeof cs.currentStreak === "number"
-        ? cs.currentStreak
-        : typeof cs.streak === "number"
-          ? cs.streak
-          : 0;
-    const best = typeof cs.bestStreak === "number" ? cs.bestStreak : streak;
-    const skips = typeof cs.skipCount === "number" ? cs.skipCount : 0;
-    const parts = [`当前连续 ${Math.max(0, Math.trunc(streak))} 次`];
-    if (best > 0) parts.push(`历史最佳 ${Math.trunc(best)} 次`);
-    if (skips > 0) parts.push(`已跳过 ${Math.trunc(skips)} 次`);
-    return parts.join(" · ");
-  }, [work]);
+  const edgeDirectionOptions = useMemo(
+    () => [
+      { value: "upstream" as const, label: "前置（阻塞我）" },
+      { value: "downstream" as const, label: "下游（我阻塞）" },
+    ],
+    [],
+  );
+  const edgeKindOptions = useMemo(
+    () => [
+      { value: "blocks" as WorkEdgeKind, label: "阻塞" },
+      { value: "relates_to" as WorkEdgeKind, label: "关联" },
+      { value: "contradicts" as WorkEdgeKind, label: "分歧" },
+    ],
+    [],
+  );
+  const edgeTargetOptions = useMemo(
+    () => [
+      { value: "", label: "选择关联事项…" },
+      ...allWorks
+        .filter((w) => w.id !== work?.id)
+        .map((w) => ({ value: w.id, label: w.title })),
+    ],
+    [allWorks, work?.id],
+  );
 
   const crumbProject = work?.projectKey?.trim() || workspaces[0] || "";
   const isBusy = busyAction !== null;
 
   const openInspectorTarget =
-    work && effectiveWorkCwd && codeWorkspaceEnabled && onOpenWorkInspector
+    work && effectiveWorkCwd && onOpenWorkInspector
       ? () =>
           onOpenWorkInspector({
             hostId: nodeId,
@@ -1641,7 +1607,6 @@ export function WorkItemHomeView({
           runsCount={runsCount}
           effectiveCwd={effectiveWorkCwd}
           supportsDiff={supportsDiff}
-          codeWorkspaceEnabled={codeWorkspaceEnabled}
           focusedArtifactId={focusedArt?.id ?? null}
           focusedArtifactNonce={focusedArt?.nonce ?? 0}
           onOpenInspector={openInspectorTarget}
@@ -2151,8 +2116,6 @@ export function WorkItemHomeView({
                   replacementWorkId={replacementWorkId}
                   showActions={false}
                   busy={isBusy}
-                  fsrsMeta={reviewStats}
-                  lifeMeta={habitStats}
                   onOverrideBlock={(blockerWorkId) =>
                     void performHomeWorkAction(
                       {
@@ -2182,108 +2145,6 @@ export function WorkItemHomeView({
 
                 {/* Priority-Ordered Shared Sections */}
                 {sectionOrder.map((secKey) => renderOrderedMainSection(secKey))}
-
-                {/* Pack-Gated Slot 1: Spaced Review */}
-                {spacedReviewEnabled && (
-                  <section
-                    className="wk-section is-pack-slot"
-                    data-testid="pack-slot-spaced-review"
-                  >
-                    <div className="wk-sec-head">
-                      <span className="wk-sec-title">
-                        <Sparkles size={13} aria-hidden="true" />
-                        <span>复习记忆</span>
-                      </span>
-                      {reviewStats && (
-                        <span className="wk-sec-hint">{reviewStats}</span>
-                      )}
-                    </div>
-                    {work.cadence === "decaying" ? (
-                      <div className="bridge-pack-btn-row">
-                        {REVIEW_RATING_BUTTONS.map((btn) => (
-                          <button
-                            key={btn.rating}
-                            type="button"
-                            className="work-btn work-btn-sm work-btn-secondary"
-                            disabled={isBusy}
-                            onClick={() => void handleReviewRating(btn.rating)}
-                            data-testid={`work-review-rate-${btn.rating}`}
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="bridge-pack-enable-row">
-                        <span className="work-muted-hint">
-                          当前事项尚未启用间隔复习计划
-                        </span>
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => void handleEnableCadence("decaying")}
-                        >
-                          开启间隔复习
-                        </button>
-                      </div>
-                    )}
-                  </section>
-                )}
-
-                {/* Pack-Gated Slot 2: Recurring Habits */}
-                {recurringHabitsEnabled && (
-                  <section
-                    className="wk-section is-pack-slot"
-                    data-testid="pack-slot-recurring-habits"
-                  >
-                    <div className="wk-sec-head">
-                      <span className="wk-sec-title">
-                        <CalendarCheck size={13} aria-hidden="true" />
-                        <span>周期记录</span>
-                      </span>
-                      {habitStats && (
-                        <span className="wk-sec-hint">{habitStats}</span>
-                      )}
-                    </div>
-                    {work.cadence === "recurring" ? (
-                      <div className="bridge-pack-btn-row">
-                        <button
-                          type="button"
-                          className="work-btn work-btn-sm work-btn-primary"
-                          disabled={isBusy}
-                          onClick={() => void handleRecurringCheckIn("completed")}
-                          data-testid="work-habit-completed"
-                        >
-                          今天完成
-                        </button>
-                        <button
-                          type="button"
-                          className="work-btn work-btn-sm work-btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => void handleRecurringCheckIn("skipped")}
-                          data-testid="work-habit-skipped"
-                        >
-                          今天跳过
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="bridge-pack-enable-row">
-                        <span className="work-muted-hint">
-                          当前事项尚未设为周期习惯
-                        </span>
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => void handleEnableCadence("recurring")}
-                        >
-                          开启周期记录
-                        </button>
-                      </div>
-                    )}
-                  </section>
-                )}
               </div>
 
               {/* RIGHT GOVERNANCE RAIL: Primary Session & Subagents, Workspace & Leases, Dependencies & DAG, Activity Log */}
@@ -2520,127 +2381,204 @@ export function WorkItemHomeView({
                   )}
                 </section>
 
-                {/* Rail Card 2: 工作目录与执行租约 */}
-                {codeWorkspaceEnabled && (
-                  <section
-                    className="wk-rail-card"
-                    data-testid="work-home-leases-section"
-                  >
-                    <div className="wk-sec-head">
-                      <span className="wk-sec-title">
-                        <FolderGit2 size={13} aria-hidden="true" />
-                        <span>工作目录与执行租约</span>
+                {/* Rail Card 2: 工作目录与执行租约 (Native capability, no pack gate) */}
+                <section
+                  className="wk-rail-card"
+                  data-testid="work-home-leases-section"
+                >
+                  <div className="wk-sec-head">
+                    <span className="wk-sec-title">
+                      <FolderGit2 size={13} aria-hidden="true" />
+                      <span>工作目录与执行环境</span>
+                    </span>
+                    {detail?.mount && (
+                      <span className="wk-tag mono">
+                        {detail.mount.driver === "git" ? "Git" : "目录"}
                       </span>
-                      {detail?.mount && (
-                        <span className="wk-tag mono">
-                          {detail.mount.driver === "git" ? "Git" : "目录"}
-                        </span>
-                      )}
-                    </div>
-
-                    {linkedCwd ? (
-                      <div className="wk-rail-cwd-row">
-                        <span className="wk-rail-cwd mono" title={linkedCwd}>
-                          {linkedCwd}
-                        </span>
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-ghost"
-                          disabled={isBusy}
-                          onClick={() => void handleUnmountDir()}
-                          data-testid="work-home-unmount-btn"
-                        >
-                          <FolderMinus size={11} aria-hidden="true" />
-                          <span>取消关联</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="work-btn work-btn-xs work-btn-secondary"
-                        disabled={isBusy}
-                        onClick={() => setMountPickerOpen((v) => !v)}
-                        data-testid="work-home-mount-trigger"
-                      >
-                        <Plus size={11} aria-hidden="true" />
-                        <span>关联工作目录</span>
-                      </button>
                     )}
+                  </div>
 
-                    {mountPickerOpen && (
-                      <div
-                        className="bridge-mount-picker"
-                        data-testid="work-home-mount-picker"
-                      >
-                        {hostWorkspaces.length > 0 && (
-                          <div className="bridge-mount-presets">
-                            {hostWorkspaces.map((ws) => (
-                              <button
-                                key={ws.id}
-                                type="button"
-                                className="work-btn work-btn-xs work-btn-secondary"
-                                onClick={() =>
-                                  void handleMountDir(
-                                    ws.cwd,
-                                    ws.isGitRepo ? "git" : "folder",
-                                  )
-                                }
-                              >
-                                <FolderGit2 size={11} aria-hidden="true" />
-                                <span>{ws.project}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        <div className="bridge-mount-custom-row">
-                          <input
-                            type="text"
-                            className="work-text-input mono"
-                            placeholder="输入目录路径，如 ~/project/metis"
-                            value={mountPathInput}
-                            onChange={(e) => setMountPathInput(e.target.value)}
-                          />
+                  {/* First-class Git Worktree Environment Card */}
+                  {worktreeCtx && (
+                    <div
+                      className="wk-worktree-env-card"
+                      data-testid="work-home-worktree-card"
+                    >
+                      <div className="wk-worktree-env-head">
+                        <span
+                          className="wk-worktree-env-branch mono"
+                          title={worktreeCtx.worktreePath}
+                        >
+                          <GitFork size={12} aria-hidden="true" />
+                          <span className="is-truncate">
+                            {worktreeCtx.branchName}
+                          </span>
+                        </span>
+                        <span
+                          className={`work-micro-tag ${
+                            typeof worktreeCtx.dirtyCount === "number" &&
+                            worktreeCtx.dirtyCount > 0
+                              ? "tone-degraded"
+                              : "tone-ok"
+                          }`}
+                        >
+                          {typeof worktreeCtx.dirtyCount === "number"
+                            ? worktreeCtx.dirtyCount > 0
+                              ? `${worktreeCtx.dirtyCount} 处未提交改动`
+                              : "工作树干净"
+                            : "隔离分支"}
+                        </span>
+                      </div>
+                      <div className="wk-worktree-env-actions">
+                        {primaryTopLevelSession && (
                           <button
                             type="button"
-                            className="work-btn work-btn-xs work-btn-primary"
-                            disabled={!mountPathInput.trim() || isBusy}
-                            onClick={() => void handleMountDir(mountPathInput)}
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            onClick={() =>
+                              openSession(primaryTopLevelSession.id)
+                            }
+                            data-testid="work-home-wt-open-session"
                           >
-                            确定
+                            <ArrowUpRight size={11} aria-hidden="true" />
+                            <span>进入执行对话</span>
                           </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {(detail?.leases?.length ?? 0) > 0 && (
-                      <div className="wk-rail-leases">
-                        {detail!.leases!.map((lease) => (
-                          <div
-                            key={lease.id}
-                            className={`wk-lease-row is-${lease.status}`}
-                            data-testid={`work-home-lease-${lease.id}`}
+                        )}
+                        {onOpenWorkInspector && (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            onClick={() =>
+                              onOpenWorkInspector({
+                                hostId: nodeId,
+                                cwd: worktreeCtx.worktreePath,
+                                project: work.projectKey ?? undefined,
+                                tab: "diff",
+                              })
+                            }
+                            data-testid="work-home-wt-open-diff"
                           >
-                            <div className="wk-lease-row-top">
-                              <span className="wk-lease-kind">
-                                {WORK_ISOLATION_LABEL[lease.isolationKind]} ·{" "}
-                                {lease.access === "read_only" ? "只读" : "读写"}
-                              </span>
-                              <span className="wk-tag">
-                                {LEASE_STATUS_LABEL[lease.status] ?? lease.status}
-                              </span>
-                            </div>
-                            <span
-                              className="wk-lease-path mono"
-                              title={lease.checkoutPath}
+                            <FileDiff size={11} aria-hidden="true" />
+                            <span>查看文件与 Diff</span>
+                          </button>
+                        )}
+                        {isWorkTerminal(work.status) &&
+                          typeof bridge.removeWorkspaceWorktree === "function" && (
+                            <button
+                              type="button"
+                              className="work-btn work-btn-xs work-btn-danger-soft"
+                              onClick={() => setWorktreeRemoveOpen(true)}
+                              data-testid="work-home-wt-recycle-btn"
                             >
-                              {lease.checkoutPath}
+                              <Trash2 size={11} aria-hidden="true" />
+                              <span>回收隔离 Worktree</span>
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                  )}
+
+                  {linkedCwd ? (
+                    <div className="wk-rail-cwd-row">
+                      <span className="wk-rail-cwd mono" title={linkedCwd}>
+                        {linkedCwd}
+                      </span>
+                      <button
+                        type="button"
+                        className="work-btn work-btn-xs work-btn-ghost"
+                        disabled={isBusy}
+                        onClick={() => void handleUnmountDir()}
+                        data-testid="work-home-unmount-btn"
+                      >
+                        <FolderMinus size={11} aria-hidden="true" />
+                        <span>取消关联</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-secondary"
+                      disabled={isBusy}
+                      onClick={() => setMountPickerOpen((v) => !v)}
+                      data-testid="work-home-mount-trigger"
+                    >
+                      <Plus size={11} aria-hidden="true" />
+                      <span>关联工作目录</span>
+                    </button>
+                  )}
+
+                  {mountPickerOpen && (
+                    <div
+                      className="bridge-mount-picker"
+                      data-testid="work-home-mount-picker"
+                    >
+                      {hostWorkspaces.length > 0 && (
+                        <div className="bridge-mount-presets">
+                          {hostWorkspaces.map((ws) => (
+                            <button
+                              key={ws.id}
+                              type="button"
+                              className="work-btn work-btn-xs work-btn-secondary"
+                              onClick={() =>
+                                void handleMountDir(
+                                  ws.cwd,
+                                  ws.isGitRepo ? "git" : "folder",
+                                )
+                              }
+                            >
+                              <FolderGit2 size={11} aria-hidden="true" />
+                              <span>{ws.project}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="bridge-mount-custom-row">
+                        <input
+                          type="text"
+                          className="work-text-input mono"
+                          placeholder="输入目录路径，如 ~/project/metis"
+                          value={mountPathInput}
+                          onChange={(e) => setMountPathInput(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-primary"
+                          disabled={!mountPathInput.trim() || isBusy}
+                          onClick={() => void handleMountDir(mountPathInput)}
+                        >
+                          确定
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {(detail?.leases?.length ?? 0) > 0 && (
+                    <div className="wk-rail-leases">
+                      {detail!.leases!.map((lease) => (
+                        <div
+                          key={lease.id}
+                          className={`wk-lease-row is-${lease.status}`}
+                          data-testid={`work-home-lease-${lease.id}`}
+                        >
+                          <div className="wk-lease-row-top">
+                            <span className="wk-lease-kind">
+                              {WORK_ISOLATION_LABEL[lease.isolationKind]} ·{" "}
+                              {lease.access === "read_only" ? "只读" : "读写"}
+                            </span>
+                            <span className="wk-tag">
+                              {LEASE_STATUS_LABEL[lease.status] ?? lease.status}
                             </span>
                           </div>
-                        ))}
-                      </div>
-                    )}
-                  </section>
-                )}
+                          <span
+                            className="wk-lease-path mono"
+                            title={lease.checkoutPath}
+                          >
+                            {lease.checkoutPath}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
 
                 {/* Rail Card 3: 前后依赖与邻域图谱 */}
                 {(hasNeighborhoodEdges ||
@@ -2676,47 +2614,37 @@ export function WorkItemHomeView({
                         data-testid="work-home-edge-form"
                       >
                         <div className="work-inline-row">
-                          <select
+                          <MetisSelect
+                            size="xs"
                             className="work-select-mini"
-                            aria-label="关系方向"
+                            ariaLabel="关系方向"
                             value={edgeDirection}
-                            onChange={(e) =>
+                            options={edgeDirectionOptions}
+                            onChange={(next) =>
                               setEdgeDirection(
-                                e.target.value as "upstream" | "downstream",
+                                next as "upstream" | "downstream",
                               )
                             }
-                          >
-                            <option value="upstream">前置（阻塞我）</option>
-                            <option value="downstream">下游（我阻塞）</option>
-                          </select>
-                          <select
+                          />
+                          <MetisSelect
+                            size="xs"
                             className="work-select-mini"
-                            aria-label="关系类型"
+                            ariaLabel="关系类型"
                             value={edgeKind}
-                            onChange={(e) =>
-                              setEdgeKind(e.target.value as WorkEdgeKind)
+                            options={edgeKindOptions}
+                            onChange={(next) =>
+                              setEdgeKind(next as WorkEdgeKind)
                             }
-                          >
-                            <option value="blocks">阻塞</option>
-                            <option value="relates_to">关联</option>
-                            <option value="contradicts">分歧</option>
-                          </select>
+                          />
                         </div>
-                        <select
+                        <MetisSelect
+                          size="sm"
                           className="work-select-input"
-                          aria-label="目标事项"
+                          ariaLabel="目标事项"
                           value={edgeTargetId}
-                          onChange={(e) => setEdgeTargetId(e.target.value)}
-                        >
-                          <option value="">选择关联事项…</option>
-                          {allWorks
-                            .filter((w) => w.id !== work.id)
-                            .map((w) => (
-                              <option key={w.id} value={w.id}>
-                                {w.title}
-                              </option>
-                            ))}
-                        </select>
+                          options={edgeTargetOptions}
+                          onChange={(next) => setEdgeTargetId(next)}
+                        />
                         <div className="work-inline-row">
                           <input
                             type="text"
@@ -3032,6 +2960,56 @@ export function WorkItemHomeView({
             setSendBackModal({ open: false, mode: "active", criterion: null })
           }
           onSubmit={handleSendBackSubmit}
+        />
+      )}
+
+      {worktreeRemoveOpen &&
+        worktreeCtx &&
+        typeof bridge.removeWorkspaceWorktree === "function" && (
+        <WorktreeRemoveConfirmModal
+          hostId={nodeId}
+          hostName={worktreeHostName}
+          worktreePath={worktreeCtx.worktreePath}
+          repoRoot={worktreeCtx.repoRoot}
+          branch={worktreeCtx.branchName}
+          isManaged={worktreeCtx.isManaged}
+          pathExists={worktreeCtx.pathExists}
+          dirtyCount={worktreeCtx.dirtyCount}
+          activeIdleSessionCount={worktreeIdleSessionsCount}
+          activeBusySessionCount={worktreeBusySessions.length}
+          onProbeStatus={
+            typeof bridge.refreshWorkspaceGit === "function"
+              ? () => {
+                  void bridge.refreshWorkspaceGit(
+                    nodeId,
+                    worktreeCtx.worktreePath,
+                  );
+                }
+              : undefined
+          }
+          onJumpToBusySession={
+            worktreeBusySessions[0]
+              ? () => {
+                  setWorktreeRemoveOpen(false);
+                  openSession(worktreeBusySessions[0]!.id);
+                }
+              : undefined
+          }
+          onConfirm={async (opts) => {
+            const res = await bridge.removeWorkspaceWorktree(
+              nodeId,
+              worktreeCtx.worktreePath,
+              opts,
+            );
+            if (res.ok) {
+              setWorktreeRemoveOpen(false);
+              setNotice(`已回收隔离 Worktree (${worktreeCtx.branchName})`);
+              await loadDetail({ silent: true });
+              await onUpdated?.();
+            }
+            return res;
+          }}
+          onClose={() => setWorktreeRemoveOpen(false)}
         />
       )}
     </div>

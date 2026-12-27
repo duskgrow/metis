@@ -35,6 +35,7 @@ import {
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
+  isInternalMetisControlCwd,
   isInternalMetisSidecarCwd,
   isLikelyManagedWorktreePath,
   pathBaseName,
@@ -1541,9 +1542,15 @@ export async function hydrateNodeTier1(
           fetchStartedAtMs,
         )
       : normalizeSessions(legacySessRes!.data, liveHost, wsData);
-    // Defense-in-depth: never admit transient Sidecar Ask sessions into `state.sessions`.
+    // Defense-in-depth: never admit transient Sidecar Ask sessions, internal control-dir
+    // top-level sessions, or sessions currently inside the 5-second undoable delete window.
+    const pendingDeleteSet = new Set(state.pendingDeleteSessionIds ?? []);
     const incoming = rawIncoming.filter(
-      (s) => s.origin !== "sidecar" && !isInternalMetisSidecarCwd(s.cwd),
+      (s) =>
+        !pendingDeleteSet.has(s.id) &&
+        s.origin !== "sidecar" &&
+        !isInternalMetisSidecarCwd(s.cwd) &&
+        (s.origin === "subagent" || !isInternalMetisControlCwd(s.cwd)),
     );
     const incomingIdSet = new Set(incoming.map((s) => s.id));
     opts?.onAuthoritativeSessionIds?.(incomingIdSet);

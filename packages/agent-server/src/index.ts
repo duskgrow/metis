@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -400,6 +400,7 @@ import {
   createHostRuntimeFetchHandler,
   isSidecarSessionSummary,
   mapDshPresetToHostPermissionMode,
+  pruneInternalWorkspacesFromDshRegistry,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
   type AcpCapabilitiesLike,
@@ -873,6 +874,7 @@ export {
   createHostRuntimeFetchHandler,
   isSidecarSessionSummary,
   mapDshPresetToHostPermissionMode,
+  pruneInternalWorkspacesFromDshRegistry,
   toAcpHostRuntimeCapabilities,
   toAcpHostSessionSummary,
   type AcpCapabilitiesLike,
@@ -1882,19 +1884,98 @@ function createHostOwnPortsCollector(
   };
 }
 
+interface PersistedHostNodeIdentityFile {
+  readonly version: 1;
+  readonly nodeId: string;
+  readonly name?: string;
+}
+
+function readJsonRecordSafe(filePath: string): Record<string, unknown> | undefined {
+  try {
+    if (!existsSync(filePath)) return undefined;
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    return typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve a stable persisted local `nodeId` and `name` under `<METIS_HOME>/host/node-identity.json`
+ * (falling back to `<METIS_HOME>/host/server.json` and the sanitized OS hostname) so both
+ * persistent and Desktop `embedded-private` instances report identical machine identity on `/metis/health`.
+ */
+export function resolveHostNodeIdentity(
+  metisHome: string,
+  config: Pick<MetisServerConfig, "nodeId" | "nodeName"> = {},
+  options?: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly defaultHostname?: string;
+  },
+): { readonly nodeId: string; readonly name: string } {
+  const env = options?.env ?? process.env;
+  const hostDir = resolveMetisHostConfigDir(metisHome);
+  const identityFilePath = join(hostDir, "node-identity.json");
+  const serverPresencePath = join(hostDir, "server.json");
+
+  const persistedIdentity = readJsonRecordSafe(identityFilePath);
+  const persistedPresence = readJsonRecordSafe(serverPresencePath);
+
+  const persistedNodeId =
+    (typeof persistedIdentity?.nodeId === "string" && persistedIdentity.nodeId.trim()) ||
+    (typeof persistedPresence?.nodeId === "string" && persistedPresence.nodeId.trim()) ||
+    undefined;
+  const persistedName =
+    (typeof persistedIdentity?.name === "string" && persistedIdentity.name.trim()) ||
+    undefined;
+
+  const fallbackHostname = (options?.defaultHostname ?? hostname()).trim() || "metis-host";
+  const fallbackNodeId = fallbackHostname.toLowerCase().replace(/[^a-z0-9-]/g, "-") || "metis-host";
+
+  const explicitNodeId = config.nodeId?.trim() || undefined;
+  const explicitName = config.nodeName?.trim() || undefined;
+
+  const nodeId = explicitNodeId || persistedNodeId || fallbackNodeId;
+  const name = explicitName || persistedName || fallbackHostname;
+
+  const isLocalPrivate = env.METIS_LOCAL_PRIVATE === "1";
+  const hasExplicitMetisHome = Boolean(env.METIS_HOME?.trim());
+  const shouldPersist =
+    hasExplicitMetisHome &&
+    (!persistedIdentity || (!isLocalPrivate && Boolean(explicitNodeId || explicitName)));
+
+  if (shouldPersist) {
+    try {
+      mkdirSync(hostDir, { recursive: true });
+      const payload: PersistedHostNodeIdentityFile = {
+        version: 1,
+        nodeId,
+        name,
+      };
+      writeFileSync(identityFilePath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    } catch {
+      // Best-effort persistence; never block server boot on read-only paths.
+    }
+  }
+
+  return { nodeId, name };
+}
+
 export function apply(
   ctx: Record<string, any>,
   config: MetisServerConfig = {},
 ): void {
   const startedAt = Date.now();
-  const nodeId =
-    config.nodeId ||
-    hostname()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, "-");
-  const nodeName = config.nodeName || hostname();
   const metisVersion = config.metisVersion || "0.1.0";
   const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), ".metis");
+  const resolvedIdentity = resolveHostNodeIdentity(metisHome, config);
+  const nodeId = resolvedIdentity.nodeId;
+  const nodeName = resolvedIdentity.name;
   const devicesFile =
     config.authorizedDevicesFile || join(metisHome, "authorized_devices.json");
 

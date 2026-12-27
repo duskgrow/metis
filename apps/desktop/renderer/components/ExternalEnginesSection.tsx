@@ -23,6 +23,7 @@ import {
 } from "@metis/client-core/mcp-budget";
 import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
+import { MetisCheckbox } from "./primitives/index";
 import {
   convertExternalEngineToProviderQuota,
   quotaNodeSourceKey,
@@ -1992,18 +1993,17 @@ export function ExternalEnginesSection({
                                             data-testid={`engine-mcp-row-${engine.id}-${server.name}`}
                                           >
                                             <span className="st-mcp-row-left">
-                                              <input
-                                                type="checkbox"
+                                              <MetisCheckbox
                                                 className="st-mcp-checkbox"
                                                 checked={checked}
                                                 disabled={rowDisabled}
                                                 aria-label={`默认附加 MCP 服务 ${server.name}`}
-                                                onChange={(e) =>
+                                                onChange={(nextChecked) =>
                                                   void handleToggleMcpServer(
                                                     engine,
                                                     server.name,
                                                     selectedNames,
-                                                    e.target.checked,
+                                                    nextChecked,
                                                   )
                                                 }
                                               />

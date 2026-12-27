@@ -47,6 +47,7 @@ import {
   SelectionPopover,
   type SelectionPopoverAction,
 } from "./SelectionPopover";
+import { MetisSelect } from "./primitives/index";
 import { getSelectionRect } from "./selection-utils";
 import {
   compareDiffRowPos,
@@ -4305,22 +4306,24 @@ export function DiffView({
                 <span>工作区</span>
               </button>
               {turns.length > 1 && effectiveMode === "turn" ? (
-                <select
+                <MetisSelect
+                  size="xs"
+                  variant="inline"
                   className="diff-turn-select mono"
-                  aria-label="选择回合"
-                  value={effectiveTurnSeq ?? ""}
-                  onChange={(e) => {
-                    const nextSeq = Number.parseInt(e.target.value, 10);
+                  ariaLabel="选择回合"
+                  value={effectiveTurnSeq !== null ? String(effectiveTurnSeq) : ""}
+                  options={turns.map((t) => ({
+                    value: String(t.seq),
+                    label: `回合 #${t.turn}`,
+                  }))}
+                  matchTriggerWidth={false}
+                  minMenuWidth={112}
+                  onChange={(nextVal) => {
+                    const nextSeq = Number.parseInt(nextVal, 10);
                     if (Number.isInteger(nextSeq)) switchToTurnMode(nextSeq);
                   }}
-                  data-testid="diff-turn-select"
-                >
-                  {turns.map((t) => (
-                    <option key={t.seq} value={t.seq}>
-                      回合 #{t.turn}
-                    </option>
-                  ))}
-                </select>
+                  testId="diff-turn-select"
+                />
               ) : (
                 <button
                   type="button"

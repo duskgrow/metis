@@ -2326,10 +2326,23 @@ export class MetisWorkService {
       },
 
       unbindSessionWorkBinding: (sessionId) => {
-        const kernel = this.getKernelIfOpen()
-        if (!kernel) return
+        if (this.disposed) return
+        let kernel = this.getKernelIfOpen()
+        if (!kernel) {
+          if (!this.hasLedgerFileOnDisk()) return
+          kernel = this.ensureOpen(true).kernel
+        }
         try {
-          kernel.unbindSessionFromWork(sessionId, { actor: 'system:session_rollback' })
+          const prevSub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+          kernel.unbindSessionFromWork(sessionId, { actor: 'system:session_delete' })
+          if (prevSub?.active) {
+            this.eventBus.publish({
+              kind: 'binding_updated',
+              workId: prevSub.workId as WorkId,
+              sessionId,
+              payload: { action: 'unbind', source: 'session_delete' },
+            })
+          }
         } catch {
           // Best-effort cleanup.
         }
@@ -6316,39 +6329,18 @@ export class MetisWorkService {
   }
 
   listPacks(): WorkPacksResponse {
-    const { kernel } = this.ensureOpen()
     return {
       ok: true,
-      installedPacks: kernel.listCapabilityPacks(),
+      installedPacks: [],
     }
   }
 
-  mutatePack(req: WorkPacksMutateRequest): WorkPacksResponse {
-    const { kernel } = this.ensureOpen()
-    if (req.action !== 'install' && req.action !== 'uninstall') {
-      throw new WorkKernelError('ERR_INVALID_INPUT', "action must be 'install' or 'uninstall'")
-    }
-    const packId = parseCapabilityPackId(req.packId)
-    if (!packId) {
-      throw new WorkKernelError(
-        'ERR_INVALID_INPUT',
-        `Invalid packId '${String(req.packId)}'. Allowed: ${WORK_CAPABILITY_PACK_IDS.join(', ')}`,
-      )
-    }
-    const installedPacks =
-      req.action === 'install'
-        ? kernel.installCapabilityPack(packId)
-        : kernel.uninstallCapabilityPack(packId)
-    this.eventBus.publish({
-      kind: 'pack_updated',
-      payload: { action: req.action, packId },
-    })
-    return {
-      ok: true,
-      action: req.action,
-      packId,
-      installedPacks,
-    }
+  mutatePack(_req: WorkPacksMutateRequest): WorkPacksResponse {
+    throw new WorkHttpError(
+      410,
+      'ERR_CAPABILITY_PACKS_RETIRED',
+      'Capability packs have been retired; code workspace is built-in.',
+    )
   }
 
   // -------------------------------------------------------------------------
@@ -9401,32 +9393,16 @@ export function createWorkFetchHandler(
         return jsonResponse(service.setCoordinator(coordReq))
       }
 
-      // 23. GET / POST /api/metis/work/packs
+      // 23. GET / POST /api/metis/work/packs (retired: GET returns [], POST returns 410 Gone)
       if (pathname === METIS_WORK_ROUTES.packs && method === 'GET') {
         return jsonResponse(service.listPacks())
       }
       if (pathname === METIS_WORK_ROUTES.packs && method === 'POST') {
-        const body = await readJsonObject(request)
-        const action =
-          body.action === 'install' || body.action === 'uninstall' ? body.action : undefined
-        if (!action) {
-          throw new WorkKernelError(
-            'ERR_INVALID_INPUT',
-            "action must be 'install' or 'uninstall'",
-          )
-        }
-        const packId = parseCapabilityPackId(body.packId)
-        if (!packId) {
-          throw new WorkKernelError(
-            'ERR_INVALID_INPUT',
-            `Invalid packId '${String(body.packId)}'. Allowed: ${WORK_CAPABILITY_PACK_IDS.join(', ')}`,
-          )
-        }
-        const packReq: WorkPacksMutateRequest = {
-          action,
-          packId,
-        }
-        return jsonResponse(service.mutatePack(packReq))
+        throw new WorkHttpError(
+          410,
+          'ERR_CAPABILITY_PACKS_RETIRED',
+          'Capability packs have been retired; code workspace is built-in.',
+        )
       }
 
       // 23. GET /api/metis/work/stream

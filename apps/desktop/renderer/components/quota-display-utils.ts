@@ -421,6 +421,61 @@ export interface QuotaPopoverKeyInput {
   readonly repeat?: boolean;
 }
 
+export function hasMeasurableQuotaCache(
+  snapshot: ProviderQuotaSnapshot,
+): boolean {
+  for (const pool of snapshot.pools) {
+    if (pool.informational) continue;
+    if (pool.state === "exhausted") return true;
+    for (const meter of pool.meters) {
+      if (meter.status === "unavailable") continue;
+      if (
+        getQuotaMeterRemainingPercent(meter) !== undefined ||
+        (typeof meter.remainingAmount === "number" &&
+          Number.isFinite(meter.remainingAmount)) ||
+        meter.status === "exceeded"
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isQuotaModeUrgent(mode: QuotaSlotMode): boolean {
+  return (
+    mode === "danger" ||
+    mode === "warning" ||
+    mode === "auth_required" ||
+    mode === "error"
+  );
+}
+
+const QUOTA_MODE_PRIORITY: Readonly<Record<QuotaSlotMode, number>> = {
+  danger: 0,
+  auth_required: 1,
+  warning: 2,
+  error: 3,
+  ready: 4,
+  informational: 5,
+  unavailable: 6,
+  loading: 7,
+};
+
+export function resolveHighestUrgencyQuotaMode(
+  modes: readonly QuotaSlotMode[],
+): QuotaSlotMode {
+  if (modes.length === 0) return "unavailable";
+  let best = modes[0]!;
+  for (let i = 1; i < modes.length; i += 1) {
+    const candidate = modes[i]!;
+    if (QUOTA_MODE_PRIORITY[candidate] < QUOTA_MODE_PRIORITY[best]) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 export function resolveQuotaPopoverKeyAction(
   event: QuotaPopoverKeyInput,
   ctx: { readonly isEditableTarget: boolean; readonly canRefresh: boolean },

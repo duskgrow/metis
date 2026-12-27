@@ -559,24 +559,50 @@ test("multi-host quota isolation via `${nodeId}::${sourceKey}` across runtime-ev
 // 2. GlobalStatusBar Direction A Rendering Across All States
 // ---------------------------------------------------------------------------
 
-test("GlobalStatusBar Direction A hides slot for non-quota sessions and renders all 6+ honest states", () => {
-  // 1. No active session or non-quota session => zero placeholder or dangling divider rendered
-  const noSessionHtml = renderStatusBar({ activeSession: null });
+test("GlobalStatusBar hides slot when no quota source exists, stays resident across non-quota/null sessions, and renders all honest states", () => {
+  // 1. Empty quotaByNodeSource => zero placeholder or dangling divider rendered
+  const noSessionHtml = renderStatusBar({ activeSession: null, quotaByNodeSource: {} });
   assert.equal(noSessionHtml.includes('data-testid="sb-quota-slot"'), false);
   assert.equal(noSessionHtml.includes('data-testid="sb-quota-divider"'), false);
 
-  const nonQuotaSessionHtml = renderStatusBar({
+  const nonQuotaEmptyHtml = renderStatusBar({
+    activeSession: makeSession("s-dsh-1", { provider: "deepseek" }),
+    quotaByNodeSource: {},
+  });
+  assert.equal(
+    nonQuotaEmptyHtml.includes('data-testid="sb-quota-slot"'),
+    false,
+  );
+  assert.equal(
+    nonQuotaEmptyHtml.includes('data-testid="sb-quota-divider"'),
+    false,
+  );
+
+  // 1b. Resident across work_ledger (activeSession: null), drafts, and non-quota sessions when node has quota snapshot
+  const ledgerResidentHtml = renderStatusBar({
+    activeSession: null,
+    quotaByNodeSource: { "local::acp:agy": makeQuotaSnapshot() },
+  });
+  assert.match(ledgerResidentHtml, /data-testid="sb-quota-slot"/);
+  assert.match(ledgerResidentHtml, /data-quota-mode="ready"/);
+  assert.match(ledgerResidentHtml, />45%</);
+
+  const nonQuotaResidentHtml = renderStatusBar({
     activeSession: makeSession("s-dsh-1", { provider: "deepseek" }),
     quotaByNodeSource: { "local::acp:agy": makeQuotaSnapshot() },
   });
-  assert.equal(
-    nonQuotaSessionHtml.includes('data-testid="sb-quota-slot"'),
-    false,
-  );
-  assert.equal(
-    nonQuotaSessionHtml.includes('data-testid="sb-quota-divider"'),
-    false,
-  );
+  assert.match(nonQuotaResidentHtml, /data-testid="sb-quota-slot"/);
+  assert.match(nonQuotaResidentHtml, /data-provider-glyph="agy"/);
+
+  // 1c. Background refresh with cached pools preserves numeric percentage and NEVER regresses to blank loading spinner
+  const bgRefreshHtml = renderStatusBar({
+    quotaByNodeSource: {
+      "local::acp:agy": makeQuotaSnapshot({ refreshing: true }),
+    },
+  });
+  assert.match(bgRefreshHtml, /data-quota-mode="ready"/);
+  assert.match(bgRefreshHtml, />78%</);
+  assert.equal(bgRefreshHtml.includes(">配额<"), false);
 
   // 2. Healthy (>20%): monochrome ProviderGlyph, has .sb-shed-2 on anchor & divider, shows 78%
   const healthyHtml = renderStatusBar({
@@ -854,21 +880,22 @@ test("GlobalStatusBar popover orders matched active pool first, respects local v
 // 3. CommandRegistry `g q` conditional registration
 // ---------------------------------------------------------------------------
 
-test("createDesktopCommands registers `g q` only when active session has a quota slot", () => {
+test("createDesktopCommands registers `g q` for resident subscription quota across overview, draft, and non-quota sessions", () => {
   const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost("local", "local-mac", { isLocal: true })];
   state.quotaByNodeSource["local::acp:agy"] = makeQuotaSnapshot();
-  const activeSession = makeSession("acp-agy-1");
 
-  const ref = {
+  // Works even when activeSession is null (e.g. WorkLedgerView / WorkItemHomeView)
+  const overviewRef = {
     current: {
       snapshot: state,
-      activeSession,
+      activeSession: null,
       kb: {} as never,
     } as never,
   };
 
-  const withoutQuota = createDesktopCommands(ref, {
-    hasActiveSession: true,
+  const withoutQuota = createDesktopCommands(overviewRef, {
+    hasActiveSession: false,
     hasActiveGitSession: false,
     isActiveWorktreeSession: false,
     hasActiveQuota: false,
@@ -879,14 +906,14 @@ test("createDesktopCommands registers `g q` only when active session has a quota
     false,
   );
 
-  const withQuota = createDesktopCommands(ref, {
-    hasActiveSession: true,
+  const withOverviewQuota = createDesktopCommands(overviewRef, {
+    hasActiveSession: false,
     hasActiveGitSession: false,
     isActiveWorktreeSession: false,
     hasActiveQuota: true,
     hasThemeToggle: true,
   });
-  const quotaCmd = withQuota.find((c) => c.id === "chord.quota");
+  const quotaCmd = withOverviewQuota.find((c) => c.id === "chord.quota");
   assert.ok(quotaCmd);
   assert.deepEqual(quotaCmd.defaultBindings, ["g q"]);
   assert.equal(
@@ -902,6 +929,7 @@ test("createDesktopCommands registers `g q` only when active session has a quota
       chordPrefix: null,
     }),
     true,
+    "`g q` must trigger when resident quota exists even without an active session",
   );
   assert.equal(
     quotaCmd.when?.({
@@ -1145,4 +1173,133 @@ test("GlobalStatusBar renders calm Scaling zoom slot only when zoom !== 100%", (
   assert.match(zoomedHtml, /title="界面缩放 190% · 点击重置为 100%"/);
   assert.match(zoomedHtml, /lucide-scaling/);
   assert.match(zoomedHtml, />190%</);
+});
+
+test("GlobalStatusBar hides left host chip when all managed hosts are online and surfaces emergency chip only when offline/degraded/connecting", () => {
+  const localHealthy = makeHost("local", "nixos-desktop", {
+    isLocal: true,
+    status: "online",
+  });
+  const remoteHealthy = makeHost("gpu-box", "gpu-box", {
+    isLocal: false,
+    status: "online",
+  });
+
+  // Single online local host -> NO host chip or hostname
+  const singleHealthyHtml = renderStatusBar({
+    hosts: [localHealthy],
+    activeHost: localHealthy,
+  });
+  assert.equal(
+    singleHealthyHtml.includes('data-testid="sb-host-alert-slot"'),
+    false,
+  );
+  assert.equal(singleHealthyHtml.includes("nixos-desktop"), false);
+
+  // Multi online hosts (even when activeHost is remote) -> NO permanent host chip
+  const multiHealthyHtml = renderStatusBar({
+    hosts: [localHealthy, remoteHealthy],
+    activeHost: remoteHealthy,
+  });
+  assert.equal(
+    multiHealthyHtml.includes('data-testid="sb-host-alert-slot"'),
+    false,
+  );
+  assert.equal(multiHealthyHtml.includes("gpu-box"), false);
+
+  // Offline managed host -> explicit emergency alert chip
+  const remoteOffline = makeHost("gpu-box", "gpu-box", {
+    isLocal: false,
+    status: "offline",
+  });
+  const offlineHtml = renderStatusBar({
+    hosts: [localHealthy, remoteOffline],
+    activeHost: localHealthy,
+  });
+  assert.match(offlineHtml, /data-testid="sb-host-alert-slot"/);
+  assert.match(offlineHtml, /sb-host-offline/);
+  assert.match(offlineHtml, /gpu-box/);
+
+  // Degraded managed host -> explicit emergency alert chip
+  const degradedLocal = makeHost("local", "nixos-desktop", {
+    isLocal: true,
+    status: "degraded",
+  });
+  const degradedHtml = renderStatusBar({
+    hosts: [degradedLocal],
+    activeHost: degradedLocal,
+  });
+  assert.match(degradedHtml, /data-testid="sb-host-alert-slot"/);
+  assert.match(degradedHtml, /sb-host-degraded/);
+  assert.match(degradedHtml, /nixos-desktop/);
+});
+
+test("GlobalStatusBar renders multi-provider inline badges and grouped popover including auth_required recovery and busy remote low-quota alerts", () => {
+  const localHost = makeHost("local", "local-mac", { isLocal: true });
+  const remoteHost = makeHost("gpu-box", "gpu-box", {
+    isLocal: false,
+    status: "online",
+  });
+
+  const html = renderStatusBar({
+    hosts: [localHost, remoteHost],
+    activeHost: localHost,
+    activeSession: null,
+    sessions: [
+      makeSession("s-remote-run", {
+        hostId: "gpu-box",
+        hostName: "gpu-box",
+        isRemote: true,
+        status: "running",
+      }),
+    ],
+    initialOpenSlot: "quota",
+    quotaByNodeSource: {
+      "local::acp:agy": makeQuotaSnapshot({
+        pools: [
+          {
+            poolId: "gemini-pro",
+            label: "Gemini Pro",
+            state: "available",
+            meters: [{ meterId: "5h", remainingPercent: 77, status: "ok" }],
+          },
+        ],
+      }),
+      "local::acp:claude": makeQuotaSnapshot({
+        sourceKey: "acp:claude",
+        engineId: "claude",
+        displayName: "Claude Code",
+        status: "auth_required",
+        pools: [],
+        errorCode: "AUTH_REQUIRED",
+        errorMessage: "请先登录 Claude Code",
+      }),
+      "gpu-box::acp:codex": makeQuotaSnapshot({
+        sourceKey: "acp:codex",
+        engineId: "codex",
+        displayName: "Codex",
+        pools: [
+          {
+            poolId: "codex-5h",
+            label: "Codex 5h",
+            state: "available",
+            meters: [{ meterId: "5h", remainingPercent: 12, status: "warning" }],
+          },
+        ],
+      }),
+    },
+  });
+
+  assert.match(html, /data-testid="sb-quota-slot"/);
+  assert.match(html, /data-quota-count="3"/);
+  assert.match(html, /sb-quota-slot mono is-multi/);
+  assert.match(html, /data-provider-glyph="agy"/);
+  assert.match(html, /data-provider-glyph="codex"/);
+  assert.match(html, />77%</);
+  assert.match(html, />需登录</);
+  assert.match(html, />12%</);
+  assert.match(html, /@gpu-box/);
+  assert.match(html, /data-testid="sb-quota-login-btn"/);
+  const groupMatches = html.match(/data-testid="sb-quota-group"/g) ?? [];
+  assert.equal(groupMatches.length, 3);
 });

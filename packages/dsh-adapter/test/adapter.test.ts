@@ -517,15 +517,26 @@ test("isMetisWorkSidecarPath and isMetisInternalControlPath isolate internal roo
   assert.equal(isMetisWorkSidecarPath(userRepo, metisHome), false);
   assert.equal(isMetisWorkSidecarPath("", metisHome), false);
 
-  // Internal control path checks (sidecar, scratch, acp-cwd, acp-overlay)
+  // Internal control path checks ($METIS_HOME itself + all internal subdirectories except worktrees/**)
+  assert.equal(isMetisInternalControlPath(metisHome, metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(metisHome, "work", "chief"), metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(metisHome, "acp-sessions"), metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(metisHome, "drafts"), metisHome), true);
+  assert.equal(isMetisInternalControlPath(join(metisHome, "host"), metisHome), true);
   assert.equal(isMetisInternalControlPath(sidecarDir, metisHome), true);
   assert.equal(isMetisInternalControlPath(join(sidecarDir, "turn-1"), metisHome), true);
   assert.equal(isMetisInternalControlPath(scratchDir, metisHome), true);
   assert.equal(isMetisInternalControlPath(join(scratchDir, "run-1"), metisHome), true);
   assert.equal(isMetisInternalControlPath(acpCwdDir, metisHome), true);
   assert.equal(isMetisInternalControlPath(acpOverlayDir, metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis", metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/chief", metisHome), true);
   assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/sidecar", metisHome), true);
   assert.equal(isMetisInternalControlPath("/home/remote/.metis/work/scratch", metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/acp-sessions", metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/drafts", metisHome), true);
+  assert.equal(isMetisInternalControlPath("/home/remote/.metis/host", metisHome), true);
+  assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\work\\chief", metisHome), true);
   assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\work\\sidecar", metisHome), true);
   assert.equal(isMetisInternalControlPath("C:\\Users\\alice\\.metis\\acp-overlay\\role", metisHome), true);
 

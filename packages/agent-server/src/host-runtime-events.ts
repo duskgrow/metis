@@ -47,8 +47,10 @@ import {
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
   type HostPermissionMode,
+  type HostQuestionAnswerKind,
   type HostQuestionItem,
   type HostQuestionOption,
+  type HostQuestionStructuredAnswer,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type HostSessionOrigin,
@@ -1886,6 +1888,208 @@ function extractTodoItemsFromSource(
   return out
 }
 
+interface ParsedStructuredAnswer {
+  readonly selected: readonly string[]
+  readonly custom?: string
+  readonly kind?: HostQuestionAnswerKind
+  readonly modelText?: string
+}
+
+const SEMANTIC_SELECTED_RE = /^\[Selected Options?\]:\s*(.+)$/i
+const SEMANTIC_SUPPLEMENT_RE = /^\[Additional User Supplement \/ Constraint\]:\s*(.+)$/i
+const SEMANTIC_CUSTOM_ONLY_RE = /^\[Custom Answer\s*[—-]\s*No Preset Option Selected\]:\s*(.+)$/i
+const SEMANTIC_SUPPLEMENT_HINT_SUFFIX =
+  '（请以所选选项为基础，同时结合并满足用户的补充说明）'
+const SEMANTIC_CUSTOM_HINT_SUFFIX =
+  '（用户未采纳任何预设选项，请直接按此自定义要求执行）'
+
+function stripKnownSemanticHint(text: string, suffix: string): string {
+  const trimmed = text.trim()
+  if (trimmed.endsWith(suffix)) {
+    return trimmed.slice(0, trimmed.length - suffix.length).trim()
+  }
+  return trimmed
+}
+
+function parseSemanticAnswerText(raw: string): ParsedStructuredAnswer | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const lines = trimmed.split(/\r?\n/u)
+  const firstLine = lines[0]?.trim() ?? ''
+
+  const customOnlyMatch = SEMANTIC_CUSTOM_ONLY_RE.exec(firstLine)
+  if (customOnlyMatch?.[1]) {
+    const rest = [customOnlyMatch[1], ...lines.slice(1)].join('\n')
+    const custom = stripKnownSemanticHint(rest, SEMANTIC_CUSTOM_HINT_SUFFIX)
+    if (!custom) return undefined
+    return {
+      selected: [],
+      custom,
+      kind: 'custom_only',
+      modelText: trimmed,
+    }
+  }
+
+  const selectedMatch = SEMANTIC_SELECTED_RE.exec(firstLine)
+  if (selectedMatch?.[1]) {
+    const selectedRaw = selectedMatch[1].trim()
+    const isPlural = /^\[Selected Options\]:/i.test(firstLine)
+    const selected = isPlural
+      ? selectedRaw
+          .split(/\s*,\s*/u)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : selectedRaw
+        ? [selectedRaw]
+        : []
+    const secondLine = lines[1]?.trim() ?? ''
+    const supplementMatch = SEMANTIC_SUPPLEMENT_RE.exec(secondLine)
+    if (supplementMatch?.[1]) {
+      const rest = [supplementMatch[1], ...lines.slice(2)].join('\n')
+      const custom = stripKnownSemanticHint(rest, SEMANTIC_SUPPLEMENT_HINT_SUFFIX)
+      if (selected.length > 0 && custom) {
+        return {
+          selected,
+          custom,
+          kind: 'preset_with_supplement',
+          modelText: trimmed,
+        }
+      }
+    }
+    if (selected.length > 0) {
+      return {
+        selected,
+        kind: 'preset_only',
+        modelText: trimmed,
+      }
+    }
+  }
+  return undefined
+}
+
+function parseAnswerKindField(value: unknown): HostQuestionAnswerKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const norm = value.trim()
+  if (
+    norm === 'preset_only' ||
+    norm === 'preset_with_supplement' ||
+    norm === 'custom_only'
+  ) {
+    return norm
+  }
+  return undefined
+}
+
+function parseStructuredAnswerValue(value: unknown): ParsedStructuredAnswer | undefined {
+  if (typeof value === 'string') {
+    return parseSemanticAnswerText(value)
+  }
+  if (!isRecord(value)) return undefined
+  if (value.selected !== undefined || value.custom !== undefined) {
+    const selected: string[] = []
+    if (Array.isArray(value.selected)) {
+      for (const item of value.selected) {
+        const text = optStr(item)
+        if (text && !selected.includes(text)) selected.push(text)
+      }
+    } else if (typeof value.selected === 'string') {
+      const text = value.selected.trim()
+      if (text) selected.push(text)
+    }
+    const custom = optStr(value.custom)
+    const explicitKind = parseAnswerKindField(value.kind ?? value.answerKind)
+    const derivedKind: HostQuestionAnswerKind | undefined =
+      explicitKind ??
+      (selected.length > 0 && custom
+        ? 'preset_with_supplement'
+        : selected.length > 0
+          ? 'preset_only'
+          : custom
+            ? 'custom_only'
+            : undefined)
+    if (selected.length === 0 && !custom) return undefined
+    const modelText = optStr(value.modelText)
+    return {
+      selected,
+      ...(custom ? { custom } : {}),
+      ...(derivedKind ? { kind: derivedKind } : {}),
+      ...(modelText ? { modelText } : {}),
+    }
+  }
+  const nestedText =
+    optStr(value.modelText) ??
+    optStr(value.answer) ??
+    optStr(value.response) ??
+    optStr(value.value)
+  if (nestedText) {
+    return parseSemanticAnswerText(nestedText)
+  }
+  return undefined
+}
+
+function extractStructuredQuestionAnswers(
+  raw: unknown,
+): HostQuestionStructuredAnswer[] | undefined {
+  const out: HostQuestionStructuredAnswer[] = []
+  const pushStructured = (
+    parsed: ParsedStructuredAnswer | undefined,
+    questionId?: string,
+  ): void => {
+    if (!parsed) return
+    if (parsed.selected.length === 0 && !parsed.custom) return
+    out.push({
+      ...(questionId ? { questionId } : {}),
+      ...(parsed.kind ? { kind: parsed.kind } : {}),
+      selected: parsed.selected,
+      ...(parsed.custom ? { custom: parsed.custom } : {}),
+      ...(parsed.modelText ? { modelText: parsed.modelText } : {}),
+    })
+  }
+
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (isRecord(item)) {
+          const qid = optStr(item.questionId) ?? optStr(item.id)
+          pushStructured(parseStructuredAnswerValue(item), qid)
+        } else if (typeof item === 'string') {
+          pushStructured(parseSemanticAnswerText(item))
+        }
+      }
+      return
+    }
+    if (typeof node === 'string') {
+      pushStructured(parseSemanticAnswerText(node))
+      return
+    }
+    if (!isRecord(node)) return
+    if (node.answers !== undefined) {
+      visit(node.answers)
+      if (out.length > 0) return
+    }
+    if (node.selected !== undefined || node.custom !== undefined) {
+      pushStructured(
+        parseStructuredAnswerValue(node),
+        optStr(node.questionId) ?? optStr(node.id),
+      )
+      return
+    }
+    if (typeof node.answer === 'string') {
+      pushStructured(
+        parseSemanticAnswerText(node.answer),
+        optStr(node.questionId) ?? optStr(node.id),
+      )
+      return
+    }
+    if (typeof node.summary === 'string') {
+      pushStructured(parseSemanticAnswerText(node.summary))
+    }
+  }
+
+  visit(raw)
+  return out.length > 0 ? out : undefined
+}
+
 function formatAnswerValue(value: unknown): string | undefined {
   if (typeof value === 'string') {
     const trimmed = value.trim()
@@ -1925,6 +2129,9 @@ function parseAskUserQuestions(
   readonly options?: readonly string[]
   readonly optionDescriptions?: Readonly<Record<string, string>>
   readonly answer?: string
+  readonly selected?: readonly string[]
+  readonly custom?: string
+  readonly answerKind?: HostQuestionAnswerKind
 }> {
   const rawQuestions: Array<{
     readonly id?: string
@@ -2047,6 +2254,11 @@ function parseAskUserQuestions(
   const indexedAnswers: Array<string | undefined> = []
   let singleAnswer: string | undefined
 
+  const structuredById = new Map<string, ParsedStructuredAnswer>()
+  const structuredMap = new Map<string, ParsedStructuredAnswer>()
+  const indexedStructured: Array<ParsedStructuredAnswer | undefined> = []
+  let singleStructured: ParsedStructuredAnswer | undefined
+
   const ingestAnswerContainer = (container: unknown): void => {
     if (Array.isArray(container)) {
       container.forEach((item, idx) => {
@@ -2054,15 +2266,30 @@ function parseAskUserQuestions(
           const explicitVal =
             item.answer ?? item.answers ?? item.value ?? item.response
           const ans = formatAnswerValue(explicitVal !== undefined ? explicitVal : item)
-          if (!ans) return
+          const structured = parseStructuredAnswerValue(
+            item.selected !== undefined || item.custom !== undefined
+              ? item
+              : explicitVal !== undefined
+                ? explicitVal
+                : item,
+          )
           const itemId = optStr(item.id) ?? optStr(item.questionId)
           const itemQuestion = optStr(item.question)
-          if (itemId) answerById.set(itemId, ans)
-          if (itemQuestion) answerMap.set(itemQuestion, ans)
-          if (indexedAnswers[idx] === undefined) indexedAnswers[idx] = ans
+          if (ans) {
+            if (itemId) answerById.set(itemId, ans)
+            if (itemQuestion) answerMap.set(itemQuestion, ans)
+            if (indexedAnswers[idx] === undefined) indexedAnswers[idx] = ans
+          }
+          if (structured) {
+            if (itemId) structuredById.set(itemId, structured)
+            if (itemQuestion) structuredMap.set(itemQuestion, structured)
+            if (indexedStructured[idx] === undefined) indexedStructured[idx] = structured
+          }
         } else {
           const ans = formatAnswerValue(item)
           if (ans) indexedAnswers[idx] = ans
+          const structured = parseStructuredAnswerValue(item)
+          if (structured) indexedStructured[idx] = structured
         }
       })
     } else if (isRecord(container)) {
@@ -2074,32 +2301,45 @@ function parseAskUserQuestions(
         ingestAnswerContainer(container.responses)
         return
       }
-      if (container.answer !== undefined) {
-        singleAnswer = formatAnswerValue(container.answer)
-        return
-      }
       if (container.selected !== undefined || container.custom !== undefined) {
         const directAns = formatAnswerValue(container)
+        const directStructured = parseStructuredAnswerValue(container)
+        const itemId = optStr(container.id) ?? optStr(container.questionId)
         if (directAns) {
-          const itemId = optStr(container.id) ?? optStr(container.questionId)
           if (itemId) answerById.set(itemId, directAns)
           else singleAnswer = directAns
         }
+        if (directStructured) {
+          if (itemId) structuredById.set(itemId, directStructured)
+          else singleStructured = directStructured
+        }
+        return
+      }
+      if (container.answer !== undefined) {
+        singleAnswer = formatAnswerValue(container.answer)
+        singleStructured = parseStructuredAnswerValue(container.answer)
         return
       }
       for (const [key, val] of Object.entries(container)) {
         const ans = formatAnswerValue(val)
-        if (!ans) continue
+        const structured = parseStructuredAnswerValue(val)
         const trimmedKey = key.trim()
-        answerMap.set(trimmedKey, ans)
-        answerById.set(trimmedKey, ans)
         const idx = Number.parseInt(key, 10)
-        if (Number.isFinite(idx) && String(idx) === trimmedKey && idx >= 0) {
-          indexedAnswers[idx] = ans
+        const isIndex = Number.isFinite(idx) && String(idx) === trimmedKey && idx >= 0
+        if (ans) {
+          answerMap.set(trimmedKey, ans)
+          answerById.set(trimmedKey, ans)
+          if (isIndex) indexedAnswers[idx] = ans
+        }
+        if (structured) {
+          structuredMap.set(trimmedKey, structured)
+          structuredById.set(trimmedKey, structured)
+          if (isIndex) indexedStructured[idx] = structured
         }
       }
     } else {
       singleAnswer = formatAnswerValue(container)
+      singleStructured = parseStructuredAnswerValue(container)
     }
   }
 
@@ -2113,11 +2353,22 @@ function parseAskUserQuestions(
       answerMap.get(q.question) ??
       indexedAnswers[idx] ??
       (rawQuestions.length === 1 ? singleAnswer : undefined)
+    const structured =
+      (q.id ? (structuredById.get(q.id) ?? structuredMap.get(q.id)) : undefined) ??
+      structuredMap.get(q.question) ??
+      indexedStructured[idx] ??
+      (rawQuestions.length === 1 ? singleStructured : undefined) ??
+      (answer ? parseSemanticAnswerText(answer) : undefined)
     return {
       question: q.question,
       ...(q.options ? { options: q.options } : {}),
       ...(q.optionDescriptions ? { optionDescriptions: q.optionDescriptions } : {}),
       ...(answer ? { answer } : {}),
+      ...(structured && structured.selected.length > 0
+        ? { selected: structured.selected }
+        : {}),
+      ...(structured?.custom ? { custom: structured.custom } : {}),
+      ...(structured?.kind ? { answerKind: structured.kind } : {}),
     }
   })
 }
@@ -4123,6 +4374,9 @@ export function normalizeAcpEventsToMetis(
             ? rawStatus
             : undefined
         const content = isRecord(ev.content) ? ev.content : undefined
+        const answers =
+          extractStructuredQuestionAnswers(ev.answers) ??
+          extractStructuredQuestionAnswers(content)
         const note = typeof ev.note === 'string' ? ev.note : undefined
         pushEvent({
           ...base,
@@ -4131,6 +4385,7 @@ export function normalizeAcpEventsToMetis(
           ...(action ? { action } : {}),
           ...(status ? { status } : {}),
           ...(content ? { content } : {}),
+          ...(answers ? { answers } : {}),
           ...(note !== undefined ? { note } : {}),
         })
         break
@@ -5910,11 +6165,24 @@ export function normalizeDshEventsToMetis(
         const isCancelled =
           ev.type === 'user-questions/cancelled' ||
           optStr(data.outcome)?.toLowerCase() === 'cancelled'
+        const content: Record<string, unknown> | undefined = isRecord(data.content)
+          ? data.content
+          : data.answers !== undefined
+            ? { answers: data.answers }
+            : data.answer !== undefined
+              ? { answer: data.answer }
+              : undefined
+        const answers =
+          extractStructuredQuestionAnswers(data.answers) ??
+          extractStructuredQuestionAnswers(data.answer) ??
+          extractStructuredQuestionAnswers(content)
         out.push({
           ...base,
           kind: 'question_resolved',
           requestId,
           status: isCancelled ? 'cancelled' : 'resolved',
+          ...(content ? { content } : {}),
+          ...(answers ? { answers } : {}),
         })
         break
       }

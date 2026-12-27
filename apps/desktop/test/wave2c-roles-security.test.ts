@@ -1022,7 +1022,9 @@ test("R2-B: 3-state role origin detection, built-in inspect/override/reset UI, a
   assert.ok(editHtml.includes('data-testid="role-prompt-append-input"'));
   assert.ok(editHtml.includes("增量覆写模式"));
   assert.ok(editHtml.includes("保存覆盖"));
-  assert.ok(editHtml.includes("<optgroup"));
+  assert.ok(editHtml.includes('data-testid="role-preferred-model-orchestrator"'));
+  assert.ok(editHtml.includes('role="combobox"'));
+  assert.equal(editHtml.includes("<select"), false);
   assert.equal(editHtml.includes("acp:agy"), false);
   assert.equal(editHtml.includes("<datalist"), false);
   assert.equal(editHtml.includes('type="checkbox"'), false);
