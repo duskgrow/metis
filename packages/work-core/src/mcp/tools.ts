@@ -112,6 +112,7 @@ export interface WorkToolPolicySpec {
  */
 export interface WorkToolRoleDescriptor {
   readonly roleId?: string | null
+  readonly archetype?: string | null
   readonly workRole?: string | null
   readonly sandbox?: string | null
   readonly capabilities?: readonly string[]
@@ -337,6 +338,10 @@ export function resolveWorkToolPolicy(input: WorkToolPolicyInput): WorkToolPolic
 
   const desc = input as WorkToolRoleDescriptor
   const roleId = typeof desc.roleId === 'string' && desc.roleId.trim().length > 0 ? desc.roleId.trim() : undefined
+  const archetypeNorm =
+    typeof desc.archetype === 'string' && desc.archetype.trim().length > 0
+      ? desc.archetype.trim().toLowerCase()
+      : undefined
   const workRoleNorm =
     typeof desc.workRole === 'string' && desc.workRole.trim().length > 0
       ? desc.workRole.trim().toLowerCase()
@@ -347,11 +352,13 @@ export function resolveWorkToolPolicy(input: WorkToolPolicyInput): WorkToolPolic
       : undefined
 
   const preset =
-    roleId && Object.prototype.hasOwnProperty.call(BUILTIN_WORK_TOOL_POLICIES, roleId)
-      ? BUILTIN_WORK_TOOL_POLICIES[roleId]!
-      : workRoleNorm && Object.prototype.hasOwnProperty.call(BUILTIN_WORK_TOOL_POLICIES, workRoleNorm)
-        ? BUILTIN_WORK_TOOL_POLICIES[workRoleNorm]!
-        : undefined
+    archetypeNorm && Object.prototype.hasOwnProperty.call(BUILTIN_WORK_TOOL_POLICIES, archetypeNorm)
+      ? BUILTIN_WORK_TOOL_POLICIES[archetypeNorm]!
+      : roleId && Object.prototype.hasOwnProperty.call(BUILTIN_WORK_TOOL_POLICIES, roleId)
+        ? BUILTIN_WORK_TOOL_POLICIES[roleId]!
+        : workRoleNorm && Object.prototype.hasOwnProperty.call(BUILTIN_WORK_TOOL_POLICIES, workRoleNorm)
+          ? BUILTIN_WORK_TOOL_POLICIES[workRoleNorm]!
+          : undefined
 
   const hasCapabilities = Array.isArray(desc.capabilities)
   const capSet = hasCapabilities ? new Set(desc.capabilities!.map((c) => c.trim())) : undefined
@@ -366,9 +373,16 @@ export function resolveWorkToolPolicy(input: WorkToolPolicyInput): WorkToolPolic
     desc.canMutate ??
     (capSet !== undefined ? capSet.has('work.mutate') : (preset?.canMutate ?? false))
 
+  // Explicit `dispatch.archetype` strictly preempts legacy `runtime.workRole` so cloned or
+  // re-typed roles never suffer a policy split-brain with stale `workRole` metadata.
   const isAuditRole =
-    workRoleNorm === 'audit' || workRoleNorm === 'auditor' || workRoleNorm === 'reviewer'
-  const isPlanRole = workRoleNorm === 'plan' || workRoleNorm === 'planner'
+    archetypeNorm !== undefined
+      ? archetypeNorm === 'reviewer'
+      : workRoleNorm === 'audit' || workRoleNorm === 'auditor' || workRoleNorm === 'reviewer'
+  const isPlanRole =
+    archetypeNorm !== undefined
+      ? archetypeNorm === 'planner'
+      : workRoleNorm === 'plan' || workRoleNorm === 'planner'
   const isWriteSandbox = sandboxNorm === 'workspace-write' || sandboxNorm === 'unrestricted'
 
   const canWriteReviewArtifact =
@@ -384,7 +398,13 @@ export function resolveWorkToolPolicy(input: WorkToolPolicyInput): WorkToolPolic
     derivedSignalOps = desc.signalOps
   } else if (!canSignal) {
     derivedSignalOps = []
-  } else if (preset !== undefined && !hasCapabilities && workRoleNorm === undefined && sandboxNorm === undefined) {
+  } else if (
+    preset !== undefined &&
+    !hasCapabilities &&
+    archetypeNorm === undefined &&
+    workRoleNorm === undefined &&
+    sandboxNorm === undefined
+  ) {
     derivedSignalOps = preset.signalOps
   } else {
     const ops: WorkSignalV2Op[] = ['stage_ready', 'needs_input']
@@ -419,7 +439,7 @@ export function resolveWorkToolPolicy(input: WorkToolPolicyInput): WorkToolPolic
   }
 
   return normalizePolicySpec({
-    profileId: roleId ?? workRoleNorm ?? preset?.profileId ?? 'custom',
+    profileId: roleId ?? archetypeNorm ?? workRoleNorm ?? preset?.profileId ?? 'custom',
     canRead,
     canSignal,
     canMutate,
@@ -533,6 +553,7 @@ function buildWorkSignalTool(policy: WorkToolPolicySpec): McpToolDefinition {
     props.title = { type: 'string' }
     props.path = { type: 'string' }
     props.content = { type: 'string' }
+    props.l2 = { type: 'object' }
     if (policy.canWriteReviewArtifact) {
       props.verdict = { type: 'string', enum: [...WORK_REVIEW_VERDICTS] }
     }

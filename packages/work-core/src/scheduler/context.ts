@@ -1196,6 +1196,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'work_delta',
   'review_feedback',
   'missing_outputs_nudge',
+  'integration_rebase',
 ] as const
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
@@ -1209,14 +1210,25 @@ export interface SessionWorkReviewFeedbackInput {
   readonly findings?: readonly string[]
 }
 
+export interface SessionWorkIntegrationRebaseInput {
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly targetBranch: string
+  readonly conflictPaths: readonly string[]
+  readonly driftPaths?: readonly string[]
+  readonly recentLandedSummary?: string | null
+}
+
 export interface CompileSessionWorkContextOptions {
   readonly roleId?: string | null
+  readonly archetype?: string | null
   readonly workRole?: string | null
   readonly kind?: WorkExecutionContextKind
   readonly fromStage?: WorkStatus | string | null
   readonly transitionReason?: string | null
   readonly handoffSummary?: string | null
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+  readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly missingOutputs?: readonly string[]
   readonly maxBytes?: number
   readonly workspacePathOverride?: string | null
@@ -1238,19 +1250,49 @@ export interface CompiledSessionWorkContext {
   readonly truncated: boolean
 }
 
+function isReviewerContext(
+  roleId: string | null,
+  workRole: string | null,
+  archetype: string | null,
+): boolean {
+  const normArch = archetype?.trim().toLowerCase() ?? ''
+  if (normArch.length > 0) return normArch === 'reviewer'
+  const normRole = roleId?.trim().toLowerCase() ?? ''
+  const normWorkRole = workRole?.trim().toLowerCase() ?? ''
+  return normRole === 'reviewer' || normWorkRole === 'audit' || normWorkRole === 'auditor' || normWorkRole === 'reviewer'
+}
+
+function buildSizingCeremonySuffix(work: Work, isReviewer: boolean): string {
+  if (isReviewer || !work.sizingTier) return ''
+  if (work.sizingTier === 'atomic') {
+    return ' Sizing `atomic`: skip heavyweight planning prose, make the minimal surgical change, and verify directly with targeted tests.'
+  }
+  if (work.sizingTier === 'epic' && (work.status === 'shaping' || work.status === 'ready')) {
+    return ' Sizing `epic`: compare distinct architectural directions before locking and decompose into parallelizable milestone children via `propose_split` when appropriate.'
+  }
+  return ''
+}
+
 function buildStageDirective(
   work: Work,
   kind: WorkExecutionContextKind,
   roleId: string | null,
   workRole: string | null,
+  archetype: string | null,
   opts: CompileSessionWorkContextOptions,
 ): string {
+  const normArch = archetype?.trim().toLowerCase() ?? ''
   const normRole = roleId?.trim().toLowerCase() ?? ''
   const normWorkRole = workRole?.trim().toLowerCase() ?? ''
-  const isPlanner = normRole === 'planner' || normWorkRole === 'plan' || normWorkRole === 'planner'
-  const isExplorer = normRole === 'explorer' || normWorkRole === 'ask' || normWorkRole === 'explorer'
-  const isReviewer =
-    normRole === 'reviewer' || normWorkRole === 'audit' || normWorkRole === 'auditor'
+  const isPlanner =
+    normArch.length > 0
+      ? normArch === 'planner'
+      : normRole === 'planner' || normWorkRole === 'plan' || normWorkRole === 'planner'
+  const isExplorer =
+    normArch.length > 0
+      ? normArch === 'explorer'
+      : normRole === 'explorer' || normWorkRole === 'ask' || normWorkRole === 'explorer'
+  const isReviewer = isReviewerContext(roleId, workRole, archetype)
 
   if (kind === 'review_feedback') {
     const fb = opts.reviewFeedback
@@ -1261,6 +1303,13 @@ function buildStageDirective(
 
   if (kind === 'missing_outputs_nudge') {
     return 'Required expectedOutputs are still missing. Produce and verify all missing deliverables, then call work_signal(op="stage_ready", targetStage="review").'
+  }
+
+  if (kind === 'integration_rebase') {
+    const rb = opts.integrationRebase
+    const attemptLabel = rb ? `${rb.attempt}/${rb.maxAttempts}` : '1/2'
+    const target = rb?.targetBranch || 'main'
+    return `Integration rebase attempt ${attemptLabel}: rebase your isolated branch onto \`${target}\` inside this worktree, resolve conflicts cleanly, re-run verification tests, and call work_signal(op="stage_ready", targetStage="review"). NEVER touch the main worktree or delete this worktree.`
   }
 
   let baseDirective: string
@@ -1285,7 +1334,7 @@ function buildStageDirective(
       break
     case 'review':
       baseDirective = isReviewer
-        ? 'Perform independent read-only verification against acceptance criteria, attributed diff, and test proofs, then call work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...).'
+        ? 'Blind independent read-only audit (author handoff prose stripped): verify strictly against acceptance criteria, spec invariants, attributed diff, and real test proofs, then call work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=..., l2={envelopeKind:"review_brief_v1",...}).'
         : 'Work is currently under review; inspect review artifacts or await verdict.'
       break
     case 'blocked':
@@ -1297,12 +1346,15 @@ function buildStageDirective(
       break
   }
 
+  const sizingSuffix = buildSizingCeremonySuffix(work, isReviewer)
+  const fullDirective = `${baseDirective}${sizingSuffix}`
+
   if (kind === 'work_transition' && opts.fromStage && opts.fromStage !== work.status) {
     const reasonSuffix = opts.transitionReason ? ` (reason: ${collapseWhitespace(opts.transitionReason)})` : ''
-    return `Stage transitioned: ${opts.fromStage} -> ${work.status}${reasonSuffix}. ${baseDirective}`
+    return `Stage transitioned: ${opts.fromStage} -> ${work.status}${reasonSuffix}. ${fullDirective}`
   }
 
-  return baseDirective
+  return fullDirective
 }
 
 function formatAcceptanceLines(work: Work): string[] {
@@ -1339,10 +1391,15 @@ export function compileSessionWorkContext(
   const kind: WorkExecutionContextKind = opts.kind ?? 'work_snapshot'
   const roleId =
     typeof opts.roleId === 'string' && opts.roleId.trim().length > 0 ? opts.roleId.trim() : null
+  const archetype =
+    typeof opts.archetype === 'string' && opts.archetype.trim().length > 0
+      ? opts.archetype.trim()
+      : null
   const workRole =
     typeof opts.workRole === 'string' && opts.workRole.trim().length > 0
       ? opts.workRole.trim()
       : null
+  const blindReviewerMode = isReviewerContext(roleId, workRole, archetype)
   const defaultCap =
     kind === 'work_delta'
       ? DEFAULT_SESSION_WORK_DELTA_MAX_BYTES
@@ -1362,21 +1419,41 @@ export function compileSessionWorkContext(
       : 'in_place'
 
   const headerLines = [
-    `work_id=${work.id} status=${work.status} rev=${work.revision} isolation=${isolationLabel}`,
+    `work_id=${work.id} status=${work.status} rev=${work.revision} isolation=${isolationLabel}${work.sizingTier ? ` sizing=${work.sizingTier}` : ''}`,
     `title: ${truncateUtf8(collapseWhitespace(work.title), 120)}`,
     ...(workspaceLabel ? [`workspace: ${truncateUtf8(workspaceLabel, 120)}`] : []),
   ]
 
-  // 2. LIVING_SPEC
+  const freshArtifacts = repo.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 8 })
+  const latestSpecArtifact =
+    freshArtifacts.find((a) => a.kind === 'spec') ??
+    repo.listArtifacts({ workId: work.id, kinds: ['spec'], freshness: 'fresh', limit: 1 })[0] ??
+    null
+
+  // 2. LIVING_SPEC (compact human summary <= 1,200 B + explicit L3 spec artifact pointer)
   const rawSpec = work.livingSpec.trim().length > 0 ? work.livingSpec.trim() : work.summary.trim()
-  const specBudget = kind === 'work_delta' ? 420 : 1_350
-  const specExceeded = Buffer.byteLength(rawSpec, 'utf8') > specBudget - 40
-  const specBody =
-    rawSpec.length > 0
-      ? specExceeded
-        ? `${truncateUtf8(rawSpec, Math.max(64, specBudget - 96))}\n(truncated; use work_query(op="show") or work_recall for full details)`
-        : rawSpec
-      : ''
+  const specBudget = kind === 'work_delta' ? 420 : 1_200
+  const specBodyMaxBytes = specBudget - Buffer.byteLength('[LIVING_SPEC]\n', 'utf8') - 2
+  const specPointerLine = latestSpecArtifact
+    ? `L3 spec: work_recall(op="artifact", targetId="${latestSpecArtifact.id}", layer="l3")`
+    : ''
+  const pointerReserve = specPointerLine ? Buffer.byteLength(specPointerLine, 'utf8') + 2 : 0
+  const effectiveSpecCap = Math.max(96, specBodyMaxBytes - pointerReserve)
+  const specExceeded = Buffer.byteLength(rawSpec, 'utf8') > effectiveSpecCap
+  let specBody = ''
+  if (rawSpec.length > 0) {
+    if (specExceeded) {
+      const suffix = specPointerLine
+        ? `\n(truncated; ${specPointerLine})`
+        : '\n(truncated; use work_query(op="show") or work_recall for full details)'
+      const suffixBytes = Buffer.byteLength(suffix, 'utf8')
+      specBody = `${truncateUtf8(rawSpec, Math.max(64, specBodyMaxBytes - suffixBytes))}${suffix}`
+    } else {
+      specBody = specPointerLine ? `${rawSpec}\n${specPointerLine}` : rawSpec
+    }
+  } else if (specPointerLine) {
+    specBody = specPointerLine
+  }
 
   // 3. ACCEPTANCE_AND_OUTPUTS
   const acceptanceLines = formatAcceptanceLines(work)
@@ -1413,9 +1490,32 @@ export function compileSessionWorkContext(
     }
   }
 
-  // 4. ARTIFACTS_L1
-  const freshArtifacts = repo.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 8 })
-  const artifactLines = freshArtifacts.map(
+  const integrationRebaseLines: string[] = []
+  if (opts.integrationRebase) {
+    const rb = opts.integrationRebase
+    integrationRebaseLines.push(
+      `integrationRebase(attempt ${rb.attempt}/${rb.maxAttempts}, target=${rb.targetBranch})`,
+    )
+    if (rb.conflictPaths.length > 0) {
+      integrationRebaseLines.push(`conflicts: ${rb.conflictPaths.slice(0, 12).join(', ')}`)
+    }
+    if (rb.driftPaths && rb.driftPaths.length > 0) {
+      integrationRebaseLines.push(`contractDrift: ${rb.driftPaths.slice(0, 12).join(', ')}`)
+    }
+    if (rb.recentLandedSummary && rb.recentLandedSummary.trim().length > 0) {
+      integrationRebaseLines.push(
+        `recentLanded: ${truncateUtf8(collapseWhitespace(rb.recentLandedSummary), 180)}`,
+      )
+    }
+  }
+
+  // 4. ARTIFACTS_L1 (blind reviewer receives ONLY objective evidence kinds: spec/diff/proof/review)
+  const visibleArtifacts = blindReviewerMode
+    ? freshArtifacts.filter(
+        (a) => a.kind === 'spec' || a.kind === 'diff' || a.kind === 'proof' || a.kind === 'review',
+      )
+    : freshArtifacts
+  const artifactLines = visibleArtifacts.map(
     (a) =>
       `${a.id}|${a.kind}|${truncateUtf8(collapseWhitespace(a.title), 48)}|${truncateUtf8(collapseWhitespace(a.l1Summary || a.title), 72)}`,
   )
@@ -1423,17 +1523,19 @@ export function compileSessionWorkContext(
     artifactLines.push('Recall body: work_recall(op="artifact", targetId="<art_id>", layer="l3")')
   }
 
-  // 5. HANDOFF_AND_GRAPH
+  // 5. HANDOFF_AND_GRAPH (physically strip author self-praise/handoff prose in blind reviewer mode)
   const handoffLines: string[] = []
-  if (opts.handoffSummary && opts.handoffSummary.trim().length > 0) {
-    handoffLines.push(`handoff: ${truncateUtf8(collapseWhitespace(opts.handoffSummary), 180)}`)
-  } else if (work.traits.lastStageReady && typeof work.traits.lastStageReady === 'object') {
-    const lsr = work.traits.lastStageReady as Record<string, unknown>
-    if (typeof lsr.summary === 'string' && lsr.summary.trim().length > 0) {
-      const target = typeof lsr.targetStage === 'string' ? ` -> ${lsr.targetStage}` : ''
-      handoffLines.push(
-        `lastStageReady${target}: ${truncateUtf8(collapseWhitespace(lsr.summary), 160)}`,
-      )
+  if (!blindReviewerMode) {
+    if (opts.handoffSummary && opts.handoffSummary.trim().length > 0) {
+      handoffLines.push(`handoff: ${truncateUtf8(collapseWhitespace(opts.handoffSummary), 180)}`)
+    } else if (work.traits.lastStageReady && typeof work.traits.lastStageReady === 'object') {
+      const lsr = work.traits.lastStageReady as Record<string, unknown>
+      if (typeof lsr.summary === 'string' && lsr.summary.trim().length > 0) {
+        const target = typeof lsr.targetStage === 'string' ? ` -> ${lsr.targetStage}` : ''
+        handoffLines.push(
+          `lastStageReady${target}: ${truncateUtf8(collapseWhitespace(lsr.summary), 160)}`,
+        )
+      }
     }
   }
 
@@ -1463,7 +1565,7 @@ export function compileSessionWorkContext(
   }
 
   // 6. STAGE_DIRECTIVE
-  const directiveBody = buildStageDirective(work, kind, roleId, workRole, opts)
+  const directiveBody = buildStageDirective(work, kind, roleId, workRole, archetype, opts)
 
   const sections: ContextSection[] = [
     {
@@ -1492,6 +1594,16 @@ export function compileSessionWorkContext(
           },
         ]
       : []),
+    ...(integrationRebaseLines.length > 0
+      ? [
+          {
+            heading: 'INTEGRATION_REBASE',
+            body: integrationRebaseLines.join('\n'),
+            maxBytes: 560,
+            essential: true,
+          },
+        ]
+      : []),
     {
       heading: 'LIVING_SPEC',
       body: specBody,
@@ -1515,7 +1627,7 @@ export function compileSessionWorkContext(
     {
       heading: 'STAGE_DIRECTIVE',
       body: directiveBody,
-      maxBytes: 300,
+      maxBytes: 480,
       essential: true,
     },
   ]

@@ -15,6 +15,7 @@ import {
   type WorkspaceMount,
   canonicalizePathWithAncestors,
 } from '@metis/work-core'
+import { isValidGitBranchName, resolveDefaultTargetBranch } from './workspace-git.ts'
 
 export interface WorkGitStatusProbeResult {
   readonly isGitRepo: boolean
@@ -179,6 +180,11 @@ export interface AcquireWorkLeaseResult {
 
 export interface ReleaseWorkLeasesOptions {
   readonly cleanupIfClean?: boolean
+  readonly deleteBranch?: boolean
+  readonly detachCheckoutSessions?: (
+    checkoutPath: string,
+    logicalRoot: string,
+  ) => Promise<void> | void
   readonly actor?: string
   readonly reason?: string
 }
@@ -197,6 +203,9 @@ const NULL_CAPABILITIES: WorkspaceCapabilities = {
   supportsDiff: false,
   supportsPublishReview: false,
   supportsConcurrentWriteLeases: false,
+  supportsCheckpointCommit: false,
+  supportsIsolatedIntegration: false,
+  supportsMergeBaseDiff: false,
 }
 
 const FOLDER_CAPABILITIES: WorkspaceCapabilities = {
@@ -207,6 +216,9 @@ const FOLDER_CAPABILITIES: WorkspaceCapabilities = {
   supportsDiff: false,
   supportsPublishReview: false,
   supportsConcurrentWriteLeases: false,
+  supportsCheckpointCommit: false,
+  supportsIsolatedIntegration: false,
+  supportsMergeBaseDiff: false,
 }
 
 function defaultGitCapabilities(hasGitService: boolean): WorkspaceCapabilities {
@@ -218,6 +230,9 @@ function defaultGitCapabilities(hasGitService: boolean): WorkspaceCapabilities {
     supportsDiff: true,
     supportsPublishReview: false,
     supportsConcurrentWriteLeases: hasGitService,
+    supportsCheckpointCommit: true,
+    supportsIsolatedIntegration: hasGitService,
+    supportsMergeBaseDiff: true,
   }
 }
 
@@ -313,6 +328,9 @@ export class WorkLeaseCoordinator {
         supportsDiff: false,
         supportsPublishReview: false,
         supportsConcurrentWriteLeases: false,
+        supportsCheckpointCommit: false,
+        supportsIsolatedIntegration: false,
+        supportsMergeBaseDiff: false,
       }
     }
     return hasGitMarker(rootPath) ? defaultGitCapabilities(true) : FOLDER_CAPABILITIES
@@ -475,12 +493,32 @@ export class WorkLeaseCoordinator {
         )
       }
 
+      const rawBaseRef = input.baseRef?.trim()
+      const resolvedMountTarget =
+        !rawBaseRef || rawBaseRef === 'HEAD'
+          ? await resolveDefaultTargetBranch(mount.rootPath).catch(() => null)
+          : null
+      const effectiveBaseRef =
+        rawBaseRef && rawBaseRef !== 'HEAD' ? rawBaseRef : (resolvedMountTarget ?? undefined)
+
       const wt = await this.workspaceGitService.createWorktree({
         cwd: mount.rootPath,
         ...(input.branchName ? { branchName: input.branchName } : {}),
-        ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+        ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
       })
       const repoRoot = wt.repoRoot ?? wt.mainRepoRoot ?? mount.rootPath
+      const baseCommitSha = await execGitTextForBaseline(wt.worktreePath, ['rev-parse', 'HEAD'])
+        .then((res) => (res && /^[0-9a-f]{40}$/i.test(res.trim()) ? res.trim() : null))
+        .catch(() => null)
+      const targetBranch =
+        (effectiveBaseRef && isValidGitBranchName(effectiveBaseRef) ? effectiveBaseRef : null) ??
+        (wt.baseRef && isValidGitBranchName(wt.baseRef) ? wt.baseRef : null) ??
+        (await resolveDefaultTargetBranch(repoRoot).catch(() => null))
+      const persistedBaseRef =
+        (wt.baseRef && wt.baseRef !== 'HEAD' ? wt.baseRef : null) ??
+        targetBranch ??
+        baseCommitSha ??
+        null
       let lease: ExecutionLease
       try {
         lease = kernel.store.transaction(() => {
@@ -497,12 +535,14 @@ export class WorkLeaseCoordinator {
             checkoutPath: wt.worktreePath,
             isolationKind: 'git_worktree',
             access: 'read_write',
-            baseRef: wt.baseRef ?? input.baseRef ?? null,
+            baseRef: persistedBaseRef,
             refName: wt.branch ?? null,
             metadata: {
               repoRoot,
               managedWorktree: true,
               isolationRequested: effectiveIsolation,
+              ...(targetBranch ? { targetBranch } : {}),
+              ...(baseCommitSha ? { baseCommitSha } : {}),
             },
             actor,
           })
@@ -711,12 +751,20 @@ export class WorkLeaseCoordinator {
                 typeof lease.metadata.repoRoot === 'string' && lease.metadata.repoRoot.trim()
                   ? lease.metadata.repoRoot
                   : mount?.rootPath
+              const logicalRoot = repoRoot ?? mount?.rootPath ?? lease.checkoutPath
+              if (typeof opts.detachCheckoutSessions === 'function') {
+                try {
+                  await opts.detachCheckoutSessions(lease.checkoutPath, logicalRoot)
+                } catch {
+                  // Best-effort session detach/re-anchor before worktree cleanup.
+                }
+              }
               try {
                 await this.workspaceGitService.removeWorktree({
                   worktreePath: lease.checkoutPath,
                   ...(repoRoot ? { cwd: repoRoot } : {}),
                   force: false,
-                  deleteBranch: false,
+                  deleteBranch: opts.deleteBranch === true,
                 })
                 cleanedCheckoutPaths.push(lease.checkoutPath)
                 try {
@@ -728,6 +776,7 @@ export class WorkLeaseCoordinator {
                     payload: {
                       leaseId: lease.id,
                       checkoutPath: lease.checkoutPath,
+                      deleteBranch: opts.deleteBranch === true,
                     },
                   })
                 } catch {

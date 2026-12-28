@@ -24,6 +24,8 @@ export interface WorkFrictionPayload {
   readonly note?: string;
   readonly explicitChecklist?: readonly string[];
   readonly candidateTargets?: readonly WorkRecordDto[];
+  readonly commitInPlace?: boolean;
+  readonly commitMessage?: string;
 }
 
 export interface WorkFrictionConfirmResult {
@@ -44,6 +46,7 @@ interface WorkFrictionConfirmProps {
 
 const ACTION_TITLE: Readonly<Partial<Record<WorkActionType, string>>> = {
   approve: "确认重要决策",
+  land_integration: "确认合入主分支",
   redirect: "确认调整方向",
   compost: "放弃并归档工作项",
   supersede: "替换为新方案",

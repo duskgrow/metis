@@ -1,12 +1,16 @@
 import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import type {
-  HostSessionSummary,
-  WorkAutopilotStatusDto,
-  WorkHygieneResponse,
-  WorkLiveExecutionDto,
-  WorkLiveExecutionState,
-  WorkStopReason,
+import {
+  normalizeWorkL1Summary,
+  parseWorkArtifactL2Envelope,
+  resolveMetisRoleArchetype,
+  type HostSessionSummary,
+  type MetisRoleArchetype,
+  type WorkAutopilotStatusDto,
+  type WorkHygieneResponse,
+  type WorkLiveExecutionDto,
+  type WorkLiveExecutionState,
+  type WorkStopReason,
 } from '@metis/protocol'
 import {
   type Artifact,
@@ -42,6 +46,12 @@ import {
   type InPlaceGitBaselineSnapshot,
   type WorkLeaseCoordinator,
 } from './work-leases.ts'
+import type {
+  TriggerIntegrationRebaseInput,
+  TriggerIntegrationRebaseResult,
+  WorkIntegrationQueue,
+} from './work-integration-queue.ts'
+import { commitScopedChanges, resolveDefaultTargetBranch } from './workspace-git.ts'
 
 export const DEFAULT_MAX_AUTO_REWORK = 3
 export const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3
@@ -77,6 +87,7 @@ export interface WorkLifecycleReactorOptions {
   readonly roleRegistry?: MetisRoleRegistry
   readonly leaseCoordinator: WorkLeaseCoordinator
   readonly artifactBridge: WorkArtifactBridge
+  readonly integrationQueue?: WorkIntegrationQueue
   readonly buildWorkContextForSession?: (workId: WorkId) => string | null
   readonly dispatchWorkForAutopilot: (work: Work) => Promise<void>
   readonly runHygienePass: (actor?: string) => Promise<WorkHygieneResponse>
@@ -115,6 +126,134 @@ interface SessionEventCursor {
   readonly lastFingerprint: string | null
 }
 
+export interface DeterministicReviewPreGateResult {
+  readonly passed: boolean
+  readonly code?: 'missing_expected_outputs' | 'unresolved_conflict_markers' | 'failing_test_proof'
+  readonly reasons: readonly string[]
+}
+
+/**
+ * Scan unified diff added lines (`+` prefix, excluding `+++`) for an actual
+ * 3-part Git merge conflict block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
+ * Requires all three markers in order at line starts so mentioning `'<<<<<<<'`
+ * inside test/code string literals never triggers false positives.
+ */
+export function hasUnresolvedConflictMarkersInDiff(unifiedDiffText: string): boolean {
+  if (!unifiedDiffText) return false
+  let stage: 0 | 1 | 2 = 0
+  for (const rawLine of unifiedDiffText.split(/\r?\n/)) {
+    if (!rawLine.startsWith('+') || rawLine.startsWith('+++')) continue
+    const line = rawLine.slice(1)
+    if (stage === 0 && /^<<<<<<<(?:\s|$)/.test(line)) {
+      stage = 1
+    } else if (stage === 1 && /^=======\s*$/.test(line)) {
+      stage = 2
+    } else if (stage === 2 && /^>>>>>>>(?:\s|$)/.test(line)) {
+      return true
+    }
+  }
+  return false
+}
+
+function isFailingProofArtifact(art: Artifact): boolean {
+  if (art.kind !== 'proof') return false
+  const l2 = art.l2Detail
+  if (typeof l2.failedCount === 'number' && l2.failedCount > 0) return true
+  if (l2.passed === false) return true
+  const verdict = typeof l2.verdict === 'string' ? l2.verdict.trim().toLowerCase() : ''
+  if (verdict === 'failed' || verdict === 'error' || verdict === 'fail') return true
+  if (Array.isArray(l2.verifications)) {
+    for (const v of l2.verifications) {
+      if (v && typeof v === 'object' && (v as { passed?: unknown }).passed === false) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function isExplicitPassingProofArtifact(art: Artifact): boolean {
+  if (art.kind !== 'proof' || isFailingProofArtifact(art)) return false
+  const l2 = art.l2Detail
+  if (typeof l2.passedCount === 'number') return l2.passedCount > 0
+  if (l2.passed === true) return true
+  const verdict = typeof l2.verdict === 'string' ? l2.verdict.trim().toLowerCase() : ''
+  if (verdict === 'passed' || verdict === 'pass' || verdict === 'ok') return true
+  if (Array.isArray(l2.verifications) && l2.verifications.length > 0) {
+    return l2.verifications.every(
+      (v) => v && typeof v === 'object' && (v as { passed?: unknown }).passed === true,
+    )
+  }
+  return false
+}
+
+/**
+ * L0 0-Token Deterministic Review Pre-Gate (Work OS v2.1 M4):
+ * Runs before launching an independent `reviewer` session to catch mechanical
+ * blockers at 0 Token cost:
+ * 1. Declared `expectedOutputs` missing on disk / artifacts;
+ * 2. Unresolved Git conflict marker blocks (`<<<<<<<` / `=======` / `>>>>>>>`) in diff;
+ * 3. Latest execution proof artifact contains failing tests without a newer passing proof.
+ */
+export function runDeterministicReviewPreGate(input: {
+  readonly kernel: WorkKernel
+  readonly work: Work
+  readonly missingOutputs: readonly { readonly title: string; readonly path?: string }[]
+  readonly artifacts: readonly Artifact[]
+}): DeterministicReviewPreGateResult {
+  const { kernel, missingOutputs, artifacts } = input
+
+  if (missingOutputs.length > 0) {
+    return {
+      passed: false,
+      code: 'missing_expected_outputs',
+      reasons: missingOutputs.map(
+        (m) => `Missing expected output: ${m.path ? `${m.title} (${m.path})` : m.title}`,
+      ),
+    }
+  }
+
+  // Check newest fresh diff artifact for unresolved conflict marker blocks
+  const latestDiff = artifacts.find((a) => a.kind === 'diff' && a.freshness === 'fresh')
+  if (latestDiff) {
+    try {
+      const cas = kernel.store.readCasBlob(latestDiff.contentHash, { maxBytes: 256 * 1024 })
+      if (cas?.content && hasUnresolvedConflictMarkersInDiff(cas.content)) {
+        return {
+          passed: false,
+          code: 'unresolved_conflict_markers',
+          reasons: [
+            `Attributed diff (${latestDiff.id}) contains unresolved Git merge conflict markers (<<<<<<< / ======= / >>>>>>>).`,
+          ],
+        }
+      }
+    } catch {
+      // Best-effort CAS inspection.
+    }
+  }
+
+  // Check newest fresh proof artifact: fail closed if the latest proof has failing tests
+  const freshProofs = artifacts.filter((a) => a.kind === 'proof' && a.freshness === 'fresh')
+  if (freshProofs.length > 0) {
+    const newestProof = freshProofs[0]!
+    if (isFailingProofArtifact(newestProof)) {
+      const failedCount =
+        typeof newestProof.l2Detail.failedCount === 'number' && newestProof.l2Detail.failedCount > 0
+          ? newestProof.l2Detail.failedCount
+          : 1
+      return {
+        passed: false,
+        code: 'failing_test_proof',
+        reasons: [
+          `Latest verification proof (${newestProof.id}) reported ${failedCount} failing check(s): ${newestProof.l1Summary}`,
+        ],
+      }
+    }
+  }
+
+  return { passed: true, reasons: [] }
+}
+
 const MAX_TRACKED_REACTOR_MAP_ENTRIES = 500
 const READ_ONLY_ROLE_IDS = new Set(['reviewer', 'explorer', 'planner'])
 
@@ -125,6 +264,8 @@ const NEGATED_BLOCKER_RE =
   /(?:无阻塞项?|没有阻塞项?|未发现阻塞项?|零阻断|0\s*个?阻断|0\s*个?阻塞项?|\b(?:0|no|zero)\s+blockers?\b|\bno\s+blocking\s+issues?\b)/giu
 const NEGATED_OKAY_RE =
   /(?:\b(?:not\s+(?:okay|approved|lgtm|pass(?:ed)?)|cannot\s+approve|do\s+not\s+approve|failed\s+to\s+pass)\b|未通过|审查不通过|不通过)/giu
+const NEGATED_OKAY_TEST_RE =
+  /(?:\b(?:not\s+(?:okay|approved|lgtm|pass(?:ed)?)|cannot\s+approve|do\s+not\s+approve|failed\s+to\s+pass)\b|未通过|审查不通过|不通过)/iu
 const REVIEW_CHANGES_RE = /\b(CHANGES_REQUESTED|REQUEST_CHANGES|BLOCKER|REJECTED)\b|需要修改|阻塞项|阻断项/i
 const REVIEW_OKAY_RE = /\b(OKAY|APPROVED|LGTM|PASS(?:ED)?)\b|审查通过|无阻塞/i
 
@@ -199,7 +340,7 @@ export function parseReviewVerdict(text: string): ParsedReviewVerdict {
   const sanitizedForChanges = trimmed.replace(NEGATED_BLOCKER_RE, ' ')
   const sanitizedForOkay = trimmed.replace(NEGATED_OKAY_RE, ' ')
   if (REVIEW_CHANGES_RE.test(sanitizedForChanges)) return 'changes_requested'
-  if (NEGATED_OKAY_RE.test(trimmed)) return 'changes_requested'
+  if (NEGATED_OKAY_TEST_RE.test(trimmed)) return 'changes_requested'
   if (REVIEW_OKAY_RE.test(sanitizedForOkay)) return 'approved'
   return 'ambiguous'
 }
@@ -222,10 +363,14 @@ function isValidIndependentMachineReview(
     readonly resolvedExecRunId: RunId | null
     readonly workerSessionId: string | null
     readonly snapshotKey: string
+    readonly resolveRoleArchetype?: (roleId: string | null | undefined) => MetisRoleArchetype | null
   },
 ): boolean {
   if (art.kind !== 'review' || art.freshness !== 'fresh') return false
-  if (art.originRoleId !== 'reviewer') return false
+  const originArchetype = opts.resolveRoleArchetype
+    ? opts.resolveRoleArchetype(art.originRoleId)
+    : null
+  if (art.originRoleId !== 'reviewer' && originArchetype !== 'reviewer') return false
   if (!art.runId || art.runId === opts.resolvedExecRunId) return false
   const reviewerSessionId =
     typeof art.l2Detail.reviewerSessionId === 'string'
@@ -987,6 +1132,98 @@ export class WorkLifecycleReactor {
     pruneMapCapacity(this.liveExecutionByWorkId)
   }
 
+  /** External host hook (e.g. `WorkIntegrationQueue`) to update live execution status. */
+  updateLiveExecution(workId: WorkId, live: WorkLiveExecutionDto | null): void {
+    if (live === null) {
+      this.liveExecutionByWorkId.delete(workId)
+      return
+    }
+    this.setLiveExecution(workId, live)
+  }
+
+  private integrationQueueRef: WorkIntegrationQueue | null = null
+
+  /** Attach host-owned `WorkIntegrationQueue` after construction (breaks init cycle cleanly). */
+  setIntegrationQueue(queue: WorkIntegrationQueue | null): void {
+    this.integrationQueueRef = queue
+  }
+
+  private getIntegrationQueue(): WorkIntegrationQueue | null {
+    return this.integrationQueueRef ?? this.options.integrationQueue ?? null
+  }
+
+  /**
+   * Wake the original `orchestrator` session in its isolated worktree to rebase
+   * onto `targetBranch` and re-run verification tests (bounded by Refinery attempts).
+   */
+  async triggerIntegrationRebaseTurn(
+    input: TriggerIntegrationRebaseInput,
+  ): Promise<TriggerIntegrationRebaseResult> {
+    if (!this.options.hostRuntime?.sendSystemExecutionTurn) {
+      return { ok: false }
+    }
+    const targetSessionId = await this.selectExecutionSessionForRework(input.kernel, input.work)
+    if (!targetSessionId) {
+      return { ok: false }
+    }
+    const rebaseRun = input.kernel.startRun({
+      workId: input.work.id,
+      kind: 'execute',
+      executorId: `session:${targetSessionId}`,
+      status: 'running',
+      leaseId: input.lease.id,
+      stage: 'active',
+      summary: `integration_rebase:${input.attempt}/${input.maxAttempts}`,
+    })
+    input.kernel.bindSessionToWork(targetSessionId, input.work.id, {
+      runId: rebaseRun.id,
+      mode: 'direct',
+      actor: 'system:refinery',
+    })
+    this.setLiveExecution(input.work.id, {
+      state: 'running',
+      runId: rebaseRun.id,
+      sessionId: targetSessionId,
+      roleId: 'orchestrator',
+      stage: 'active',
+      stopReason: null,
+      summary: `合入 ${input.targetBranch} 存在冲突，已唤醒执行代理在隔离环境变基重测 (${input.attempt}/${input.maxAttempts})`,
+      updatedAt: this.clock.nowIso(),
+    })
+    try {
+      await this.options.hostRuntime.sendSystemExecutionTurn(targetSessionId, {
+        kind: 'integration_rebase',
+        workId: input.work.id,
+        integrationRebase: {
+          attempt: input.attempt,
+          maxAttempts: input.maxAttempts,
+          targetBranch: input.targetBranch,
+          conflictPaths: input.conflictPaths,
+          driftPaths: input.driftPaths,
+          recentLandedSummary: input.recentLandedSummary,
+        },
+        noticeLabel: `合入变基 (${input.attempt}/${input.maxAttempts})`,
+        noticeDetail:
+          input.conflictPaths.length > 0
+            ? `冲突文件：${input.conflictPaths.slice(0, 4).join(', ')}`
+            : `目标分支 ${input.targetBranch} 存在契约漂移，正在隔离环境变基重测`,
+      })
+      return { ok: true, runId: rebaseRun.id, sessionId: targetSessionId }
+    } catch {
+      try {
+        input.kernel.updateRun(rebaseRun.id, {
+          status: 'failed',
+          stopReason: 'error',
+          stage: input.work.status,
+          summary: 'integration_rebase_dispatch_failed',
+        })
+      } catch {
+        // Best-effort run rollback.
+      }
+      return { ok: false }
+    }
+  }
+
   // -------------------------------------------------------------------------
   // SessionEventBus Passive Reactor
   // -------------------------------------------------------------------------
@@ -1119,6 +1356,37 @@ export class WorkLifecycleReactor {
     return exact ?? null
   }
 
+  private resolveRoleArchetype(roleId: string | null | undefined): MetisRoleArchetype | null {
+    if (!roleId) return null
+    const spec = this.options.roleRegistry?.getRole(roleId)
+    if (spec) return resolveMetisRoleArchetype(spec)
+    if (
+      roleId === 'planner' ||
+      roleId === 'explorer' ||
+      roleId === 'orchestrator' ||
+      roleId === 'worker' ||
+      roleId === 'reviewer'
+    ) {
+      return roleId
+    }
+    return null
+  }
+
+  private isReadOnlyRoleId(roleId: string | null | undefined): boolean {
+    if (!roleId) return false
+    const spec = this.options.roleRegistry?.getRole(roleId)
+    if (spec) {
+      const arch = resolveMetisRoleArchetype(spec)
+      return (
+        arch === 'reviewer' ||
+        arch === 'explorer' ||
+        arch === 'planner' ||
+        spec.permissions.sandbox === 'read-only'
+      )
+    }
+    return READ_ONLY_ROLE_IDS.has(roleId)
+  }
+
   private async handleSessionRunning(
     kernel: WorkKernel,
     work: Work,
@@ -1130,13 +1398,10 @@ export class WorkLifecycleReactor {
     let run = existingRun
     let updatedWork = work
 
-    const resolvedRoleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
-    const isAudit = run?.kind === 'audit' || roleId === 'reviewer'
-    const isAsk = run?.kind === 'ask' || roleId === 'explorer'
-    const isReadOnlyRole = Boolean(
-      (roleId && READ_ONLY_ROLE_IDS.has(roleId)) ||
-        resolvedRoleSpec?.permissions.sandbox === 'read-only',
-    )
+    const archetype = this.resolveRoleArchetype(roleId)
+    const isAudit = run?.kind === 'audit' || archetype === 'reviewer'
+    const isAsk = run?.kind === 'ask' || archetype === 'explorer'
+    const isReadOnlyRole = this.isReadOnlyRoleId(roleId)
     const isNonExecutionReadOnly = isReadOnlyRole && work.status !== 'shaping'
 
     if (!run || run.status !== 'running') {
@@ -1195,7 +1460,7 @@ export class WorkLifecycleReactor {
 
     const liveState: WorkLiveExecutionState = isAudit
       ? 'auditing'
-      : updatedWork.status === 'shaping' || (isReadOnlyRole && roleId === 'planner')
+      : updatedWork.status === 'shaping' || (isReadOnlyRole && archetype === 'planner')
         ? 'discussing'
         : 'running'
 
@@ -1317,10 +1582,11 @@ export class WorkLifecycleReactor {
         summary: errSummary,
       })
     } else if (!failedRun) {
+      const isAuditRole = this.resolveRoleArchetype(roleId) === 'reviewer'
       failedRun = kernel.startRun({
         workId: work.id,
-        kind: roleId === 'reviewer' ? 'audit' : 'execute',
-        executorId: roleId === 'reviewer' ? `audit:reviewer:${sessionId}` : `session:${sessionId}`,
+        kind: isAuditRole ? 'audit' : 'execute',
+        executorId: isAuditRole ? `audit:reviewer:${sessionId}` : `session:${sessionId}`,
         status: 'failed',
         stopReason,
         stage: work.status,
@@ -1715,14 +1981,9 @@ export class WorkLifecycleReactor {
           : null
       const hasStageReadyForReview =
         Boolean(stageReadySignal) && (!stageReadyTarget || stageReadyTarget === 'review')
-      const resolvedRoleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
-      const isReadOnlyRole = Boolean(
-        (roleId && READ_ONLY_ROLE_IDS.has(roleId)) ||
-          resolvedRoleSpec?.permissions.sandbox === 'read-only',
-      )
+      const isReadOnlyRole = this.isReadOnlyRoleId(roleId)
       const isExplorerRole =
-        roleId === 'explorer' ||
-        resolvedRoleSpec?.runtime?.workRole === 'ask' ||
+        this.resolveRoleArchetype(roleId) === 'explorer' ||
         (!roleId && activeRun.kind === 'ask')
 
       // Never auto-promote `active -> review` while ANY delegated/sibling child Run on
@@ -2071,6 +2332,52 @@ export class WorkLifecycleReactor {
 
         const structuredProofs = extractStructuredProofs(combinedTurnEvents, recentWorkEvents)
 
+        const mountForWork = work.workspaceMountId
+          ? kernel.repo.getMount(work.workspaceMountId)
+          : null
+
+        // Stage 1 checkpoint commit on isolated git_worktree ONLY (NEVER on in_place!)
+        if (isolationKind === 'git_worktree' && checkoutPath) {
+          const caps = this.options.leaseCoordinator.detectCapabilities(
+            mountForWork?.rootPath ?? checkoutPath,
+            mountForWork?.driver,
+          )
+          if (caps.supportsCheckpointCommit) {
+            await commitScopedChanges(checkoutPath, {
+              message: `wip(work): checkpoint before review (${work.id})`,
+            }).catch(() => null)
+          }
+        }
+
+        const metaBaseSha =
+          typeof activeLease?.metadata.baseCommitSha === 'string' &&
+          activeLease.metadata.baseCommitSha.trim()
+            ? activeLease.metadata.baseCommitSha.trim()
+            : null
+        const metaTargetBranch =
+          typeof activeLease?.metadata.targetBranch === 'string' &&
+          activeLease.metadata.targetBranch.trim() &&
+          activeLease.metadata.targetBranch.trim() !== 'HEAD'
+            ? activeLease.metadata.targetBranch.trim()
+            : null
+        const leaseBaseRef =
+          activeLease?.baseRef?.trim() && activeLease.baseRef.trim() !== 'HEAD'
+            ? activeLease.baseRef.trim()
+            : null
+        const mainRepoFallback =
+          mountForWork?.rootPath?.trim() ||
+          (typeof activeLease?.metadata.repoRoot === 'string' &&
+          activeLease.metadata.repoRoot.trim()
+            ? activeLease.metadata.repoRoot.trim()
+            : null)
+        const harvestBaseRef =
+          metaTargetBranch ??
+          metaBaseSha ??
+          leaseBaseRef ??
+          (isolationKind === 'git_worktree' && mainRepoFallback
+            ? await resolveDefaultTargetBranch(mainRepoFallback).catch(() => null)
+            : null)
+
         // In `auto` mode, require real delivery evidence (stage_ready, satisfied declared outputs,
         // mutating tool/artifact, or harvested attributed diff/proof) before promoting `active -> review`.
         const harvested = await this.options.artifactBridge
@@ -2080,6 +2387,7 @@ export class WorkLifecycleReactor {
             runId: activeRun.id,
             checkoutPath,
             isolationKind,
+            baseRef: harvestBaseRef,
             baselineSnapshot: storedBaseline,
             touchedPaths: touchedSummary.touchedPaths,
             ranShellExec: touchedSummary.ranShellExec,
@@ -2127,9 +2435,19 @@ export class WorkLifecycleReactor {
         this.pruneSettledRunTracking(activeRun.id)
 
         let updatedWork = work
+        const clearTraitsPatch: Record<string, unknown> = {}
         if (Number(work.traits.consecutiveErrorCount ?? 0) > 0) {
+          clearTraitsPatch.consecutiveErrorCount = 0
+        }
+        if (work.traits.integrationConflict !== undefined && work.traits.integrationConflict !== null) {
+          clearTraitsPatch.integrationConflict = null
+        }
+        if (work.traits.awaitingLanding !== undefined && work.traits.awaitingLanding !== null) {
+          clearTraitsPatch.awaitingLanding = null
+        }
+        if (Object.keys(clearTraitsPatch).length > 0) {
           updatedWork = kernel.updateWork(work.id, {
-            mergeTraits: { consecutiveErrorCount: 0 },
+            mergeTraits: clearTraitsPatch,
             actor: 'system:reactor',
           })
         }
@@ -2381,6 +2699,7 @@ export class WorkLifecycleReactor {
         resolvedExecRunId,
         workerSessionId,
         snapshotKey,
+        resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
       }),
     )
 
@@ -2461,6 +2780,180 @@ export class WorkLifecycleReactor {
         })
       }
       return
+    }
+
+    // L0 0-Token Deterministic Review Pre-Gate: catch missing outputs, conflict markers,
+    // or failing test proofs before spending any independent reviewer tokens!
+    const freshArtifacts = kernel.listArtifacts({
+      workId: work.id,
+      freshness: 'fresh',
+      limit: 100,
+    })
+    const preGateCheckoutPath = this.resolveCheckoutPathForRun(
+      kernel,
+      work,
+      resolvedExecRun ?? {
+        id: 'run_pregate' as RunId,
+        workId: work.id,
+        kind: work.traits.researchOnly === true ? 'ask' : 'execute',
+        executorId: '',
+        status: 'completed',
+        inputsDelivered: 0,
+        inputsRead: 0,
+        spawnsUsed: 0,
+        contextWatermark: 0,
+        summary: '',
+        leaseId: null,
+        stopReason: null,
+        stage: null,
+        startedAt: work.updatedAt,
+        endedAt: work.updatedAt,
+      },
+    )
+    const preGateMissing = this.findMissingExpectedOutputs(kernel, work, preGateCheckoutPath)
+    const preGate = runDeterministicReviewPreGate({
+      kernel,
+      work,
+      missingOutputs: preGateMissing,
+      artifacts: freshArtifacts,
+    })
+    if (!preGate.passed) {
+      kernel.appendEvent({
+        workId: work.id,
+        runId: resolvedExecRunId,
+        actor: 'system:review_pre_gate',
+        type: 'work.review_pre_gate_failed',
+        payload: {
+          code: preGate.code ?? 'pre_gate_failed',
+          reasons: preGate.reasons,
+        },
+      })
+      const reworkCount = Number(work.traits.autoReworkCount ?? 0)
+      const targetSid =
+        work.autonomy !== 'off' &&
+        reworkCount < this.maxAutoRework &&
+        this.options.hostRuntime?.sendSystemExecutionTurn
+          ? await this.selectExecutionSessionForRework(kernel, work)
+          : null
+      if (targetSid && this.options.hostRuntime?.sendSystemExecutionTurn) {
+        const nextRound = reworkCount + 1
+        const bounced = kernel.store.transaction(() => {
+          kernel.updateWork(work.id, {
+            mergeTraits: { autoReworkCount: nextRound },
+            actor: 'system:review_pre_gate',
+          })
+          return kernel.transitionWork(work.id, 'active', {
+            reason: `l0_review_pre_gate_${preGate.code ?? 'failed'}`,
+            actor: 'system:review_pre_gate',
+          }).work
+        })
+        const isResearchWork = bounced.traits.researchOnly === true
+        const activeWriteLease = isResearchWork
+          ? null
+          : kernel.findActiveWriteLeaseForWork(bounced.id)
+        const reworkRun = kernel.startRun({
+          workId: bounced.id,
+          kind: isResearchWork ? 'ask' : 'execute',
+          executorId: `session:${targetSid}`,
+          status: 'running',
+          leaseId: activeWriteLease?.id ?? null,
+          stage: 'active',
+          summary: `l0_pre_gate_rework:${nextRound}/${this.maxAutoRework}`,
+        })
+        kernel.bindSessionToWork(targetSid, bounced.id, {
+          runId: reworkRun.id,
+          mode: isResearchWork ? 'ask_only' : 'direct',
+          actor: 'system:review_pre_gate',
+        })
+        try {
+          await this.options.hostRuntime.sendSystemExecutionTurn(targetSid, {
+            kind: 'review_feedback',
+            workId: work.id,
+            reviewFeedback: {
+              round: nextRound,
+              maxRounds: this.maxAutoRework,
+              verdict: 'changes_requested',
+              summary: `L0 审前硬门禁拦截：${preGate.reasons[0] ?? '请补齐产物并修复失败测试'}`,
+              findings: preGate.reasons,
+            },
+            noticeLabel: `审前门禁拦截 (${nextRound}/${this.maxAutoRework})`,
+            noticeDetail: preGate.reasons[0] ?? '存在未通过项，已退回修复',
+          })
+          const runningLive: WorkLiveExecutionDto = {
+            state: 'running',
+            runId: reworkRun.id,
+            sessionId: targetSid,
+            roleId: null,
+            stage: 'active',
+            stopReason: null,
+            summary: `审前校验未通过，已自动退回修复 (${nextRound}/${this.maxAutoRework})`,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(bounced.id, runningLive)
+          this.options.eventBus.publish({
+            kind: 'work_upserted',
+            workId: bounced.id,
+            projectKey: bounced.projectKey,
+            work: bounced,
+            payload: {
+              reason: 'l0_review_pre_gate_bounced',
+              code: preGate.code,
+              liveExecution: runningLive,
+            },
+          })
+          return
+        } catch {
+          // Roll back speculative active bounce & rework counter so the Work is never stranded in `active`.
+          kernel.store.transaction(() => {
+            kernel.updateRun(reworkRun.id, {
+              status: 'failed',
+              stopReason: 'error',
+              stage: 'review',
+              summary: 'l0_review_pre_gate_dispatch_failed',
+            })
+            kernel.updateWork(work.id, {
+              mergeTraits: { autoReworkCount: reworkCount },
+              actor: 'system:review_pre_gate',
+            })
+            const cur = kernel.requireWork(work.id)
+            if (cur.status === 'active') {
+              kernel.transitionWork(work.id, 'review', {
+                reason: 'l0_review_pre_gate_dispatch_failed',
+                actor: 'system:review_pre_gate',
+              })
+            }
+          })
+          // Fall through to `awaiting_human` below.
+        }
+      }
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: resolvedExecRunId,
+        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        roleId: null,
+        stage: 'review',
+        stopReason: 'ready_for_review',
+        summary: `审前校验未通过：${preGate.reasons[0] ?? '存在待修复项'}`,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: work.id,
+        projectKey: work.projectKey,
+        work,
+        payload: { reason: 'l0_review_pre_gate_awaiting_human', code: preGate.code, liveExecution: live },
+      })
+      return
+    }
+
+    // `sizingTier === 'atomic'` lightweight fast-track: low-risk reversible micro-changes
+    // with real passing L0 test proofs and small diff (<= 5 files) skip heavyweight reviewer spawn.
+    if (work.sizingTier === 'atomic' && work.autonomy !== 'off') {
+      const atomicFastTracked = await this.tryFastTrackAndParentRollup(kernel, work.id)
+      if (atomicFastTracked) {
+        return
+      }
     }
 
     // Check if an eligible planned child already has passing proof & auto-review is disabled.
@@ -2674,10 +3167,33 @@ export class WorkLifecycleReactor {
       .filter(Boolean)
       .join('\n')
 
+    const reportedArtifactId =
+      typeof reportArtifactEvent?.payload.artifactId === 'string'
+        ? reportArtifactEvent.payload.artifactId
+        : null
+    const reportedArtifact = reportedArtifactId
+      ? (kernel.repo.getArtifact(reportedArtifactId as never) ?? null)
+      : null
+    const reportedEnvelope = reportedArtifact
+      ? parseWorkArtifactL2Envelope(reportedArtifact.l2Detail)
+      : null
+    const reportedReviewBrief =
+      reportedEnvelope?.envelopeKind === 'review_brief_v1' ? reportedEnvelope : null
+    let reportedContent = ''
+    if (reportedArtifact) {
+      try {
+        reportedContent =
+          kernel.store.readCasBlob(reportedArtifact.contentHash, { maxBytes: 128 * 1024 })
+            ?.content ?? ''
+      } catch {
+        reportedContent = ''
+      }
+    }
+
     const explicitVerdictRaw =
       typeof reportArtifactEvent?.payload.verdict === 'string'
         ? reportArtifactEvent.payload.verdict.trim().toLowerCase()
-        : ''
+        : reportedReviewBrief?.verdict ?? ''
     const verdict: ParsedReviewVerdict =
       explicitVerdictRaw === 'changes_requested' || explicitVerdictRaw === 'rejected'
         ? 'changes_requested'
@@ -2685,17 +3201,25 @@ export class WorkLifecycleReactor {
           ? 'approved'
           : explicitVerdictRaw === 'ambiguous'
             ? 'ambiguous'
-            : parseReviewVerdict(assistantText)
+            : parseReviewVerdict(assistantText || reportedArtifact?.l1Summary || reportedContent)
 
-    const summaryText =
+    const rawSummaryText =
       (typeof reportArtifactEvent?.payload.summary === 'string' &&
         reportArtifactEvent.payload.summary.trim()) ||
+      reportedArtifact?.l1Summary?.trim() ||
       assistantText.trim().slice(0, 400) ||
       (verdict === 'approved'
         ? '独立机器审查通过 (OKAY)'
         : verdict === 'changes_requested'
           ? '独立机器审查发现需要修改项 (CHANGES_REQUESTED)'
           : '独立机器审查结论不明确，请人工验收')
+    const normalizedL1Summary =
+      normalizeWorkL1Summary(rawSummaryText, 100) ||
+      (verdict === 'approved'
+        ? '独立机器审查通过'
+        : verdict === 'changes_requested'
+          ? '独立机器审查发现需修改项'
+          : '独立机器审查结论待人工复核')
 
     const reviewedRunId =
       meta?.reviewedRunId ??
@@ -2713,25 +3237,38 @@ export class WorkLifecycleReactor {
     const snapshotKey =
       meta?.snapshotKey ?? this.computeReviewSnapshotKey(kernel, work.id, reviewedRunId)
 
+    const mergedL2Detail: Record<string, unknown> = reportedReviewBrief
+      ? {
+          ...reportedArtifact!.l2Detail,
+          envelopeKind: 'review_brief_v1',
+          verdict,
+          snapshotKey,
+          reviewedRunId,
+          reviewerSessionId: sessionId,
+        }
+      : {
+          ...(reportedArtifact?.l2Detail ?? {}),
+          verdict,
+          snapshotKey,
+          reviewedRunId,
+          reviewerSessionId: sessionId,
+          findings: (reportedContent || assistantText || rawSummaryText).slice(0, 2000),
+        }
+
     const reviewArtifact = kernel.recordArtifact({
       workId: work.id,
       runId: auditRun.id,
       kind: 'review',
       title:
-        verdict === 'approved'
+        reportedArtifact?.title?.trim() ||
+        (verdict === 'approved'
           ? '机器审查报告：通过'
           : verdict === 'changes_requested'
             ? '机器审查报告：需返工'
-            : '机器审查报告：需人工复核',
-      content: assistantText || summaryText,
-      l1Summary: summaryText.slice(0, 240),
-      l2Detail: {
-        verdict,
-        snapshotKey,
-        reviewedRunId,
-        reviewerSessionId: sessionId,
-        findings: assistantText.slice(0, 2000),
-      },
+            : '机器审查报告：需人工复核'),
+      content: reportedContent || assistantText || rawSummaryText,
+      l1Summary: normalizedL1Summary,
+      l2Detail: mergedL2Detail,
       stage: 'review',
       originRoleId: 'reviewer',
       mimeType: 'text/markdown',
@@ -2739,6 +3276,13 @@ export class WorkLifecycleReactor {
       sourceRef: `audit-review:${auditRun.id}`,
       actor: 'system:reviewer',
     })
+    if (reportedArtifact && reportedArtifact.id !== reviewArtifact.id) {
+      try {
+        kernel.repo.updateArtifactFreshness(reportedArtifact.id, 'superseded')
+      } catch {
+        // Best-effort dedup of unlinked reported review card.
+      }
+    }
 
     kernel.updateRun(auditRun.id, {
       status: 'completed',
@@ -2825,14 +3369,9 @@ export class WorkLifecycleReactor {
       ) {
         continue
       }
-      if (binding?.roleId === 'reviewer' || binding?.roleId === 'planner') continue
-      const resolvedRole = binding?.roleId
-        ? this.options.roleRegistry?.getRole(binding.roleId)
-        : undefined
-      const isReadOnlyRole = Boolean(
-        (binding?.roleId && READ_ONLY_ROLE_IDS.has(binding.roleId)) ||
-          resolvedRole?.permissions.sandbox === 'read-only',
-      )
+      const bindingArchetype = this.resolveRoleArchetype(binding?.roleId)
+      if (bindingArchetype === 'reviewer' || bindingArchetype === 'planner') continue
+      const isReadOnlyRole = this.isReadOnlyRoleId(binding?.roleId)
       if (!allowResearchExplorer && isReadOnlyRole) {
         continue
       }
@@ -2904,10 +3443,20 @@ export class WorkLifecycleReactor {
       return
     }
 
+    const parsedBrief = parseWorkArtifactL2Envelope(reviewArtifact.l2Detail)
     const findings =
-      typeof reviewArtifact.l2Detail.findings === 'string' && reviewArtifact.l2Detail.findings.trim()
-        ? reviewArtifact.l2Detail.findings.trim()
-        : reviewArtifact.l1Summary
+      parsedBrief?.envelopeKind === 'review_brief_v1' && parsedBrief.findings.length > 0
+        ? parsedBrief.findings
+            .map((f) => {
+              const loc = f.location ? ` (${f.location})` : ''
+              const fix = f.fix ? ` -> ${f.fix}` : ''
+              return `[${f.severity.toUpperCase()}]${loc} ${f.title}: ${f.scenario}${fix}`
+            })
+            .join('\n')
+        : typeof reviewArtifact.l2Detail.findings === 'string' &&
+            reviewArtifact.l2Detail.findings.trim()
+          ? reviewArtifact.l2Detail.findings.trim()
+          : reviewArtifact.l1Summary
 
     const targetSessionId = await this.selectExecutionSessionForRework(kernel, work)
     const canSendToExisting = Boolean(
@@ -3216,6 +3765,7 @@ export class WorkLifecycleReactor {
           resolvedExecRunId,
           workerSessionId,
           snapshotKey,
+          resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
         })
       ) {
         return false
@@ -3235,16 +3785,20 @@ export class WorkLifecycleReactor {
       return verdict === 'approved'
     })
     const hasPassingProof = artifacts.some((art) => {
-      if (art.kind !== 'proof') return false
-      const failedCount =
-        typeof art.l2Detail.failedCount === 'number' ? art.l2Detail.failedCount : 0
-      const passedCount =
-        typeof art.l2Detail.passedCount === 'number' ? art.l2Detail.passedCount : 1
-      return failedCount === 0 && passedCount > 0
+      if (!isExplicitPassingProofArtifact(art)) return false
+      if (!resolvedExecRun) return true
+      return art.runId === resolvedExecRun.id || art.createdAt >= resolvedExecRun.startedAt
     })
+    const latestDiff = artifacts.find((art) => art.kind === 'diff')
+    const diffFilesChanged =
+      typeof latestDiff?.l2Detail.filesChanged === 'number' ? latestDiff.l2Detail.filesChanged : 0
+    const atomicTierVerifiedFastTrack =
+      work.sizingTier === 'atomic' && hasPassingProof && diffFilesChanged <= 5
     const legacyPlannedChildProofOnly =
       work.traits.plannedChild === true && !this.autoReviewEnabled && hasPassingProof
-    if (!hasPassingReview && !legacyPlannedChildProofOnly) return false
+    if (!hasPassingReview && !legacyPlannedChildProofOnly && !atomicTierVerifiedFastTrack) {
+      return false
+    }
 
     const card = kernel.buildWorkCard(work.id)
     if (
@@ -3261,6 +3815,27 @@ export class WorkLifecycleReactor {
         mergeTraits: { autoPassedByReview: true },
         actor: 'system:auto_pass',
       })
+    }
+
+    const integrationQueue = this.getIntegrationQueue()
+    if (integrationQueue) {
+      const landed = await integrationQueue.enqueueLanding(kernel, work.id, {
+        actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
+        reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
+      })
+      if (landed.integration.outcome !== 'passthrough') {
+        if (landed.integration.outcome === 'landed' || landed.integration.outcome === 'kept_branch') {
+          if (landed.unlockedWorks.length > 0) {
+            this.scheduleFrontierTick()
+          }
+          await this.checkParentRollup(kernel, work.id)
+        }
+        // Any non-passthrough Refinery outcome (`landed`, `kept_branch`, `awaiting_landing`,
+        // `merge_conflict`, `rebase_triggered`) has ALREADY persisted traits/status, updated
+        // `liveExecution`, and published `work_upserted`. Return `true` so callers stop without
+        // clobbering `liveExecution` or spawning a concurrent reviewer audit!
+        return true
+      }
     }
 
     const transitioned = kernel.transitionWork(work.id, 'done', {

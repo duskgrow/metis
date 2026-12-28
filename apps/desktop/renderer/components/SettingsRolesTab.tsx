@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Pencil, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { resolveMetisRoleArchetype } from "@metis/protocol/roles";
 import { useMetisBridge } from "../bridge/context";
 import {
   canonicalizeRolePreferredModelForCatalog,
@@ -18,8 +19,8 @@ import type {
   MetisDelegationInteraction,
   MetisGlobalPermissionBaseline,
   MetisPermissionEffect,
+  MetisRoleArchetype,
   MetisRoleCostTier,
-  MetisRoleDispatchCategory,
   MetisRoleSpec,
   ModelCatalogEntry,
 } from "../bridge/types";
@@ -38,14 +39,16 @@ import {
   INTERACTION_OPTIONS,
   INTERACTION_WORK_CAPABILITIES,
   ON_ASK_OPTIONS,
-  ROLE_CATEGORY_OPTIONS,
+  ROLE_ARCHETYPE_OPTIONS,
   ROLE_COST_TIER_OPTIONS,
   ROLE_ID_RE,
+  ROLE_SPECIALIST_TEMPLATES,
   SANDBOX_OPTIONS,
-  WORK_ROLE_OPTIONS,
   applyRuleRowPatch,
   buildEngineOptions,
+  checkHeterogeneousReviewerHint,
   createEmptyRoleDraft,
+  createRoleDraftFromTemplate,
   draftToRoleSpec,
   editableRowToRule,
   effectPillModifier,
@@ -53,13 +56,13 @@ import {
   formatEffectLabel,
   formatInteractionLabel,
   formatOnAskLabel,
-  formatRoleCategoryLabel,
+  formatRoleArchetypeLabel,
   formatRoleCostTierLabel,
   formatRoleCountSummary,
   formatRoleOriginLabel,
   formatRoleOverrideModeLabel,
+  formatRoleStageTag,
   formatSandboxLabel,
-  formatWorkRoleLabel,
   getCapabilityOptionsForRule,
   getRoleOriginKind,
   groupModelCatalogByProvider,
@@ -317,6 +320,7 @@ function RolePromptViewer({ roleId, prompt }: { readonly roleId: string; readonl
 
 function RoleInspectBody({
   role,
+  heterogeneousHint,
   readOnly,
   confirmingAction,
   busyDeleting,
@@ -329,6 +333,7 @@ function RoleInspectBody({
   onEdit,
 }: {
   readonly role: MetisRoleSpec;
+  readonly heterogeneousHint?: string | null;
   readonly readOnly: boolean;
   readonly confirmingAction: boolean;
   readonly busyDeleting: boolean;
@@ -356,18 +361,28 @@ function RoleInspectBody({
       del.maxChildren !== undefined || del.interaction !== undefined),
   );
 
+  const resolvedArchetype = resolveMetisRoleArchetype(role);
   const runtimeRows: ReadonlyArray<{ k: string; v: string; cls?: string }> = [
+    { k: "角色原型", v: `${formatRoleArchetypeLabel(resolvedArchetype)} · ${formatRoleStageTag(resolvedArchetype)}` },
     { k: "沙箱", v: formatSandboxLabel(role.permissions.sandbox) },
     { k: "询问策略", v: formatOnAskLabel(role.permissions.onAsk) },
     { k: "引擎亲和性", v: role.runtime?.engineAffinity || "跟随默认", cls: role.runtime?.engineAffinity ? "mono" : "st-muted" },
     { k: "偏好模型", v: role.runtime?.preferredModel || "跟随会话", cls: role.runtime?.preferredModel ? "mono" : "st-muted" },
-    { k: "Work 角色", v: formatWorkRoleLabel(role.runtime?.workRole), cls: role.runtime?.workRole ? "" : "st-muted" },
     { k: "推理力度", v: role.runtime?.effort || "跟随默认", cls: role.runtime?.effort ? "mono" : "st-muted" },
     { k: "排除引擎默认", v: role.runtime?.excludeEngineDefaults ? "是" : "否" },
   ];
 
   return (
     <div className="st-role-inspect" data-testid={`role-inspect-${role.id}`}>
+      {heterogeneousHint && (
+        <div
+          className="st-hint-banner"
+          role="note"
+          data-testid="reviewer-heterogeneous-hint"
+        >
+          <span>{heterogeneousHint}</span>
+        </div>
+      )}
       <div className="st-role-block">
         <div className="st-role-subhead">运行边界</div>
         <div className="st-role-kv-grid">
@@ -469,12 +484,6 @@ function RoleInspectBody({
         <div className="st-role-block">
           <div className="st-role-subhead">委派发现与路由元信息</div>
           <div className="st-role-kv-grid">
-            {role.dispatch.category && (
-              <div className="st-role-kv">
-                <span className="st-role-kv-k">角色定位</span>
-                <span className="st-role-kv-v">{formatRoleCategoryLabel(role.dispatch.category)}</span>
-              </div>
-            )}
             {role.dispatch.costTier && (
               <div className="st-role-kv">
                 <span className="st-role-kv-k">成本档位</span>
@@ -485,6 +494,12 @@ function RoleInspectBody({
               <span className="st-role-kv-k">允许被委派</span>
               <span className="st-role-kv-v">{role.dispatch.delegatable === false ? "否（仅主对话）" : "是"}</span>
             </div>
+            {role.dispatch.recommendedSkills && role.dispatch.recommendedSkills.length > 0 && (
+              <div className="st-role-kv">
+                <span className="st-role-kv-k">推荐技能</span>
+                <span className="st-role-kv-v mono">{role.dispatch.recommendedSkills.join(", ")}</span>
+              </div>
+            )}
             {role.dispatch.outputContract && (
               <div className="st-role-kv">
                 <span className="st-role-kv-k">交付契约</span>
@@ -640,9 +655,7 @@ function RoleFormBody({
   const engineOptions = useMemo(() => buildEngineOptions(externalEngines, draft.engine), [externalEngines, draft.engine]);
 
   const [interactionCapsOpen, setInteractionCapsOpen] = useState(false);
-  const [runtimeOpen, setRuntimeOpen] = useState(() =>
-    Boolean(draft.engine || draft.model || draft.workRole || draft.effort || draft.excludeEngineDefaults),
-  );
+  const [runtimeOpen, setRuntimeOpen] = useState(true);
   const [delegationOpen, setDelegationOpen] = useState(() =>
     Boolean(
       splitCommaList(draft.delegationAllow).length > 0 || draft.delegationMaxDepth > 0 ||
@@ -653,9 +666,9 @@ function RoleFormBody({
   const [permsOpen, setPermsOpen] = useState(() => Boolean(Object.keys(draft.defaults).length > 0 || draft.rules.length > 0));
   const [dispatchOpen, setDispatchOpen] = useState(() =>
     Boolean(
-      draft.dispatchCategory ||
-        draft.dispatchCostTier ||
+      draft.dispatchCostTier ||
         draft.dispatchDelegatable === false ||
+        draft.dispatchRecommendedSkills.trim() ||
         draft.dispatchUseWhen.trim() ||
         draft.dispatchAvoidWhen.trim() ||
         draft.dispatchOutputContract.trim(),
@@ -698,10 +711,6 @@ function RoleFormBody({
       : draft.model
         ? CUSTOM_MODEL_SENTINEL
         : "";
-  const workRoleOptions = useMemo(() => {
-    const t = draft.workRole.trim();
-    return !t || WORK_ROLE_OPTIONS.some((o) => o.id === t) ? WORK_ROLE_OPTIONS : [...WORK_ROLE_OPTIONS, { id: t, label: t }];
-  }, [draft.workRole]);
   const defaultCapIds = useMemo(
     () => [...new Set<string>([...draft.capabilities, ...Object.keys(draft.defaults)])],
     [draft.capabilities, draft.defaults],
@@ -784,6 +793,27 @@ function RoleFormBody({
           placeholder="一句话说明职责与权限边界"
           onChange={(e) => onChangeDraft({ ...draft, description: e.target.value })}
         />
+        <label className="st-field-label" htmlFor={`role-arch-${draft.id}`}>角色原型</label>
+        <div className="st-role-archetype-row">
+          <MetisSelect
+            id={`role-arch-${draft.id}`}
+            className="st-select st-field-grow"
+            aria-label="角色原型"
+            data-testid="role-archetype-select"
+            size="sm"
+            value={draft.dispatchArchetype}
+            options={ROLE_ARCHETYPE_OPTIONS.map((opt) => ({
+              value: opt.id as MetisRoleArchetype,
+              label: opt.label,
+            }))}
+            onChange={(nextArch) =>
+              onChangeDraft({ ...draft, dispatchArchetype: nextArch as MetisRoleArchetype })
+            }
+          />
+          <span className="st-pill accent st-role-stage-badge" data-testid="role-archetype-stage-badge">
+            {formatRoleStageTag(draft.dispatchArchetype)}
+          </span>
+        </div>
         <span className="st-field-label">沙箱</span>
         <div className="st-seg" role="group" aria-label="工作区沙箱">
           {SANDBOX_OPTIONS.map((opt) => (
@@ -1089,20 +1119,6 @@ function RoleFormBody({
               />
             )}
 
-            <label className="st-field-label" htmlFor={`role-wr-${draft.id}`}>Work 角色</label>
-            <MetisSelect
-              id={`role-wr-${draft.id}`}
-              className="st-select st-field-grow"
-              aria-label="Work 角色"
-              size="sm"
-              value={draft.workRole}
-              options={workRoleOptions.map((opt) => ({
-                value: opt.id,
-                label: opt.label,
-              }))}
-              onChange={(nextWorkRole) => onChangeDraft({ ...draft, workRole: nextWorkRole })}
-            />
-
             <span className="st-field-label">默认组件</span>
             <div>
               <button
@@ -1185,22 +1201,6 @@ function RoleFormBody({
         </button>
         {dispatchOpen && (
           <div className="st-field-grid">
-            <label className="st-field-label" htmlFor={`role-cat-${draft.id}`}>角色定位</label>
-            <MetisSelect
-              id={`role-cat-${draft.id}`}
-              className="st-select st-field-grow"
-              aria-label="角色定位"
-              size="sm"
-              value={draft.dispatchCategory}
-              options={ROLE_CATEGORY_OPTIONS.map((opt) => ({
-                value: opt.id as MetisRoleDispatchCategory | "",
-                label: opt.label,
-              }))}
-              onChange={(nextCat) =>
-                onChangeDraft({ ...draft, dispatchCategory: nextCat })
-              }
-            />
-
             <label className="st-field-label" htmlFor={`role-cost-${draft.id}`}>成本档位</label>
             <MetisSelect
               id={`role-cost-${draft.id}`}
@@ -1214,6 +1214,18 @@ function RoleFormBody({
               }))}
               onChange={(nextCost) =>
                 onChangeDraft({ ...draft, dispatchCostTier: nextCost })
+              }
+            />
+
+            <label className="st-field-label" htmlFor={`role-skills-${draft.id}`}>推荐技能</label>
+            <input
+              id={`role-skills-${draft.id}`}
+              type="text"
+              className="st-input st-field-grow mono"
+              value={draft.dispatchRecommendedSkills}
+              placeholder="逗号分隔，例如 ui-design, review"
+              onChange={(e) =>
+                onChangeDraft({ ...draft, dispatchRecommendedSkills: e.target.value })
               }
             />
 
@@ -1742,6 +1754,43 @@ export function SettingsRolesTab({
                 <X size={13} />
               </button>
             </div>
+            {!createSourceName && (
+              <div className="st-role-template-bar" data-testid="role-template-bar">
+                <span className="st-role-template-label">从专员模板创建</span>
+                <div className="st-role-template-chips">
+                  {ROLE_SPECIALIST_TEMPLATES.map((tpl) => {
+                    const active = createDraft.id === tpl.id && createDraft.name === tpl.name;
+                    return (
+                      <button
+                        key={tpl.templateId}
+                        type="button"
+                        className={`st-model-chip ${active ? "active" : ""}`}
+                        data-testid={`role-template-chip-${tpl.templateId}`}
+                        onClick={() => {
+                          setFormError(null);
+                          setCreateDraftNonce((n) => n + 1);
+                          setCreateDraft(createRoleDraftFromTemplate(tpl));
+                        }}
+                      >
+                        <span>{tpl.chipLabel}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className={`st-model-chip ${createDraft.id === "" && createDraft.name === "" ? "active" : ""}`}
+                    data-testid="role-template-chip-blank"
+                    onClick={() => {
+                      setFormError(null);
+                      setCreateDraftNonce((n) => n + 1);
+                      setCreateDraft(createEmptyRoleDraft());
+                    }}
+                  >
+                    <span>空白自定义</span>
+                  </button>
+                </div>
+              </div>
+            )}
             <RoleFormBody
               key={`create:${nodeId}:${createDraftNonce}`}
               draft={createDraft}
@@ -1804,6 +1853,9 @@ export function SettingsRolesTab({
                         </span>
                       </span>
                       <span className="st-row-ctrl">
+                        <span className="st-pill" data-testid={`role-stage-pill-${role.id}`}>
+                          {formatRoleStageTag(resolveMetisRoleArchetype(role))}
+                        </span>
                         <span className={`st-pill ${sandboxPillModifier(role.permissions.sandbox)}`}>
                           {formatSandboxLabel(role.permissions.sandbox)}
                         </span>
@@ -1832,6 +1884,11 @@ export function SettingsRolesTab({
                       ) : (
                         <RoleInspectBody
                           role={role}
+                          heterogeneousHint={
+                            resolveMetisRoleArchetype(role) === "reviewer"
+                              ? checkHeterogeneousReviewerHint(roles)?.message ?? null
+                              : null
+                          }
                           readOnly={readOnly}
                           confirmingAction={confirmActionRoleId === role.id}
                           busyDeleting={deletingRoleId === role.id}

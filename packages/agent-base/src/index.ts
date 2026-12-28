@@ -1307,6 +1307,7 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
         title: { type: 'string' },
         path: { type: 'string' },
         content: { type: 'string' },
+        l2: { type: 'object' },
         blockerWorkId: { type: 'string' },
         nonBlocking: { type: 'boolean' },
         children: { type: 'array', items: { type: 'object' } },

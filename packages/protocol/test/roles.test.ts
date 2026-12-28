@@ -8,23 +8,28 @@ import {
   METIS_DELEGATION_INTERACTIONS,
   METIS_ON_ASK_POLICIES,
   METIS_PERMISSION_EFFECTS,
+  METIS_ROLE_ARCHETYPES,
   METIS_ROLE_COST_TIERS,
   METIS_ROLE_DISPATCH_CATEGORIES,
+  METIS_ROLE_SPECIALIST_TEMPLATES,
   METIS_SANDBOX_LEVELS,
   deriveCompatPermissionModeFromRole,
   diffRoleAgainstBuiltin,
   formatMetisRoleLabel,
+  getWorkStageBadgeForArchetype,
   isLegacyRoleIdAlias,
   isValidMetisCapabilityId,
   isValidRoleId,
   mergeRoleOverridePatch,
   parseMetisGlobalPermissionBaseline,
+  parseMetisRoleArchetype,
   parseMetisRoleOverridePatch,
   parseMetisRoleSpec,
   parseMetisSessionGrant,
   parseRoleDocument,
   parseRoleMarkdown,
   resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
   serializeRoleMarkdown,
   serializeRoleOverrideMarkdown,
   type MetisGlobalPermissionBaseline,
@@ -804,5 +809,96 @@ describe('Canonical role aliases, dispatch metadata, and incremental override pa
     const mapCatalog = new Map([['release-mgr', { id: 'release-mgr', name: '发布经理' }]])
     assert.equal(formatMetisRoleLabel('release-mgr', mapCatalog), '发布经理')
     assert.equal(formatMetisRoleLabel('doc-bot', { 'doc-bot': '文档助手' }), '文档助手')
+  })
+
+  it('resolves canonical role archetypes with full backward compatibility and exposes engine-neutral specialist templates', () => {
+    assert.deepEqual(METIS_ROLE_ARCHETYPES, [
+      'planner',
+      'explorer',
+      'orchestrator',
+      'worker',
+      'reviewer',
+    ])
+    assert.equal(parseMetisRoleArchetype('reviewer'), 'reviewer')
+    assert.equal(parseMetisRoleArchetype('unknown'), undefined)
+
+    // 1. Explicit archetype takes priority
+    assert.equal(
+      resolveMetisRoleArchetype({
+        id: 'custom-role',
+        dispatch: { archetype: 'planner', category: 'executor' },
+        runtime: { workRole: 'audit' },
+      }),
+      'planner',
+    )
+    // 2. Legacy dispatch.category mapping
+    assert.equal(resolveMetisRoleArchetype({ id: 'x', dispatch: { category: 'advisor' } }), 'reviewer')
+    assert.equal(resolveMetisRoleArchetype({ id: 'x', dispatch: { category: 'executor' } }), 'worker')
+    assert.equal(resolveMetisRoleArchetype({ id: 'x', dispatch: { category: 'coordinator' } }), 'orchestrator')
+    // 3. Legacy specialist falls through to runtime.workRole
+    assert.equal(
+      resolveMetisRoleArchetype({
+        id: 'sec-audit',
+        dispatch: { category: 'specialist' },
+        runtime: { workRole: 'audit' },
+      }),
+      'reviewer',
+    )
+    // 4. Custom image-gen without archetype resolves to worker (even if read-only + media.generate_image)
+    assert.equal(
+      resolveMetisRoleArchetype({
+        id: 'image-gen',
+        capabilities: ['fs.read', 'media.generate_image'],
+        permissions: { sandbox: 'read-only' },
+        dispatch: { category: 'specialist' },
+      }),
+      'worker',
+    )
+    // 5. Read-only custom lookup role without write/media fails closed to explorer
+    assert.equal(
+      resolveMetisRoleArchetype({
+        id: 'doc-reader',
+        capabilities: ['fs.read', 'search.code'],
+        permissions: { sandbox: 'read-only' },
+      }),
+      'explorer',
+    )
+    // 6. Unknown write-capable or minimal role defaults to worker
+    assert.equal(resolveMetisRoleArchetype({ id: 'custom-impl' }), 'worker')
+
+    // Stage badges
+    assert.equal(getWorkStageBadgeForArchetype('planner').stage, 'shaping')
+    assert.equal(getWorkStageBadgeForArchetype('reviewer').stage, 'review')
+    assert.equal(getWorkStageBadgeForArchetype('worker').stage, 'active')
+
+    // Engine-neutral specialist templates (no hardcoded agy/image-gen)
+    assert.deepEqual(
+      METIS_ROLE_SPECIALIST_TEMPLATES.map((t) => t.templateId),
+      ['worker-fast', 'worker-deep', 'worker-ui', 'explorer-web'],
+    )
+    for (const tpl of METIS_ROLE_SPECIALIST_TEMPLATES) {
+      assert.equal(tpl.capabilities.includes('media.generate_image'), false)
+    }
+
+    // Round-trip archetype & recommendedSkills in role markdown
+    const spec = parseMetisRoleSpec({
+      schemaVersion: 1,
+      id: 'worker-ui',
+      name: '界面视觉专员',
+      description: '专注前端布局与令牌',
+      capabilities: ['fs.read', 'fs.write'],
+      permissions: { sandbox: 'workspace-write', onAsk: 'prompt' },
+      dispatch: {
+        archetype: 'worker',
+        costTier: 'medium',
+        delegatable: true,
+        recommendedSkills: ['ui-design'],
+      },
+      prompt: 'Polish UI carefully.',
+    })
+    const md = serializeRoleMarkdown(spec)
+    const reparsed = parseRoleMarkdown(md, 'worker-ui')
+    assert.equal(reparsed.dispatch?.archetype, 'worker')
+    assert.deepEqual(reparsed.dispatch?.recommendedSkills, ['ui-design'])
   })
 })

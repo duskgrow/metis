@@ -22,6 +22,7 @@ import {
   Unlock,
   X,
 } from "lucide-react";
+import { parseWorkArtifactL2Envelope } from "@metis/protocol/work";
 import type {
   HostSessionWorkContextMeta,
   WorkContextPreviewDto,
@@ -49,6 +50,10 @@ import type {
 import { useRegisterOverlay } from "../keyboard/context";
 import { DeliverablesCard } from "./DeliverablesCard";
 import { MarkdownBody } from "./MarkdownBody";
+import {
+  WorkExpectedOutputsList,
+  WorkStructuredBriefCard,
+} from "./WorkArtifactBriefCards";
 import { WorkStatusMark } from "./WorkStatusMark";
 import { isWorkSpecLocked } from "./bridge-view-utils";
 import {
@@ -305,6 +310,8 @@ export interface NormalizedArtifactItem {
   readonly originRoleId?: string | null;
   readonly mimeType?: string | null;
   readonly l1Summary?: string;
+  readonly l2Detail?: Readonly<Record<string, unknown>>;
+  readonly sourceRef?: string | null;
   readonly createdAt?: string;
 }
 
@@ -321,6 +328,8 @@ export function normalizeArtifactsWithoutGuessing(
       originRoleId: art.originRoleId,
       mimeType: art.mimeType,
       l1Summary: art.l1Summary,
+      l2Detail: art.l2Detail,
+      sourceRef: art.sourceRef,
       createdAt: art.createdAt,
     }));
   }
@@ -769,6 +778,13 @@ export function resolveWorkStagePrimaryAction(
     }
 
     case "review": {
+      if (liveState === "integrating") {
+        return {
+          kind: "auditing_status",
+          label: "正在合入主分支…",
+          statusBadge: { label: "正在合入主分支…", tone: "accent" },
+        };
+      }
       if (liveState === "auditing") {
         const auditSessionId =
           work.liveExecution?.sessionId ?? primaryAnySession?.id;
@@ -789,6 +805,11 @@ export function resolveWorkStagePrimaryAction(
       return {
         kind: "approve",
         label: "确认通过",
+        ...(liveState === "awaiting_landing"
+          ? { statusBadge: { label: "待主工作区落盘", tone: "warn" as const } }
+          : liveState === "merge_conflict"
+            ? { statusBadge: { label: "合入冲突待处理", tone: "warn" as const } }
+            : {}),
         ...(surface === "surface" && primaryAnySession
           ? {
               secondaryKind: "enter_session" as const,
@@ -3062,6 +3083,7 @@ export interface WorkStageArtifactsSectionProps {
   readonly focusedArtifactNonce?: number;
   readonly onOpenInspector?: () => void;
   readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly onSendBackFinding?: (reason: string) => void;
   readonly resolveImageSrc?: (src: string) => Promise<string | null>;
 }
 
@@ -3090,6 +3112,7 @@ export function WorkStageArtifactsSection({
   focusedArtifactNonce = 0,
   onOpenInspector,
   onOpenFile,
+  onSendBackFinding,
   resolveImageSrc,
 }: WorkStageArtifactsSectionProps) {
   const { bridge, snapshot } = useMetisBridge();
@@ -3376,6 +3399,7 @@ export function WorkStageArtifactsSection({
                       const errText = artifactErrorMap[art.id];
                       const isLoadingArt = artifactLoadingId === art.id;
                       const cas = readData?.cas;
+                      const structuredEnvelope = parseWorkArtifactL2Envelope(art.l2Detail);
                       const isBinaryOrMedia =
                         art.kind === "media" || cas?.encoding === "base64";
                       const safeImgUrl =
@@ -3425,6 +3449,18 @@ export function WorkStageArtifactsSection({
                               </span>
                             )}
                           </button>
+
+                          {structuredEnvelope && (
+                            <WorkStructuredBriefCard
+                              envelope={structuredEnvelope}
+                              rawExpanded={artOpen}
+                              onToggleRaw={() =>
+                                handleToggleArtifact(art.id, art.kind)
+                              }
+                              onOpenFile={onOpenFile}
+                              onSendBackFinding={onSendBackFinding}
+                            />
+                          )}
 
                           {artOpen && (
                             <div className="wk-art-body">
@@ -3708,6 +3744,7 @@ export function WorkSubitemsSection({
 
 export interface WorkSpecSectionProps {
   readonly work: WorkRecordDto;
+  readonly artifacts?: readonly WorkArtifactDto[];
   readonly fallbackProse?: string;
   readonly allowEdit?: boolean;
   readonly busy?: boolean;
@@ -3719,6 +3756,7 @@ export interface WorkSpecSectionProps {
 
 export function WorkSpecSection({
   work,
+  artifacts,
   fallbackProse = "",
   allowEdit = false,
   busy = false,
@@ -3737,9 +3775,12 @@ export function WorkSpecSection({
   }, [work.id, work.status]);
 
   const prose = work.livingSpec?.trim() || fallbackProse.trim();
+  const hasExpectedOutputs = Boolean(
+    work.expectedOutputs && work.expectedOutputs.length > 0,
+  );
   const locked = isWorkSpecLocked(work);
 
-  if (!prose && !allowEdit) return null;
+  if (!prose && !hasExpectedOutputs && !allowEdit) return null;
 
   if (allowEdit && editing) {
     return (
@@ -3874,6 +3915,212 @@ export function WorkSpecSection({
             .trim()}
         </div>
       )}
+
+      {hasExpectedOutputs && work.expectedOutputs && (
+        <WorkExpectedOutputsList
+          expectedOutputs={work.expectedOutputs}
+          artifacts={artifacts}
+          onOpenFile={onOpenFile}
+        />
+      )}
     </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// SHARED COMPONENT 8: WorkIntegrationStatusBanner (M3 Refinery & In-Place Commit)
+// ---------------------------------------------------------------------------
+
+export interface WorkIntegrationStatusBannerProps {
+  readonly work: WorkRecordDto;
+  readonly isInPlaceGit: boolean;
+  readonly busy?: boolean;
+  readonly commitInPlace: boolean;
+  readonly commitMessage: string;
+  readonly onToggleCommitInPlace: (next: boolean) => void;
+  readonly onChangeCommitMessage: (msg: string) => void;
+  readonly onRetryLanding?: () => void;
+  readonly onEnterSession?: () => void;
+}
+
+export function WorkIntegrationStatusBanner({
+  work,
+  isInPlaceGit,
+  busy = false,
+  commitInPlace,
+  commitMessage,
+  onToggleCommitInPlace,
+  onChangeCommitMessage,
+  onRetryLanding,
+  onEnterSession,
+}: WorkIntegrationStatusBannerProps) {
+  const liveState = work.liveExecution?.state;
+  const awaiting =
+    work.traits?.awaitingLanding && typeof work.traits.awaitingLanding === "object"
+      ? (work.traits.awaitingLanding as {
+          readonly targetBranch?: string;
+          readonly overlappingPaths?: readonly string[];
+        })
+      : null;
+  const conflict =
+    work.traits?.integrationConflict &&
+    typeof work.traits.integrationConflict === "object"
+      ? (work.traits.integrationConflict as {
+          readonly targetBranch?: string;
+          readonly conflictPaths?: readonly string[];
+          readonly driftPaths?: readonly string[];
+          readonly attempts?: number;
+        })
+      : null;
+
+  const showIntegrating = work.status === "review" && liveState === "integrating";
+  const showAwaitingLanding =
+    work.status === "review" &&
+    !showIntegrating &&
+    liveState !== "auditing" &&
+    (liveState === "awaiting_landing" || Boolean(awaiting));
+  const showMergeConflict =
+    work.status === "review" &&
+    !showIntegrating &&
+    liveState !== "auditing" &&
+    (liveState === "merge_conflict" || Boolean(conflict));
+  const showInPlaceCommitBar =
+    work.status === "review" &&
+    isInPlaceGit &&
+    !showIntegrating &&
+    !showAwaitingLanding &&
+    !showMergeConflict;
+
+  if (
+    !showIntegrating &&
+    !showAwaitingLanding &&
+    !showMergeConflict &&
+    !showInPlaceCommitBar
+  ) {
+    return null;
+  }
+
+  return (
+    <div className="wk-integration-stack">
+      {showIntegrating && (
+        <div
+          className="wk-integration-banner tone-accent"
+          role="status"
+          data-testid="work-integration-banner-integrating"
+        >
+          <GitMerge size={13} aria-hidden="true" />
+          <span className="wk-integration-text">
+            {work.liveExecution?.summary || "正在将隔离分支变基并快进合入主分支…"}
+          </span>
+        </div>
+      )}
+
+      {showAwaitingLanding && (
+        <div
+          className="wk-integration-banner tone-warn"
+          role="status"
+          data-testid="work-integration-banner-awaiting"
+        >
+          <AlertTriangle size={13} aria-hidden="true" />
+          <div className="wk-integration-body">
+            <div className="wk-integration-text">
+              主工作区存在未提交的重叠改动，为保护你的未保存内容已暂缓合入
+              {awaiting?.targetBranch ? `（目标：${awaiting.targetBranch}）` : ""}。
+            </div>
+            {awaiting?.overlappingPaths && awaiting.overlappingPaths.length > 0 && (
+              <div className="wk-integration-paths mono">
+                重叠文件：{awaiting.overlappingPaths.slice(0, 6).join(", ")}
+              </div>
+            )}
+          </div>
+          {onRetryLanding && (
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-primary"
+              disabled={busy}
+              onClick={onRetryLanding}
+              data-testid="work-retry-landing-btn"
+            >
+              <GitMerge size={11} aria-hidden="true" />
+              <span>重试合入主分支</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {showMergeConflict && (
+        <div
+          className="wk-integration-banner tone-danger"
+          role="alert"
+          data-testid="work-integration-banner-conflict"
+        >
+          <AlertTriangle size={13} aria-hidden="true" />
+          <div className="wk-integration-body">
+            <div className="wk-integration-text">
+              自动合入{conflict?.targetBranch ? ` ${conflict.targetBranch}` : ""}存在冲突，已保留隔离环境现场待处理。
+            </div>
+            {conflict?.conflictPaths && conflict.conflictPaths.length > 0 && (
+              <div className="wk-integration-paths mono">
+                冲突文件：{conflict.conflictPaths.slice(0, 6).join(", ")}
+              </div>
+            )}
+          </div>
+          <div className="wk-integration-actions">
+            {onEnterSession && (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-secondary"
+                onClick={onEnterSession}
+              >
+                <span>接管排查</span>
+              </button>
+            )}
+            {onRetryLanding && (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-primary"
+                disabled={busy}
+                onClick={onRetryLanding}
+                data-testid="work-retry-landing-btn"
+              >
+                <GitMerge size={11} aria-hidden="true" />
+                <span>重试合入主分支</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {showInPlaceCommitBar && (
+        <div
+          className="wk-inplace-commit-bar"
+          data-testid="work-inplace-commit-bar"
+        >
+          <button
+            type="button"
+            aria-pressed={commitInPlace}
+            className={`st-model-chip ${commitInPlace ? "active" : ""}`}
+            disabled={busy}
+            onClick={() => onToggleCommitInPlace(!commitInPlace)}
+            data-testid="work-inplace-commit-toggle"
+          >
+            {commitInPlace && <Check size={11} aria-hidden="true" />}
+            <span>同时按归属路径提交 Commit</span>
+          </button>
+          {commitInPlace && (
+            <input
+              type="text"
+              className="st-input wk-inplace-commit-input mono"
+              value={commitMessage}
+              disabled={busy}
+              onChange={(e) => onChangeCommitMessage(e.target.value)}
+              placeholder="feat(scope): commit subject"
+              aria-label="提交说明"
+              data-testid="work-inplace-commit-input"
+            />
+          )}
+        </div>
+      )}
+    </div>
   );
 }

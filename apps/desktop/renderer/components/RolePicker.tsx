@@ -1,9 +1,17 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown, Lock, Settings2, Shield } from "lucide-react";
-import { METIS_BUILTIN_ROLE_LABELS, formatMetisRoleLabel } from "@metis/protocol/roles";
+import {
+  METIS_BUILTIN_ROLE_LABELS,
+  formatMetisRoleLabel,
+  resolveMetisRoleArchetype,
+} from "@metis/protocol/roles";
 import type { MetisRoleSpec, MetisSandboxLevel } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
-import { formatSandboxLabel } from "./role-display-utils";
+import {
+  formatRoleCostTierShortLabel,
+  formatRoleStageShortTag,
+  formatSandboxLabel,
+} from "./role-display-utils";
 
 export const FALLBACK_DEFAULT_ROLE: MetisRoleSpec = {
   schemaVersion: 1,
@@ -225,6 +233,9 @@ export function RolePicker({
             {roles.map((role, idx) => {
               const selected = role.id === activeRoleId;
               const highlighted = idx === clampedIdx;
+              const archetype = resolveMetisRoleArchetype(role);
+              const stageShort = formatRoleStageShortTag(archetype);
+              const costShort = formatRoleCostTierShortLabel(role.dispatch?.costTier);
               return (
                 <button
                   key={role.id}
@@ -241,6 +252,14 @@ export function RolePicker({
                       <span className="role-option-label">
                         {formatMetisRoleLabel(role.id, role.name)}
                       </span>
+                      <span className="role-stage-micro" data-archetype={archetype}>
+                        {stageShort}
+                      </span>
+                      {costShort && (
+                        <span className="role-cost-micro" data-cost-tier={role.dispatch?.costTier}>
+                          {costShort}
+                        </span>
+                      )}
                       <span
                         className={`role-sandbox-badge sandbox-${role.permissions.sandbox}`}
                       >

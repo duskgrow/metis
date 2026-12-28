@@ -2,7 +2,13 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { MetisSessionArtifact } from '@metis/protocol'
+import {
+  normalizeWorkL1Summary,
+  type DeliveryBriefL2Cohort,
+  type DeliveryBriefL2Verification,
+  type MetisRoleArchetype,
+  type MetisSessionArtifact,
+} from '@metis/protocol'
 import {
   type Artifact,
   type ArtifactEncoding,
@@ -24,8 +30,126 @@ import {
   captureInPlaceGitBaseline,
   type InPlaceGitBaselineSnapshot,
 } from './work-leases.ts'
+import { collectMergeBaseDiff } from './workspace-git.ts'
 
 const MAX_HARVESTED_DIFF_BYTES = 64 * 1024
+
+function extractPathsFromDiffSummary(
+  attributedPaths: readonly string[] | undefined,
+  statusShort: string,
+  stat: string,
+): readonly string[] {
+  const paths = new Set<string>()
+  if (attributedPaths && attributedPaths.length > 0) {
+    for (const p of attributedPaths) {
+      const clean = p.trim().replace(/^"+|"+$/g, '')
+      if (clean) paths.add(clean)
+    }
+  }
+  if (paths.size === 0 && statusShort.trim().length > 0) {
+    for (const rawLine of statusShort.split(/\r?\n/)) {
+      if (rawLine.length < 4) continue
+      const body = rawLine.slice(3).trim()
+      if (!body) continue
+      const renamed = body.includes(' -> ') ? body.split(' -> ').pop()!.trim() : body
+      const clean = renamed.replace(/^"+|"+$/g, '')
+      if (clean) paths.add(clean)
+    }
+  }
+  if (paths.size === 0 && stat.trim().length > 0) {
+    for (const rawLine of stat.split(/\r?\n/)) {
+      const m = /^\s*(.+?)\s+\|\s+\d+/u.exec(rawLine)
+      if (m && m[1]) {
+        const clean = m[1].trim()
+        if (clean) paths.add(clean)
+      }
+    }
+  }
+  return [...paths].sort()
+}
+
+function classifyCohortModuleKey(relPath: string): {
+  readonly key: string
+  readonly title: string
+  readonly intent: string
+  readonly risk: 'low' | 'medium' | 'high'
+} {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  const parts = normalized.split('/').filter(Boolean)
+  const isHighRiskContract =
+    normalized.startsWith('packages/protocol/') ||
+    normalized.endsWith('/schema.ts') ||
+    normalized === 'package.json' ||
+    normalized === 'pnpm-lock.yaml' ||
+    /^tsconfig.*\.json$/.test(normalized)
+  if (parts.length >= 2 && (parts[0] === 'packages' || parts[0] === 'apps')) {
+    const key = `${parts[0]}/${parts[1]}`
+    const isTestOnly = parts.includes('test') || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(normalized)
+    return {
+      key,
+      title: key,
+      intent: isHighRiskContract
+        ? `更新 ${key} 公共契约与类型定义`
+        : isTestOnly
+          ? `补充 ${key} 自动化测试验证`
+          : `更新 ${key} 核心模块实现`,
+      risk: isHighRiskContract ? 'high' : isTestOnly ? 'low' : 'medium',
+    }
+  }
+  if (parts[0] === 'docs' || normalized.endsWith('.md')) {
+    return {
+      key: 'docs',
+      title: 'docs',
+      intent: '同步设计规范与项目文档',
+      risk: 'low',
+    }
+  }
+  if (parts[0] === 'scripts') {
+    return {
+      key: 'scripts',
+      title: 'scripts',
+      intent: '更新构建与门禁校验脚本',
+      risk: 'medium',
+    }
+  }
+  const top = parts.length > 1 ? parts[0]! : 'root'
+  return {
+    key: top,
+    title: top === 'root' ? '仓库根目录' : top,
+    intent: isHighRiskContract ? '更新根目录配置与工作区契约' : `更新 ${top} 目录文件`,
+    risk: isHighRiskContract ? 'high' : 'low',
+  }
+}
+
+export function synthesizeDeliveryBriefCohorts(
+  paths: readonly string[],
+): readonly DeliveryBriefL2Cohort[] {
+  if (paths.length === 0) return []
+  const byKey = new Map<
+    string,
+    { title: string; intent: string; paths: string[]; risk: 'low' | 'medium' | 'high' }
+  >()
+  const riskOrder = { low: 0, medium: 1, high: 2 } as const
+  for (const relPath of paths) {
+    const meta = classifyCohortModuleKey(relPath)
+    const existing = byKey.get(meta.key)
+    if (existing) {
+      existing.paths.push(relPath)
+      if (riskOrder[meta.risk] > riskOrder[existing.risk]) {
+        existing.risk = meta.risk
+        existing.intent = meta.intent
+      }
+    } else {
+      byKey.set(meta.key, {
+        title: meta.title,
+        intent: meta.intent,
+        paths: [relPath],
+        risk: meta.risk,
+      })
+    }
+  }
+  return [...byKey.values()].slice(0, 16)
+}
 
 export interface WorkArtifactBridgeOptions {
   readonly fileArtifactStore?: MetisFileArtifactStore
@@ -34,6 +158,7 @@ export interface WorkArtifactBridgeOptions {
   readonly getKernelIfOpen: () => WorkKernel | null
   readonly getKernel: () => WorkKernel
   readonly hasLedgerOnDisk: () => boolean
+  readonly resolveRoleArchetype?: (roleId: string | null | undefined) => MetisRoleArchetype | null
   readonly runGitDiff?: (
     checkoutPath: string,
     attributedPaths?: readonly string[],
@@ -60,6 +185,7 @@ export interface HarvestRunCompletionArtifactsInput {
   readonly runId: RunId
   readonly checkoutPath?: string | null
   readonly isolationKind?: 'none' | 'git_worktree'
+  readonly baseRef?: string | null
   readonly baselineSnapshot?: InPlaceGitBaselineSnapshot | null
   readonly touchedPaths?: ReadonlySet<string>
   readonly ranShellExec?: boolean
@@ -307,13 +433,14 @@ export function isBinaryWorkArtifact(
 function mapSessionArtifactToWorkKind(
   artifact: MetisSessionArtifact,
   originRoleId: string | null,
+  originArchetype: MetisRoleArchetype | null = null,
 ): ArtifactKind {
   if (isBinaryMimeOrKind(artifact.kind, artifact.mimeType)) {
     return 'media'
   }
   const typeHint = artifact.artifactType?.trim().toLowerCase() ?? ''
-  // Only independent `reviewer` role may produce `review` artifacts via file mirroring.
-  if (originRoleId === 'reviewer') return 'review'
+  // Only independent `reviewer` archetype/role may produce `review` artifacts via file mirroring.
+  if (originRoleId === 'reviewer' || originArchetype === 'reviewer') return 'review'
   if (typeHint === 'diff') return 'diff'
   if (typeHint === 'proof' || typeHint === 'verification' || typeHint === 'test') return 'proof'
   if (typeHint === 'decision') return 'decision'
@@ -323,7 +450,8 @@ function mapSessionArtifactToWorkKind(
     typeHint === 'spec' ||
     typeHint === 'plan' ||
     typeHint === 'implementation_plan' ||
-    originRoleId === 'planner'
+    originRoleId === 'planner' ||
+    originArchetype === 'planner'
   ) {
     return 'spec'
   }
@@ -559,7 +687,8 @@ export class WorkArtifactBridge {
       opts.originRoleId ?? sessionArtifact.originRoleId ?? null
     const binary = isBinaryMimeOrKind(sessionArtifact.kind, sessionArtifact.mimeType)
     const encoding: ArtifactEncoding = binary ? 'binary' : 'utf8'
-    const workKind = mapSessionArtifactToWorkKind(sessionArtifact, originRoleId)
+    const originArchetype = this.options.resolveRoleArchetype?.(originRoleId) ?? null
+    const workKind = mapSessionArtifactToWorkKind(sessionArtifact, originRoleId, originArchetype)
     const title =
       sessionArtifact.title?.trim() ||
       sessionArtifact.name?.trim() ||
@@ -707,8 +836,17 @@ export class WorkArtifactBridge {
       }
 
       if (!skipDiffHarvest) {
-        const collector = this.options.runGitDiff ?? defaultCollectGitDiff
-        const diffData = await collector(input.checkoutPath, attributedPaths).catch(() => null)
+        const diffData = this.options.runGitDiff
+          ? await this.options.runGitDiff(input.checkoutPath, attributedPaths).catch(() => null)
+          : input.isolationKind === 'git_worktree' &&
+              typeof input.baseRef === 'string' &&
+              input.baseRef.trim().length > 0
+            ? await collectMergeBaseDiff(
+                input.checkoutPath,
+                input.baseRef.trim(),
+                attributedPaths,
+              ).catch(() => null)
+            : await defaultCollectGitDiff(input.checkoutPath, attributedPaths).catch(() => null)
         if (diffData && (diffData.filesChanged > 0 || diffData.unifiedDiff.trim().length > 0)) {
           const diffContent = [
             diffData.stat ? `# Diff Stat\n${diffData.stat}` : '',
@@ -724,7 +862,23 @@ export class WorkArtifactBridge {
           if (dup) {
             diffArtifact = dup
           } else {
-            const l1Summary = `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`
+            const l1Summary = normalizeWorkL1Summary(
+              `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`,
+              100,
+            )
+            const diffPaths = extractPathsFromDiffSummary(
+              attributedPaths,
+              diffData.statusShort,
+              diffData.stat,
+            )
+            const cohorts = synthesizeDeliveryBriefCohorts(diffPaths)
+            const verifications: DeliveryBriefL2Verification[] = (input.toolProofs ?? []).map(
+              (p) => ({
+                command: p.label,
+                passed: p.status === 'passed',
+                summary: p.summary,
+              }),
+            )
             diffArtifact = kernel.recordArtifact({
               workId,
               runId,
@@ -733,9 +887,12 @@ export class WorkArtifactBridge {
               content: diffContent,
               l1Summary,
               l2Detail: {
+                envelopeKind: 'delivery_brief_v1',
                 filesChanged: diffData.filesChanged,
                 insertions: diffData.insertions,
                 deletions: diffData.deletions,
+                cohorts,
+                verifications,
                 stat: diffData.stat,
                 statusShort: diffData.statusShort,
                 ...(attributedPaths ? { attributedPaths } : {}),
@@ -788,10 +945,12 @@ export class WorkArtifactBridge {
           kind: 'proof',
           title: `验证证据 (${passedCount}/${dedupedProofs.length} 通过)`,
           content: proofContent,
-          l1Summary:
+          l1Summary: normalizeWorkL1Summary(
             failedCount > 0
               ? `验证完成：${passedCount} 通过，${failedCount} 失败`
               : `验证通过：${dedupedProofs.map((p) => p.label).join(', ')}`,
+            100,
+          ),
           l2Detail: {
             testProofs: dedupedProofs,
             passedCount,

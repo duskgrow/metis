@@ -1,3 +1,8 @@
+import {
+  METIS_ROLE_SPECIALIST_TEMPLATES,
+  getWorkStageBadgeForArchetype,
+  resolveMetisRoleArchetype,
+} from "@metis/protocol/roles";
 import type {
   ExternalEngineInfo,
   MetisCapabilityId,
@@ -6,11 +11,13 @@ import type {
   MetisPermissionEffect,
   MetisPermissionRule,
   MetisPermissionRuleMatch,
+  MetisRoleArchetype,
   MetisRoleCostTier,
   MetisRoleDelegation,
   MetisRoleDispatchCategory,
   MetisRoleDispatchMetadata,
   MetisRoleSpec,
+  MetisRoleSpecialistTemplate,
   MetisSandboxLevel,
   ModelCatalogEntry,
 } from "../bridge/types";
@@ -83,6 +90,90 @@ export function formatRoleOverrideModeLabel(
   }
   return "自定义";
 }
+
+export const ROLE_ARCHETYPE_OPTIONS: ReadonlyArray<{
+  readonly id: MetisRoleArchetype;
+  readonly label: string;
+  readonly stageTag: string;
+}> = [
+  { id: "planner", label: "架构规划 (planner)", stageTag: getWorkStageBadgeForArchetype("planner").label },
+  { id: "explorer", label: "探索调研 (explorer)", stageTag: getWorkStageBadgeForArchetype("explorer").label },
+  { id: "orchestrator", label: "任务编排 (orchestrator)", stageTag: getWorkStageBadgeForArchetype("orchestrator").label },
+  { id: "worker", label: "执行专员 (worker)", stageTag: getWorkStageBadgeForArchetype("worker").label },
+  { id: "reviewer", label: "独立审查 (reviewer)", stageTag: getWorkStageBadgeForArchetype("reviewer").label },
+];
+
+export const formatRoleArchetypeLabel = (archetype: MetisRoleArchetype): string =>
+  ROLE_ARCHETYPE_OPTIONS.find((o) => o.id === archetype)?.label ?? archetype;
+
+export const formatRoleStageTag = (archetype: MetisRoleArchetype): string =>
+  getWorkStageBadgeForArchetype(archetype).label;
+
+export const formatRoleStageShortTag = (archetype: MetisRoleArchetype): string =>
+  getWorkStageBadgeForArchetype(archetype).shortLabel;
+
+export const formatRoleCostTierShortLabel = (costTier?: MetisRoleCostTier): string =>
+  costTier === "low" ? "轻量" : costTier === "high" ? "深度" : costTier === "medium" ? "标准" : "";
+
+/**
+ * Provider-neutral coarse model-family detector used for heterogeneous review hints.
+ * Never hardcodes vendor lists; derives family from normalized model identifier tokens.
+ */
+export function detectCoarseModelFamily(modelId?: string | null): string | null {
+  if (typeof modelId !== "string") return null;
+  const trimmed = modelId.trim().toLowerCase();
+  if (!trimmed) return null;
+  const tail = trimmed.includes("/") ? trimmed.split("/").pop()! : trimmed;
+  if (/^claude\b|claude[-_]/.test(tail)) return "claude";
+  if (/^(?:gpt|chatgpt|codex|o1|o3|o4)\b/.test(tail)) return "gpt";
+  if (/^gemini\b|gemma\b/.test(tail)) return "gemini";
+  if (/^deepseek\b/.test(tail)) return "deepseek";
+  if (/^(?:kimi|moonshot)\b/.test(tail)) return "kimi";
+  if (/^qwen\b/.test(tail)) return "qwen";
+  if (/^llama\b/.test(tail)) return "llama";
+  const prefix = tail.split(/[-_.:]/)[0]?.trim();
+  return prefix && prefix.length > 0 ? prefix : tail;
+}
+
+export interface HeterogeneousReviewerHint {
+  readonly sameFamily: boolean;
+  readonly reviewerFamily: string | null;
+  readonly orchestratorFamily: string | null;
+  readonly message: string;
+}
+
+/**
+ * Evaluate whether `reviewer` and `orchestrator` currently resolve to the same model family
+ * (including when both inherit the session default model), returning a gentle provider-neutral
+ * cross-family review hint when matched.
+ */
+export function checkHeterogeneousReviewerHint(
+  roles: readonly MetisRoleSpec[],
+  defaultModelId?: string | null,
+): HeterogeneousReviewerHint | null {
+  const reviewer = roles.find((r) => resolveMetisRoleArchetype(r) === "reviewer");
+  const orchestrator = roles.find((r) => resolveMetisRoleArchetype(r) === "orchestrator");
+  if (!reviewer || !orchestrator) return null;
+  const revModel = reviewer.runtime?.preferredModel?.trim() || defaultModelId?.trim() || null;
+  const orchModel = orchestrator.runtime?.preferredModel?.trim() || defaultModelId?.trim() || null;
+  const revFamily = detectCoarseModelFamily(revModel);
+  const orchFamily = detectCoarseModelFamily(orchModel);
+  const bothInheritDefault = !reviewer.runtime?.preferredModel?.trim() && !orchestrator.runtime?.preferredModel?.trim();
+  if (bothInheritDefault || (revFamily && orchFamily && revFamily === orchFamily)) {
+    return {
+      sameFamily: true,
+      reviewerFamily: revFamily,
+      orchestratorFamily: orchFamily,
+      message: bothInheritDefault
+        ? "当前独立审查与任务编排均跟随默认模型，建议为独立审查选择不同模型族实现异构交叉审查，减少同模型盲区。"
+        : `当前独立审查与任务编排处于同一模型族（${revFamily}），建议为独立审查配置不同模型族以打破同分布盲区。`,
+    };
+  }
+  return null;
+}
+
+export const ROLE_SPECIALIST_TEMPLATES: readonly MetisRoleSpecialistTemplate[] =
+  METIS_ROLE_SPECIALIST_TEMPLATES;
 
 export const ROLE_CATEGORY_OPTIONS: ReadonlyArray<{
   readonly id: MetisRoleDispatchCategory | "";
@@ -441,6 +532,7 @@ export interface RoleEditorDraft {
   readonly description: string;
   readonly engine: string;
   readonly model: string;
+  /** Legacy `runtime.workRole` kept as hidden lossless passthrough when editing existing roles. */
   readonly workRole: string;
   readonly effort: string;
   readonly excludeEngineDefaults: boolean;
@@ -457,9 +549,12 @@ export interface RoleEditorDraft {
   readonly promptOverlays: readonly EditablePromptOverlayRow[];
   readonly extendsBuiltin: boolean;
   readonly promptAppend: string;
+  readonly dispatchArchetype: MetisRoleArchetype;
+  /** Legacy `dispatch.category` kept as hidden lossless passthrough for existing roles. */
   readonly dispatchCategory: MetisRoleDispatchCategory | "";
   readonly dispatchCostTier: MetisRoleCostTier | "";
   readonly dispatchDelegatable: boolean;
+  readonly dispatchRecommendedSkills: string;
   readonly dispatchUseWhen: string;
   readonly dispatchAvoidWhen: string;
   readonly dispatchOutputContract: string;
@@ -487,12 +582,12 @@ export function createEmptyRoleDraft(): RoleEditorDraft {
     workRole: "",
     effort: "",
     excludeEngineDefaults: false,
-    capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
+    capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code", "work.read", "work.signal"],
     sandbox: "workspace-write",
     onAsk: "prompt",
     defaults: {},
     delegationAllow: "",
-    delegationMaxDepth: 1,
+    delegationMaxDepth: 0,
     delegationMaxChildren: "",
     delegationInteraction: "",
     delegationAllowedSubagents: "",
@@ -500,13 +595,57 @@ export function createEmptyRoleDraft(): RoleEditorDraft {
     promptOverlays: [],
     extendsBuiltin: false,
     promptAppend: "",
-    dispatchCategory: "specialist",
+    dispatchArchetype: "worker",
+    dispatchCategory: "",
     dispatchCostTier: "medium",
     dispatchDelegatable: true,
+    dispatchRecommendedSkills: "",
     dispatchUseWhen: "",
     dispatchAvoidWhen: "",
     dispatchOutputContract: "",
     prompt: "",
+  };
+}
+
+export function createRoleDraftFromTemplate(
+  template: MetisRoleSpecialistTemplate,
+): RoleEditorDraft {
+  const defaults: Record<string, MetisPermissionEffect> = {};
+  for (const [k, v] of Object.entries(template.defaults ?? {})) {
+    if (v) defaults[k] = v;
+  }
+  return {
+    mode: "create",
+    id: template.id,
+    name: template.name,
+    description: template.description,
+    engine: "",
+    model: "",
+    workRole: "",
+    effort: "",
+    excludeEngineDefaults: false,
+    capabilities: [...template.capabilities],
+    sandbox: template.sandbox,
+    onAsk: template.onAsk,
+    defaults,
+    delegationAllow: "",
+    delegationMaxDepth: 0,
+    delegationMaxChildren: "",
+    delegationInteraction: template.interaction ?? "",
+    delegationAllowedSubagents: "",
+    rules: [],
+    promptOverlays: [],
+    extendsBuiltin: false,
+    promptAppend: "",
+    dispatchArchetype: template.archetype,
+    dispatchCategory: "",
+    dispatchCostTier: template.costTier,
+    dispatchDelegatable: true,
+    dispatchRecommendedSkills: (template.recommendedSkills ?? []).join(", "),
+    dispatchUseWhen: template.useWhen.join("\n"),
+    dispatchAvoidWhen: template.avoidWhen.join("\n"),
+    dispatchOutputContract: template.outputContract,
+    prompt: template.prompt,
   };
 }
 
@@ -527,7 +666,9 @@ export function roleToDraft(role: MetisRoleSpec, mode: "create" | "edit"): RoleE
     description: role.description,
     engine: role.runtime?.engineAffinity ?? "",
     model: role.runtime?.preferredModel ?? "",
-    workRole: role.runtime?.workRole ?? "",
+    // Cloned / newly created roles rely exclusively on `dispatch.archetype`; keep legacy
+    // `runtime.workRole` only for lossless round-trip of unchanged existing roles.
+    workRole: mode === "create" ? "" : (role.runtime?.workRole ?? ""),
     effort: role.runtime?.effort ?? "",
     excludeEngineDefaults: Boolean(role.runtime?.excludeEngineDefaults),
     capabilities: [...role.capabilities],
@@ -548,9 +689,11 @@ export function roleToDraft(role: MetisRoleSpec, mode: "create" | "edit"): RoleE
     })),
     extendsBuiltin: isBuiltinOrPatch,
     promptAppend: role.promptAppend ?? "",
+    dispatchArchetype: resolveMetisRoleArchetype(role),
     dispatchCategory: role.dispatch?.category ?? "",
     dispatchCostTier: role.dispatch?.costTier ?? "",
     dispatchDelegatable: role.dispatch?.delegatable !== false,
+    dispatchRecommendedSkills: (role.dispatch?.recommendedSkills ?? []).join(", "),
     dispatchUseWhen: (role.dispatch?.useWhen ?? []).join("\n"),
     dispatchAvoidWhen: (role.dispatch?.avoidWhen ?? []).join("\n"),
     dispatchOutputContract: role.dispatch?.outputContract ?? "",
@@ -610,6 +753,12 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
     };
   }
 
+  const preservedArchetype = preserved ? resolveMetisRoleArchetype(preserved) : undefined;
+  const archetypeChanged =
+    preservedArchetype !== undefined && draft.dispatchArchetype !== preservedArchetype;
+  const preserveLegacyWorkRole =
+    draft.mode === "edit" && !archetypeChanged && draft.workRole.trim().length > 0;
+
   const runtimeObj: {
     engineAffinity?: string | null;
     preferredModel?: string | null;
@@ -621,7 +770,7 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
     ...(draft.model.trim() ? { preferredModel: draft.model.trim() } : {}),
     ...(draft.effort.trim() ? { effort: draft.effort.trim() } : {}),
     ...(draft.excludeEngineDefaults ? { excludeEngineDefaults: true } : {}),
-    ...(draft.workRole.trim() ? { workRole: draft.workRole.trim() } : {}),
+    ...(preserveLegacyWorkRole ? { workRole: draft.workRole.trim() } : {}),
   };
 
   const cleanOverlays: Record<string, string> = {};
@@ -632,11 +781,19 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
 
   const useWhen = splitLineList(draft.dispatchUseWhen);
   const avoidWhen = splitLineList(draft.dispatchAvoidWhen);
+  const recommendedSkills = splitCommaList(draft.dispatchRecommendedSkills);
   const outputContract = draft.dispatchOutputContract.trim();
+  const shouldEmitArchetype =
+    draft.mode === "create" ||
+    Boolean(preserved?.dispatch?.archetype) ||
+    archetypeChanged ||
+    Boolean(preserved?.dispatch);
   const hasDispatchFields = Boolean(
-    draft.dispatchCategory ||
+    shouldEmitArchetype ||
+      draft.dispatchCategory ||
       draft.dispatchCostTier ||
       draft.dispatchDelegatable === false ||
+      recommendedSkills.length > 0 ||
       useWhen.length > 0 ||
       avoidWhen.length > 0 ||
       outputContract ||
@@ -644,9 +801,11 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
   );
   const dispatch: MetisRoleDispatchMetadata | undefined = hasDispatchFields
     ? {
+        ...(shouldEmitArchetype ? { archetype: draft.dispatchArchetype } : {}),
         ...(draft.dispatchCategory ? { category: draft.dispatchCategory } : {}),
         ...(draft.dispatchCostTier ? { costTier: draft.dispatchCostTier } : {}),
         delegatable: draft.dispatchDelegatable,
+        ...(recommendedSkills.length > 0 ? { recommendedSkills } : {}),
         ...(useWhen.length > 0 ? { useWhen } : {}),
         ...(avoidWhen.length > 0 ? { avoidWhen } : {}),
         ...(outputContract ? { outputContract } : {}),

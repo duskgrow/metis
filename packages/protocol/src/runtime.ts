@@ -446,6 +446,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'work_delta',
   'review_feedback',
   'missing_outputs_nudge',
+  'integration_rebase',
 ] as const
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]

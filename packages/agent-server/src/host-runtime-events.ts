@@ -158,6 +158,13 @@ function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelo
         : '请补齐预期产出后再次提交验收'
       return { label: '产出补齐', detail }
     }
+    case 'integration_rebase': {
+      const conflicts = extractExecutionContextBodyLine(parsed.body, 'conflicts:')
+      const detail = conflicts
+        ? `隔离分支变基重测 · 冲突文件：${conflicts.slice(0, 140)}`
+        : '隔离分支合入冲突，正在隔离环境变基并重跑验证'
+      return { label: '合入变基', detail }
+    }
     case 'work_delta':
     case 'work_snapshot': {
       const parts = [

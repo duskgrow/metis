@@ -2929,6 +2929,361 @@
   color: var(--metis-text-muted);
 }
 
+/* Progressive Structured Artifact Brief Cards & Expected Outputs */
+.wk-expected-outputs {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--metis-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wk-expected-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wk-expected-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-secondary);
+}
+.wk-expected-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wk-expected-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wk-expected-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--metis-border-strong);
+  flex-shrink: 0;
+}
+.wk-expected-dot.is-produced {
+  background: var(--metis-work-done);
+}
+.wk-expected-label {
+  color: var(--metis-text-primary);
+  font-weight: 500;
+}
+.wk-expected-path {
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+button.wk-expected-path:hover {
+  color: var(--metis-accent);
+  text-decoration: underline;
+}
+.wk-brief-card {
+  padding: 8px 10px 9px;
+  border-top: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--metis-text-secondary);
+}
+.wk-brief-goal-row,
+.wk-brief-metrics-bar,
+.wk-brief-review-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wk-brief-goal {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  color: var(--metis-text-primary);
+  line-height: 1.45;
+  font-weight: 500;
+}
+.wk-brief-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.wk-brief-diagram {
+  border-radius: var(--metis-radius-sm);
+  overflow: hidden;
+}
+.wk-brief-table-wrap {
+  overflow-x: auto;
+}
+.wk-brief-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.wk-brief-table th,
+.wk-brief-table td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  vertical-align: top;
+}
+.wk-brief-table th {
+  color: var(--metis-text-muted);
+  font-weight: 500;
+}
+.wk-brief-topic {
+  color: var(--metis-text-primary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.wk-brief-muted {
+  color: var(--metis-text-muted);
+  font-size: 11px;
+}
+.wk-brief-note-line {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.wk-brief-note-key {
+  color: var(--metis-text-muted);
+  font-weight: 500;
+}
+.wk-diff-stat-add {
+  font-size: 11px;
+  color: var(--metis-status-online);
+}
+.wk-diff-stat-del {
+  font-size: 11px;
+  color: var(--metis-status-danger);
+}
+.wk-brief-cohorts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wk-brief-cohort-card {
+  padding: 6px 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wk-brief-cohort-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wk-brief-cohort-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+.wk-brief-cohort-intent {
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+}
+.wk-brief-path-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 2px;
+}
+.wk-brief-path-btn {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+button.wk-brief-path-btn:hover {
+  color: var(--metis-accent);
+  text-decoration: underline;
+}
+.wk-brief-verdict {
+  font-weight: 600;
+}
+.wk-brief-criteria {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wk-brief-criterion-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.wk-brief-criterion-text {
+  color: var(--metis-text-primary);
+}
+.wk-brief-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wk-brief-finding {
+  padding: 6px 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wk-brief-finding.sev-critical {
+  border-color: color-mix(in oklch, var(--metis-status-danger) 40%, var(--metis-border-hairline));
+}
+.wk-brief-finding.sev-major {
+  border-color: color-mix(in oklch, var(--metis-status-approval) 40%, var(--metis-border-hairline));
+}
+.wk-brief-finding-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wk-brief-finding-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+.wk-brief-finding-body {
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wk-brief-minor-wrap,
+.wk-brief-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.wk-tag.tone-ok {
+  color: var(--metis-status-online);
+  background: color-mix(in oklch, var(--metis-status-online) 12%, transparent);
+}
+.wk-tag.tone-warn {
+  color: var(--metis-status-approval);
+  background: color-mix(in oklch, var(--metis-status-approval) 12%, transparent);
+}
+.wk-tag.tone-danger {
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+}
+
+/* M3 Host Integration Banner & In-Place Commit Opt-In */
+.wk-integration-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 18px 8px;
+}
+.wk-integration-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  font-size: 12px;
+  color: var(--metis-text-primary);
+}
+.wk-integration-banner.tone-accent {
+  border-color: color-mix(in oklch, var(--metis-accent) 35%, var(--metis-border-hairline));
+}
+.wk-integration-banner.tone-warn {
+  border-color: color-mix(in oklch, var(--metis-status-approval) 45%, var(--metis-border-hairline));
+}
+.wk-integration-banner.tone-danger {
+  border-color: color-mix(in oklch, var(--metis-status-danger) 45%, var(--metis-border-hairline));
+}
+.wk-integration-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wk-integration-text {
+  line-height: 1.4;
+}
+.wk-integration-paths {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  word-break: break-all;
+}
+.wk-integration-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.wk-inplace-commit-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+}
+.wk-inplace-commit-input {
+  flex: 1;
+  min-width: 220px;
+  font-size: 11.5px;
+}
+.wk-sizing-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px;
+  border-radius: 5px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+}
+.wk-sizing-pill {
+  padding: 1px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--metis-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.wk-sizing-pill:hover:not(:disabled) {
+  color: var(--metis-text-primary);
+  background: var(--metis-bg-hover);
+}
+.wk-sizing-pill.is-active {
+  color: var(--metis-accent);
+  background: color-mix(in oklch, var(--metis-accent) 12%, transparent);
+  font-weight: 500;
+}
+
 /* Shared 5: Subitems (Separated from Acceptance, Zero Checkboxes) */
 .wk-subitem-collapsed-row {
   display: flex;

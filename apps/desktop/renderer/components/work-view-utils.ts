@@ -240,6 +240,9 @@ export const WORK_LIVE_EXECUTION_LABEL: Readonly<
   needs_input: "等待补充",
   auditing: "自动复核中",
   awaiting_human: "待验收",
+  integrating: "正在合入主分支",
+  awaiting_landing: "等待落盘合入",
+  merge_conflict: "合入冲突待处理",
   paused: "已暂停",
   stalled: "执行停滞",
   failed: "执行失败",
@@ -588,7 +591,8 @@ export function buildFrictionChecklist(
   }
   const cardChecklist = card?.l1.actions.find(
     (a) =>
-      (action === "approve" && a.id === "approve") ||
+      ((action === "approve" || action === "land_integration") &&
+        (a.id === "approve" || a.primary === true)) ||
       (action === "redirect" && a.id === "redirect") ||
       (action === "compost" && a.id === "compost") ||
       (action === "supersede" && a.id === "supersede") ||

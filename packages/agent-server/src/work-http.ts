@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -53,6 +54,8 @@ import {
   parseWorkStatus,
   parseWorkTriageAction,
   parseWorkWorkspaceDriverKind,
+  resolveMetisRoleArchetype,
+  type MetisRoleArchetype,
   type BridgePendingActionDto,
   type BridgePendingInteractionDto,
   type BridgePendingPayloadDto,
@@ -220,7 +223,7 @@ import {
   type PreparedTurnExecutionContext,
   type WorkSessionExecutionBridge,
 } from './host-runtime.ts'
-import { expandHostCwd } from './host-runtime-env.ts'
+import { expandHostCwd, resolveHostCommandEnv } from './host-runtime-env.ts'
 import type {
   DelegationChildLifecycleEvent,
   DelegationWorkBinderLike,
@@ -259,10 +262,12 @@ import {
   type MetisHostRuntimeLike,
 } from './work-executor-driver.ts'
 import { WorkLeaseCoordinator, type WorkLeaseGitServiceLike } from './work-leases.ts'
+import { WorkIntegrationQueue } from './work-integration-queue.ts'
 import {
   WorkLifecycleReactor,
   type ReactorTimerFunctions,
 } from './work-reactor.ts'
+import { commitScopedChanges } from './workspace-git.ts'
 
 /** Dedicated 2 MiB JSON request body cap for Metis Work OS HTTP routes. */
 export const MAX_WORK_HTTP_BODY_BYTES = 2 * 1024 * 1024
@@ -957,6 +962,8 @@ export interface ResolvePrimaryTopLevelSessionOptions {
         readonly roleId?: string
       }
     | undefined
+  /** Optional role archetype resolver for scoring custom roles cleanly. */
+  readonly resolveRoleArchetype?: (roleId: string | undefined) => MetisRoleArchetype | null
 }
 
 function isNonTopLevelOrigin(origin: string | undefined): boolean {
@@ -1001,8 +1008,16 @@ export function resolvePrimaryTopLevelSessionId(
     return { sess, origin, parentSessionId, archived, roleId, existsInLiveDir }
   }
   const scoreRole = (roleId: string | undefined): number => {
-    if (roleId === 'orchestrator') return 3
-    if (roleId !== 'reviewer' && roleId !== 'explorer') return 2
+    const archetype = opts.resolveRoleArchetype?.(roleId) ?? null
+    if (archetype === 'orchestrator' || roleId === 'orchestrator') return 3
+    if (
+      archetype !== 'reviewer' &&
+      archetype !== 'explorer' &&
+      roleId !== 'reviewer' &&
+      roleId !== 'explorer'
+    ) {
+      return 2
+    }
     return 1
   }
 
@@ -1064,6 +1079,8 @@ function resolveNonDestructiveTargetStatus(
             ? 'ready'
             : currentStatus)
       )
+    case 'land_integration':
+      return 'done'
     case 'redirect':
       return (
         reqToStatus ??
@@ -1159,7 +1176,9 @@ export function enforceWorkIntentionalFriction(
   const forceFriction = opts?.forceFriction === true
   const localizedCard = localizeCardChecklists(card)
   const matchedCardAction = localizedCard.l1.actions.find(
-    (a) => a.id === action || (action === 'approve' && a.primary === true),
+    (a) =>
+      a.id === action ||
+      ((action === 'approve' || action === 'land_integration') && a.primary === true),
   )
   const primaryChecklist = localizedCard.l1.actions.find((a) => a.primary === true)?.requiresChecklist
   const cardChecklist =
@@ -1308,6 +1327,7 @@ export class MetisWorkService {
   private readonly leaseCoordinator: WorkLeaseCoordinator
   private readonly artifactBridge: WorkArtifactBridge
   private readonly reactor: WorkLifecycleReactor
+  private readonly integrationQueue: WorkIntegrationQueue
 
   private kernel: WorkKernel | null = null
   private dispatcher: WorkDispatcher | null = null
@@ -1346,6 +1366,13 @@ export class MetisWorkService {
       checkGitDirty: options.checkGitDirty,
     })
     const hasLedgerOnDisk = (): boolean => existsSync(join(this.dataDir, 'ledger.sqlite'))
+    const resolveArchetypeForRoleId = (
+      roleId: string | null | undefined,
+    ): MetisRoleArchetype | null => {
+      if (!roleId) return null
+      const spec = options.roleRegistry?.getRole(roleId)
+      return spec ? resolveMetisRoleArchetype(spec) : null
+    }
     this.artifactBridge = new WorkArtifactBridge({
       fileArtifactStore: options.fileArtifactStore,
       sessionPolicyRegistry: options.sessionPolicyRegistry,
@@ -1353,6 +1380,7 @@ export class MetisWorkService {
       getKernelIfOpen: () => this.getKernelIfOpen(),
       getKernel: () => this.getKernel(),
       hasLedgerOnDisk,
+      resolveRoleArchetype: resolveArchetypeForRoleId,
       runGitDiff: options.runGitDiff,
     })
     this.reactor = new WorkLifecycleReactor({
@@ -1401,9 +1429,134 @@ export class MetisWorkService {
         resolvePrimaryTopLevelSessionId(boundSids, liveSessionById ?? new Map(), {
           allSessionsById,
           getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
+          resolveRoleArchetype: resolveArchetypeForRoleId,
         }),
       timers: options.reactorTimers,
     })
+
+    this.integrationQueue = new WorkIntegrationQueue({
+      leaseCoordinator: this.leaseCoordinator,
+      clock: options.clock,
+      onLiveExecution: (wid, live) => {
+        this.reactor.updateLiveExecution(wid, live)
+      },
+      onWorkUpdated: async (updatedWork, unlockedWorks, reason) => {
+        const kernel = this.getKernelIfOpen()
+        const enriched = kernel ? this.enrichWorkRecord(kernel, updatedWork) : updatedWork
+        this.eventBus.publish({
+          kind: 'work_upserted',
+          workId: updatedWork.id,
+          projectKey: updatedWork.projectKey,
+          work: enriched,
+          payload: { reason, unlockedCount: unlockedWorks.length },
+        })
+        for (const unlocked of unlockedWorks) {
+          this.eventBus.publish({
+            kind: 'work_upserted',
+            workId: unlocked.id,
+            projectKey: unlocked.projectKey,
+            work: kernel ? this.enrichWorkRecord(kernel, unlocked) : unlocked,
+            payload: { reason: 'unlocked_by_upstream', upstreamWorkId: updatedWork.id },
+          })
+        }
+        if (unlockedWorks.length > 0) {
+          this.reactor.scheduleFrontierTick()
+        }
+        if (kernel && updatedWork.status === 'done') {
+          await this.reactor.checkParentRollup(kernel, updatedWork.id).catch(() => {})
+        }
+      },
+      verifyContractDrift: async (checkoutPath, driftedPaths) => {
+        const pkgPath = join(checkoutPath, 'package.json')
+        if (!existsSync(pkgPath) || !existsSync(join(checkoutPath, 'node_modules'))) {
+          return {
+            ok: false,
+            summary: `Shared contract anchors drifted (${driftedPaths.slice(0, 3).join(', ')}); incremental typecheck unavailable in checkout, requires orchestrator re-verification`,
+          }
+        }
+        let hasTypecheck = false
+        try {
+          const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+            readonly scripts?: Readonly<Record<string, unknown>>
+          }
+          hasTypecheck = typeof parsed.scripts?.typecheck === 'string' && parsed.scripts.typecheck.trim().length > 0
+        } catch {
+          hasTypecheck = false
+        }
+        if (!hasTypecheck) {
+          return {
+            ok: false,
+            summary: `Shared contract anchors drifted (${driftedPaths.slice(0, 3).join(', ')}); no typecheck script available, requires orchestrator re-verification`,
+          }
+        }
+        const usePnpm = existsSync(join(checkoutPath, 'pnpm-lock.yaml'))
+        const cmd = usePnpm ? (process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm') : (process.platform === 'win32' ? 'npm.cmd' : 'npm')
+        const env = await resolveHostCommandEnv().catch(() => ({ ...process.env }))
+        return new Promise((resolvePromise) => {
+          execFile(
+            cmd,
+            ['run', 'typecheck'],
+            {
+              cwd: checkoutPath,
+              timeout: 60_000,
+              maxBuffer: 4 * 1024 * 1024,
+              encoding: 'utf8',
+              windowsHide: true,
+              env,
+            },
+            (err, stdout, stderr) => {
+              if (!err) {
+                resolvePromise({ ok: true, summary: `${cmd} run typecheck passed after contract drift` })
+                return
+              }
+              const detail = (stderr || stdout || err.message || 'typecheck failed').trim().slice(0, 320)
+              resolvePromise({ ok: false, summary: `${cmd} run typecheck failed after contract drift: ${detail}` })
+            },
+          )
+        })
+      },
+      detachCheckoutSessions: async (checkoutPath, logicalRoot) => {
+        const normalizeComparePath = (raw: string): string => {
+          const canon = canonicalizePathWithAncestors(raw)
+          return process.platform === 'win32' ? canon.toLowerCase() : canon
+        }
+        const normTarget = normalizeComparePath(checkoutPath)
+        const listed = await this.options.hostRuntime?.listSessions?.().catch(() => null)
+        const sessions = Array.isArray(listed?.sessions) ? listed.sessions : []
+        for (const sess of sessions) {
+          if (!sess.cwd || normalizeComparePath(sess.cwd) !== normTarget) continue
+          if (sess.state === 'running' && typeof this.options.hostRuntime?.cancelSession === 'function') {
+            await this.options.hostRuntime.cancelSession({ sessionId: sess.sessionId }).catch(() => {})
+          }
+          // Archive settled worktree-bound sessions so idle ACP child processes release
+          // OS handles on the worktree directory (preventing Windows EBUSY on removeWorktree)
+          // and follow-up turns are not directed into a deleted checkout.
+          if (typeof this.options.hostRuntime?.archiveSession === 'function') {
+            await this.options.hostRuntime
+              .archiveSession({ sessionId: sess.sessionId, stopActivity: true })
+              .catch(() => {})
+          }
+          const existingPolicy = this.options.sessionPolicyRegistry?.getSessionBinding(sess.sessionId)
+          if (existingPolicy && typeof this.options.sessionPolicyRegistry?.bindSessionRole === 'function') {
+            try {
+              this.options.sessionPolicyRegistry.bindSessionRole(sess.sessionId, {
+                roleId: existingPolicy.roleId,
+                cwd: logicalRoot,
+              })
+            } catch {
+              // Best-effort re-anchor to logical main repo root.
+            }
+          }
+        }
+      },
+      triggerRebaseTurn: (input) => this.reactor.triggerIntegrationRebaseTurn(input),
+    })
+    this.reactor.setIntegrationQueue(this.integrationQueue)
+  }
+
+  /** Return the host-owned single-flight VCS integration queue (Refinery). */
+  getIntegrationQueue(): WorkIntegrationQueue {
+    return this.integrationQueue
   }
 
   /** Return the VCS-agnostic ExecutionLease coordinator. */
@@ -2307,11 +2460,12 @@ export class MetisWorkService {
       commitSessionWorkBinding: ({ sessionId, workId, roleId }) => {
         const { kernel } = this.ensureOpen()
         const roleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
-        const isReadOnlyRole =
-          roleId === 'explorer' ||
-          roleId === 'reviewer' ||
-          roleSpec?.runtime?.workRole === 'ask' ||
-          roleSpec?.runtime?.workRole === 'audit'
+        const archetype = roleSpec
+          ? resolveMetisRoleArchetype(roleSpec)
+          : roleId
+            ? resolveMetisRoleArchetype({ id: roleId })
+            : 'orchestrator'
+        const isReadOnlyRole = archetype === 'explorer' || archetype === 'reviewer'
         const mode: SubscriptionMode = isReadOnlyRole ? 'ask_only' : 'direct'
         kernel.bindSessionToWork(sessionId, workId as KernelWorkId, {
           mode,
@@ -2355,8 +2509,10 @@ export class MetisWorkService {
         const work = kernel.getWork(targetWorkId)
         if (!work) return undefined
         const roleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
+        const archetype = roleSpec ? resolveMetisRoleArchetype(roleSpec) : undefined
         const compiled = compileSessionWorkContext(kernel.repo, work.id, {
           ...(roleId ? { roleId } : {}),
+          ...(archetype ? { archetype } : {}),
           ...(roleSpec?.runtime?.workRole ? { workRole: roleSpec.runtime.workRole } : {}),
           kind: 'work_snapshot',
         })
@@ -2408,10 +2564,12 @@ export class MetisWorkService {
           this.options.sessionPolicyRegistry?.getSessionBinding(input.sessionId)?.roleId ??
           this.dispatchedRoleBySessionId.get(input.sessionId)
         const roleSpec = roleId ? this.options.roleRegistry?.getRole(roleId) : undefined
+        const archetype = roleSpec ? resolveMetisRoleArchetype(roleSpec) : undefined
         const workRole = roleSpec?.runtime?.workRole ?? undefined
 
         const canonicalSnapshot = compileSessionWorkContext(kernel.repo, work.id, {
           ...(roleId ? { roleId } : {}),
+          ...(archetype ? { archetype } : {}),
           ...(workRole ? { workRole } : {}),
           kind: 'work_snapshot',
         })
@@ -2438,17 +2596,20 @@ export class MetisWorkService {
           effectiveKind === 'work_snapshot' &&
           !input.handoffSummary &&
           !input.reviewFeedback &&
+          !input.integrationRebase &&
           !input.missingOutputs &&
           !input.transitionReason
             ? canonicalSnapshot
             : compileSessionWorkContext(kernel.repo, work.id, {
                 ...(roleId ? { roleId } : {}),
+                ...(archetype ? { archetype } : {}),
                 ...(workRole ? { workRole } : {}),
                 kind: effectiveKind,
                 ...(fromStage ? { fromStage } : {}),
                 ...(input.transitionReason ? { transitionReason: input.transitionReason } : {}),
                 ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
                 ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
+                ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
                 ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
               })
 
@@ -2494,6 +2655,14 @@ export class MetisWorkService {
               ? `请补齐预期产出：${input.missingOutputs.join('、').slice(0, 160)}`
               : '请补齐预期产出后再提交验收'
           notice = { label: '产出补齐', detail, kind: 'missing_outputs_nudge' }
+        } else if (effectiveKind === 'integration_rebase') {
+          const rb = input.integrationRebase
+          const attemptText = rb ? ` (${rb.attempt}/${rb.maxAttempts})` : ''
+          const detail =
+            rb && rb.conflictPaths.length > 0
+              ? `隔离变基${attemptText} · 冲突：${rb.conflictPaths.join('、').slice(0, 140)}`
+              : `隔离变基${attemptText} · 请变基至目标分支并重跑验证`
+          notice = { label: '合入变基', detail, kind: 'integration_rebase' }
         } else if (input.forceKind === 'work_snapshot') {
           notice = {
             label: '事项上下文',
@@ -2971,8 +3140,12 @@ export class MetisWorkService {
     if (opts?.includeContextPreview === true) {
       const previewRoleId = optStr(opts.previewRoleId)
       const previewRoleSpec = previewRoleId ? this.options.roleRegistry?.getRole(previewRoleId) : undefined
+      const previewArchetype = previewRoleSpec
+        ? resolveMetisRoleArchetype(previewRoleSpec)
+        : undefined
       const compiled = compileSessionWorkContext(kernel.repo, work.id, {
         ...(previewRoleId ? { roleId: previewRoleId } : {}),
+        ...(previewArchetype ? { archetype: previewArchetype } : {}),
         ...(previewRoleSpec?.runtime?.workRole
           ? { workRole: previewRoleSpec.runtime.workRole }
           : {}),
@@ -3516,7 +3689,8 @@ export class MetisWorkService {
       response.action === 'compost' ||
       response.action === 'supersede' ||
       response.action === 'override_block' ||
-      response.action === 'materialize_split'
+      response.action === 'materialize_split' ||
+      response.action === 'land_integration'
     ) {
       this.eventBus.publish({
         kind: 'decision_queue_updated',
@@ -3640,6 +3814,139 @@ export class MetisWorkService {
               ? 'ready'
               : current.status)
 
+        if (
+          req.expectedRevision !== undefined &&
+          current.revision !== req.expectedRevision
+        ) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Revision mismatch for ${workId}: expected ${req.expectedRevision}, actual ${current.revision}`,
+            { workId, expectedRevision: req.expectedRevision, actualRevision: current.revision },
+          )
+        }
+
+        // When approving a reviewed isolated git_worktree work into `done`, route through
+        // the host single-flight integration queue (Refinery) so landing, session detach,
+        // and safe worktree/branch cleanup happen atomically without ever leaving orphans.
+        if (current.status === 'review' && nextStatus === 'done') {
+          const landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
+            actor,
+            reason: effectiveReason ?? 'Approved via Work OS',
+            commitMessage: optStr(req.commitMessage),
+            keepBranchOnly: req.keepBranchOnly === true,
+          })
+          if (landing.integration.outcome !== 'passthrough') {
+            const finalized = kernel.store.transaction(() => {
+              const latest = kernel.requireWork(landing.work.id)
+              const settledWork =
+                latest.traits.discussing === true && latest.status !== 'shaping'
+                  ? kernel.updateWork(latest.id, {
+                      mergeTraits: { discussing: false },
+                      actor,
+                    })
+                  : latest
+              const humanEv = kernel.appendEvent({
+                workId: settledWork.id,
+                actor,
+                type: 'signal.human_action',
+                payload: {
+                  action: 'approve',
+                  fromStatus: current.status,
+                  toStatus: settledWork.status,
+                  reason: effectiveReason ?? '',
+                  frictionEnforced: frictionAudit.enforced,
+                  checkedItems: frictionAudit.checkedItems,
+                  integrationOutcome: landing.integration.outcome,
+                },
+              })
+              return { work: settledWork, eventSeq: Math.max(landing.eventSeq, humanEv.seq) }
+            })
+            return {
+              ok: true,
+              action: 'approve',
+              work: this.enrichWorkRecord(kernel, finalized.work),
+              card: localizeCardChecklists(kernel.buildWorkCard(finalized.work.id)),
+              unlockedWorks: landing.unlockedWorks.map((w) => this.enrichWorkRecord(kernel, w)),
+              eventSeq: finalized.eventSeq,
+              integrationResult: landing.integration,
+            }
+          }
+        }
+
+        // In `in_place` mode: NEVER auto-commit silently! Only commit strictly attributed paths
+        // when the human explicitly opts in via `commitInPlace: true`.
+        let inPlaceIntegrationResult:
+          | {
+              readonly outcome: 'committed_in_place'
+              readonly mergeCommitSha: string | null
+              readonly message: string
+            }
+          | undefined
+        if (current.status === 'review' && nextStatus === 'done' && req.commitInPlace === true) {
+          const mount = current.workspaceMountId
+            ? kernel.repo.getMount(current.workspaceMountId)
+            : null
+          const activeLeases = kernel.listLeases({ workId, status: 'active', limit: 10 })
+          const writeLease = activeLeases.find((l) => l.access === 'read_write') ?? activeLeases[0]
+          const checkoutPath = writeLease?.checkoutPath?.trim() || mount?.rootPath?.trim()
+          const capabilities = this.leaseCoordinator.detectCapabilities(
+            checkoutPath ?? null,
+            mount?.driver,
+          )
+          if (checkoutPath && capabilities.supportsCheckpointCommit) {
+            const diffArt = kernel
+              .listArtifacts({ workId, kinds: ['diff'], freshness: 'fresh', limit: 5 })[0]
+            const attributedPaths = new Set<string>()
+            if (Array.isArray(diffArt?.l2Detail?.attributedPaths)) {
+              for (const p of diffArt.l2Detail.attributedPaths) {
+                if (typeof p === 'string' && p.trim()) attributedPaths.add(p.trim())
+              }
+            }
+            if (attributedPaths.size === 0 && Array.isArray(diffArt?.l2Detail?.cohorts)) {
+              for (const cohort of diffArt.l2Detail.cohorts) {
+                if (cohort && typeof cohort === 'object' && Array.isArray((cohort as { paths?: unknown }).paths)) {
+                  for (const p of (cohort as { paths: unknown[] }).paths) {
+                    if (typeof p === 'string' && p.trim()) attributedPaths.add(p.trim())
+                  }
+                }
+              }
+            }
+            if (attributedPaths.size > 0) {
+              const commitMsg =
+                optStr(req.commitMessage) ??
+                `feat(work): ${current.title.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 64) || workId}`
+              const commitRes = await commitScopedChanges(checkoutPath, {
+                message: commitMsg,
+                paths: [...attributedPaths],
+              })
+              if (commitRes.committed) {
+                kernel.appendEvent({
+                  workId,
+                  actor,
+                  type: 'work.in_place_committed',
+                  payload: {
+                    commitSha: commitRes.commitSha,
+                    filesCommitted: commitRes.filesCommitted,
+                    message: commitMsg,
+                  },
+                })
+                inPlaceIntegrationResult = {
+                  outcome: 'committed_in_place',
+                  mergeCommitSha: commitRes.commitSha,
+                  message: `已按归属路径提交 ${commitRes.filesCommitted.length} 个文件`,
+                }
+              } else if (commitRes.reason === 'git_error') {
+                throw new WorkHttpError(
+                  409,
+                  'IN_PLACE_COMMIT_FAILED',
+                  `Failed to commit attributed in-place changes: ${commitRes.stderr ?? 'git error'}`,
+                  { workId, attributedPaths: [...attributedPaths] },
+                )
+              }
+            }
+          }
+        }
+
         const { work, unlockedWorks, eventSeq } = kernel.store.transaction(() => {
           const transitioned =
             nextStatus !== current.status
@@ -3670,6 +3977,8 @@ export class MetisWorkService {
               reason: effectiveReason ?? '',
               frictionEnforced: frictionAudit.enforced,
               checkedItems: frictionAudit.checkedItems,
+              commitInPlaceRequested: req.commitInPlace === true,
+              commitInPlaceCommitted: Boolean(inPlaceIntegrationResult),
             },
           })
 
@@ -3698,10 +4007,11 @@ export class MetisWorkService {
         return {
           ok: true,
           action: 'approve',
-          work,
+          work: this.enrichWorkRecord(kernel, work),
           card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
-          unlockedWorks,
+          unlockedWorks: unlockedWorks.map((w) => this.enrichWorkRecord(kernel, w)),
           eventSeq,
+          ...(inPlaceIntegrationResult ? { integrationResult: inPlaceIntegrationResult } : {}),
         }
       }
 
@@ -4608,6 +4918,67 @@ export class MetisWorkService {
           card: localizeCardChecklists(kernel.buildWorkCard(res.parent.id)),
           unlockedWorks: res.readyChildren.map((w) => this.enrichWorkRecord(kernel, w)),
           eventSeq: res.eventSeq,
+        }
+      }
+
+      case 'land_integration': {
+        if (current.status !== 'review') {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Action 'land_integration' requires work ${workId} to be in 'review' (got '${current.status}')`,
+            { workId, status: current.status },
+          )
+        }
+        if (
+          req.expectedRevision !== undefined &&
+          current.revision !== req.expectedRevision
+        ) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Revision mismatch for ${workId}: expected ${req.expectedRevision}, actual ${current.revision}`,
+            { workId, expectedRevision: req.expectedRevision, actualRevision: current.revision },
+          )
+        }
+        const landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
+          actor,
+          reason: effectiveReason ?? 'human_land_integration',
+          commitMessage: optStr(req.commitMessage),
+          keepBranchOnly: req.keepBranchOnly === true,
+          skipAutoRebase: true,
+        })
+        const finalized = kernel.store.transaction(() => {
+          const latest = kernel.requireWork(landing.work.id)
+          const settledWork =
+            latest.traits.discussing === true && latest.status !== 'shaping'
+              ? kernel.updateWork(latest.id, {
+                  mergeTraits: { discussing: false },
+                  actor,
+                })
+              : latest
+          const humanEv = kernel.appendEvent({
+            workId: settledWork.id,
+            actor,
+            type: 'signal.human_action',
+            payload: {
+              action: 'land_integration',
+              fromStatus: current.status,
+              toStatus: settledWork.status,
+              reason: effectiveReason ?? '',
+              frictionEnforced: frictionAudit.enforced,
+              checkedItems: frictionAudit.checkedItems,
+              integrationOutcome: landing.integration.outcome,
+            },
+          })
+          return { work: settledWork, eventSeq: Math.max(landing.eventSeq, humanEv.seq) }
+        })
+        return {
+          ok: true,
+          action: 'land_integration',
+          work: this.enrichWorkRecord(kernel, finalized.work),
+          card: localizeCardChecklists(kernel.buildWorkCard(finalized.work.id)),
+          unlockedWorks: landing.unlockedWorks.map((w) => this.enrichWorkRecord(kernel, w)),
+          eventSeq: finalized.eventSeq,
+          integrationResult: landing.integration,
         }
       }
     }
@@ -8974,6 +9345,10 @@ export function createWorkFetchHandler(
           criterion: optStr(body.criterion),
           dispatchFollowup:
             typeof body.dispatchFollowup === 'boolean' ? body.dispatchFollowup : undefined,
+          commitInPlace: typeof body.commitInPlace === 'boolean' ? body.commitInPlace : undefined,
+          commitMessage: optStr(body.commitMessage),
+          keepBranchOnly:
+            typeof body.keepBranchOnly === 'boolean' ? body.keepBranchOnly : undefined,
         }
 
         const isOwnerAuthenticated = request.headers.get('x-metis-internal-capability') === null
@@ -9797,11 +10172,13 @@ export function createDelegationWorkBinder(
       }
       const kernel = service.getKernel()
       const targetRole = options.roleRegistry.getRole(targetRoleId)
-      const workRole = targetRole?.runtime?.workRole
+      const targetArchetype = targetRole
+        ? resolveMetisRoleArchetype(targetRole)
+        : resolveMetisRoleArchetype({ id: targetRoleId })
       const kind: RunKind =
-        targetRoleId === 'reviewer' || workRole === 'audit'
+        targetArchetype === 'reviewer'
           ? 'audit'
-          : targetRoleId === 'explorer' || workRole === 'ask'
+          : targetArchetype === 'explorer'
             ? 'ask'
             : 'execute'
 

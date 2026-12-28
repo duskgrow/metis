@@ -3,11 +3,14 @@ import { randomBytes as nodeRandomBytes } from "node:crypto";
 import {
   access,
   mkdir,
+  mkdtemp,
   readFile,
   realpath,
   rmdir,
   stat,
+  unlink,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import {
   basename,
   dirname,
@@ -326,10 +329,19 @@ const FULL_HEX_SHA_RE = /^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$/u;
 const SHORT_OR_FULL_HEX_SHA_RE = /^[0-9a-fA-F]{7,64}$/u;
 // Disallow control characters, whitespace, flag-like leading '-', traversal '..', and Git ref metacharacters.
 const FORBIDDEN_REF_CHARS_RE = /[\x00-\x1f\x7f\s~^:?*[\\]/u;
+const RESERVED_GIT_PSEUDO_REFS = new Set([
+  "HEAD",
+  "FETCH_HEAD",
+  "ORIG_HEAD",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+]);
 
 export function isValidGitBranchName(name: string): boolean {
   if (typeof name !== "string" || name.length === 0 || name.length > 255)
     return false;
+  if (RESERVED_GIT_PSEUDO_REFS.has(name)) return false;
   if (name.startsWith("-")) return false;
   if (name === "@") return false;
   if (name.startsWith("/") || name.endsWith("/")) return false;
@@ -2745,5 +2757,932 @@ export function createWorkspaceGitFetchHandler(
         500,
       );
     }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Work OS v2.1 Controlled Git Settlement & Integration Primitives
+// (Always GIT_TERMINAL_PROMPT=0, timeout-protected, NEVER git push / reset --hard)
+// ---------------------------------------------------------------------------
+
+const INTEGRATION_GIT_TIMEOUT_MS = 20_000;
+const MAX_MERGE_BASE_DIFF_BYTES = 64 * 1024;
+
+export interface CommitScopedChangesOptions {
+  readonly message: string;
+  readonly paths?: readonly string[];
+  readonly allowEmpty?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface CommitScopedChangesResult {
+  readonly committed: boolean;
+  readonly commitSha: string | null;
+  readonly filesCommitted: readonly string[];
+  readonly reason?: "nothing_to_commit" | "git_error";
+  readonly stderr?: string;
+}
+
+export interface MergeBaseDiffResult {
+  readonly mergeBase: string;
+  readonly stat: string;
+  readonly statusShort: string;
+  readonly unifiedDiff: string;
+  readonly filesChanged: number;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly changedPaths: readonly string[];
+}
+
+export interface SquashAndRebaseOptions {
+  readonly baseRef: string;
+  readonly targetBranch: string;
+  readonly commitMessage: string;
+  readonly timeoutMs?: number;
+}
+
+export type SquashAndRebaseResult =
+  | {
+      readonly ok: true;
+      readonly empty: boolean;
+      readonly commitSha: string;
+      readonly mergeBaseSha?: string;
+      readonly changedPaths: readonly string[];
+      readonly rebased: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly conflicts: readonly string[];
+      readonly stderr?: string;
+    };
+
+export interface FastForwardTargetBranchOptions {
+  readonly targetBranch: string;
+  readonly sourceCommitSha: string;
+  readonly changedPaths: readonly string[];
+  readonly timeoutMs?: number;
+}
+
+export type FastForwardTargetBranchResult =
+  | {
+      readonly landed: true;
+      readonly mergeCommitSha: string;
+      readonly targetRef: string;
+      readonly method: "ff_merge" | "update_ref";
+    }
+  | {
+      readonly landed: false;
+      readonly reason: "main_dirty_overlap" | "not_fast_forward";
+      readonly targetRef: string;
+      readonly overlappingPaths?: readonly string[];
+      readonly stderr?: string;
+    };
+
+function parseGitShortStatCounts(shortStat: string): {
+  readonly filesChanged: number;
+  readonly insertions: number;
+  readonly deletions: number;
+} {
+  const filesMatch = /(\d+)\s+files?\s+changed/i.exec(shortStat);
+  const insMatch = /(\d+)\s+insertions?\(\+\)/i.exec(shortStat);
+  const delMatch = /(\d+)\s+deletions?\(-\)/i.exec(shortStat);
+  return {
+    filesChanged: filesMatch ? Number(filesMatch[1]) : 0,
+    insertions: insMatch ? Number(insMatch[1]) : 0,
+    deletions: delMatch ? Number(delMatch[1]) : 0,
+  };
+}
+
+function parseNulSeparatedPaths(stdout: string): readonly string[] {
+  if (!stdout) return [];
+  return stdout
+    .split("\0")
+    .map((entry) => entry.replace(/\\/g, "/"))
+    .filter((entry) => entry.length > 0);
+}
+
+function parsePorcelainZRelativePaths(stdout: string): readonly string[] {
+  const entries = stdout.split("\0");
+  const out = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i] ?? "";
+    if (entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const relPath = entry.slice(3).replace(/\\/g, "/");
+    if (relPath) out.add(relPath);
+    if (status.includes("R") || status.includes("C")) {
+      const origPath = (entries[i + 1] ?? "").replace(/\\/g, "/");
+      if (origPath) out.add(origPath);
+      i += 1;
+    }
+  }
+  return [...out].sort();
+}
+
+function sanitizeSafeScopedPaths(paths: readonly string[]): readonly string[] {
+  const clean: string[] = [];
+  for (const raw of paths) {
+    const normalized = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!normalized || normalized.includes("\0") || isAbsolute(normalized)) {
+      continue;
+    }
+    const segments = normalized.split("/");
+    if (segments.some((seg) => seg === "..")) {
+      continue;
+    }
+    clean.push(normalized);
+  }
+  return [...new Set(clean)];
+}
+
+async function resolveGitCommitIdentityArgs(
+  cwd: string,
+  timeoutMs: number,
+): Promise<readonly string[]> {
+  const [nameRes, emailRes] = await Promise.all([
+    defaultRunGit(cwd, ["config", "--get", "user.name"], timeoutMs),
+    defaultRunGit(cwd, ["config", "--get", "user.email"], timeoutMs),
+  ]);
+  const args: string[] = [];
+  if (!nameRes.ok || nameRes.stdout.trim().length === 0) {
+    args.push("-c", "user.name=Metis");
+  }
+  if (!emailRes.ok || emailRes.stdout.trim().length === 0) {
+    args.push("-c", "user.email=metis@local");
+  }
+  return args;
+}
+
+export async function resolveGitRefSha(
+  cwd: string,
+  ref: string,
+  timeoutMs = INTEGRATION_GIT_TIMEOUT_MS,
+): Promise<string | null> {
+  const clean = ref.trim();
+  if (!clean || !isValidGitRef(clean)) return null;
+  const res = await defaultRunGit(
+    cwd,
+    ["rev-parse", "--verify", "--quiet", `${clean}^{commit}`],
+    timeoutMs,
+  );
+  const sha = res.ok ? res.stdout.trim() : "";
+  return FULL_HEX_SHA_RE.test(sha) ? sha : null;
+}
+
+export async function resolveDefaultTargetBranch(
+  mainRepoRoot: string,
+  timeoutMs = INTEGRATION_GIT_TIMEOUT_MS,
+): Promise<string | null> {
+  const headRes = await defaultRunGit(
+    mainRepoRoot,
+    ["symbolic-ref", "--quiet", "--short", "HEAD"],
+    timeoutMs,
+  );
+  if (headRes.ok && isValidGitBranchName(headRes.stdout.trim())) {
+    return headRes.stdout.trim();
+  }
+  for (const fallback of ["main", "master"]) {
+    const check = await defaultRunGit(
+      mainRepoRoot,
+      ["rev-parse", "--verify", "--quiet", `refs/heads/${fallback}`],
+      timeoutMs,
+    );
+    if (check.ok) return fallback;
+  }
+  return null;
+}
+
+/**
+ * Safely stage and commit changes in `cwd` (either scoped to `paths` for explicit
+ * `in_place` human commit, or full worktree for isolated checkpoint commit).
+ * Never executes `git push` or destructive resets.
+ */
+export async function commitScopedChanges(
+  cwd: string,
+  options: CommitScopedChangesOptions,
+): Promise<CommitScopedChangesResult> {
+  const timeoutMs = options.timeoutMs ?? INTEGRATION_GIT_TIMEOUT_MS;
+  const message = options.message.trim();
+  if (!message) {
+    return {
+      committed: false,
+      commitSha: null,
+      filesCommitted: [],
+      reason: "git_error",
+      stderr: "Commit message must be non-empty",
+    };
+  }
+
+  if (options.paths !== undefined) {
+    const safePaths = sanitizeSafeScopedPaths(options.paths);
+    if (safePaths.length === 0 && !options.allowEmpty) {
+      return {
+        committed: false,
+        commitSha: null,
+        filesCommitted: [],
+        reason: "nothing_to_commit",
+      };
+    }
+
+    // Isolate scoped commits onto a temporary GIT_INDEX_FILE initialized from HEAD
+    // so unrelated pre-staged human files in `.git/index` are NEVER swept into the commit
+    // and remain intact in the user's index.
+    const tmpIdxDir = await mkdtemp(join(tmpdir(), "metis-git-idx-"));
+    const tmpIndexPath = join(tmpIdxDir, "index");
+    const tmpIndexEnv = {
+      baseEnv: { ...process.env, GIT_INDEX_FILE: tmpIndexPath },
+    };
+    try {
+      const headRes = await defaultRunGit(
+        cwd,
+        ["rev-parse", "--verify", "--quiet", "HEAD"],
+        timeoutMs,
+      );
+      const parentSha =
+        headRes.ok && headRes.stdout.trim() ? headRes.stdout.trim() : null;
+
+      if (parentSha) {
+        const readTreeRes = await defaultRunGit(
+          cwd,
+          ["read-tree", parentSha],
+          timeoutMs,
+          tmpIndexEnv,
+        );
+        if (!readTreeRes.ok) {
+          return {
+            committed: false,
+            commitSha: null,
+            filesCommitted: [],
+            reason: "git_error",
+            stderr: readTreeRes.stderr || "git read-tree HEAD failed",
+          };
+        }
+      }
+
+      if (safePaths.length > 0) {
+        const addRes = await defaultRunGit(
+          cwd,
+          ["add", "-A", "--", ...safePaths],
+          timeoutMs,
+          tmpIndexEnv,
+        );
+        if (!addRes.ok) {
+          return {
+            committed: false,
+            commitSha: null,
+            filesCommitted: [],
+            reason: "git_error",
+            stderr: addRes.stderr,
+          };
+        }
+      }
+
+      const cachedNamesRes = await defaultRunGit(
+        cwd,
+        parentSha
+          ? ["diff", "--cached", "--name-only", "-z"]
+          : ["ls-files", "--cached", "-z"],
+        timeoutMs,
+        tmpIndexEnv,
+      );
+      if (!cachedNamesRes.ok) {
+        return {
+          committed: false,
+          commitSha: null,
+          filesCommitted: [],
+          reason: "git_error",
+          stderr: cachedNamesRes.stderr,
+        };
+      }
+      const stagedFiles = parseNulSeparatedPaths(cachedNamesRes.stdout);
+      if (stagedFiles.length === 0 && !options.allowEmpty) {
+        return {
+          committed: false,
+          commitSha: null,
+          filesCommitted: [],
+          reason: "nothing_to_commit",
+        };
+      }
+
+      const writeTreeRes = await defaultRunGit(
+        cwd,
+        ["write-tree"],
+        timeoutMs,
+        tmpIndexEnv,
+      );
+      const treeSha = writeTreeRes.ok ? writeTreeRes.stdout.trim() : "";
+      if (!writeTreeRes.ok || !treeSha) {
+        return {
+          committed: false,
+          commitSha: null,
+          filesCommitted: [],
+          reason: "git_error",
+          stderr: writeTreeRes.stderr || "git write-tree failed",
+        };
+      }
+
+      const identityArgs = await resolveGitCommitIdentityArgs(cwd, timeoutMs);
+      const commitTreeArgs = [
+        ...identityArgs,
+        "commit-tree",
+        treeSha,
+        ...(parentSha ? ["-p", parentSha] : []),
+        "-m",
+        message,
+      ];
+      const commitTreeRes = await defaultRunGit(
+        cwd,
+        commitTreeArgs,
+        timeoutMs,
+        tmpIndexEnv,
+      );
+      const newCommitSha = commitTreeRes.ok ? commitTreeRes.stdout.trim() : "";
+      if (!commitTreeRes.ok || !newCommitSha) {
+        return {
+          committed: false,
+          commitSha: null,
+          filesCommitted: [],
+          reason: "git_error",
+          stderr: commitTreeRes.stderr || "git commit-tree failed",
+        };
+      }
+
+      const updateRefArgs = parentSha
+        ? ["update-ref", "HEAD", newCommitSha, parentSha]
+        : ["update-ref", "HEAD", newCommitSha];
+      const updateRefRes = await defaultRunGit(cwd, updateRefArgs, timeoutMs);
+      if (!updateRefRes.ok) {
+        return {
+          committed: false,
+          commitSha: null,
+          filesCommitted: [],
+          reason: "git_error",
+          stderr: updateRefRes.stderr || "git update-ref HEAD failed",
+        };
+      }
+
+      // Sync ONLY the committed paths in the user's real `.git/index` so committed paths
+      // become clean while unrelated pre-staged human files remain staged untouched.
+      if (stagedFiles.length > 0) {
+        const resetRes = await defaultRunGit(
+          cwd,
+          ["reset", "--", ...stagedFiles],
+          timeoutMs,
+        );
+        if (!resetRes.ok) {
+          return {
+            committed: false,
+            commitSha: newCommitSha,
+            filesCommitted: stagedFiles,
+            reason: "git_error",
+            stderr:
+              resetRes.stderr ||
+              "Committed to HEAD but failed to synchronize committed paths in .git/index",
+          };
+        }
+      }
+
+      return {
+        committed: true,
+        commitSha: newCommitSha,
+        filesCommitted: stagedFiles,
+      };
+    } finally {
+      await unlink(tmpIndexPath).catch(() => {});
+      await rmdir(tmpIdxDir).catch(() => {});
+    }
+  }
+
+  const addRes = await defaultRunGit(cwd, ["add", "-A"], timeoutMs);
+  if (!addRes.ok) {
+    return {
+      committed: false,
+      commitSha: null,
+      filesCommitted: [],
+      reason: "git_error",
+      stderr: addRes.stderr,
+    };
+  }
+
+  const cachedNamesRes = await defaultRunGit(
+    cwd,
+    ["diff", "--cached", "--name-only", "-z"],
+    timeoutMs,
+  );
+  const stagedFiles = cachedNamesRes.ok
+    ? parseNulSeparatedPaths(cachedNamesRes.stdout)
+    : [];
+  if (stagedFiles.length === 0 && !options.allowEmpty) {
+    return {
+      committed: false,
+      commitSha: null,
+      filesCommitted: [],
+      reason: "nothing_to_commit",
+    };
+  }
+
+  const identityArgs = await resolveGitCommitIdentityArgs(cwd, timeoutMs);
+  const commitArgs = [
+    ...identityArgs,
+    "commit",
+    ...(options.allowEmpty ? ["--allow-empty"] : []),
+    "-m",
+    message,
+  ];
+  const commitRes = await defaultRunGit(cwd, commitArgs, timeoutMs);
+  if (!commitRes.ok) {
+    return {
+      committed: false,
+      commitSha: null,
+      filesCommitted: [],
+      reason: "git_error",
+      stderr: commitRes.stderr || commitRes.stdout,
+    };
+  }
+
+  const shaRes = await defaultRunGit(cwd, ["rev-parse", "HEAD"], timeoutMs);
+  return {
+    committed: true,
+    commitSha: shaRes.ok ? shaRes.stdout.trim() : null,
+    filesCommitted: stagedFiles,
+  };
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(buf.length, maxBytes);
+  // Step back past any UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte sequence.
+  while (end > 0 && end < buf.length && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function normalizeGitRelPathForCompare(relPath: string): string {
+  const norm = relPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+/**
+ * Collect the complete net diff from `merge-base(baseRef, HEAD)` to the working
+ * tree (including both branch commits and uncommitted/untracked changes).
+ */
+export async function collectMergeBaseDiff(
+  cwd: string,
+  baseRef: string,
+  attributedPaths?: readonly string[],
+  timeoutMs = INTEGRATION_GIT_TIMEOUT_MS,
+): Promise<MergeBaseDiffResult | null> {
+  if (attributedPaths !== undefined && attributedPaths.length === 0) {
+    return null;
+  }
+  const safeBaseRef = isValidGitRef(baseRef) ? baseRef.trim() : "HEAD";
+  const mbRes =
+    safeBaseRef !== "HEAD"
+      ? await defaultRunGit(cwd, ["merge-base", "--", safeBaseRef, "HEAD"], timeoutMs)
+      : { ok: false, stdout: "", stderr: "" };
+  const mergeBase = mbRes.ok && mbRes.stdout.trim() ? mbRes.stdout.trim() : "HEAD";
+  const safePaths =
+    attributedPaths !== undefined ? sanitizeSafeScopedPaths(attributedPaths) : undefined;
+  if (safePaths !== undefined && safePaths.length === 0) {
+    return null;
+  }
+  const pathspecArgs = safePaths && safePaths.length > 0 ? ["--", ...safePaths] : [];
+
+  const [statusShortRes, shortStatRes, diffStatRes, unifiedRes, nameOnlyRes] =
+    await Promise.all([
+      defaultRunGit(cwd, ["-c", "core.quotePath=false", "status", "--short", ...pathspecArgs], timeoutMs),
+      defaultRunGit(cwd, ["diff", "--shortstat", mergeBase, ...pathspecArgs], timeoutMs),
+      defaultRunGit(cwd, ["-c", "core.quotePath=false", "diff", "--stat", mergeBase, ...pathspecArgs], timeoutMs),
+      defaultRunGit(cwd, ["-c", "core.quotePath=false", "diff", mergeBase, ...pathspecArgs], timeoutMs),
+      defaultRunGit(cwd, ["diff", "--name-only", "-z", mergeBase, ...pathspecArgs], timeoutMs),
+    ]);
+
+  const statusShort = statusShortRes.ok ? statusShortRes.stdout.trim() : "";
+  const shortStat = shortStatRes.ok ? shortStatRes.stdout.trim() : "";
+  const diffStat = diffStatRes.ok ? diffStatRes.stdout.trim() : "";
+  const unifiedDiff = truncateUtf8Bytes(
+    unifiedRes.ok ? unifiedRes.stdout : "",
+    MAX_MERGE_BASE_DIFF_BYTES,
+  );
+  if (!statusShort && !diffStat && !unifiedDiff) {
+    return null;
+  }
+
+  const changedSet = new Set<string>();
+  if (nameOnlyRes.ok) {
+    for (const clean of parseNulSeparatedPaths(nameOnlyRes.stdout)) {
+      changedSet.add(clean);
+    }
+  }
+  let untrackedCount = 0;
+  for (const rawLine of statusShort.split(/\r?\n/)) {
+    if (rawLine.startsWith("?? ")) {
+      untrackedCount += 1;
+      const p = rawLine.slice(3).trim().replace(/^"+|"+$/g, "");
+      if (p) changedSet.add(p);
+    }
+  }
+
+  const parsed = parseGitShortStatCounts(shortStat);
+  const changedPaths = [...changedSet].sort();
+  const filesChanged = Math.max(
+    parsed.filesChanged + untrackedCount,
+    changedPaths.length,
+  );
+
+  return {
+    mergeBase,
+    stat: diffStat || statusShort,
+    statusShort,
+    unifiedDiff,
+    filesChanged,
+    insertions: parsed.insertions,
+    deletions: parsed.deletions,
+    changedPaths,
+  };
+}
+
+/**
+ * Inside an isolated `git_worktree`, checkpoint any dirty state, squash all
+ * branch commits since `merge-base(baseRef, HEAD)` into a single clean commit,
+ * and rebase onto `targetBranch`. On conflict, immediately runs `git rebase --abort`
+ * so the worktree stays clean and returns `{ ok: false, conflicts }`.
+ */
+export async function squashAndRebaseOntoTarget(
+  worktreePath: string,
+  options: SquashAndRebaseOptions,
+): Promise<SquashAndRebaseResult> {
+  const timeoutMs = options.timeoutMs ?? INTEGRATION_GIT_TIMEOUT_MS;
+  const targetBranch = options.targetBranch.trim();
+  const commitMessage = options.commitMessage.trim();
+  if (!isValidGitRef(targetBranch)) {
+    return {
+      ok: false,
+      conflicts: [],
+      stderr: `Invalid targetBranch: ${targetBranch}`,
+    };
+  }
+  if (!commitMessage) {
+    return {
+      ok: false,
+      conflicts: [],
+      stderr: "Commit message must be non-empty",
+    };
+  }
+  const baseRef = isValidGitRef(options.baseRef) ? options.baseRef.trim() : targetBranch;
+
+  // 1. Checkpoint uncommitted edits in isolated worktree so nothing is lost
+  const statusRes = await defaultRunGit(worktreePath, ["status", "--porcelain"], timeoutMs);
+  if (!statusRes.ok) {
+    return {
+      ok: false,
+      conflicts: [],
+      stderr: statusRes.stderr || "git status --porcelain failed before integration",
+    };
+  }
+  if (statusRes.stdout.trim().length > 0) {
+    const ck = await commitScopedChanges(worktreePath, {
+      message: "wip(work): checkpoint before integration",
+      timeoutMs,
+    });
+    if (!ck.committed && ck.reason === "git_error") {
+      return { ok: false, conflicts: [], stderr: ck.stderr };
+    }
+  }
+
+  const headRes = await defaultRunGit(worktreePath, ["rev-parse", "HEAD"], timeoutMs);
+  if (!headRes.ok || !headRes.stdout.trim()) {
+    return { ok: false, conflicts: [], stderr: headRes.stderr };
+  }
+  const origHead = headRes.stdout.trim();
+
+  // 2. Find merge-base against targetBranch FIRST so branches already rebased onto an
+  // advanced targetBranch (`A -> B -> C`) squash strictly `B..HEAD` without erasing `B`
+  // from ancestry; fall back to `baseRef` only if `targetBranch` has no common ancestor.
+  let mbRes = await defaultRunGit(
+    worktreePath,
+    ["merge-base", "--", targetBranch, "HEAD"],
+    timeoutMs,
+  );
+  if ((!mbRes.ok || !mbRes.stdout.trim()) && baseRef !== targetBranch) {
+    mbRes = await defaultRunGit(
+      worktreePath,
+      ["merge-base", "--", baseRef, "HEAD"],
+      timeoutMs,
+    );
+  }
+  if (!mbRes.ok || !mbRes.stdout.trim()) {
+    return { ok: false, conflicts: [], stderr: mbRes.stderr || "Unable to find merge-base" };
+  }
+  const mergeBase = mbRes.stdout.trim();
+
+  const countRes = await defaultRunGit(
+    worktreePath,
+    ["rev-list", "--count", `${mergeBase}..HEAD`],
+    timeoutMs,
+  );
+  const aheadCount = countRes.ok ? Number(countRes.stdout.trim()) : 0;
+  if (!Number.isFinite(aheadCount) || aheadCount <= 0) {
+    return {
+      ok: true,
+      empty: true,
+      commitSha: origHead,
+      mergeBaseSha: mergeBase,
+      changedPaths: [],
+      rebased: false,
+    };
+  }
+
+  const namesRes = await defaultRunGit(
+    worktreePath,
+    ["diff", "--name-only", "-z", `${mergeBase}..HEAD`],
+    timeoutMs,
+  );
+  const initialChangedPaths = namesRes.ok
+    ? parseNulSeparatedPaths(namesRes.stdout)
+    : [];
+
+  // 3. Soft-reset to mergeBase and create 1 clean squashed commit
+  const softResetRes = await defaultRunGit(
+    worktreePath,
+    ["reset", "--soft", mergeBase],
+    timeoutMs,
+  );
+  if (!softResetRes.ok) {
+    return { ok: false, conflicts: [], stderr: softResetRes.stderr };
+  }
+
+  const identityArgs = await resolveGitCommitIdentityArgs(worktreePath, timeoutMs);
+  const commitRes = await defaultRunGit(
+    worktreePath,
+    [...identityArgs, "commit", "-m", commitMessage],
+    timeoutMs,
+  );
+  if (!commitRes.ok) {
+    // Restore original HEAD on commit failure (e.g., empty tree diff after edits reverted)
+    await defaultRunGit(worktreePath, ["reset", "--soft", origHead], timeoutMs);
+    const diffTreeRes = await defaultRunGit(
+      worktreePath,
+      ["diff", "--quiet", mergeBase, origHead],
+      timeoutMs,
+    );
+    if (diffTreeRes.ok) {
+      return {
+        ok: true,
+        empty: true,
+        commitSha: origHead,
+        mergeBaseSha: mergeBase,
+        changedPaths: [],
+        rebased: false,
+      };
+    }
+    return {
+      ok: false,
+      conflicts: [],
+      stderr: commitRes.stderr || commitRes.stdout,
+    };
+  }
+
+  const squashedHeadRes = await defaultRunGit(worktreePath, ["rev-parse", "HEAD"], timeoutMs);
+  const squashedSha = squashedHeadRes.ok ? squashedHeadRes.stdout.trim() : origHead;
+
+  // 4. Rebase onto targetBranch only when targetBranch has advanced past mergeBase
+  const ancestorRes = await defaultRunGit(
+    worktreePath,
+    ["merge-base", "--is-ancestor", targetBranch, "HEAD"],
+    timeoutMs,
+  );
+  if (ancestorRes.ok) {
+    return {
+      ok: true,
+      empty: false,
+      commitSha: squashedSha,
+      mergeBaseSha: mergeBase,
+      changedPaths: initialChangedPaths,
+      rebased: false,
+    };
+  }
+
+  const rebaseRes = await defaultRunGit(
+    worktreePath,
+    [...identityArgs, "rebase", targetBranch],
+    timeoutMs,
+  );
+  if (!rebaseRes.ok) {
+    const conflictRes = await defaultRunGit(
+      worktreePath,
+      ["diff", "--name-only", "-z", "--diff-filter=U"],
+      timeoutMs,
+    );
+    const conflicts = conflictRes.ok
+      ? parseNulSeparatedPaths(conflictRes.stdout)
+      : [];
+    await defaultRunGit(worktreePath, ["rebase", "--abort"], timeoutMs);
+    return {
+      ok: false,
+      conflicts,
+      stderr: rebaseRes.stderr || rebaseRes.stdout,
+    };
+  }
+
+  const rebasedHeadRes = await defaultRunGit(worktreePath, ["rev-parse", "HEAD"], timeoutMs);
+  const rebasedSha = rebasedHeadRes.ok ? rebasedHeadRes.stdout.trim() : squashedSha;
+  const rebasedNamesRes = await defaultRunGit(
+    worktreePath,
+    ["diff", "--name-only", "-z", `${targetBranch}..HEAD`],
+    timeoutMs,
+  );
+  const rebasedPaths = rebasedNamesRes.ok
+    ? parseNulSeparatedPaths(rebasedNamesRes.stdout)
+    : initialChangedPaths;
+
+  return {
+    ok: true,
+    empty: false,
+    commitSha: rebasedSha,
+    mergeBaseSha: mergeBase,
+    changedPaths: rebasedPaths.length > 0 ? rebasedPaths : initialChangedPaths,
+    rebased: true,
+  };
+}
+
+/**
+ * Safely fast-forward `targetBranch` in `mainRepoRoot` to `sourceCommitSha`.
+ * - If `mainRepoRoot` is currently checked out on `targetBranch`, inspects uncommitted
+ *   files FIRST; if ANY dirty file overlaps with `changedPaths`, aborts with zero
+ *   modifications and returns `{ landed: false, reason: 'main_dirty_overlap', overlappingPaths }`.
+ * - If `mainRepoRoot` is checked out on another branch, updates the ref atomically via
+ *   CAS `git update-ref refs/heads/<targetBranch> <sourceCommitSha> <oldTargetSha>`.
+ */
+export async function fastForwardTargetBranch(
+  mainRepoRoot: string,
+  options: FastForwardTargetBranchOptions,
+): Promise<FastForwardTargetBranchResult> {
+  const timeoutMs = options.timeoutMs ?? INTEGRATION_GIT_TIMEOUT_MS;
+  const targetBranch = options.targetBranch.trim();
+  const sourceCommitSha = options.sourceCommitSha.trim();
+  if (!isValidGitBranchName(targetBranch) || !isValidGitRef(sourceCommitSha)) {
+    return {
+      landed: false,
+      reason: "not_fast_forward",
+      targetRef: targetBranch,
+      stderr: "Invalid targetBranch or sourceCommitSha",
+    };
+  }
+
+  const targetFullRef = `refs/heads/${targetBranch}`;
+  const oldTargetRes = await defaultRunGit(
+    mainRepoRoot,
+    ["rev-parse", "--verify", "--quiet", targetFullRef],
+    timeoutMs,
+  );
+  if (!oldTargetRes.ok || !oldTargetRes.stdout.trim()) {
+    return {
+      landed: false,
+      reason: "not_fast_forward",
+      targetRef: targetBranch,
+      stderr: `Target branch ${targetBranch} does not exist`,
+    };
+  }
+  const oldTargetSha = oldTargetRes.stdout.trim();
+
+  const ancestorRes = await defaultRunGit(
+    mainRepoRoot,
+    ["merge-base", "--is-ancestor", oldTargetSha, sourceCommitSha],
+    timeoutMs,
+  );
+  if (!ancestorRes.ok) {
+    return {
+      landed: false,
+      reason: "not_fast_forward",
+      targetRef: targetBranch,
+      stderr: "sourceCommitSha is not a fast-forward descendant of targetBranch",
+    };
+  }
+
+  const currentBranchRes = await defaultRunGit(
+    mainRepoRoot,
+    ["symbolic-ref", "--quiet", "--short", "HEAD"],
+    timeoutMs,
+  );
+  const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim() : null;
+
+  if (currentBranch === targetBranch) {
+    const statusRes = await defaultRunGit(
+      mainRepoRoot,
+      ["status", "--porcelain=v1", "-uall", "-z"],
+      timeoutMs,
+    );
+    if (!statusRes.ok) {
+      return {
+        landed: false,
+        reason: "not_fast_forward",
+        targetRef: targetBranch,
+        stderr: statusRes.stderr,
+      };
+    }
+    const dirtyPaths = new Set(
+      parsePorcelainZRelativePaths(statusRes.stdout).map(normalizeGitRelPathForCompare),
+    );
+    const normalizedChanged = options.changedPaths.map((p) =>
+      p.trim().replace(/\\/g, "/").replace(/^\.\//, ""),
+    );
+    const overlappingPaths = normalizedChanged.filter((p) =>
+      dirtyPaths.has(normalizeGitRelPathForCompare(p)),
+    );
+    if (overlappingPaths.length > 0) {
+      return {
+        landed: false,
+        reason: "main_dirty_overlap",
+        targetRef: targetBranch,
+        overlappingPaths: [...new Set(overlappingPaths)].sort(),
+      };
+    }
+
+    const ffRes = await defaultRunGit(
+      mainRepoRoot,
+      ["merge", "--ff-only", sourceCommitSha],
+      timeoutMs,
+    );
+    if (!ffRes.ok) {
+      const combined = `${ffRes.stderr}\n${ffRes.stdout}`;
+      if (
+        /would be overwritten by merge/i.test(combined) ||
+        /please commit your changes or stash them before you merge/i.test(combined)
+      ) {
+        return {
+          landed: false,
+          reason: "main_dirty_overlap",
+          targetRef: targetBranch,
+          overlappingPaths: normalizedChanged,
+          stderr: ffRes.stderr,
+        };
+      }
+      return {
+        landed: false,
+        reason: "not_fast_forward",
+        targetRef: targetBranch,
+        stderr: ffRes.stderr || ffRes.stdout,
+      };
+    }
+    return {
+      landed: true,
+      mergeCommitSha: sourceCommitSha,
+      targetRef: targetBranch,
+      method: "ff_merge",
+    };
+  }
+
+  // Never move a ref out from under another linked worktree that currently has targetBranch checked out!
+  const wtListRes = await defaultRunGit(
+    mainRepoRoot,
+    ["worktree", "list", "--porcelain"],
+    timeoutMs,
+  );
+  if (!wtListRes.ok) {
+    return {
+      landed: false,
+      reason: "not_fast_forward",
+      targetRef: targetBranch,
+      stderr: wtListRes.stderr || "git worktree list --porcelain failed",
+    };
+  }
+  const worktrees = parseGitWorktreeListPorcelain(wtListRes.stdout);
+  const checkedOutElsewhere = worktrees.find(
+    (entry) => !entry.bare && !entry.detached && entry.branch === targetBranch,
+  );
+  if (checkedOutElsewhere) {
+    return {
+      landed: false,
+      reason: "main_dirty_overlap",
+      targetRef: targetBranch,
+      overlappingPaths: [],
+      stderr: `Target branch ${targetBranch} is currently checked out in another worktree (${checkedOutElsewhere.path})`,
+    };
+  }
+
+  // Main worktree is on a different branch or detached HEAD -> CAS ref update
+  const updateRes = await defaultRunGit(
+    mainRepoRoot,
+    ["update-ref", targetFullRef, sourceCommitSha, oldTargetSha],
+    timeoutMs,
+  );
+  if (!updateRes.ok) {
+    return {
+      landed: false,
+      reason: "not_fast_forward",
+      targetRef: targetBranch,
+      stderr: updateRes.stderr,
+    };
+  }
+  return {
+    landed: true,
+    mergeCommitSha: sourceCommitSha,
+    targetRef: targetBranch,
+    method: "update_ref",
   };
 }

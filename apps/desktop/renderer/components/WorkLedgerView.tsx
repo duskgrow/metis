@@ -1711,7 +1711,7 @@ export function WorkLedgerView({
 
   const handleRequestFriction = useCallback(
     (
-      action: "approve" | "compost" | "supersede" | "resolve_conflict",
+      action: "approve" | "land_integration" | "compost" | "supersede" | "resolve_conflict",
       work: WorkRecordDto,
       card?: WorkGlassBoxCardDto,
       opts?: {
@@ -1721,6 +1721,8 @@ export function WorkLedgerView({
         readonly hostId?: string;
         readonly candidateWorks?: readonly WorkRecordDto[];
         readonly toStatus?: WorkStatus;
+        readonly commitInPlace?: boolean;
+        readonly commitMessage?: string;
       },
     ) => {
       frictionHostIdRef.current = opts?.hostId ?? effectiveHostIdRef.current;
@@ -1736,6 +1738,8 @@ export function WorkLedgerView({
           ? { explicitChecklist: opts.explicitChecklist }
           : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
+        ...(opts?.commitInPlace ? { commitInPlace: true } : {}),
+        ...(opts?.commitMessage ? { commitMessage: opts.commitMessage } : {}),
         candidateTargets: pool.filter(
           (w) =>
             w.id !== work.id &&
@@ -1830,6 +1834,10 @@ export function WorkLedgerView({
       ...(frictionRequest.toStatus
         ? { toStatus: frictionRequest.toStatus }
         : {}),
+      ...(frictionRequest.commitInPlace ? { commitInPlace: true } : {}),
+      ...(frictionRequest.commitMessage
+        ? { commitMessage: frictionRequest.commitMessage }
+        : {}),
       checkedItems: result.checkedItems,
       frictionAck: {
         confirmed: true,
@@ -1853,9 +1861,22 @@ export function WorkLedgerView({
       return;
     }
     const confirmedWorkId = frictionRequest.work.id;
+    const confirmedCommitInPlace = frictionRequest.commitInPlace === true;
     setFrictionRequest(null);
     setSelectedBulkIds((prev) => prev.filter((id) => id !== confirmedWorkId));
-    setBanner({ tone: "info", text: "已完成确认操作" });
+    const intRes = res.result?.integrationResult;
+    const bannerText =
+      intRes?.message ??
+      (confirmedCommitInPlace && !intRes
+        ? "已确认通过（未检测到可提交的归属改动）"
+        : "已完成确认操作");
+    setBanner({
+      tone:
+        intRes?.outcome === "awaiting_landing" || intRes?.outcome === "merge_conflict"
+          ? "warn"
+          : "info",
+      text: bannerText,
+    });
     await loadHostWorkData(hostId);
     if (ledgerTabRef.current === "graph") void loadGraph(hostId);
     setDrawerRefreshSeq((n) => n + 1);
@@ -1880,12 +1901,16 @@ export function WorkLedgerView({
             res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
             targetWork &&
             (req.action === "approve" ||
+              req.action === "land_integration" ||
               req.action === "compost" ||
               req.action === "supersede" ||
               req.action === "resolve_conflict")
           ) {
             handleRequestFriction(req.action, targetWork, cardsByWorkId[workId], {
               ...(req.resolution ? { resolution: req.resolution } : {}),
+              ...(req.toStatus ? { toStatus: req.toStatus } : {}),
+              ...(req.commitInPlace ? { commitInPlace: true } : {}),
+              ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
               explicitChecklist: res.requiredChecklist,
               reason: req.reason,
             });
@@ -1896,6 +1921,22 @@ export function WorkLedgerView({
             text: res.error ?? "操作失败，请稍后重试",
           });
           return false;
+        }
+        const intRes = res.result?.integrationResult;
+        if (intRes?.message) {
+          setBanner({
+            tone:
+              intRes.outcome === "awaiting_landing" ||
+              intRes.outcome === "merge_conflict"
+                ? "warn"
+                : "info",
+            text: intRes.message,
+          });
+        } else if (req.action === "approve" && req.commitInPlace) {
+          setBanner({
+            tone: "info",
+            text: "已确认通过（未检测到可提交的归属改动）",
+          });
         }
         await loadHostWorkData(hostId);
         if (ledgerTabRef.current === "graph") void loadGraph(hostId);

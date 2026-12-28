@@ -50,6 +50,7 @@ import type {
   WorkGlassBoxCardDto,
   WorkId,
   WorkRecordDto,
+  WorkSizingTier,
   WorkStatus,
   WorkspaceEntry,
 } from "../bridge/types";
@@ -60,6 +61,7 @@ import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 import {
   WorkAcceptanceSection,
   WorkInlineDecisionStrip,
+  WorkIntegrationStatusBanner,
   WorkSendBackModal,
   WorkSpecSection,
   WorkStageArtifactsSection,
@@ -128,13 +130,15 @@ export interface WorkItemHomeViewProps {
     options?: OpenFileReferenceOptions,
   ) => void;
   readonly onRequestFriction?: (
-    action: "approve" | "compost" | "supersede" | "resolve_conflict",
+    action: "approve" | "land_integration" | "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
     card?: WorkGlassBoxCardDto,
     opts?: {
       readonly resolution?: WorkConflictResolution;
       readonly explicitChecklist?: readonly string[];
       readonly toStatus?: WorkStatus;
+      readonly commitInPlace?: boolean;
+      readonly commitMessage?: string;
     },
   ) => void;
   readonly onAskMetis?: (work: WorkRecordDto) => void;
@@ -271,6 +275,10 @@ export function WorkItemHomeView({
   // Collapsible history toggle in right rail
   const [historyExpanded, setHistoryExpanded] = useState(false);
 
+  // Explicit human opt-in for committing attributed paths on in_place review approval
+  const [commitInPlace, setCommitInPlace] = useState(false);
+  const [commitMessage, setCommitMessage] = useState("");
+
   const mountedRef = useRef(true);
   const nodeIdRef = useRef(nodeId);
   nodeIdRef.current = nodeId;
@@ -372,6 +380,8 @@ export function WorkItemHomeView({
     setSendBackModal({ open: false, mode: "active", criterion: null });
     setFocusedArt(null);
     setNotice(null);
+    setCommitInPlace(false);
+    setCommitMessage("");
     void loadDetail();
   }, [loadDetail, nodeId, workId]);
 
@@ -888,6 +898,7 @@ export function WorkItemHomeView({
           work &&
           onRequestFriction &&
           (req.action === "approve" ||
+            req.action === "land_integration" ||
             req.action === "compost" ||
             req.action === "supersede" ||
             req.action === "resolve_conflict")
@@ -898,13 +909,46 @@ export function WorkItemHomeView({
               ? { explicitChecklist: res.requiredChecklist }
               : {}),
             ...(req.toStatus ? { toStatus: req.toStatus } : {}),
+            ...(req.commitInPlace ? { commitInPlace: true } : {}),
+            ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
           });
           return null;
         }
         setError(res.error ?? "执行操作失败");
         return null;
       }
-      if (successNotice) setNotice(successNotice);
+      const integrationRes = res.result?.integrationResult;
+      let resolvedNotice = successNotice;
+      if (integrationRes) {
+        switch (integrationRes.outcome) {
+          case "landed":
+            resolvedNotice = integrationRes.message ?? "已确认通过并合入主分支";
+            break;
+          case "committed_in_place":
+            resolvedNotice = integrationRes.message ?? "已确认通过并提交归属改动";
+            break;
+          case "awaiting_landing":
+            resolvedNotice =
+              integrationRes.message ?? "主工作区存在重叠改动，请保存或提交后重试合入";
+            break;
+          case "merge_conflict":
+            resolvedNotice =
+              integrationRes.message ?? "与目标分支存在合并冲突，已保留隔离环境现场";
+            break;
+          case "rebase_triggered":
+            resolvedNotice =
+              integrationRes.message ?? "检测到冲突，已触发隔离变基与重测";
+            break;
+          case "kept_branch":
+            resolvedNotice = integrationRes.message ?? "已确认通过并保留隔离分支";
+            break;
+          default:
+            break;
+        }
+      } else if (req.action === "approve" && req.commitInPlace) {
+        resolvedNotice = "已确认通过（未检测到可提交的归属改动）";
+      }
+      if (resolvedNotice) setNotice(resolvedNotice);
       await loadDetail({ silent: true });
       await onUpdated?.();
       return res.result ?? null;
@@ -918,17 +962,31 @@ export function WorkItemHomeView({
   const handleApproveWork = () => {
     if (!work || busyAction) return;
     const isConflict = card?.kind === "conflict";
+    const commitOpts = commitInPlace
+      ? {
+          commitInPlace: true as const,
+          ...(commitMessage.trim() ? { commitMessage: commitMessage.trim() } : {}),
+        }
+      : {};
     if (requiresApproveFriction(work, card) && onRequestFriction) {
       onRequestFriction(
         isConflict ? "resolve_conflict" : "approve",
         work,
         card ?? undefined,
-        isConflict ? { resolution: "supersede_peer" } : undefined,
+        isConflict
+          ? { resolution: "supersede_peer", ...commitOpts }
+          : Object.keys(commitOpts).length > 0
+            ? commitOpts
+            : undefined,
       );
       return;
     }
     void performHomeWorkAction(
-      { workId: work.id, action: "approve" },
+      {
+        workId: work.id,
+        action: "approve",
+        ...commitOpts,
+      },
       "已确认通过并归档完成",
     );
   };
@@ -1611,6 +1669,9 @@ export function WorkItemHomeView({
           focusedArtifactNonce={focusedArt?.nonce ?? 0}
           onOpenInspector={openInspectorTarget}
           onOpenFile={handleOpenWorkFile}
+          onSendBackFinding={(reason) =>
+            setSendBackModal({ open: true, mode: "active", criterion: reason })
+          }
           resolveImageSrc={workImageResolver}
         />
       );
@@ -1631,6 +1692,7 @@ export function WorkItemHomeView({
       <WorkSpecSection
         key="spec"
         work={work}
+        artifacts={detail?.artifacts}
         fallbackProse={card?.l2.rationale || work.summary || ""}
         allowEdit={Boolean(bridge.updateWork)}
         busy={busyAction === "spec" || busyAction === "unlock"}
@@ -2000,6 +2062,41 @@ export function WorkItemHomeView({
         />
       )}
 
+      {work && (
+        <WorkIntegrationStatusBanner
+          work={work}
+          isInPlaceGit={Boolean(
+            supportsDiff &&
+              !(detail?.leases ?? work.activeLeases ?? []).some(
+                (l) => l.status === "active" && l.isolationKind === "git_worktree",
+              ),
+          )}
+          busy={isBusy}
+          commitInPlace={commitInPlace}
+          commitMessage={
+            commitMessage ||
+            `feat(work): ${work.title.replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, 56) || work.id}`
+          }
+          onToggleCommitInPlace={setCommitInPlace}
+          onChangeCommitMessage={setCommitMessage}
+          onRetryLanding={() => {
+            if (requiresApproveFriction(work, card) && onRequestFriction) {
+              onRequestFriction("land_integration", work, card ?? undefined);
+              return;
+            }
+            void performHomeWorkAction(
+              { workId: work.id, action: "land_integration" },
+              "已尝试合入主分支",
+            );
+          }}
+          onEnterSession={
+            primaryTopLevelSession
+              ? () => openSession(primaryTopLevelSession.id)
+              : undefined
+          }
+        />
+      )}
+
       {handoffCwdPicker.open && (
         <div
           className="wk-handoff-cwd-bar"
@@ -2103,6 +2200,61 @@ export function WorkItemHomeView({
                     <span className="bridge-meta-time mono tnum">
                       更新于 {formatBridgeRelativeTime(work.updatedAt)}
                     </span>
+                    {bridge.updateWork && (
+                      <span
+                        className="wk-sizing-picker"
+                        role="group"
+                        aria-label="事项体量档位"
+                        data-testid="work-sizing-tier-picker"
+                      >
+                        {(
+                          [
+                            { id: "atomic", label: "微改" },
+                            { id: "milestone", label: "标准" },
+                            { id: "epic", label: "史诗" },
+                          ] as ReadonlyArray<{ readonly id: WorkSizingTier; readonly label: string }>
+                        ).map((tier) => {
+                          const active = work.sizingTier === tier.id;
+                          return (
+                            <button
+                              key={tier.id}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={isBusy}
+                              className={`wk-sizing-pill${active ? " is-active" : ""}`}
+                              data-testid={`work-sizing-tier-${tier.id}`}
+                              onClick={async () => {
+                                if (!bridge.updateWork || isBusy) return;
+                                setBusyAction("sizing");
+                                setError(null);
+                                try {
+                                  const nextTier = active ? null : tier.id;
+                                  const res = await bridge.updateWork(nodeId, {
+                                    workId: work.id,
+                                    sizingTier: nextTier,
+                                  });
+                                  if (!res.ok) {
+                                    setError(res.error ?? "更新体量档位失败");
+                                  } else {
+                                    setNotice(
+                                      nextTier
+                                        ? `已设为「${tier.label}」体量档位`
+                                        : "已清除体量档位",
+                                    );
+                                    await loadDetail({ silent: true });
+                                    await onUpdated?.();
+                                  }
+                                } finally {
+                                  if (mountedRef.current) setBusyAction(null);
+                                }
+                              }}
+                            >
+                              {tier.label}
+                            </button>
+                          );
+                        })}
+                      </span>
+                    )}
                   </div>
                 </section>
 

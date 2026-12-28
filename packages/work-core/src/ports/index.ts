@@ -251,12 +251,79 @@ export interface WorkspaceReleaseLeaseOpts {
   readonly removeRef?: boolean
 }
 
+export interface WorkspaceCheckpointOpts {
+  readonly message: string
+  readonly paths?: readonly string[]
+  readonly allowEmpty?: boolean
+}
+
+export interface WorkspaceCheckpointResult {
+  readonly committed: boolean
+  readonly commitSha: string | null
+  readonly filesCommitted: readonly string[]
+  readonly reason?: 'nothing_to_commit' | 'unsupported'
+}
+
+export interface WorkspacePrepareIntegrationOpts {
+  readonly baseRef: string
+  readonly targetRef: string
+  readonly commitMessage: string
+}
+
+export type IntegrationPrepareResult =
+  | {
+      readonly ok: true
+      readonly empty: boolean
+      readonly commitSha: string
+      readonly changedPaths: readonly string[]
+      readonly rebased: boolean
+    }
+  | {
+      readonly ok: false
+      readonly conflicts: readonly string[]
+      readonly stderr?: string
+    }
+
+export interface WorkspaceLandIntegrationOpts {
+  readonly mainRepoRoot: string
+  readonly targetRef: string
+  readonly sourceCommitSha: string
+  readonly changedPaths: readonly string[]
+}
+
+export type IntegrationLandResult =
+  | {
+      readonly landed: true
+      readonly mergeCommitSha: string
+      readonly targetRef: string
+      readonly method: 'ff_merge' | 'update_ref' | 'passthrough'
+    }
+  | {
+      readonly landed: false
+      readonly reason: 'main_dirty_overlap' | 'not_fast_forward' | 'unsupported'
+      readonly targetRef: string
+      readonly overlappingPaths?: readonly string[]
+      readonly stderr?: string
+    }
+
 export interface WorkspacePort {
   readonly driver: WorkspaceDriverKind
   getCapabilities?(rootPath: string): Promise<WorkspaceCapabilities> | WorkspaceCapabilities
   acquire(opts: WorkspaceAcquireOpts): Promise<WorkspaceHandle>
   acquireLease?(opts: WorkspaceAcquireLeaseOpts): Promise<ExecutionLease>
   releaseLease?(lease: ExecutionLease, opts?: WorkspaceReleaseLeaseOpts): Promise<void>
+  checkpointLease?(
+    lease: ExecutionLease,
+    opts: WorkspaceCheckpointOpts,
+  ): Promise<WorkspaceCheckpointResult>
+  prepareIntegration?(
+    lease: ExecutionLease,
+    opts: WorkspacePrepareIntegrationOpts,
+  ): Promise<IntegrationPrepareResult>
+  landIntegration?(
+    lease: ExecutionLease,
+    opts: WorkspaceLandIntegrationOpts,
+  ): Promise<IntegrationLandResult>
   snapshot(handle: WorkspaceHandle, label: string): Promise<WorkspaceSnapshot>
   diff(handle: WorkspaceHandle, fromSnap: string, toSnap: string): Promise<WorkspaceDiff>
   publishReview(handle: WorkspaceHandle, opts: ReviewPublishOpts): Promise<ReviewRef>

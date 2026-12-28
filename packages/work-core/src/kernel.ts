@@ -1293,6 +1293,9 @@ export class WorkKernel {
       supportsDiff: false,
       supportsPublishReview: false,
       supportsConcurrentWriteLeases: false,
+      supportsCheckpointCommit: false,
+      supportsIsolatedIntegration: false,
+      supportsMergeBaseDiff: false,
     }
   }
 

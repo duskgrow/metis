@@ -931,6 +931,9 @@ export function WorkStageDrawer({
             effectiveCwd && onOpenWorkInspector ? openInspectorTarget : undefined
           }
           onOpenFile={onOpenFile}
+          onSendBackFinding={(reason) =>
+            setSendBackModal({ open: true, mode: "active", criterion: reason })
+          }
         />
       );
     }
@@ -948,6 +951,7 @@ export function WorkStageDrawer({
       <WorkSpecSection
         key="spec"
         work={work}
+        artifacts={activeDetail?.artifacts}
         fallbackProse={card.l2.rationale || work.summary || ""}
         allowEdit={false}
         onOpenFile={onOpenFile}

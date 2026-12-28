@@ -222,6 +222,9 @@ export class NullWorkspaceDriver implements WorkspacePort {
       supportsDiff: false,
       supportsPublishReview: false,
       supportsConcurrentWriteLeases: false,
+      supportsCheckpointCommit: false,
+      supportsIsolatedIntegration: false,
+      supportsMergeBaseDiff: false,
     }
   }
 
@@ -331,6 +334,9 @@ export class FolderWorkspaceDriver implements WorkspacePort {
       supportsDiff: false,
       supportsPublishReview: false,
       supportsConcurrentWriteLeases: false,
+      supportsCheckpointCommit: false,
+      supportsIsolatedIntegration: false,
+      supportsMergeBaseDiff: false,
     }
   }
 
@@ -547,6 +553,9 @@ export class GitMountDriver implements WorkspacePort {
       supportsDiff: true,
       supportsPublishReview: false,
       supportsConcurrentWriteLeases: true,
+      supportsCheckpointCommit: true,
+      supportsIsolatedIntegration: true,
+      supportsMergeBaseDiff: true,
     }
   }
 

@@ -1243,6 +1243,8 @@ function buildExecutionContextSystemNote(
     label = env.round ? `审查返工 (${env.round})` : "审查返工";
   } else if (env.kind === "missing_outputs_nudge") {
     label = "产出补齐";
+  } else if (env.kind === "integration_rebase") {
+    label = "合入变基";
   } else if (env.kind === "work_delta") {
     label =
       env.revision !== undefined

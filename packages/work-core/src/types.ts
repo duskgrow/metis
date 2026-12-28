@@ -142,6 +142,9 @@ export const WORK_LIVE_EXECUTION_STATES = [
   'needs_input',
   'auditing',
   'awaiting_human',
+  'integrating',
+  'awaiting_landing',
+  'merge_conflict',
   'paused',
   'stalled',
   'failed',
@@ -153,6 +156,8 @@ export const WORK_STOP_REASONS = [
   'ready_for_review',
   'needs_input',
   'waiting_approval',
+  'awaiting_landing',
+  'merge_conflict',
   'stalled',
   'user_paused',
   'error',
@@ -251,6 +256,9 @@ export interface WorkspaceCapabilities {
   readonly supportsDiff: boolean
   readonly supportsPublishReview: boolean
   readonly supportsConcurrentWriteLeases: boolean
+  readonly supportsCheckpointCommit: boolean
+  readonly supportsIsolatedIntegration: boolean
+  readonly supportsMergeBaseDiff: boolean
 }
 
 export interface ExecutionLease {

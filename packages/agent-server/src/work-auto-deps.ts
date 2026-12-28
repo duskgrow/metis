@@ -10,6 +10,7 @@ import type {
   WorkSizingTier,
 } from '@metis/protocol'
 import { parseWorkDecompositionBoundaryReason } from '@metis/protocol'
+import { isValidGitRef } from './workspace-git.ts'
 import {
   type DecompositionChildProposal,
   type DecompositionIssue,
@@ -2091,4 +2092,80 @@ export function overrideBlock(
   }
 
   return txResult
+}
+
+// ---------------------------------------------------------------------------
+// 0-Token Shared Contract Anchor Drift Detector (Work OS v2.1 M3)
+// ---------------------------------------------------------------------------
+
+export interface SharedContractDriftResult {
+  readonly drifted: boolean
+  readonly driftedPaths: readonly string[]
+  readonly allChangedPaths: readonly string[]
+}
+
+export function isSharedContractAnchorPath(relPath: string): boolean {
+  const norm = relPath.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!norm) return false
+  if (norm.startsWith('packages/protocol/')) return true
+  if (norm === 'schema.ts' || norm.endsWith('/schema.ts')) return true
+  if (norm === 'package.json' || norm.endsWith('/package.json')) return true
+  if (norm === 'pnpm-lock.yaml' || norm === 'pnpm-workspace.yaml') return true
+  const base = norm.split('/').pop() ?? ''
+  if (/^tsconfig(?:\.[^/]+)?\.json$/i.test(base)) return true
+  return false
+}
+
+/**
+ * 0-Token detector checking whether `targetRef` has modified any high-fanout
+ * shared contract files since `baseRef` (e.g. `packages/protocol/**`, `schema.ts`,
+ * `package.json`, `pnpm-lock.yaml`, `tsconfig*.json`) so the host integration
+ * queue can trigger incremental typecheck verification before landing.
+ */
+export async function detectSharedContractDrift(
+  mainRepoRoot: string,
+  baseRef: string | null | undefined,
+  targetRef: string | null | undefined,
+): Promise<SharedContractDriftResult> {
+  const cleanBase = typeof baseRef === 'string' ? baseRef.trim() : ''
+  const cleanTarget = typeof targetRef === 'string' ? targetRef.trim() : ''
+  if (
+    !cleanBase ||
+    !cleanTarget ||
+    cleanBase === cleanTarget ||
+    !isValidGitRef(cleanBase) ||
+    !isValidGitRef(cleanTarget)
+  ) {
+    return { drifted: false, driftedPaths: [], allChangedPaths: [] }
+  }
+  return new Promise((resolvePromise) => {
+    execFile(
+      'git',
+      ['diff', '--name-only', '-z', `${cleanBase}..${cleanTarget}`, '--'],
+      {
+        cwd: mainRepoRoot,
+        timeout: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolvePromise({ drifted: false, driftedPaths: [], allChangedPaths: [] })
+          return
+        }
+        const allChangedPaths = stdout
+          .split('\0')
+          .map((line) => line.replace(/\\/g, '/'))
+          .filter((line) => line.length > 0)
+        const driftedPaths = allChangedPaths.filter(isSharedContractAnchorPath)
+        resolvePromise({
+          drifted: driftedPaths.length > 0,
+          driftedPaths,
+          allChangedPaths,
+        })
+      },
+    )
+  })
 }

@@ -4587,3 +4587,444 @@ test("P1-1 & P1-5 regression: resolveEffectiveMainlineStage respects traits.bloc
     restore();
   }
 });
+
+test("M2 Progressive Deliverables: WorkSpecSection renders expectedOutputs and WorkStageArtifactsSection renders spec/delivery/review brief cards with zero banned jargon", async () => {
+  const { WorkSpecSection, WorkStageArtifactsSection } = await import(
+    "../renderer/components/WorkSharedSections.tsx"
+  );
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    const bridge = createMockBridge("normal");
+    const snap = await bridge.getSnapshot();
+    const sentBackReasons: string[] = [];
+    const openedFiles: string[] = [];
+
+    const work: WorkRecordDto = {
+      id: "wrk_m2_briefs" as WorkId,
+      title: "Work OS 渐进交付视图",
+      summary: "结构化规划、交付与审查卡片",
+      livingSpec: "### 核心目标\n复用现有字段呈现结构化卡片。",
+      status: "review",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "supervised",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "metis",
+      priorityScore: 50,
+      revision: 3,
+      acceptance: ["测试通过"],
+      anchors: [],
+      traits: {},
+      ttlAt: null,
+      expectedOutputs: [
+        { title: "架构规格", path: ".metis/plans/spec.md" },
+        { title: "ADR 0017", path: "docs/decisions/0017-test.md" },
+      ],
+      sizingTier: "milestone",
+      createdAt: "2026-12-27T10:00:00.000Z",
+      updatedAt: "2026-12-27T12:00:00.000Z",
+    };
+
+    const artifacts: WorkArtifactDto[] = [
+      {
+        id: "art_spec_1" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "spec",
+        title: "可执行架构规格",
+        contentHash: "h1",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "核心规划摘要",
+        l2Detail: {
+          envelopeKind: "spec_brief_v1",
+          goal: "落地渐进交付卡片",
+          sizingTier: "milestone",
+          affectedModules: ["packages/protocol", "apps/desktop"],
+          keyDecisions: [{ topic: "持久化", decision: "零迁移复用" }],
+        },
+        stage: "review",
+        originRoleId: "planner",
+        sourceRef: "file:.metis/plans/spec.md",
+        createdAt: "2026-12-27T10:05:00.000Z",
+      },
+      {
+        id: "art_diff_1" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "diff",
+        title: "代码变更摘要 (2 文件)",
+        contentHash: "h2",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "变更 2 个文件 (+40/-5)",
+        l2Detail: {
+          envelopeKind: "delivery_brief_v1",
+          filesChanged: 2,
+          insertions: 40,
+          deletions: 5,
+          cohorts: [
+            {
+              title: "packages/protocol",
+              intent: "新增交付信封解析器",
+              paths: ["packages/protocol/src/work.ts"],
+              risk: "high",
+            },
+          ],
+          verifications: [{ command: "pnpm test", passed: true, summary: "ok" }],
+        },
+        stage: "review",
+        originRoleId: "orchestrator",
+        createdAt: "2026-12-27T11:00:00.000Z",
+      },
+      {
+        id: "art_rev_1" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "review",
+        title: "独立验收结论",
+        contentHash: "h3",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "发现 1 项重要问题",
+        l2Detail: {
+          envelopeKind: "review_brief_v1",
+          verdict: "changes_requested",
+          counts: { critical: 0, major: 1, minor: 1 },
+          criteriaMatrix: [{ criterion: "测试通过", status: "verified", evidence: "pnpm test" }],
+          findings: [
+            {
+              severity: "major",
+              title: "缺少空路径防护",
+              location: "packages/protocol/src/work.ts:750",
+              scenario: "空字符串路径进入分组",
+              fix: "过滤空路径",
+            },
+            {
+              severity: "minor",
+              title: "可合并重复辅助函数",
+              scenario: "代码可读性",
+              fix: "抽取共享工具",
+            },
+          ],
+          round: 1,
+          maxRounds: 3,
+        },
+        stage: "review",
+        originRoleId: "reviewer",
+        createdAt: "2026-12-27T11:30:00.000Z",
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(
+            "div",
+            null,
+            React.createElement(WorkSpecSection, {
+              work,
+              artifacts,
+              onOpenFile: (t) => openedFiles.push(t.rawPath),
+            }),
+            React.createElement(WorkStageArtifactsSection, {
+              nodeId: "local",
+              work,
+              artifacts,
+              onOpenFile: (t) => openedFiles.push(t.rawPath),
+              onSendBackFinding: (reason) => sentBackReasons.push(reason),
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    assert.ok(container.querySelector('[data-testid="work-expected-outputs"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-spec-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-delivery-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-review-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-review-finding-major"]'));
+
+    const text = container.textContent ?? "";
+    assert.ok(text.includes("预期产出"));
+    assert.ok(text.includes("已记录"));
+    assert.ok(text.includes("待交付"));
+    assert.ok(text.includes("需退回修改"));
+    assert.ok(text.includes("查看 1 条轻微建议"));
+    // Verify ZERO banned jargon leaks in rendered copy
+    for (const banned of ["L1", "L2", "L3", "CAS", "制品", "塑形", "锚点", "账本"]) {
+      const hit = /^[A-Za-z0-9_]+$/.test(banned)
+        ? new RegExp(`(?<![A-Za-z0-9_])${banned}(?![A-Za-z0-9_])`).test(text)
+        : text.includes(banned);
+      assert.equal(hit, false, `M2 brief cards must not render banned jargon "${banned}"`);
+    }
+
+    // Clicking "退回修改" on major finding invokes onSendBackFinding
+    const sendBackBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("退回修改"),
+    );
+    assert.ok(sendBackBtn);
+    await act(async () => {
+      sendBackBtn!.click();
+    });
+    assert.equal(sentBackReasons.length, 1);
+    assert.ok(sentBackReasons[0]!.includes("缺少空路径防护"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("M5 & C3 UI regression: WorkItemHomeView forwards commitInPlace through friction gate, gates retry landing through friction, and shows honest notices", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const inPlaceHighRiskWork = makeWork({
+      id: "wrk_m5_inplace_friction" as WorkId,
+      title: "高风险原地提交验收项",
+      status: "review",
+      traits: { risk: "high", reversible: false },
+    });
+    const awaitingHighRiskWork = makeWork({
+      id: "wrk_m5_awaiting_friction" as WorkId,
+      title: "高风险合流重试验收项",
+      status: "review",
+      liveExecution: {
+        state: "awaiting_landing",
+        runId: null,
+        sessionId: null,
+        roleId: null,
+        stage: "review",
+        stopReason: "awaiting_landing",
+        summary: "主工作区存在重叠改动",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      },
+      traits: {
+        risk: "high",
+        reversible: false,
+        awaitingLanding: {
+          targetBranch: "main",
+          overlappingPaths: ["src/app.ts"],
+        },
+      },
+    });
+    const lowRiskWork = makeWork({
+      id: "wrk_m5_honest_notice" as WorkId,
+      title: "普通合流反馈验收项",
+      status: "review",
+      traits: { risk: "low", reversible: true },
+    });
+
+    const makeHighRiskCard = (w: WorkRecordDto): WorkGlassBoxCardDto => ({
+      ...makeCard(w),
+      l1: {
+        ...makeCard(w).l1,
+        risk: "high",
+        reversible: false,
+        intentionalFriction: true,
+        actions: [
+          {
+            id: "approve",
+            label: "确认通过",
+            primary: true,
+            requiresChecklist: ["已确认不可逆影响"],
+          },
+        ],
+      },
+    });
+    const makeDetail = (w: WorkRecordDto, c: WorkGlassBoxCardDto) => ({
+      work: w,
+      card: c,
+      progress: {
+        parentId: w.id,
+        total: 0,
+        done: 0,
+        active: 0,
+        review: 0,
+        ready: 0,
+        blocked: 0,
+        shaping: 0,
+        superseded: 0,
+        composted: 0,
+        completionRatio: 0,
+        allChildrenTerminal: false,
+      },
+      children: [],
+      parents: [],
+      edges: [],
+      artifacts: [],
+      runs: [],
+      leases: [],
+      events: [],
+      boundSessionIds: [],
+      heritagePreview: {
+        sourceWorkId: w.id,
+        sourceTitle: w.title,
+        sourceStatus: w.status,
+        sourceProjectKey: w.projectKey,
+        extractedAt: "2026-12-28T00:00:00.000Z",
+        livingSpec: "",
+        acceptance: [],
+        items: [],
+      },
+      mount: {
+        id: "mnt_git_inplace",
+        driver: "git" as const,
+        rootPath: "/tmp/repo",
+        capabilities: {
+          driver: "git" as const,
+          supportsIsolatedCheckout: true,
+          isolationKind: "git_worktree" as const,
+          supportsBranchRef: true,
+          supportsDiff: true,
+          supportsPublishReview: false,
+          supportsConcurrentWriteLeases: true,
+          supportsCheckpointCommit: true,
+          supportsIsolatedIntegration: true,
+          supportsMergeBaseDiff: true,
+        },
+      },
+    });
+
+    const detailsById = new Map([
+      [inPlaceHighRiskWork.id, makeDetail(inPlaceHighRiskWork, makeHighRiskCard(inPlaceHighRiskWork))],
+      [awaitingHighRiskWork.id, makeDetail(awaitingHighRiskWork, makeHighRiskCard(awaitingHighRiskWork))],
+      [lowRiskWork.id, makeDetail(lowRiskWork, makeCard(lowRiskWork))],
+    ]);
+    const frictionCalls: Array<{ action: string; opts?: Record<string, unknown> }> = [];
+    const baseBridge = createMockBridge("normal");
+    const bridge: MetisBridge = {
+      ...baseBridge,
+      getWorkDetail: async (_nodeId, wid) => ({
+        ok: true,
+        detail: detailsById.get(wid)!,
+      }),
+      performWorkAction: async (_nodeId, req) => ({
+        ok: true,
+        result: {
+          ok: true,
+          action: req.action,
+          work: lowRiskWork,
+          card: makeCard(lowRiskWork),
+          unlockedWorks: [],
+          eventSeq: 1,
+          integrationResult: {
+            outcome: "awaiting_landing",
+            targetBranch: "main",
+            overlappingPaths: ["src/app.ts"],
+            message: "主工作区存在重叠改动，请保存或提交后重试合入",
+          },
+        },
+      }),
+    };
+    const snap = await baseBridge.getSnapshot();
+
+    const renderHome = async (w: WorkRecordDto) => {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkItemHomeView, {
+              key: w.id,
+              nodeId: "local",
+              workId: w.id,
+              bridgeData: snap.workByNode?.local?.bridge,
+              allWorks: [w],
+              sessions: [],
+              hostWorkspaces: [
+                { id: "ws-git", project: "metis", cwd: "/tmp/repo", isGitRepo: true },
+              ],
+              installedPacks: snap.workByNode?.local?.bridge?.installedPacks ?? ["code_workspace"],
+              onBack: () => {},
+              onSelectWork: () => {},
+              onRequestFriction: (action, _w, _c, opts) => {
+                frictionCalls.push({ action, opts: opts as Record<string, unknown> | undefined });
+              },
+            }),
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    // 1. High-risk in-place work: toggling commit opt-in and clicking Approve forwards commitInPlace through onRequestFriction!
+    await renderHome(inPlaceHighRiskWork);
+    const commitToggle = container.querySelector(
+      '[data-testid="work-inplace-commit-toggle"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(commitToggle, "expected in-place commit opt-in toggle on in-place review work");
+    await act(async () => {
+      commitToggle!.click();
+      await Promise.resolve();
+    });
+    const approveBtn = container.querySelector(
+      '[data-testid="work-stage-bar-approve-page"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(approveBtn);
+    await act(async () => {
+      approveBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(frictionCalls.length, 1);
+    assert.equal(frictionCalls[0]!.action, "approve");
+    assert.equal(frictionCalls[0]!.opts?.commitInPlace, true);
+
+    // 2. High-risk awaiting_landing work: clicking retry landing gates through onRequestFriction("land_integration")!
+    await renderHome(awaitingHighRiskWork);
+    const retryBtn = container.querySelector(
+      '[data-testid="work-retry-landing-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(retryBtn, "expected retry landing button on awaiting_landing banner");
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(frictionCalls.length, 2);
+    assert.equal(frictionCalls[1]!.action, "land_integration");
+
+    // 3. Low-risk approve returning awaiting_landing displays honest deferred notice (NOT "已确认通过并归档完成")!
+    await renderHome(lowRiskWork);
+    const lowApproveBtn = container.querySelector(
+      '[data-testid="work-stage-bar-approve-page"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(lowApproveBtn);
+    await act(async () => {
+      lowApproveBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const text = container.textContent ?? "";
+    assert.ok(text.includes("主工作区存在重叠改动，请保存或提交后重试合入"));
+    assert.equal(text.includes("已确认通过并归档完成"), false);
+
+    // 4. Round 3 M1 regression: buildFrictionChecklist("land_integration", highRiskCard) matches primary requiresChecklist 1:1!
+    const { buildFrictionChecklist } = await import(
+      "../renderer/components/work-view-utils.ts"
+    );
+    const landChecklist = buildFrictionChecklist(
+      "land_integration",
+      makeHighRiskCard(awaitingHighRiskWork),
+    );
+    assert.deepEqual(landChecklist, ["已确认不可逆影响"]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});

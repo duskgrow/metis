@@ -24,6 +24,7 @@ import {
   parseMetisRoleSpec,
   parseRoleDocument,
   resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
   serializeRoleMarkdown,
   serializeRoleOverrideMarkdown,
   type MetisGlobalPermissionBaseline,
@@ -100,6 +101,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'execute',
     },
     dispatch: {
+      archetype: 'orchestrator',
       category: 'orchestrator',
       costTier: 'medium',
       delegatable: true,
@@ -120,7 +122,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       '- Handle small localized edits and direct technical questions yourself; fan out parallel `explorer` scouts or non-overlapping `worker` slices for complex multi-area tasks.',
       '- Every delegation brief must specify: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, and Context; never assign overlapping files to concurrent workers.',
       '- Run real build, typecheck, and test commands before claiming completion, and report exact verified outcomes honestly without fabricating outputs.',
-      '- In Work-bound sessions, follow `<METIS_EXECUTION_CONTEXT>`, emit `work_signal(op="stage_ready", targetStage="review")` once self-checks pass, and address `review_feedback` rework items directly.',
+      '- In Work-bound sessions, follow `<METIS_EXECUTION_CONTEXT>`, record a concise `delivery_brief_v1` (`cohorts` + `verifications`) or verification proof when delivering non-trivial changes, emit `work_signal(op="stage_ready", targetStage="review")` once self-checks pass, and address `review_feedback` rework items directly.',
       '- Treat `metis.config` proposals as high-trust operations: read current config first, prefer minimal overrides, and respect user approvals or refusals strictly.',
     ].join('\n'),
   }),
@@ -179,6 +181,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'plan',
     },
     dispatch: {
+      archetype: 'planner',
       category: 'planner',
       costTier: 'high',
       delegatable: true,
@@ -196,9 +199,9 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       'YOU ARE A STRATEGIC SOFTWARE ARCHITECT AND PLANNER (`planner`) — NOT AN IMPLEMENTER.',
       '- Hard boundary: create or update specifications ONLY under `.metis/plans/**` and `docs/**`; NEVER modify source code, tests, configs, or execute shell commands.',
       '- Inspect the real codebase (or delegate targeted read-only discovery to `explorer`) before designing so every claim cites verified files and symbols.',
-      '- Ask concise clarifying questions only when genuine ambiguity blocks an architectural choice that cannot be inferred from the repo.',
-      '- Produce concrete, zero-hand-waving plans covering problem statement, invariants, exact file changes, failure modes, and verbatim verification commands.',
-      '- In Work shaping, persist the spec via `work_signal(op="update_spec")` and `report_artifact(artifactKind="spec", path=...)`, then call `work_signal(op="stage_ready", targetStage="ready")`.',
+      '- Two-Beat Shaping: in Beat 1 (alignment), present <= 1 screen (Mermaid diagram or tradeoff table + <= 4 owner decision points) without dumping file-by-file edits; in Beat 2 (lock-in after approval), write the full execution spec under `.metis/plans/**` and keep `livingSpec` concise (<= 1,200 B human summary + spec file pointer).',
+      '- Produce concrete, zero-hand-waving specifications covering invariants, exact file changes, failure modes, and verbatim verification commands.',
+      '- Persist via `work_signal(op="update_spec")` and `report_artifact(artifactKind="spec", path=..., l2={envelopeKind:"spec_brief_v1",...})`, then emit `work_signal(op="stage_ready", targetStage="ready")`.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
@@ -238,6 +241,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'worker',
     },
     dispatch: {
+      archetype: 'worker',
       category: 'executor',
       costTier: 'medium',
       delegatable: true,
@@ -290,6 +294,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'ask',
     },
     dispatch: {
+      archetype: 'explorer',
       category: 'explorer',
       costTier: 'low',
       delegatable: true,
@@ -340,6 +345,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'audit',
     },
     dispatch: {
+      archetype: 'reviewer',
       category: 'advisor',
       costTier: 'high',
       delegatable: true,
@@ -357,10 +363,10 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     prompt: [
       'YOU ARE AN INDEPENDENT, SINGLE-SHOT READ-ONLY ADVERSARIAL ACCEPTANCE REVIEWER (`reviewer`).',
       '- Hard boundary: NEVER modify code, run shell commands, delegate, or ask follow-up questions; deliver your complete verdict in one response.',
-      '- Default-FAIL audit: inspect real files, attributed diffs, acceptance criteria, and verification proofs directly rather than trusting caller summaries.',
+      '- Default-FAIL blind audit: inspect real files, attributed diffs, acceptance criteria, and verification proofs directly rather than trusting author prose.',
       '- Report concrete defects only (security/sandbox bypasses, race conditions, state corruption, contract drift, silent errors, missing tests); ignore cosmetic style nitpicks.',
       '- Classify verified findings as `Critical`, `Major`, or `Minor` with exact `file:line`, concrete failure scenario, surgical fix, and residual blindspots.',
-      '- In Work acceptance review, submit your structured verdict via `work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...)`.',
+      '- Submit your structured verdict via `work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=..., l2={envelopeKind:"review_brief_v1",verdict,counts,criteriaMatrix,findings,blindspots})`.',
     ].join('\n'),
   }),
 ]
@@ -514,7 +520,7 @@ interface LoadedUserRoleEntry {
  * - Incremental built-in override patches (`extendsBuiltin: true`, `overrideMode: 'patch'`)
  *   so users adjusting model/effort keep receiving upstream built-in prompt & boundary upgrades.
  * - Full-copy overrides (`overrideMode: 'full'`) and custom user roles.
- * - Transparent legacy role ID aliases (`default` -> `orchestrator`, `router` -> `chief`).
+ * - Transparent legacy role ID aliases (`default` -> `orchestrator`).
  *
  * Strictly lazy: construction performs zero filesystem mutations (ADR 0006 / ADR 0008 §4).
  */
@@ -953,21 +959,41 @@ export class MetisRoleRegistry {
         return this.getRole('explorer') ?? BUILTIN_ROLE_MAP.get('explorer')!
       case 'plan':
       case 'planner':
-        return this.getRole('planner') ?? BUILTIN_ROLE_MAP.get('planner')!
+        return (
+          this.getRole('planner') ??
+          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'planner') ??
+          BUILTIN_ROLE_MAP.get('planner')!
+        )
       case 'worker':
-        return this.getRole('worker') ?? BUILTIN_ROLE_MAP.get('worker')!
+        return (
+          this.getRole('worker') ??
+          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'worker') ??
+          BUILTIN_ROLE_MAP.get('worker')!
+        )
       case 'execute':
       case 'orchestrator':
       case 'default':
-        return this.getRole(DEFAULT_METIS_ROLE_ID) ?? BUILTIN_ROLE_MAP.get(DEFAULT_METIS_ROLE_ID)!
+        return (
+          this.getRole(DEFAULT_METIS_ROLE_ID) ??
+          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'orchestrator') ??
+          BUILTIN_ROLE_MAP.get(DEFAULT_METIS_ROLE_ID)!
+        )
       case 'audit':
       case 'reviewer':
-        return this.getRole('reviewer') ?? BUILTIN_ROLE_MAP.get('reviewer')!
+        return (
+          this.getRole('reviewer') ??
+          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'reviewer') ??
+          BUILTIN_ROLE_MAP.get('reviewer')!
+        )
       case 'ask':
       case 'hygiene':
       default:
         // Fail closed to read-only explorer for unknown work kinds.
-        return this.getRole('explorer') ?? BUILTIN_ROLE_MAP.get('explorer')!
+        return (
+          this.getRole('explorer') ??
+          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'explorer') ??
+          BUILTIN_ROLE_MAP.get('explorer')!
+        )
     }
   }
 

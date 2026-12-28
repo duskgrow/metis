@@ -57,6 +57,51 @@ const MAX_SHOW_RESPONSE_BYTES = 4096
 const MAX_INLINE_ARTIFACT_CONTENT_BYTES = 128 * 1024
 const MAX_FILE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 const MAX_RECALL_ARTIFACT_BYTES = 65_536
+const MAX_ARTIFACT_L2_DETAIL_BYTES = 32 * 1024
+const MAX_ARTIFACT_L1_SUMMARY_CHARS = 100
+
+function normalizeArtifactL1Summary(raw: string, maxChars = MAX_ARTIFACT_L1_SUMMARY_CHARS): string {
+  const collapsed = raw
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:summary|abstract|tl;?dr|overview|总结|摘要|概述)\s*[:：-]\s*/i, '')
+    .trim()
+  if (collapsed.length === 0) return ''
+  const chars = Array.from(collapsed)
+  if (chars.length <= maxChars) return collapsed
+  return `${chars.slice(0, Math.max(8, maxChars - 1)).join('').trimEnd()}…`
+}
+
+function parseOptionalArtifactL2Detail(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      'Artifact field "l2" must be a plain JSON object',
+      { op: 'report_artifact' },
+    )
+  }
+  let serialized: string
+  try {
+    serialized = JSON.stringify(raw)
+  } catch (err) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `Artifact field "l2" is not JSON-serializable: ${err instanceof Error ? err.message : String(err)}`,
+      { op: 'report_artifact' },
+    )
+  }
+  const byteLen = Buffer.byteLength(serialized, 'utf8')
+  if (byteLen > MAX_ARTIFACT_L2_DETAIL_BYTES) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `Artifact field "l2" (${byteLen} B) exceeds limit (${MAX_ARTIFACT_L2_DETAIL_BYTES} B)`,
+      { op: 'report_artifact', maxBytes: MAX_ARTIFACT_L2_DETAIL_BYTES },
+    )
+  }
+  return JSON.parse(serialized) as Record<string, unknown>
+}
 const WORK_SIGNAL_V2_OP_SET: ReadonlySet<string> = new Set<string>(WORK_SIGNAL_V2_OPS)
 
 export function normalizeMcpActor(
@@ -785,7 +830,7 @@ export function createWorkMcpServer(
         const l1Summary =
           asOptionalString(args.summary ?? data.l1Summary ?? data.l1) ??
           (content ? content.slice(0, 160) : title)
-        const l2Detail = asRecord(data.l2Detail ?? data.l2)
+        const l2Detail = parseOptionalArtifactL2Detail(args.l2 ?? data.l2Detail ?? data.l2) ?? {}
         const stage = asEnum<WorkStatus>(data.stage, WORK_STATUSES, 'artifact stage')
         const encoding = asEnum<ArtifactEncoding>(
           data.encoding,
@@ -1555,6 +1600,17 @@ export function createWorkMcpServer(
           relPath ??
           (summary ? truncateUtf8(summary, 80) : `${artifactKind} artifact`)
         const effectiveSummary = summary || effectiveTitle
+        const normalizedL1Summary =
+          normalizeArtifactL1Summary(effectiveSummary) || truncateUtf8(effectiveTitle, 100)
+        const callerL2Detail = parseOptionalArtifactL2Detail(
+          args.l2 ?? args.l2Detail ?? payload.l2 ?? payload.l2Detail,
+        )
+        const mergedL2Detail: Record<string, unknown> = {
+          ...(callerL2Detail ?? {}),
+          ...(verdict ? { verdict } : {}),
+          ...(relPath ? { path: relPath } : {}),
+          summary: effectiveSummary,
+        }
         const effectiveSourceRef = sourceRef ?? (relPath ? `file:${relPath}` : undefined)
         const casContent = content ?? effectiveSummary
 
@@ -1575,12 +1631,8 @@ export function createWorkMcpServer(
                 kind: artifactKind,
                 title: effectiveTitle,
                 content: casContent,
-                l1Summary: truncateUtf8(effectiveSummary, 240),
-                l2Detail: {
-                  ...(verdict ? { verdict } : {}),
-                  ...(relPath ? { path: relPath } : {}),
-                  summary: effectiveSummary,
-                },
+                l1Summary: normalizedL1Summary,
+                l2Detail: mergedL2Detail,
                 originRoleId: effectiveRoleId,
                 mimeType: mimeType ?? 'text/markdown',
                 sourceRef: effectiveSourceRef,

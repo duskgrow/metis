@@ -1610,4 +1610,220 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     assert.ok(feedbackCtx.text.includes('Reject work_mutate(artifact) kind=review for non-reviewer'))
     assert.ok(feedbackCtx.text.includes('dist/output.json'))
   })
+
+  it('M2: persists structured l2 envelopes on report_artifact, normalizes L1 <= 100 chars, and appends L3 spec pointer in LIVING_SPEC', async (t) => {
+    const cleanup = createLifoCleanup(t)
+    const dataDir = createTempDir(cleanup)
+    const kernel = createWorkKernel({
+      dataDir,
+      clock: createTestClock(),
+      idGen: createSequentialIdGen(),
+    })
+    cleanup.add(() => kernel.close())
+    const created = await kernel.createWork({
+      title: 'Long spec pointer test',
+      livingSpec: `${'Architecture decision detail. '.repeat(60)}TAIL_MARKER`,
+      actor: 'human',
+    })
+    const plannerServer = createWorkMcpServer(kernel, {
+      role: 'planner',
+      boundWorkId: created.work.id,
+      actor: 'mcp:session:planner',
+    })
+    const res = (await plannerServer.callTool('work_signal', {
+      op: 'report_artifact',
+      workId: created.work.id,
+      artifactKind: 'spec',
+      title: 'Approved Architecture Spec',
+      summary: `总结：\n  ${'精简摘要内容'.repeat(25)}`,
+      content: '# Full L3 Spec\nDetailed file-by-file contract.',
+      l2: {
+        envelopeKind: 'spec_brief_v1',
+        goal: '实现渐进交付卡片',
+        affectedModules: ['packages/protocol', 'apps/desktop'],
+        keyDecisions: [{ topic: '存储', decision: '复用 Schema v4 l2_detail_json' }],
+      },
+    })) as { artifact: { id: string; l1Summary: string; l2Detail: Record<string, unknown> } }
+
+    assert.ok(Array.from(res.artifact.l1Summary).length <= 100)
+    assert.equal(res.artifact.l1Summary.includes('\n'), false)
+    assert.equal(res.artifact.l1Summary.startsWith('总结'), false)
+    assert.equal(res.artifact.l2Detail.envelopeKind, 'spec_brief_v1')
+
+    const ctx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'orchestrator',
+      kind: 'work_snapshot',
+    })
+    assert.ok(
+      ctx.text.includes(`work_recall(op="artifact", targetId="${res.artifact.id}", layer="l3")`),
+      'LIVING_SPEC must include explicit L3 spec recall pointer even when livingSpec is truncated',
+    )
+  })
+
+  it('M4: strips author self-praise and non-objective notes in blind reviewer context and adapts directives by sizingTier', async (t) => {
+    const cleanup = createLifoCleanup(t)
+    const dataDir = createTempDir(cleanup)
+    const kernel = createWorkKernel({
+      dataDir,
+      clock: createTestClock(),
+      idGen: createSequentialIdGen(),
+    })
+    cleanup.add(() => kernel.close())
+    const created = await kernel.createWork({
+      title: 'Blind review & sizing tier test',
+      status: 'review',
+      sizingTier: 'atomic',
+      livingSpec: 'Fix off-by-one bug in parser.',
+      acceptance: ['Unit tests pass'],
+      traits: {
+        lastStageReady: {
+          summary: 'AUTHOR_SELF_PRAISE: Everything is flawless and tested perfectly!',
+          targetStage: 'review',
+          emittedAt: '2026-12-28T00:00:00.000Z',
+        },
+      },
+      actor: 'human',
+    })
+    kernel.recordArtifact({
+      workId: created.work.id,
+      kind: 'note',
+      title: 'Author defense note',
+      content: 'Why my code is totally fine',
+      l1Summary: 'AUTHOR_NOTE_SPIN',
+      actor: 'mcp:session:orch',
+    })
+    kernel.recordArtifact({
+      workId: created.work.id,
+      kind: 'diff',
+      title: 'Attributed diff',
+      content: '+fix line',
+      l1Summary: 'DIFF_EVIDENCE_OBJECTIVE',
+      actor: 'system:artifact_bridge',
+    })
+
+    // Blind reviewer MUST NOT receive author self-praise handoff, lastStageReady, or author note
+    const reviewerCtx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'reviewer',
+      archetype: 'reviewer',
+      kind: 'work_snapshot',
+      handoffSummary: 'AUTHOR_HANDOFF_PRAISE: Trust me, ship it!',
+    })
+    assert.equal(reviewerCtx.text.includes('AUTHOR_SELF_PRAISE'), false)
+    assert.equal(reviewerCtx.text.includes('AUTHOR_HANDOFF_PRAISE'), false)
+    assert.equal(reviewerCtx.text.includes('AUTHOR_NOTE_SPIN'), false)
+    assert.ok(reviewerCtx.text.includes('DIFF_EVIDENCE_OBJECTIVE'))
+    assert.ok(reviewerCtx.text.includes('Blind independent read-only audit'))
+
+    // Non-reviewer orchestrator DOES receive sizing=atomic directive & handoff summary
+    const orchCtx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'orchestrator',
+      archetype: 'orchestrator',
+      kind: 'work_snapshot',
+      handoffSummary: 'Handoff context preserved for orchestrator',
+    })
+    assert.ok(orchCtx.text.includes('sizing=atomic'))
+    assert.ok(orchCtx.text.includes('Sizing `atomic`'))
+    assert.ok(orchCtx.text.includes('Handoff context preserved for orchestrator'))
+
+    // M2 regression: [STAGE_DIRECTIVE] 480B budget preserves full tail of reviewer,
+    // integration_rebase (with long branch name), and shaping+epic directives without truncation.
+    assert.ok(
+      reviewerCtx.text.includes('l2={envelopeKind:"review_brief_v1",...}).'),
+      'reviewer STAGE_DIRECTIVE tail must not be truncated',
+    )
+    const rebaseCtx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'orchestrator',
+      archetype: 'orchestrator',
+      kind: 'integration_rebase',
+      integrationRebase: {
+        attempt: 1,
+        maxAttempts: 2,
+        targetBranch: 'release/v2.1-stabilization-branch',
+        conflictPaths: ['packages/work-core/src/scheduler/context.ts'],
+      },
+    })
+    assert.ok(
+      rebaseCtx.text.includes('NEVER touch the main worktree or delete this worktree.'),
+      'integration_rebase STAGE_DIRECTIVE safety rule tail must not be truncated',
+    )
+
+    const epicWork = (
+      await kernel.createWork({
+        title: 'Epic architecture work',
+        status: 'shaping',
+        sizingTier: 'epic',
+        actor: 'human',
+      })
+    ).work
+    const epicSpec = kernel.recordArtifact({
+      workId: epicWork.id,
+      kind: 'spec',
+      title: 'Canonical Epic Spec',
+      content: '# Full Epic Spec\nDetailed invariants...',
+      l1Summary: 'Epic 完整规格',
+      actor: 'mcp:planner',
+    })
+    // Record 10 newer fresh non-spec artifacts so `epicSpec` falls outside top-8 fresh artifacts
+    for (let i = 0; i < 10; i += 1) {
+      kernel.recordArtifact({
+        workId: epicWork.id,
+        kind: 'note',
+        title: `Extra note ${i}`,
+        content: `Note body ${i}`,
+        l1Summary: `Note ${i}`,
+        actor: 'mcp:planner',
+      })
+    }
+    const epicCtx = compileSessionWorkContext(kernel.repo, epicWork.id, {
+      roleId: 'planner',
+      archetype: 'planner',
+      kind: 'work_snapshot',
+    })
+    assert.ok(
+      epicCtx.text.includes('propose_split'),
+      'shaping+epic STAGE_DIRECTIVE tail must preserve propose_split guidance',
+    )
+    assert.ok(
+      epicCtx.text.includes(`work_recall(op="artifact", targetId="${epicSpec.id}", layer="l3")`),
+      'LIVING_SPEC must keep L3 spec pointer even when >8 newer fresh artifacts exist',
+    )
+
+    // Round 3 M2 regression: explicit `archetype` strictly preempts stale legacy `workRole`
+    // in BOTH resolveWorkToolPolicy and compileSessionWorkContext (zero policy/blind-review split-brain).
+    const retypedWorkerPolicy = resolveWorkToolPolicy({
+      id: 'reviewer-custom',
+      archetype: 'worker',
+      workRole: 'audit',
+      sandbox: 'workspace-write',
+      capabilities: ['work.read', 'work.signal'],
+    })
+    assert.equal(retypedWorkerPolicy.canWriteReviewArtifact, false)
+    assert.equal(retypedWorkerPolicy.artifactKinds.includes('review'), false)
+
+    const retypedExplorerPolicy = resolveWorkToolPolicy({
+      id: 'planner-custom',
+      archetype: 'explorer',
+      workRole: 'plan',
+      sandbox: 'read-only',
+      capabilities: ['work.read', 'work.signal'],
+    })
+    assert.equal(retypedExplorerPolicy.canUpdateSpecInShaping, false)
+
+    const retypedWorkerCtx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'reviewer-custom',
+      archetype: 'worker',
+      workRole: 'audit',
+      kind: 'work_snapshot',
+      handoffSummary: 'WORKER_HANDOFF_MUST_SURVIVE',
+    })
+    assert.ok(
+      retypedWorkerCtx.text.includes('WORKER_HANDOFF_MUST_SURVIVE'),
+      'explicit archetype=worker must preempt stale workRole=audit and preserve handoffSummary',
+    )
+    assert.equal(
+      retypedWorkerCtx.text.includes('Blind independent read-only audit'),
+      false,
+      'explicit archetype=worker must NOT receive blind reviewer audit directive',
+    )
+  })
 })

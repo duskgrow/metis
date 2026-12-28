@@ -1,4 +1,8 @@
-import type { HostSessionOrigin, MetisRoleSpec } from '@metis/protocol'
+import {
+  resolveMetisRoleArchetype,
+  type HostSessionOrigin,
+  type MetisRoleSpec,
+} from '@metis/protocol'
 import {
   resolveWorkToolPolicy,
   type McpVerb,
@@ -65,8 +69,10 @@ export function resolveWorkToolPolicyForMetisRole(
     const canSignal = capSet.has('work.signal') && dshPermitsSignal
     const canMutate = capSet.has('work.mutate') && dshPermitsMutate
 
+    const archetype = resolveMetisRoleArchetype(role)
     const descriptor: WorkToolRoleDescriptor = {
       roleId: role.id,
+      archetype,
       workRole: role.runtime?.workRole ?? null,
       sandbox: role.permissions.sandbox,
       capabilities: effectiveCapabilities,

@@ -228,6 +228,9 @@ export const WORK_LIVE_EXECUTION_STATES = [
   'needs_input',
   'auditing',
   'awaiting_human',
+  'integrating',
+  'awaiting_landing',
+  'merge_conflict',
   'paused',
   'stalled',
   'failed',
@@ -245,6 +248,8 @@ export const WORK_STOP_REASONS = [
   'ready_for_review',
   'needs_input',
   'waiting_approval',
+  'awaiting_landing',
+  'merge_conflict',
   'stalled',
   'user_paused',
   'error',
@@ -385,6 +390,7 @@ export const WORK_ACTION_TYPES = [
   'override_block',
   'materialize_split',
   'reawaken',
+  'land_integration',
 ] as const
 
 export type WorkActionType = (typeof WORK_ACTION_TYPES)[number]
@@ -539,6 +545,9 @@ export interface WorkWorkspaceCapabilitiesDto {
   readonly supportsDiff: boolean
   readonly supportsPublishReview: boolean
   readonly supportsConcurrentWriteLeases: boolean
+  readonly supportsCheckpointCommit?: boolean
+  readonly supportsIsolatedIntegration?: boolean
+  readonly supportsMergeBaseDiff?: boolean
 }
 
 export interface WorkExecutionLeaseDto {
@@ -704,6 +713,325 @@ export interface WorkArtifactCasContentDto {
   readonly contentHash: string
   readonly encoding?: 'utf8' | 'base64'
   readonly mimeType?: string
+}
+
+// ---------------------------------------------------------------------------
+// Structured L2 Artifact Envelopes (Work OS v2.1 Progressive Deliverables)
+// ---------------------------------------------------------------------------
+
+export const WORK_ARTIFACT_L2_ENVELOPE_KINDS = [
+  'spec_brief_v1',
+  'delivery_brief_v1',
+  'review_brief_v1',
+] as const
+export type WorkArtifactL2EnvelopeKind = (typeof WORK_ARTIFACT_L2_ENVELOPE_KINDS)[number]
+
+export interface SpecBriefL2Decision {
+  readonly topic: string
+  readonly decision: string
+  readonly tradeoff?: string
+}
+
+export interface SpecBriefL2Envelope {
+  readonly envelopeKind: 'spec_brief_v1'
+  readonly goal: string
+  readonly sizingTier?: WorkSizingTier
+  readonly affectedModules: readonly string[]
+  readonly mermaidDiagram?: string
+  readonly keyDecisions: readonly SpecBriefL2Decision[]
+  readonly nonGoals?: readonly string[]
+  readonly blindspots?: readonly string[]
+  readonly executionSpecArtifactId?: string
+}
+
+export interface DeliveryBriefL2Cohort {
+  readonly title: string
+  readonly intent: string
+  readonly paths: readonly string[]
+  readonly risk?: 'low' | 'medium' | 'high'
+}
+
+export interface DeliveryBriefL2Verification {
+  readonly command: string
+  readonly passed: boolean
+  readonly summary: string
+}
+
+export interface DeliveryBriefL2Envelope {
+  readonly envelopeKind: 'delivery_brief_v1'
+  readonly filesChanged: number
+  readonly insertions: number
+  readonly deletions: number
+  readonly cohorts: readonly DeliveryBriefL2Cohort[]
+  readonly verifications: readonly DeliveryBriefL2Verification[]
+  readonly deviations?: readonly string[]
+  readonly residualRisks?: readonly string[]
+}
+
+export interface ReviewBriefL2Criterion {
+  readonly criterion: string
+  readonly status: 'verified' | 'attention' | 'failed'
+  readonly evidence?: string
+}
+
+export interface ReviewBriefL2Finding {
+  readonly severity: 'critical' | 'major' | 'minor'
+  readonly title: string
+  readonly location?: string
+  readonly scenario: string
+  readonly fix: string
+}
+
+export interface ReviewBriefL2Envelope {
+  readonly envelopeKind: 'review_brief_v1'
+  readonly verdict: 'approved' | 'changes_requested' | 'ambiguous'
+  readonly counts: {
+    readonly critical: number
+    readonly major: number
+    readonly minor: number
+  }
+  readonly criteriaMatrix: readonly ReviewBriefL2Criterion[]
+  readonly findings: readonly ReviewBriefL2Finding[]
+  readonly blindspots?: readonly string[]
+  readonly round?: number
+  readonly maxRounds?: number
+}
+
+export type WorkArtifactL2Envelope =
+  | SpecBriefL2Envelope
+  | DeliveryBriefL2Envelope
+  | ReviewBriefL2Envelope
+
+function readTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function readStringArray(value: unknown, maxItems = 32): readonly string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    const s = readTrimmedString(item)
+    if (s) out.push(s)
+    if (out.length >= maxItems) break
+  }
+  return out
+}
+
+function readFiniteNonNegInt(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value)
+  }
+  return fallback
+}
+
+/**
+ * Pure, zero-throw parser for structured Work OS v2.1 `artifacts.l2_detail_json`
+ * envelopes (`spec_brief_v1`, `delivery_brief_v1`, `review_brief_v1`).
+ * Legacy or malformed objects cleanly return `null` so UI falls back safely.
+ */
+export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelope | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const envelopeKind = rec.envelopeKind
+
+  if (envelopeKind === 'spec_brief_v1') {
+    const goal = readTrimmedString(rec.goal) ?? readTrimmedString(rec.summary)
+    if (!goal) return null
+    const sizingTier = parseWorkSizingTier(rec.sizingTier)
+    const affectedModules = readStringArray(rec.affectedModules, 24)
+    const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
+    const rawDecisions = Array.isArray(rec.keyDecisions) ? rec.keyDecisions : []
+    const keyDecisions: SpecBriefL2Decision[] = []
+    for (const d of rawDecisions) {
+      if (typeof d !== 'object' || d === null || Array.isArray(d)) continue
+      const dRec = d as Record<string, unknown>
+      const topic = readTrimmedString(dRec.topic)
+      const decision = readTrimmedString(dRec.decision)
+      if (!topic || !decision) continue
+      const tradeoff = readTrimmedString(dRec.tradeoff)
+      keyDecisions.push({
+        topic,
+        decision,
+        ...(tradeoff ? { tradeoff } : {}),
+      })
+      if (keyDecisions.length >= 16) break
+    }
+    const nonGoals = readStringArray(rec.nonGoals, 16)
+    const blindspots = readStringArray(rec.blindspots, 16)
+    const executionSpecArtifactId = readTrimmedString(rec.executionSpecArtifactId)
+    return {
+      envelopeKind: 'spec_brief_v1',
+      goal,
+      ...(sizingTier ? { sizingTier } : {}),
+      affectedModules,
+      ...(mermaidDiagram ? { mermaidDiagram } : {}),
+      keyDecisions,
+      ...(nonGoals.length > 0 ? { nonGoals } : {}),
+      ...(blindspots.length > 0 ? { blindspots } : {}),
+      ...(executionSpecArtifactId ? { executionSpecArtifactId } : {}),
+    }
+  }
+
+  if (envelopeKind === 'delivery_brief_v1') {
+    const filesChanged = readFiniteNonNegInt(rec.filesChanged, 0)
+    const insertions = readFiniteNonNegInt(rec.insertions, 0)
+    const deletions = readFiniteNonNegInt(rec.deletions, 0)
+    const rawCohorts = Array.isArray(rec.cohorts) ? rec.cohorts : []
+    const cohorts: DeliveryBriefL2Cohort[] = []
+    for (const c of rawCohorts) {
+      if (typeof c !== 'object' || c === null || Array.isArray(c)) continue
+      const cRec = c as Record<string, unknown>
+      const title = readTrimmedString(cRec.title)
+      const intent = readTrimmedString(cRec.intent)
+      const paths = readStringArray(cRec.paths, 40)
+      if (!title || !intent) continue
+      const risk =
+        cRec.risk === 'low' || cRec.risk === 'medium' || cRec.risk === 'high'
+          ? cRec.risk
+          : undefined
+      cohorts.push({
+        title,
+        intent,
+        paths,
+        ...(risk ? { risk } : {}),
+      })
+      if (cohorts.length >= 20) break
+    }
+    const rawVerifs = Array.isArray(rec.verifications) ? rec.verifications : []
+    const verifications: DeliveryBriefL2Verification[] = []
+    for (const v of rawVerifs) {
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) continue
+      const vRec = v as Record<string, unknown>
+      const command = readTrimmedString(vRec.command)
+      const summary = readTrimmedString(vRec.summary) ?? ''
+      if (!command || typeof vRec.passed !== 'boolean') continue
+      verifications.push({
+        command,
+        passed: vRec.passed,
+        summary,
+      })
+      if (verifications.length >= 20) break
+    }
+    const deviations = readStringArray(rec.deviations, 16)
+    const residualRisks = readStringArray(rec.residualRisks, 16)
+    if (filesChanged === 0 && cohorts.length === 0 && verifications.length === 0) {
+      return null
+    }
+    return {
+      envelopeKind: 'delivery_brief_v1',
+      filesChanged,
+      insertions,
+      deletions,
+      cohorts,
+      verifications,
+      ...(deviations.length > 0 ? { deviations } : {}),
+      ...(residualRisks.length > 0 ? { residualRisks } : {}),
+    }
+  }
+
+  if (envelopeKind === 'review_brief_v1') {
+    const verdict =
+      rec.verdict === 'approved' ||
+      rec.verdict === 'changes_requested' ||
+      rec.verdict === 'ambiguous'
+        ? rec.verdict
+        : null
+    if (!verdict) return null
+    const rawFindings = Array.isArray(rec.findings) ? rec.findings : []
+    const findings: ReviewBriefL2Finding[] = []
+    for (const f of rawFindings) {
+      if (typeof f !== 'object' || f === null || Array.isArray(f)) continue
+      const fRec = f as Record<string, unknown>
+      const sevRaw = typeof fRec.severity === 'string' ? fRec.severity.trim().toLowerCase() : ''
+      const severity =
+        sevRaw === 'critical' || sevRaw === 'major' || sevRaw === 'minor' ? sevRaw : null
+      const title = readTrimmedString(fRec.title)
+      const scenario = readTrimmedString(fRec.scenario)
+      const fix = readTrimmedString(fRec.fix)
+      if (!severity || !title || !scenario || !fix) continue
+      const location = readTrimmedString(fRec.location)
+      findings.push({
+        severity,
+        title,
+        ...(location ? { location } : {}),
+        scenario,
+        fix,
+      })
+      if (findings.length >= 30) break
+    }
+    const rawCounts =
+      typeof rec.counts === 'object' && rec.counts !== null && !Array.isArray(rec.counts)
+        ? (rec.counts as Record<string, unknown>)
+        : null
+    const derivedCritical = findings.filter((f) => f.severity === 'critical').length
+    const derivedMajor = findings.filter((f) => f.severity === 'major').length
+    const derivedMinor = findings.filter((f) => f.severity === 'minor').length
+    const counts = {
+      critical: rawCounts ? readFiniteNonNegInt(rawCounts.critical, derivedCritical) : derivedCritical,
+      major: rawCounts ? readFiniteNonNegInt(rawCounts.major, derivedMajor) : derivedMajor,
+      minor: rawCounts ? readFiniteNonNegInt(rawCounts.minor, derivedMinor) : derivedMinor,
+    }
+    const rawCriteria = Array.isArray(rec.criteriaMatrix) ? rec.criteriaMatrix : []
+    const criteriaMatrix: ReviewBriefL2Criterion[] = []
+    for (const c of rawCriteria) {
+      if (typeof c !== 'object' || c === null || Array.isArray(c)) continue
+      const cRec = c as Record<string, unknown>
+      const criterion = readTrimmedString(cRec.criterion)
+      const status =
+        cRec.status === 'verified' || cRec.status === 'attention' || cRec.status === 'failed'
+          ? cRec.status
+          : null
+      if (!criterion || !status) continue
+      const evidence = readTrimmedString(cRec.evidence)
+      criteriaMatrix.push({
+        criterion,
+        status,
+        ...(evidence ? { evidence } : {}),
+      })
+      if (criteriaMatrix.length >= 24) break
+    }
+    const blindspots = readStringArray(rec.blindspots, 16)
+    const round =
+      typeof rec.round === 'number' && Number.isFinite(rec.round) && rec.round > 0
+        ? Math.trunc(rec.round)
+        : undefined
+    const maxRounds =
+      typeof rec.maxRounds === 'number' && Number.isFinite(rec.maxRounds) && rec.maxRounds > 0
+        ? Math.trunc(rec.maxRounds)
+        : undefined
+    return {
+      envelopeKind: 'review_brief_v1',
+      verdict,
+      counts,
+      criteriaMatrix,
+      findings,
+      ...(blindspots.length > 0 ? { blindspots } : {}),
+      ...(round !== undefined ? { round } : {}),
+      ...(maxRounds !== undefined ? { maxRounds } : {}),
+    }
+  }
+
+  return null
+}
+
+/**
+ * Normalize an L1 artifact summary into a crisp single-line string <= `maxChars`
+ * codepoints, stripping redundant boilerplate prefixes (`/unslop`).
+ */
+export function normalizeWorkL1Summary(raw: string, maxChars = 100): string {
+  const collapsed = raw
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:summary|abstract|tl;?dr|overview|总结|摘要|概述)\s*[:：-]\s*/i, '')
+    .trim()
+  if (collapsed.length === 0) return ''
+  const chars = Array.from(collapsed)
+  const cap = Math.max(8, Math.trunc(maxChars))
+  if (chars.length <= cap) return collapsed
+  return `${chars.slice(0, cap - 1).join('').trimEnd()}…`
 }
 
 export interface WorkEventDto {
@@ -1239,6 +1567,30 @@ export interface WorkActionRequest {
   readonly criterion?: string
   /** When `action === 'redirect'`, whether to automatically deliver structured feedback to the Work's top-level main session (defaults to `true` when `note` is non-empty). */
   readonly dispatchFollowup?: boolean
+  /** Explicit human opt-in for `in_place` mode: commit strictly attributed paths on `approve`. */
+  readonly commitInPlace?: boolean
+  /** Optional conventional commit message used when committing on `approve` or `land_integration`. */
+  readonly commitMessage?: string
+  /** When `true` on isolated `git_worktree` `approve`, keep the isolated branch without landing into target branch. */
+  readonly keepBranchOnly?: boolean
+}
+
+export interface WorkIntegrationOutcomeDto {
+  readonly outcome:
+    | 'passthrough'
+    | 'landed'
+    | 'rebase_triggered'
+    | 'awaiting_landing'
+    | 'merge_conflict'
+    | 'kept_branch'
+    | 'committed_in_place'
+  readonly mergeCommitSha?: string | null
+  readonly targetBranch?: string | null
+  readonly overlappingPaths?: readonly string[]
+  readonly conflictPaths?: readonly string[]
+  readonly driftPaths?: readonly string[]
+  readonly attempts?: number
+  readonly message?: string
 }
 
 export interface WorkActionResponse {
@@ -1257,6 +1609,8 @@ export interface WorkActionResponse {
   readonly deliveredToSessionId?: string | null
   /** Best-effort delivery error message if `redirect` follow-up injection failed. */
   readonly followupError?: string | null
+  /** Structured settlement/integration outcome for `approve` / `land_integration`. */
+  readonly integrationResult?: WorkIntegrationOutcomeDto
 }
 
 // 7. GET /api/metis/work/graph

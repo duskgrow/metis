@@ -114,7 +114,8 @@ describe('Metis 3-layer engine-neutral prompt stack', () => {
     const roleSection = rosterStack.sections.find((s) => s.id === 'metis-role')!
     const runtimeSection = rosterStack.sections.find((s) => s.id === 'metis-runtime-boundaries')!
     assert.match(roleSection.content, /Always verify docs before finishing\./)
-    assert.ok(runtimeSection.content.includes('| `image-gen` |'))
+    assert.ok(runtimeSection.content.includes('| `worker` | `image-gen` |'))
+    assert.ok(runtimeSection.content.includes('[archetype=orchestrator]'))
 
     // Depth-exhausted continuable subagent gets DELEGATED_SUBAGENT + DELEGATION_BUDGET_EXHAUSTED, no roster
     const exhaustedStack = composeMetisPromptStack({

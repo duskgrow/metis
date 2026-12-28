@@ -2535,6 +2535,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'work_delta',
       'review_feedback',
       'missing_outputs_nudge',
+      'integration_rebase',
     ])
     assert.deepEqual(HOST_WORK_CONTEXT_DELIVERY_MODES, [
       'pending_first_turn',

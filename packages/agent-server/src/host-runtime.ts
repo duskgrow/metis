@@ -141,7 +141,10 @@ import {
   type SlashCommandStatePatch,
   type WorkExecutionContextKind,
 } from '@metis/protocol'
-import type { SessionWorkReviewFeedbackInput } from '@metis/work-core'
+import type {
+  SessionWorkIntegrationRebaseInput,
+  SessionWorkReviewFeedbackInput,
+} from '@metis/work-core'
 import type { EnvSettingsStore } from './env-settings.ts'
 import { FastDecisionError, type FastDecisionPort } from './fast-decision-service.ts'
 import type { FastModelStore } from './fast-model-store.ts'
@@ -306,6 +309,7 @@ export interface HostSystemExecutionTurnInput {
   readonly transitionReason?: string
   readonly handoffSummary?: string
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+  readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly missingOutputs?: readonly string[]
   readonly noticeLabel?: string
   readonly noticeDetail?: string
@@ -342,6 +346,7 @@ export interface WorkSessionExecutionBridge {
     readonly transitionReason?: string
     readonly handoffSummary?: string
     readonly reviewFeedback?: SessionWorkReviewFeedbackInput
+    readonly integrationRebase?: SessionWorkIntegrationRebaseInput
     readonly missingOutputs?: readonly string[]
   }): PreparedTurnExecutionContext | null
 }
@@ -8949,6 +8954,7 @@ export class MetisHostRuntime {
         ...(input.transitionReason ? { transitionReason: input.transitionReason } : {}),
         ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
         ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
+        ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
         ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
       })
     }

@@ -1248,6 +1248,15 @@ async function dispatchWork(
         ...(typeof p.dispatchFollowup === "boolean"
           ? { dispatchFollowup: p.dispatchFollowup }
           : {}),
+        ...(typeof p.commitInPlace === "boolean"
+          ? { commitInPlace: p.commitInPlace }
+          : {}),
+        ...(strTrim(p, "commitMessage")
+          ? { commitMessage: strTrim(p, "commitMessage") }
+          : {}),
+        ...(typeof p.keepBranchOnly === "boolean"
+          ? { keepBranchOnly: p.keepBranchOnly }
+          : {}),
       };
       try {
         return ok(await workClient.performAction(req));

@@ -2679,6 +2679,35 @@
 .st-rule-match-select {
   min-width: 108px;
 }
+.st-role-archetype-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.st-role-stage-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.st-role-template-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+}
+.st-role-template-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-text-muted);
+}
+.st-role-template-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 @media (max-width: 680px) {
   .st-role-kv-grid,
   .st-defaults-grid {

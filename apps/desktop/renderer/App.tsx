@@ -2841,7 +2841,7 @@ function DesktopWorkspace({
 
   const handleRequestThreadWorkFriction = useCallback(
     (
-      action: "approve" | "compost" | "supersede" | "resolve_conflict",
+      action: "approve" | "land_integration" | "compost" | "supersede" | "resolve_conflict",
       work: WorkRecordDto,
       card?: WorkGlassBoxCardDto | null,
       opts?: {
@@ -2850,6 +2850,8 @@ function DesktopWorkspace({
         readonly reason?: string;
         readonly hostId?: string;
         readonly toStatus?: WorkStatus;
+        readonly commitInPlace?: boolean;
+        readonly commitMessage?: string;
       },
     ) => {
       const targetHostId = opts?.hostId ?? threadLinkedWorkHostId;
@@ -2868,6 +2870,8 @@ function DesktopWorkspace({
             ? { explicitChecklist: opts.explicitChecklist }
             : {}),
           ...(opts?.reason ? { reason: opts.reason } : {}),
+          ...(opts?.commitInPlace ? { commitInPlace: true } : {}),
+          ...(opts?.commitMessage ? { commitMessage: opts.commitMessage } : {}),
           candidateTargets: hostWorks.filter(
             (w) =>
               w.id !== work.id &&
@@ -2891,6 +2895,8 @@ function DesktopWorkspace({
           workId: payload.work.id,
           action: payload.action,
           ...(payload.toStatus ? { toStatus: payload.toStatus } : {}),
+          ...(payload.commitInPlace ? { commitInPlace: true } : {}),
+          ...(payload.commitMessage ? { commitMessage: payload.commitMessage } : {}),
           checkedItems: result.checkedItems,
           frictionAck: {
             confirmed: true,
@@ -2929,6 +2935,7 @@ function DesktopWorkspace({
           res.code === "INTENTIONAL_FRICTION_REQUIRED" &&
           activeSessionLinkedWork &&
           (req.action === "approve" ||
+            req.action === "land_integration" ||
             req.action === "compost" ||
             req.action === "supersede" ||
             req.action === "resolve_conflict")
@@ -2944,6 +2951,8 @@ function DesktopWorkspace({
                 ? { explicitChecklist: res.requiredChecklist }
                 : {}),
               ...(req.reason ? { reason: req.reason } : {}),
+              ...(req.commitInPlace ? { commitInPlace: true } : {}),
+              ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
               hostId: threadLinkedWorkHostId,
             },
           );

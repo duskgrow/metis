@@ -245,6 +245,145 @@ export function formatMetisRoleLabel(
   return trimmedId
 }
 
+/** Canonical 5 Work OS role archetypes (single orthogonal role classification). */
+export const METIS_ROLE_ARCHETYPES = [
+  'planner',
+  'explorer',
+  'orchestrator',
+  'worker',
+  'reviewer',
+] as const
+export type MetisRoleArchetype = (typeof METIS_ROLE_ARCHETYPES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisRoleArchetype`. */
+export function parseMetisRoleArchetype(value: unknown): MetisRoleArchetype | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim().toLowerCase()
+  return METIS_ROLE_ARCHETYPES.find((arch) => arch === trimmed)
+}
+
+/** Minimal role shape accepted by `resolveMetisRoleArchetype`. */
+export interface MetisRoleArchetypeInput {
+  readonly id?: string | null
+  readonly capabilities?: readonly string[]
+  readonly permissions?: { readonly sandbox?: string | null } | null
+  readonly runtime?: { readonly workRole?: string | null } | null
+  readonly dispatch?: {
+    readonly archetype?: string | null
+    readonly category?: string | null
+  } | null
+}
+
+/**
+ * Deterministically resolve a role's canonical archetype from:
+ * 1. Explicit `dispatch.archetype`
+ * 2. Legacy `dispatch.category` (`coordinator`/`executor`/`advisor` etc.; `'specialist'` falls through)
+ * 3. Legacy `runtime.workRole` (`plan`/`ask`/`execute`/`audit`/`worker` etc.)
+ * 4. Canonical `role.id`
+ * 5. Sandbox / capability fallback (read-only without write/media -> `'explorer'`, otherwise `'worker'`)
+ */
+export function resolveMetisRoleArchetype(
+  role: MetisRoleArchetypeInput | null | undefined,
+): MetisRoleArchetype {
+  if (!role) return 'worker'
+
+  const explicit = parseMetisRoleArchetype(role.dispatch?.archetype)
+  if (explicit) return explicit
+
+  const category =
+    typeof role.dispatch?.category === 'string'
+      ? role.dispatch.category.trim().toLowerCase()
+      : ''
+  switch (category) {
+    case 'planner':
+      return 'planner'
+    case 'explorer':
+      return 'explorer'
+    case 'orchestrator':
+    case 'coordinator':
+      return 'orchestrator'
+    case 'advisor':
+      return 'reviewer'
+    case 'executor':
+      return 'worker'
+    default:
+      break
+  }
+
+  const workRole =
+    typeof role.runtime?.workRole === 'string'
+      ? role.runtime.workRole.trim().toLowerCase()
+      : ''
+  switch (workRole) {
+    case 'plan':
+    case 'planner':
+      return 'planner'
+    case 'ask':
+    case 'explorer':
+    case 'qa':
+    case 'hygiene':
+      return 'explorer'
+    case 'execute':
+    case 'orchestrator':
+    case 'router':
+    case 'coordinator':
+    case 'classifier':
+      return 'orchestrator'
+    case 'audit':
+    case 'auditor':
+    case 'reviewer':
+      return 'reviewer'
+    case 'worker':
+      return 'worker'
+    default:
+      break
+  }
+
+  if (typeof role.id === 'string' && role.id.trim().length > 0) {
+    const canonicalId = resolveCanonicalRoleId(role.id.trim())
+    const fromId = parseMetisRoleArchetype(canonicalId)
+    if (fromId) return fromId
+  }
+
+  const sandbox =
+    typeof role.permissions?.sandbox === 'string'
+      ? role.permissions.sandbox.trim().toLowerCase()
+      : undefined
+  const caps = Array.isArray(role.capabilities) ? role.capabilities : undefined
+  if (
+    sandbox === 'read-only' &&
+    !(caps?.includes('media.generate_image') || caps?.includes('fs.write'))
+  ) {
+    return 'explorer'
+  }
+
+  return 'worker'
+}
+
+export interface MetisWorkStageBadge {
+  readonly stage: 'shaping' | 'active' | 'review' | 'any'
+  readonly label: string
+  readonly shortLabel: string
+}
+
+/** Return the Work OS stage badge associated with a canonical role archetype. */
+export function getWorkStageBadgeForArchetype(
+  archetype: MetisRoleArchetype,
+): MetisWorkStageBadge {
+  switch (archetype) {
+    case 'planner':
+      return { stage: 'shaping', label: '立项规划 · shaping', shortLabel: '规划' }
+    case 'explorer':
+      return { stage: 'any', label: '只读调研 · 全阶段', shortLabel: '调研' }
+    case 'orchestrator':
+      return { stage: 'active', label: '任务编排 · active', shortLabel: '编排' }
+    case 'worker':
+      return { stage: 'active', label: '执行专员 · active', shortLabel: '执行' }
+    case 'reviewer':
+      return { stage: 'review', label: '独立验收 · review', shortLabel: '验收' }
+  }
+}
+
 /** Canonical dispatch categories used by the dynamic delegation roster compiler. */
 export const METIS_ROLE_DISPATCH_CATEGORIES = [
   'coordinator',
@@ -276,14 +415,183 @@ export function parseMetisRoleCostTier(value: unknown): MetisRoleCostTier | unde
 }
 
 export interface MetisRoleDispatchMetadata {
+  readonly archetype?: MetisRoleArchetype
   readonly category?: MetisRoleDispatchCategory
   readonly costTier?: MetisRoleCostTier
   /** When `false`, prevents other roles from delegating to this role as a child subagent. */
   readonly delegatable?: boolean
   readonly useWhen?: readonly string[]
   readonly avoidWhen?: readonly string[]
+  readonly recommendedSkills?: readonly string[]
   readonly outputContract?: string
 }
+
+/**
+ * Engine-neutral specialist creation template (starting point for "New Role").
+ * Templates are never auto-activated into `BUILTIN_METIS_ROLES` and never
+ * hardcode provider/engine affinity (ADR 0008).
+ */
+export interface MetisRoleSpecialistTemplate {
+  readonly templateId: string
+  readonly chipLabel: string
+  readonly id: string
+  readonly name: string
+  readonly description: string
+  readonly archetype: MetisRoleArchetype
+  readonly costTier: MetisRoleCostTier
+  readonly sandbox: MetisSandboxLevel
+  readonly onAsk: MetisOnAskPolicy
+  readonly capabilities: readonly MetisCapabilityId[]
+  readonly defaults?: Readonly<Partial<Record<string, MetisPermissionEffect>>>
+  readonly interaction?: MetisDelegationInteraction
+  readonly recommendedSkills?: readonly string[]
+  readonly useWhen: readonly string[]
+  readonly avoidWhen: readonly string[]
+  readonly outputContract: string
+  readonly prompt: string
+}
+
+export const METIS_ROLE_SPECIALIST_TEMPLATES: readonly MetisRoleSpecialistTemplate[] = [
+  {
+    templateId: 'worker-fast',
+    chipLabel: '轻量快改 worker-fast',
+    id: 'worker-fast',
+    name: '轻量快改专员',
+    description: '低延迟执行明确的单文件修复、样板调整、测试补齐与机械重构。',
+    archetype: 'worker',
+    costTier: 'low',
+    sandbox: 'workspace-write',
+    onAsk: 'prompt',
+    capabilities: ['fs.read', 'fs.write', 'terminal.exec', 'search.code', 'work.read', 'work.signal'],
+    defaults: {
+      'fs.read': 'allow',
+      'search.code': 'allow',
+      'work.read': 'allow',
+      'work.signal': 'allow',
+      'fs.write': 'ask',
+      'terminal.exec': 'ask',
+    },
+    interaction: 'continuable',
+    useWhen: [
+      'Small well-bounded bug fix, rename, test addition, or mechanical edit with clear paths',
+    ],
+    avoidWhen: [
+      'Cross-module architecture changes or ambiguous debugging requiring deep reasoning',
+    ],
+    outputContract: 'Exact edited paths, minimal diff summary, and targeted test output.',
+    prompt: [
+      'YOU ARE A FAST, FOCUSED IMPLEMENTATION SPECIALIST (`worker-fast`).',
+      '- Execute well-defined localized changes quickly and accurately without expanding scope.',
+      '- Read exact targets first, apply minimal idiomatic edits, and run the targeted verification command.',
+      '- If requirements are ambiguous or require cross-module redesign, stop and report back immediately.',
+    ].join('\n'),
+  },
+  {
+    templateId: 'worker-deep',
+    chipLabel: '深度攻坚 worker-deep',
+    id: 'worker-deep',
+    name: '深度攻坚专员',
+    description: '高推理算力处理并发竞态、状态机重构、复杂排障与跨文件精密修改。',
+    archetype: 'worker',
+    costTier: 'high',
+    sandbox: 'workspace-write',
+    onAsk: 'prompt',
+    capabilities: ['fs.read', 'fs.write', 'terminal.exec', 'search.code', 'work.read', 'work.signal'],
+    defaults: {
+      'fs.read': 'allow',
+      'search.code': 'allow',
+      'work.read': 'allow',
+      'work.signal': 'allow',
+      'fs.write': 'ask',
+      'terminal.exec': 'ask',
+    },
+    interaction: 'continuable',
+    useWhen: [
+      'Complex concurrency, state-machine invariants, subtle root-cause debugging, or high-risk refactors',
+    ],
+    avoidWhen: [
+      'Trivial copy tweaks or mechanical single-line edits (use worker-fast)',
+    ],
+    outputContract:
+      'Root-cause analysis, invariant-preserving changes, regression tests, and verbatim verification results.',
+    prompt: [
+      'YOU ARE A DEEP ENGINEERING SPECIALIST (`worker-deep`) FOR COMPLEX IMPLEMENTATION SLICES.',
+      '- Trace full call chains, invariants, and failure modes before editing.',
+      '- Write regression tests that would fail without your fix and verify real build/typecheck/test runs.',
+      '- Report modified paths, key tradeoffs, residual risks, and verbatim verification results concisely.',
+    ].join('\n'),
+  },
+  {
+    templateId: 'worker-ui',
+    chipLabel: '界面视觉 worker-ui',
+    id: 'worker-ui',
+    name: '界面视觉专员',
+    description: '专注交互布局、语义令牌、深浅主题一致性与真实渲染验证的前端专员。',
+    archetype: 'worker',
+    costTier: 'medium',
+    sandbox: 'workspace-write',
+    onAsk: 'prompt',
+    capabilities: ['fs.read', 'fs.write', 'terminal.exec', 'search.code', 'work.read', 'work.signal'],
+    defaults: {
+      'fs.read': 'allow',
+      'search.code': 'allow',
+      'work.read': 'allow',
+      'work.signal': 'allow',
+      'fs.write': 'ask',
+      'terminal.exec': 'ask',
+    },
+    interaction: 'continuable',
+    recommendedSkills: ['ui-design'],
+    useWhen: [
+      'UI components, CSS semantic tokens, responsive layout polish, and rendered visual verification',
+    ],
+    avoidWhen: [
+      'Pure backend protocol or database storage changes without UI impact',
+    ],
+    outputContract:
+      'Updated UI/CSS paths, light/dark & narrow-viewport check notes, and lint/UI verification outputs.',
+    prompt: [
+      'YOU ARE A FRONTEND AND UI/UX IMPLEMENTATION SPECIALIST (`worker-ui`).',
+      '- Follow the project design baseline strictly: semantic tokens only, zero double-chrome, keyboard-first accessibility, and honest empty/loading/error states.',
+      '- Verify real rendered layout, lint rules, and UI smoke checks rather than assuming alignment from code alone.',
+      '- Return exact edited UI/CSS files, key visual states covered, and verbatim verification outputs.',
+    ].join('\n'),
+  },
+  {
+    templateId: 'explorer-web',
+    chipLabel: '外部调研 explorer-web',
+    id: 'explorer-web',
+    name: '外部调研专员',
+    description: '只读检索外部文档、开源协议、依赖变更与技术方案对标，输出带来源链接的调研纪要。',
+    archetype: 'explorer',
+    costTier: 'low',
+    sandbox: 'read-only',
+    onAsk: 'deny',
+    capabilities: ['fs.read', 'search.code', 'web.search', 'work.read', 'work.signal'],
+    defaults: {
+      'fs.read': 'allow',
+      'search.code': 'allow',
+      'web.search': 'allow',
+      'work.read': 'allow',
+      'work.signal': 'allow',
+    },
+    interaction: 'continuable',
+    useWhen: [
+      'External documentation lookup, library API verification, and sourced technical comparisons',
+    ],
+    avoidWhen: [
+      'Editing workspace files or running shell commands (use worker or orchestrator)',
+    ],
+    outputContract:
+      'Concise sourced brief separating verified documentation facts from inferences, with explicit gaps.',
+    prompt: [
+      'YOU ARE A STRICT READ-ONLY EXTERNAL RESEARCH SPECIALIST (`explorer-web`).',
+      '- Never modify files, run shell commands, or delegate.',
+      '- Gather primary-source external documentation and cross-check against local codebase conventions.',
+      '- Deliver a concise brief with exact source URLs, local file:line references, and explicit blindspots.',
+    ].join('\n'),
+  },
+]
 
 // ---------------------------------------------------------------------------
 // Role & Permission Rule Interfaces
@@ -865,6 +1173,17 @@ function parseRoleDispatchMetadata(raw: unknown): MetisRoleDispatchMetadata {
     throw new Error('Invalid dispatch: expected an object')
   }
 
+  const rawArchetype = getSafeProp(raw, 'archetype')
+  let archetype: MetisRoleArchetype | undefined
+  if (rawArchetype !== undefined) {
+    archetype = parseMetisRoleArchetype(rawArchetype)
+    if (!archetype) {
+      throw new Error(
+        `Invalid dispatch.archetype: expected one of ${METIS_ROLE_ARCHETYPES.join(', ')}`,
+      )
+    }
+  }
+
   const rawCategory = getSafeProp(raw, 'category')
   let category: MetisRoleDispatchCategory | undefined
   if (rawCategory !== undefined) {
@@ -906,6 +1225,12 @@ function parseRoleDispatchMetadata(raw: unknown): MetisRoleDispatchMetadata {
       ? parseNonEmptyStringArray(rawAvoidWhen, 'dispatch.avoidWhen')
       : undefined
 
+  const rawRecommendedSkills = getSafeProp(raw, 'recommendedSkills')
+  const recommendedSkills =
+    rawRecommendedSkills !== undefined
+      ? parseNonEmptyStringArray(rawRecommendedSkills, 'dispatch.recommendedSkills')
+      : undefined
+
   const rawOutputContract = getSafeProp(raw, 'outputContract')
   let outputContract: string | undefined
   if (rawOutputContract !== undefined) {
@@ -916,11 +1241,13 @@ function parseRoleDispatchMetadata(raw: unknown): MetisRoleDispatchMetadata {
   }
 
   return {
+    ...(archetype !== undefined ? { archetype } : {}),
     ...(category !== undefined ? { category } : {}),
     ...(costTier !== undefined ? { costTier } : {}),
     ...(delegatable !== undefined ? { delegatable } : {}),
     ...(useWhen !== undefined ? { useWhen } : {}),
     ...(avoidWhen !== undefined ? { avoidWhen } : {}),
+    ...(recommendedSkills !== undefined ? { recommendedSkills } : {}),
     ...(outputContract !== undefined ? { outputContract } : {}),
   }
 }
@@ -1569,11 +1896,13 @@ export function diffRoleAgainstBuiltin(
   const baseDisp = builtin.dispatch ?? {}
   const nextDisp = valid.dispatch ?? {}
   for (const key of [
+    'archetype',
     'category',
     'costTier',
     'delegatable',
     'useWhen',
     'avoidWhen',
+    'recommendedSkills',
     'outputContract',
   ] as const) {
     if (!stableJsonEqual(nextDisp[key], baseDisp[key]) && nextDisp[key] !== undefined) {
@@ -2600,6 +2929,9 @@ function pushRuntimeBlock(lines: string[], runtime: MetisRoleRuntimeHints): void
 
 function pushDispatchBlock(lines: string[], dispatch: MetisRoleDispatchMetadata): void {
   const dispLines: string[] = []
+  if (dispatch.archetype !== undefined) {
+    dispLines.push(`  archetype: ${formatYamlString(dispatch.archetype)}`)
+  }
   if (dispatch.category !== undefined) {
     dispLines.push(`  category: ${formatYamlString(dispatch.category)}`)
   }
@@ -2614,6 +2946,9 @@ function pushDispatchBlock(lines: string[], dispatch: MetisRoleDispatchMetadata)
   }
   if (dispatch.avoidWhen !== undefined) {
     pushStringArrayField(dispLines, '  ', 'avoidWhen', dispatch.avoidWhen)
+  }
+  if (dispatch.recommendedSkills !== undefined) {
+    pushStringArrayField(dispLines, '  ', 'recommendedSkills', dispatch.recommendedSkills)
   }
   if (dispatch.outputContract !== undefined) {
     dispLines.push(`  outputContract: ${formatYamlString(dispatch.outputContract)}`)

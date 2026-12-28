@@ -115,6 +115,9 @@ function buildWorkspaceCapabilities(
       supportsDiff: false,
       supportsPublishReview: false,
       supportsConcurrentWriteLeases: false,
+      supportsCheckpointCommit: false,
+      supportsIsolatedIntegration: false,
+      supportsMergeBaseDiff: false,
     };
   }
   if (mount.driver === "git") {
@@ -126,6 +129,9 @@ function buildWorkspaceCapabilities(
       supportsDiff: true,
       supportsPublishReview: true,
       supportsConcurrentWriteLeases: true,
+      supportsCheckpointCommit: true,
+      supportsIsolatedIntegration: true,
+      supportsMergeBaseDiff: true,
     };
   }
   return {
@@ -136,6 +142,9 @@ function buildWorkspaceCapabilities(
     supportsDiff: false,
     supportsPublishReview: false,
     supportsConcurrentWriteLeases: false,
+    supportsCheckpointCommit: false,
+    supportsIsolatedIntegration: false,
+    supportsMergeBaseDiff: false,
   };
 }
 
@@ -3815,6 +3824,18 @@ export function createMockWorkActions(
           projectKey: cur.projectKey,
           payload: { action: "override_block", blockerWorkId: blockerId ?? null },
         });
+      } else if (req.action === "land_integration") {
+        updated = {
+          ...cur,
+          status: "done",
+          revision: cur.revision + 1,
+          updatedAt: nowIso,
+          traits: {
+            ...cur.traits,
+            awaitingLanding: null,
+            integrationConflict: null,
+          },
+        };
       } else if (req.action === "materialize_split") {
         const proposal = req.proposal;
         if (!proposal || !Array.isArray(proposal.children) || proposal.children.length === 0) {

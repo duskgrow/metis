@@ -5979,6 +5979,20 @@ button.thread-extra-dirs-pill:hover {
   color: var(--metis-text-muted);
   line-height: 1.35;
 }
+.role-stage-micro,
+.role-cost-micro {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.role-stage-micro::before,
+.role-cost-micro::before {
+  content: "·";
+  margin-right: 4px;
+  opacity: 0.5;
+}
 .role-sandbox-badge {
   font-size: 10px;
   font-weight: 500;

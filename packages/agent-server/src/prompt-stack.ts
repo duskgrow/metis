@@ -1,4 +1,10 @@
-import { resolveCanonicalRoleId, type MetisRoleSpec } from '@metis/protocol'
+import {
+  METIS_ROLE_ARCHETYPES,
+  resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
+  type MetisRoleArchetype,
+  type MetisRoleSpec,
+} from '@metis/protocol'
 
 export type ModelPromptTrait = 'gemini' | 'gpt' | 'claude' | 'generic'
 
@@ -119,9 +125,7 @@ function roleCanStaticallyDelegate(role: MetisRoleSpec): boolean {
  * Work-bound sessions.
  */
 export function isAuditOrReviewerRole(role: MetisRoleSpec): boolean {
-  if (resolveCanonicalRoleId(role.id) === 'reviewer') return true
-  const workRole = role.runtime?.workRole?.trim().toLowerCase()
-  return workRole === 'audit' || workRole === 'auditor' || workRole === 'reviewer'
+  return resolveMetisRoleArchetype(role) === 'reviewer'
 }
 
 /**
@@ -130,7 +134,7 @@ export function isAuditOrReviewerRole(role: MetisRoleSpec): boolean {
  *
  * - Enforces `delegation.allow` (supporting `*` and legacy ID alias canonicalization)
  *   and legacy `allowedSubagents` intersection when present.
- * - Excludes roles marked `dispatch.delegatable === false` (e.g. top-level `chief`)
+ * - Excludes roles marked `dispatch.delegatable === false`
  *   and self-delegation unless explicitly named (non-wildcard) in `allow`.
  * - When `options.workBound === true`, structurally excludes audit/reviewer roles
  *   so Work execution sessions rely on independent program-driven review instead.
@@ -168,7 +172,7 @@ export function resolveDelegatableRoles(
     const allowedBySub = subHasWildcard || (explicitSub?.has(candidateId) ?? false)
     if (!allowedByAllow || !allowedBySub) continue
 
-    // Prevent downward loops to non-delegatable top-level roles (e.g. `chief`) or self via wildcard.
+    // Prevent downward loops to non-delegatable roles or self via wildcard.
     if (!explicitlyNamed) {
       if (candidate.dispatch?.delegatable === false) continue
       if (candidateId === callerCanonical) continue
@@ -217,6 +221,9 @@ function summarizeRoleModelAndCost(role: MetisRoleSpec): string {
   }
   if (role.dispatch?.costTier) {
     parts.push(`cost:${role.dispatch.costTier}`)
+  }
+  if (role.dispatch?.recommendedSkills && role.dispatch.recommendedSkills.length > 0) {
+    parts.push(`skills:${role.dispatch.recommendedSkills.join(',')}`)
   }
   return parts.length > 0 ? parts.join(' / ') : 'session-default'
 }
@@ -318,9 +325,10 @@ function buildLayer2BRuntimeBoundaries(
         ? `${role.permissions.sandbox} (${role.permissions.defaults?.['fs.write'] ?? 'ask'})`
         : 'DENIED (read-only)'
 
+  const activeArchetype = resolveMetisRoleArchetype(role)
   const boundaryLines: string[] = [
     '<ROLE_BOUNDARIES>',
-    `- Active Role: \`${role.id}\` (${role.name})${role.dispatch?.category ? ` [category=${role.dispatch.category}]` : ''}`,
+    `- Active Role: \`${role.id}\` (${role.name}) [archetype=${activeArchetype}]`,
     `- Filesystem Write: ${writeSummary} | onAsk: ${role.permissions.onAsk ?? 'prompt'}`,
     `- Terminal Exec: ${canExec ? `enabled (${role.permissions.defaults?.['terminal.exec'] ?? 'ask'})` : 'DENIED'} | Work Mutate: ${canMutateWork ? 'enabled' : 'DENIED'} | Metis Config: ${canConfig ? 'enabled (ask_strict)' : 'DENIED'}`,
     `- Delegation Budget: depth ${currentDepth}/${effectiveMaxDepth} (remaining=${remainingDepth})`,
@@ -380,17 +388,27 @@ function buildLayer2BRuntimeBoundaries(
     })
     if (delegatable.length > 0) {
       const visible = delegatable.slice(0, MAX_DELEGATION_ROSTER_ROLES)
+      const grouped = new Map<MetisRoleArchetype, MetisRoleSpec[]>()
+      for (const archetype of METIS_ROLE_ARCHETYPES) {
+        grouped.set(archetype, [])
+      }
+      for (const candidate of visible) {
+        const arch = resolveMetisRoleArchetype(candidate)
+        grouped.get(arch)!.push(candidate)
+      }
       const rosterLines: string[] = [
         '<DELEGATION_ROSTER>',
-        `Available child roles you may spawn via \`agent_spawn\` (remaining depth: ${remainingDepth}):`,
-        '| Role ID | Name / Category | Access & Mode | Model / Cost | Use When | Avoid When |',
-        '| --- | --- | --- | --- | --- | --- |',
+        `Available child roles you may spawn via \`agent_spawn\` (remaining depth: ${remainingDepth}, grouped by archetype):`,
+        '| Archetype | Role ID | Name | Access & Mode | Model / Cost / Skills | Use When | Avoid When |',
+        '| --- | --- | --- | --- | --- | --- | --- |',
       ]
-      for (const candidate of visible) {
-        const cat = candidate.dispatch?.category ? ` (${candidate.dispatch.category})` : ''
-        rosterLines.push(
-          `| \`${candidate.id}\` | ${clampCell(candidate.name, 28)}${cat} | ${clampCell(summarizeRoleAccessAndMode(candidate), 64)} | ${clampCell(summarizeRoleModelAndCost(candidate), 56)} | ${summarizeRoleUseWhen(candidate)} | ${summarizeRoleAvoidWhen(candidate)} |`,
-        )
+      for (const archetype of METIS_ROLE_ARCHETYPES) {
+        const members = grouped.get(archetype) ?? []
+        for (const candidate of members) {
+          rosterLines.push(
+            `| \`${archetype}\` | \`${candidate.id}\` | ${clampCell(candidate.name, 28)} | ${clampCell(summarizeRoleAccessAndMode(candidate), 64)} | ${clampCell(summarizeRoleModelAndCost(candidate), 64)} | ${summarizeRoleUseWhen(candidate)} | ${summarizeRoleAvoidWhen(candidate)} |`,
+          )
+        }
       }
       if (delegatable.length > visible.length) {
         rosterLines.push(

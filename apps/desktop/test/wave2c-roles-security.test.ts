@@ -1025,9 +1025,34 @@ test("R2-B: 3-state role origin detection, built-in inspect/override/reset UI, a
   assert.ok(editHtml.includes('data-testid="role-preferred-model-orchestrator"'));
   assert.ok(editHtml.includes('role="combobox"'));
   assert.equal(editHtml.includes("<select"), false);
+  assert.ok(editHtml.includes('data-testid="role-archetype-select"'));
+  assert.ok(editHtml.includes('data-testid="role-archetype-stage-badge"'));
+  assert.equal(editHtml.includes("Work 角色"), false);
   assert.equal(editHtml.includes("acp:agy"), false);
   assert.equal(editHtml.includes("<datalist"), false);
   assert.equal(editHtml.includes('type="checkbox"'), false);
+
+  // 7. Heterogeneous reviewer model family hint appears on reviewer inspect when same family/default
+  const reviewerInspectHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      {
+        value: {
+          bridge,
+          snapshot: snap,
+          theme: "dark",
+          setTheme: () => {},
+        },
+      },
+      React.createElement(SettingsRolesTab, {
+        snapshot: snap,
+        nodeId: "local",
+        onChangeNodeId: () => {},
+        initialExpandedRoleId: "reviewer",
+      }),
+    ),
+  );
+  assert.ok(reviewerInspectHtml.includes('data-testid="reviewer-heterogeneous-hint"'));
 });
 
 test("M6: InlineImageArtifactCard and AssistantArtifactsBar block image/svg+xml while permitting safe raster MIMEs", () => {
@@ -1792,4 +1817,40 @@ test("Role default model applies on New Session, setDraftRole, saveRole, hydrati
     "acp:agy/gemini-4-neon",
   );
   assert.equal(canonicalizeRolePreferredModelForCatalog("gemini-4-neon", []), "gemini-4-neon");
+});
+
+test("Round 3 M2 regression: cloning or re-typing a role drops stale legacy runtime.workRole while unchanged legacy edits preserve it", () => {
+  const legacyReviewer = {
+    ...DEFAULT_MOCK_ROLES.find((r) => r.id === "reviewer")!,
+    runtime: {
+      ...(DEFAULT_MOCK_ROLES.find((r) => r.id === "reviewer")!.runtime ?? {}),
+      workRole: "audit",
+    },
+  };
+
+  // 1. Cloning reviewer into a new custom role omits legacy workRole immediately
+  const clonedDraft = roleToDraft(legacyReviewer, "create");
+  assert.equal(clonedDraft.workRole, "");
+  const clonedAsWorker = draftToRoleSpec({
+    ...clonedDraft,
+    id: "reviewer-cloned-worker",
+    dispatchArchetype: "worker",
+  });
+  assert.equal(clonedAsWorker.dispatch?.archetype, "worker");
+  assert.equal(clonedAsWorker.runtime?.workRole, undefined);
+
+  // 2. Editing a legacy custom role and switching archetype from reviewer -> worker drops stale workRole
+  const legacyCustom = { ...legacyReviewer, id: "custom-audit", source: "custom" as const };
+  const editChangedDraft = roleToDraft(legacyCustom, "edit");
+  assert.equal(editChangedDraft.workRole, "audit");
+  const changedSpec = draftToRoleSpec({
+    ...editChangedDraft,
+    dispatchArchetype: "worker",
+  });
+  assert.equal(changedSpec.dispatch?.archetype, "worker");
+  assert.equal(changedSpec.runtime?.workRole, undefined);
+
+  // 3. Editing a legacy custom role WITHOUT changing archetype keeps lossless workRole round-trip
+  const unchangedSpec = draftToRoleSpec(editChangedDraft);
+  assert.equal(unchangedSpec.runtime?.workRole, "audit");
 });
