@@ -36,12 +36,19 @@ const MAX_HARVESTED_DIFF_BYTES = 64 * 1024
 
 function extractPathsFromDiffSummary(
   attributedPaths: readonly string[] | undefined,
+  changedPaths: readonly string[] | undefined,
   statusShort: string,
   stat: string,
 ): readonly string[] {
   const paths = new Set<string>()
-  if (attributedPaths && attributedPaths.length > 0) {
-    for (const p of attributedPaths) {
+  const preferredPaths =
+    attributedPaths && attributedPaths.length > 0
+      ? attributedPaths
+      : changedPaths && changedPaths.length > 0
+        ? changedPaths
+        : undefined
+  if (preferredPaths) {
+    for (const p of preferredPaths) {
       const clean = p.trim().replace(/^"+|"+$/g, '')
       if (clean) paths.add(clean)
     }
@@ -169,6 +176,7 @@ export interface WorkArtifactBridgeOptions {
     readonly filesChanged: number
     readonly insertions: number
     readonly deletions: number
+    readonly changedPaths?: readonly string[]
   } | null>
 }
 
@@ -514,6 +522,7 @@ async function defaultCollectGitDiff(
   readonly filesChanged: number
   readonly insertions: number
   readonly deletions: number
+  readonly changedPaths: readonly string[]
 } | null> {
   if (!existsSync(checkoutPath) || !existsSync(join(checkoutPath, '.git'))) {
     return null
@@ -522,11 +531,12 @@ async function defaultCollectGitDiff(
     return null
   }
   const pathspecArgs = attributedPaths ? ['--', ...attributedPaths] : []
-  const [statusShortRaw, shortStatRaw, diffStatRaw, unifiedRaw] = await Promise.all([
-    execGitText(checkoutPath, ['status', '--short', ...pathspecArgs]),
+  const [statusShortRaw, shortStatRaw, diffStatRaw, unifiedRaw, nameOnlyRaw] = await Promise.all([
+    execGitText(checkoutPath, ['-c', 'core.quotePath=false', 'status', '--short', ...pathspecArgs]),
     execGitText(checkoutPath, ['diff', '--shortstat', 'HEAD', ...pathspecArgs]),
-    execGitText(checkoutPath, ['diff', '--stat', 'HEAD', ...pathspecArgs]),
-    execGitText(checkoutPath, ['diff', 'HEAD', ...pathspecArgs]),
+    execGitText(checkoutPath, ['-c', 'core.quotePath=false', 'diff', '--stat', 'HEAD', ...pathspecArgs]),
+    execGitText(checkoutPath, ['-c', 'core.quotePath=false', 'diff', 'HEAD', ...pathspecArgs]),
+    execGitText(checkoutPath, ['diff', '--name-only', '-z', 'HEAD', ...pathspecArgs]),
   ])
 
   const statusShort = (statusShortRaw ?? '').trim()
@@ -537,12 +547,25 @@ async function defaultCollectGitDiff(
     return null
   }
 
+  const changedSet = new Set<string>()
+  if (nameOnlyRaw) {
+    for (const entry of nameOnlyRaw.split('\0')) {
+      const clean = entry.replace(/\\/g, '/').trim()
+      if (clean) changedSet.add(clean)
+    }
+  }
   const parsed = parseGitShortStat(shortStat)
   const untrackedLines = statusShort
     .split(/\r?\n/)
     .filter((line) => line.startsWith('?? '))
+  for (const line of untrackedLines) {
+    const p = line.slice(3).trim().replace(/^"+|"+$/g, '')
+    if (p) changedSet.add(p)
+  }
+  const changedPaths = [...changedSet].sort()
   const filesChanged = Math.max(
     parsed.filesChanged + untrackedLines.length,
+    changedPaths.length,
     statusShort ? statusShort.split(/\r?\n/).filter(Boolean).length : 0,
   )
 
@@ -553,6 +576,7 @@ async function defaultCollectGitDiff(
     filesChanged,
     insertions: parsed.insertions,
     deletions: parsed.deletions,
+    changedPaths,
   }
 }
 
@@ -866,8 +890,13 @@ export class WorkArtifactBridge {
               `变更 ${diffData.filesChanged} 个文件 (+${diffData.insertions}/-${diffData.deletions})`,
               100,
             )
+            const diffDataChangedPaths =
+              'changedPaths' in diffData && Array.isArray(diffData.changedPaths)
+                ? diffData.changedPaths
+                : undefined
             const diffPaths = extractPathsFromDiffSummary(
               attributedPaths,
+              diffDataChangedPaths,
               diffData.statusShort,
               diffData.stat,
             )

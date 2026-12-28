@@ -946,54 +946,78 @@ export class MetisRoleRegistry {
   resolveRoleForWorkKind(runKind: string): MetisRoleSpec {
     const normalized = runKind.trim().toLowerCase()
     const allRoles = this.listRoles()
-    const explicitMatch = allRoles.find(
-      (role) => role.runtime?.workRole?.trim().toLowerCase() === normalized,
-    )
-    if (explicitMatch) return explicitMatch
+    const resolveCanonicalForArchetype = (
+      canonicalId: string,
+      archetype: 'planner' | 'worker' | 'orchestrator' | 'reviewer' | 'explorer',
+    ): MetisRoleSpec => {
+      const canonical = this.getRole(canonicalId)
+      if (canonical && resolveMetisRoleArchetype(canonical) === archetype) {
+        return canonical
+      }
+      return (
+        allRoles.find((role) => resolveMetisRoleArchetype(role) === archetype) ??
+        BUILTIN_ROLE_MAP.get(canonicalId)!
+      )
+    }
 
-    switch (normalized) {
-      case 'router':
-      case 'coordinator':
-      case 'classifier':
-        // Fail closed to read-only explorer after Chief v1 retirement.
-        return this.getRole('explorer') ?? BUILTIN_ROLE_MAP.get('explorer')!
-      case 'plan':
+    if (
+      normalized === 'router' ||
+      normalized === 'coordinator' ||
+      normalized === 'classifier'
+    ) {
+      // Fail closed to read-only explorer after Chief v1 retirement.
+      return resolveCanonicalForArchetype('explorer', 'explorer')
+    }
+
+    const expectedArchetype = (() => {
+      switch (normalized) {
+        case 'plan':
+        case 'planner':
+          return 'planner' as const
+        case 'worker':
+          return 'worker' as const
+        case 'execute':
+        case 'orchestrator':
+        case 'default':
+          return 'orchestrator' as const
+        case 'audit':
+        case 'reviewer':
+          return 'reviewer' as const
+        case 'ask':
+        case 'hygiene':
+        case 'explorer':
+          return 'explorer' as const
+        default:
+          return null
+      }
+    })()
+
+    if (expectedArchetype !== null) {
+      const explicitMatch = allRoles.find((role) => {
+        if (role.runtime?.workRole?.trim().toLowerCase() !== normalized) return false
+        // Explicit `dispatch.archetype` strictly preempts legacy `runtime.workRole` so
+        // cloned or re-typed roles never get selected via stale `workRole` metadata.
+        if (role.dispatch?.archetype && role.dispatch.archetype !== expectedArchetype) {
+          return false
+        }
+        return true
+      })
+      if (explicitMatch) return explicitMatch
+    }
+
+    switch (expectedArchetype) {
       case 'planner':
-        return (
-          this.getRole('planner') ??
-          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'planner') ??
-          BUILTIN_ROLE_MAP.get('planner')!
-        )
+        return resolveCanonicalForArchetype('planner', 'planner')
       case 'worker':
-        return (
-          this.getRole('worker') ??
-          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'worker') ??
-          BUILTIN_ROLE_MAP.get('worker')!
-        )
-      case 'execute':
+        return resolveCanonicalForArchetype('worker', 'worker')
       case 'orchestrator':
-      case 'default':
-        return (
-          this.getRole(DEFAULT_METIS_ROLE_ID) ??
-          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'orchestrator') ??
-          BUILTIN_ROLE_MAP.get(DEFAULT_METIS_ROLE_ID)!
-        )
-      case 'audit':
+        return resolveCanonicalForArchetype(DEFAULT_METIS_ROLE_ID, 'orchestrator')
       case 'reviewer':
-        return (
-          this.getRole('reviewer') ??
-          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'reviewer') ??
-          BUILTIN_ROLE_MAP.get('reviewer')!
-        )
-      case 'ask':
-      case 'hygiene':
+        return resolveCanonicalForArchetype('reviewer', 'reviewer')
+      case 'explorer':
       default:
         // Fail closed to read-only explorer for unknown work kinds.
-        return (
-          this.getRole('explorer') ??
-          allRoles.find((role) => resolveMetisRoleArchetype(role) === 'explorer') ??
-          BUILTIN_ROLE_MAP.get('explorer')!
-        )
+        return resolveCanonicalForArchetype('explorer', 'explorer')
     }
   }
 

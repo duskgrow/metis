@@ -436,8 +436,17 @@ export class WorkIntegrationQueue {
         ? lease.metadata.baseCommitSha.trim()
         : null
     const driftBaseRef = verifiedTargetSha ?? leaseBaseSha ?? prep.mergeBaseSha ?? baseRef
+    // Pin the exact target commit SHA that `squashAndRebase` anchored onto BEFORE running
+    // drift detection / async `verifyContractDrift`. Never re-read floating `refs/heads/<targetBranch>`
+    // after `verifyContractDrift` finishes (avoids TOCTOU advancing `verifiedContractTargetSha`
+    // to an unverified concurrent commit on `targetBranch`).
+    const pinnedTargetSha =
+      prep.targetHeadSha ??
+      (await resolveGitRefSha(repoRoot, `refs/heads/${targetBranch}`).catch(() => null)) ??
+      (await resolveGitRefSha(repoRoot, targetBranch).catch(() => null))
+    const driftTargetRef = pinnedTargetSha ?? targetBranch
     const driftFn = this.options.detectContractDrift ?? detectSharedContractDrift
-    const drift = await driftFn(repoRoot, driftBaseRef, targetBranch).catch(() => ({
+    const drift = await driftFn(repoRoot, driftBaseRef, driftTargetRef).catch(() => ({
       drifted: false,
       driftedPaths: [] as readonly string[],
       allChangedPaths: [] as readonly string[],
@@ -451,6 +460,7 @@ export class WorkIntegrationQueue {
         payload: {
           baseRef: driftBaseRef,
           targetBranch,
+          ...(pinnedTargetSha ? { targetHeadSha: pinnedTargetSha } : {}),
           driftedPaths: drift.driftedPaths,
         },
       })
@@ -481,12 +491,9 @@ export class WorkIntegrationQueue {
           skipAutoRebase: opts.skipAutoRebase === true,
         })
       }
-      const verifiedHeadSha =
-        (await resolveGitRefSha(repoRoot, `refs/heads/${targetBranch}`).catch(() => null)) ??
-        (await resolveGitRefSha(repoRoot, targetBranch).catch(() => null))
-      if (verifiedHeadSha) {
+      if (pinnedTargetSha) {
         kernel.updateWork(workId, {
-          mergeTraits: { verifiedContractTargetSha: verifiedHeadSha },
+          mergeTraits: { verifiedContractTargetSha: pinnedTargetSha },
           actor,
         })
       }

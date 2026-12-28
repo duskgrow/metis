@@ -522,4 +522,61 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       safeRemoveTree(root)
     }
   })
+
+  it('resolveRoleForWorkKind prioritizes explicit dispatch.archetype over stale runtime.workRole', () => {
+    const root = makeTempDir('metis-roles-archetype-precedence-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    try {
+      mkdirSync(rolesDir, { recursive: true })
+      const registry = new MetisRoleRegistry({ rolesDir, hostConfigDir })
+
+      // 1. Custom role with stale `runtime.workRole: 'audit'` re-typed to `dispatch.archetype: 'worker'`
+      //    plus built-in `reviewer` overridden to `dispatch.archetype: 'worker'`:
+      //    resolveRoleForWorkKind('audit') MUST NOT select either worker-archetype role.
+      registry.saveRole({
+        patch: {
+          schemaVersion: 1,
+          id: 'reviewer',
+          extendsBuiltin: true,
+          dispatch: { archetype: 'worker' },
+        },
+      })
+      registry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'cloned-worker',
+          name: 'Cloned Worker',
+          description: 'Cloned from reviewer then re-typed to worker',
+          capabilities: ['fs.read', 'fs.write', 'work.read', 'work.signal'],
+          permissions: { sandbox: 'workspace-write', onAsk: 'prompt' },
+          runtime: { workRole: 'audit' },
+          dispatch: { archetype: 'worker' },
+          prompt: 'Worker prompt.',
+        },
+      })
+      const auditRole = registry.resolveRoleForWorkKind('audit')
+      assert.equal(auditRole.id, 'reviewer')
+      assert.equal(auditRole.source, 'builtin')
+      assert.equal(auditRole.dispatch?.archetype, 'reviewer')
+
+      // 2. Legacy custom role with `runtime.workRole: 'audit'` and NO explicit `dispatch.archetype`
+      //    remains backward-compatible when canonical reviewer was re-typed away.
+      registry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'legacy-auditor',
+          name: 'Legacy Auditor',
+          description: 'Legacy custom audit role without dispatch.archetype',
+          capabilities: ['fs.read', 'work.read', 'work.signal'],
+          permissions: { sandbox: 'read-only', onAsk: 'deny' },
+          runtime: { workRole: 'audit' },
+          prompt: 'Legacy audit prompt.',
+        },
+      })
+      assert.equal(registry.resolveRoleForWorkKind('audit').id, 'legacy-auditor')
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
 })

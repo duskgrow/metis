@@ -1456,4 +1456,175 @@ describe('Work OS v2.1 M3: VCS-Agnostic Settlement, Merge-Base Diff & Single-Fli
     assert.equal(fastTracked, false, 'atomic fast-track MUST reject stale pre-rework Run 1 proof')
     assert.equal(kernel.requireWork(atomicWork.id).status, 'review')
   })
+
+  it('Round 4 regressions: long-path git_worktree delivery_brief_v1 keeps full untruncated paths & high-risk cohorts, and Refinery drift check closes TOCTOU race', async (t) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'metis-r4-regressions-'))
+    t.after(() => safeRemoveTree(tempRoot))
+    const metisHome = join(tempRoot, 'metis-home')
+    const kernel = createWorkKernel({ dataDir: join(metisHome, 'work') })
+    t.after(() => kernel.close())
+    const gitService = new WorkspaceGitService({ metisHome })
+    const leaseCoordinator = new WorkLeaseCoordinator({ workspaceGitService: gitService })
+
+    // --- Part A (Round 4 Major #1): Long-path (>70 chars) delivery_brief_v1 after checkpoint commit ---
+    const longRepo = createTempGitRepo(tempRoot, 'long-paths-repo')
+    const baseSha = git(longRepo, ['rev-parse', 'HEAD'])
+    const uiLongPath =
+      'apps/desktop/renderer/components/nested/work-os/WorkArtifactBriefCardsDetailView.tsx'
+    const protoLongPath =
+      'packages/protocol/src/contracts/work-os/very-long-shared-contract-definition.ts'
+    mkdirSync(join(longRepo, 'apps', 'desktop', 'renderer', 'components', 'nested', 'work-os'), {
+      recursive: true,
+    })
+    mkdirSync(join(longRepo, 'packages', 'protocol', 'src', 'contracts', 'work-os'), {
+      recursive: true,
+    })
+    const filler = Array.from({ length: 24 }, (_, idx) => `export const LINE_${idx} = ${idx}`).join(
+      '\n',
+    )
+    writeFileSync(join(longRepo, uiLongPath), `${filler}\n`, 'utf8')
+    writeFileSync(join(longRepo, protoLongPath), `${filler}\n`, 'utf8')
+    git(longRepo, ['add', '-A'])
+    // Stage 1 checkpoint commit leaves working tree clean (`git status --short` === '')
+    git(longRepo, ['commit', '-m', 'wip(work): checkpoint long paths'])
+    assert.equal(git(longRepo, ['status', '--short']), '')
+
+    // Confirm raw `git diff --stat` indeed truncates these long paths with `.../`
+    const rawStat = git(longRepo, ['diff', '--stat', baseSha])
+    assert.match(rawStat, /\.\.\.\//, 'test fixture must exercise 80-col git diff --stat truncation')
+
+    const longMount = leaseCoordinator.upsertLogicalMount(kernel, { driver: 'git', rootPath: longRepo })
+    const longWork = (
+      await kernel.createWork({
+        title: 'Long path brief harvest',
+        workspaceMountId: longMount.id,
+        status: 'active',
+        actor: 'human',
+      })
+    ).work
+    const longRun = kernel.startRun({
+      workId: longWork.id,
+      kind: 'execute',
+      executorId: 'test',
+      status: 'running',
+    })
+    const bridge = new WorkArtifactBridge({
+      getKernelIfOpen: () => kernel,
+      getKernel: () => kernel,
+      hasLedgerOnDisk: () => true,
+    })
+    const harvested = await bridge.harvestRunCompletionArtifacts({
+      kernel,
+      workId: longWork.id,
+      runId: longRun.id,
+      checkoutPath: longRepo,
+      isolationKind: 'git_worktree',
+      baseRef: baseSha,
+      toolProofs: [{ label: 'pnpm test', status: 'passed', summary: 'ok' }],
+    })
+    assert.ok(harvested.diffArtifact)
+    assert.equal(harvested.diffArtifact.l2Detail.envelopeKind, 'delivery_brief_v1')
+    const cohorts = harvested.diffArtifact.l2Detail.cohorts as Array<{
+      title: string
+      risk: string
+      paths: string[]
+    }>
+    assert.ok(
+      cohorts.every((c) => c.title !== '...' && c.paths.every((p) => !p.startsWith('.../'))),
+      `cohorts must never contain truncated ".../" paths, got: ${JSON.stringify(cohorts)}`,
+    )
+    const desktopCohort = cohorts.find((c) => c.title === 'apps/desktop')
+    const protoCohort = cohorts.find((c) => c.title === 'packages/protocol')
+    assert.ok(desktopCohort, 'expected apps/desktop cohort')
+    assert.deepEqual(desktopCohort.paths, [uiLongPath])
+    assert.ok(protoCohort, 'expected packages/protocol cohort')
+    assert.equal(protoCohort.risk, 'high')
+    assert.deepEqual(protoCohort.paths, [protoLongPath])
+
+    // --- Part B (Round 4 Major #2): Concurrent external commit during verifyContractDrift MUST NOT bypass drift gate ---
+    const toctouRepo = createTempGitRepo(tempRoot, 'toctou-repo')
+    mkdirSync(join(toctouRepo, 'packages', 'protocol', 'src'), { recursive: true })
+    writeFileSync(join(toctouRepo, 'packages', 'protocol', 'index.ts'), 'export const v = 1\n', 'utf8')
+    git(toctouRepo, ['add', '-A'])
+    git(toctouRepo, ['commit', '-m', 'chore: protocol v1'])
+
+    const toctouMount = leaseCoordinator.upsertLogicalMount(kernel, {
+      driver: 'git',
+      rootPath: toctouRepo,
+    })
+    const toctouWork = (
+      await kernel.createWork({
+        title: 'Refinery TOCTOU drift gate',
+        workspaceMountId: toctouMount.id,
+        status: 'active',
+        autonomy: 'observe',
+        actor: 'human',
+      })
+    ).work
+    const { lease } = await leaseCoordinator.acquireLeaseForRun({
+      kernel,
+      workId: toctouWork.id,
+      mount: toctouMount,
+      access: 'read_write',
+      isolation: 'isolated',
+    })
+    writeFileSync(join(lease.checkoutPath, 'feature.ts'), 'export const f = 1\n', 'utf8')
+    git(lease.checkoutPath, ['add', 'feature.ts'])
+    git(lease.checkoutPath, ['commit', '-m', 'feat: add feature'])
+
+    // Upstream main advances to B (modifies packages/protocol/index.ts)
+    writeFileSync(join(toctouRepo, 'packages', 'protocol', 'index.ts'), 'export const v = 2\n', 'utf8')
+    git(toctouRepo, ['add', 'packages/protocol/index.ts'])
+    git(toctouRepo, ['commit', '-m', 'feat: protocol v2'])
+    const mainShaB = git(toctouRepo, ['rev-parse', 'HEAD'])
+
+    kernel.transitionWork(toctouWork.id, 'review', { actor: 'system:test' })
+
+    const seenDrifts: Array<readonly string[]> = []
+    let mainShaC = ''
+    const queue = new WorkIntegrationQueue({
+      leaseCoordinator,
+      verifyContractDrift: async (_checkoutPath, driftedPaths) => {
+        seenDrifts.push([...driftedPaths])
+        if (seenDrifts.length === 1) {
+          // Simulate an external process advancing `main` to C with another shared contract change
+          // DURING async verifyContractDrift(W_on_B)!
+          writeFileSync(
+            join(toctouRepo, 'packages', 'protocol', 'src', 'schema-v3.ts'),
+            'export const SCHEMA_V3 = 3\n',
+            'utf8',
+          )
+          git(toctouRepo, ['add', 'packages/protocol/src/schema-v3.ts'])
+          git(toctouRepo, ['commit', '-m', 'feat: protocol schema v3 during verify'])
+          mainShaC = git(toctouRepo, ['rev-parse', 'HEAD'])
+        }
+        return { ok: true, summary: 'typecheck passed' }
+      },
+    })
+
+    // Attempt 1: verifyContractDrift verified W_on_B (against B), then fast-forward fails because main moved to C.
+    const attempt1 = await queue.enqueueLanding(kernel, toctouWork.id, {
+      actor: 'human',
+      skipAutoRebase: true,
+    })
+    assert.equal(attempt1.integration.outcome, 'merge_conflict')
+    assert.equal(seenDrifts.length, 1)
+    assert.deepEqual(seenDrifts[0], ['packages/protocol/index.ts'])
+    assert.notEqual(mainShaC, '')
+    assert.notEqual(mainShaC, mainShaB)
+    // CRITICAL: persisted verifiedContractTargetSha MUST be B (actually verified), NEVER unverified C!
+    assert.equal(kernel.requireWork(toctouWork.id).traits.verifiedContractTargetSha, mainShaB)
+    assert.equal(existsSync(join(toctouRepo, 'feature.ts')), false)
+
+    // Attempt 2: rebases onto C; drift radar compares B..C -> MUST detect schema-v3.ts and re-verify!
+    const attempt2 = await queue.enqueueLanding(kernel, toctouWork.id, {
+      actor: 'human',
+      skipAutoRebase: true,
+    })
+    assert.equal(attempt2.integration.outcome, 'landed')
+    assert.equal(seenDrifts.length, 2, 'Retry MUST re-run verifyContractDrift for concurrent commit C')
+    assert.deepEqual(seenDrifts[1], ['packages/protocol/src/schema-v3.ts'])
+    assert.equal(existsSync(join(toctouRepo, 'feature.ts')), true)
+    assert.equal(existsSync(join(toctouRepo, 'packages', 'protocol', 'src', 'schema-v3.ts')), true)
+  })
 })

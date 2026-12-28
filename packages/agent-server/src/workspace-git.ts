@@ -2807,6 +2807,8 @@ export type SquashAndRebaseResult =
       readonly empty: boolean;
       readonly commitSha: string;
       readonly mergeBaseSha?: string;
+      /** Exact commit SHA of `targetBranch` that this branch was anchored/rebased onto. */
+      readonly targetHeadSha?: string;
       readonly changedPaths: readonly string[];
       readonly rebased: boolean;
     }
@@ -3392,6 +3394,7 @@ export async function squashAndRebaseOntoTarget(
       empty: true,
       commitSha: origHead,
       mergeBaseSha: mergeBase,
+      targetHeadSha: mergeBase,
       changedPaths: [],
       rebased: false,
     };
@@ -3436,6 +3439,7 @@ export async function squashAndRebaseOntoTarget(
         empty: true,
         commitSha: origHead,
         mergeBaseSha: mergeBase,
+        targetHeadSha: mergeBase,
         changedPaths: [],
         rebased: false,
       };
@@ -3450,10 +3454,17 @@ export async function squashAndRebaseOntoTarget(
   const squashedHeadRes = await defaultRunGit(worktreePath, ["rev-parse", "HEAD"], timeoutMs);
   const squashedSha = squashedHeadRes.ok ? squashedHeadRes.stdout.trim() : origHead;
 
-  // 4. Rebase onto targetBranch only when targetBranch has advanced past mergeBase
+  // 4. Pin targetBranch to its exact commit SHA BEFORE ancestry check / rebase so an
+  // external commit advancing `refs/heads/<targetBranch>` mid-flight never shifts what
+  // this branch was actually verified/rebased onto (eliminates drift-verification TOCTOU).
+  const pinnedTargetSha =
+    (await resolveGitRefSha(worktreePath, `refs/heads/${targetBranch}`, timeoutMs)) ??
+    (await resolveGitRefSha(worktreePath, targetBranch, timeoutMs));
+  const rebaseTargetRef = pinnedTargetSha ?? targetBranch;
+
   const ancestorRes = await defaultRunGit(
     worktreePath,
-    ["merge-base", "--is-ancestor", targetBranch, "HEAD"],
+    ["merge-base", "--is-ancestor", rebaseTargetRef, "HEAD"],
     timeoutMs,
   );
   if (ancestorRes.ok) {
@@ -3462,6 +3473,7 @@ export async function squashAndRebaseOntoTarget(
       empty: false,
       commitSha: squashedSha,
       mergeBaseSha: mergeBase,
+      targetHeadSha: pinnedTargetSha ?? mergeBase,
       changedPaths: initialChangedPaths,
       rebased: false,
     };
@@ -3469,7 +3481,7 @@ export async function squashAndRebaseOntoTarget(
 
   const rebaseRes = await defaultRunGit(
     worktreePath,
-    [...identityArgs, "rebase", targetBranch],
+    [...identityArgs, "rebase", rebaseTargetRef],
     timeoutMs,
   );
   if (!rebaseRes.ok) {
@@ -3491,9 +3503,22 @@ export async function squashAndRebaseOntoTarget(
 
   const rebasedHeadRes = await defaultRunGit(worktreePath, ["rev-parse", "HEAD"], timeoutMs);
   const rebasedSha = rebasedHeadRes.ok ? rebasedHeadRes.stdout.trim() : squashedSha;
+  if (pinnedTargetSha && rebasedSha === pinnedTargetSha) {
+    return {
+      ok: true,
+      empty: true,
+      commitSha: rebasedSha,
+      mergeBaseSha: mergeBase,
+      targetHeadSha: pinnedTargetSha,
+      changedPaths: [],
+      rebased: true,
+    };
+  }
+  const rebasedTargetSha =
+    pinnedTargetSha ?? (await resolveGitRefSha(worktreePath, "HEAD^", timeoutMs)) ?? undefined;
   const rebasedNamesRes = await defaultRunGit(
     worktreePath,
-    ["diff", "--name-only", "-z", `${targetBranch}..HEAD`],
+    ["diff", "--name-only", "-z", `${rebaseTargetRef}..HEAD`],
     timeoutMs,
   );
   const rebasedPaths = rebasedNamesRes.ok
@@ -3505,6 +3530,7 @@ export async function squashAndRebaseOntoTarget(
     empty: false,
     commitSha: rebasedSha,
     mergeBaseSha: mergeBase,
+    ...(rebasedTargetSha ? { targetHeadSha: rebasedTargetSha } : {}),
     changedPaths: rebasedPaths.length > 0 ? rebasedPaths : initialChangedPaths,
     rebased: true,
   };
