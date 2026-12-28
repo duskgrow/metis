@@ -95,6 +95,15 @@ export interface MetisRunCommandInput {
   readonly timeoutMs?: number
   readonly env?: Readonly<Record<string, string>>
   readonly shell?: string
+  /**
+   * Direct `shell: false` execution override (used by `skill_run`).
+   * Spawns `executable` with literal `argv` directly without shell interpolation
+   * while preserving cgroup v2 isolation, direnv resolution, and ring-buffer streaming.
+   */
+  readonly directExec?: {
+    readonly executable: string
+    readonly argv: readonly string[]
+  }
 }
 
 export interface MetisRunCommandResult {
@@ -1126,13 +1135,16 @@ export class MetisTerminalService {
         resolvedShell.dialect === 'pwsh'
           ? `${PWSH_ENCODING_PREAMBLE}${command}`
           : command
-      const argv = buildShellExecArgv(resolvedShell, effectiveCommand)
+      const spawnExecutable = input.directExec ? input.directExec.executable : resolvedShell.executable
+      const argv = input.directExec
+        ? [...input.directExec.argv]
+        : buildShellExecArgv(resolvedShell, effectiveCommand)
 
       const taskId = randomUUID()
       const logFilePath = this.resolveSafeLogPath(taskId)
       const spawnPlan = await this.isolator.prepareSpawn({
         taskId,
-        executable: resolvedShell.executable,
+        executable: spawnExecutable,
         argv,
         cwd,
         childEnv,

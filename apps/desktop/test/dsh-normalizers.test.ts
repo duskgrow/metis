@@ -1949,6 +1949,58 @@ test("Stream C: DSH normalizers absorb work_snapshot/work_delta, unwrap paired <
   );
   assert.equal(literalUserMsg?.role, "user");
   assert.equal(literalUserMsg?.content, "<USER_MESSAGE>\n字面量测试\n</USER_MESSAGE>");
+
+  // 6. R4-F01: Turn-1 /<skill> with skills_catalog + skill_invocation (both separate and legacy concatenated)
+  const separateSkillMsgs = normalizeChatHistory([
+    {
+      seq: 7,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-skill-sep",
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="skills_catalog">\n<available_skills><skill><name>review</name></skill></available_skills>\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+            },
+            {
+              type: "text",
+              text: '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="skill_invocation" skill="review">\n<SKILL_INVOCATION name="review">Inspect</SKILL_INVOCATION>\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>',
+            },
+            { type: "text", text: "<USER_MESSAGE>\n/review check diff\n</USER_MESSAGE>" },
+          ],
+        },
+      },
+    },
+  ]);
+  assert.equal(separateSkillMsgs.length, 2);
+  assert.equal(separateSkillMsgs[0]?.role, "assistant");
+  assert.equal(separateSkillMsgs[0]?.systemContext?.label, "技能");
+  assert.equal(separateSkillMsgs[0]?.systemContext?.detail, "✦ 已激活技能 /review");
+  assert.equal(separateSkillMsgs[1]?.role, "user");
+  assert.equal(separateSkillMsgs[1]?.content, "/review check diff");
+
+  const legacyConcatSkillMsgs = normalizeChatHistory([
+    {
+      seq: 8,
+      type: "user/message",
+      data: {
+        message: {
+          id: "u-skill-legacy",
+          role: "user",
+          content:
+            '<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="skills_catalog">\n<available_skills/>\n</METIS_EXECUTION_CONTEXT>\n\n<METIS_EXECUTION_CONTEXT kind="skill_invocation" skill="review">\n<SKILL_INVOCATION name="review">Inspect</SKILL_INVOCATION>\n</METIS_EXECUTION_CONTEXT>\n</system-reminder>\n\n<USER_MESSAGE>\n/review check diff\n</USER_MESSAGE>',
+        },
+      },
+    },
+  ]);
+  assert.equal(legacyConcatSkillMsgs.length, 2);
+  assert.equal(legacyConcatSkillMsgs[0]?.role, "assistant");
+  assert.equal(legacyConcatSkillMsgs[0]?.systemContext?.label, "技能");
+  assert.equal(legacyConcatSkillMsgs[0]?.systemContext?.detail, "✦ 已激活技能 /review");
+  assert.equal(legacyConcatSkillMsgs[1]?.role, "user");
+  assert.equal(legacyConcatSkillMsgs[1]?.content, "/review check diff");
 });
 
 test("Stream C: tool-display-utils supports flat V2 Work args and legacy data/payload envelopes, and mock-work mirrors dispatchWork + includeContextPreview", async () => {

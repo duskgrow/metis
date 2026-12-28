@@ -10,9 +10,13 @@ import {
   classifyMcpToolAccess,
   stripMcpSyntheticInputKeys,
   type HostPermissionMode,
+  type HostSessionOrigin,
   type MetisGlobalPermissionBaseline,
+  type MetisRoleArchetype,
   type MetisRoleSpec,
 } from '@metis/protocol'
+import { executeSkillScript } from './skill-runner.ts'
+import { MetisSkillRegistry, MetisSkillRegistryError } from './skills.ts'
 import { expandHostCwd } from './host-runtime-env.ts'
 import {
   buildPermissionEvalRequestFromMcpCall,
@@ -47,12 +51,15 @@ export type InternalCapabilityScope =
   | 'work.read'
   | 'work.signal'
   | 'work.mutate'
+  | 'skills.read'
+  | 'skills.exec'
 export type InternalCapabilityServerName =
   | 'metis-terminal'
   | 'metis-search'
   | 'metis-agents'
   | 'metis-config'
   | 'metis-work'
+  | 'metis-skills'
 
 export interface CapabilityTokenBinding {
   readonly tokenId: string
@@ -142,6 +149,16 @@ export interface InternalWorkCapabilityHandler {
   }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
 }
 
+export interface InternalSkillsCapabilityHandler {
+  callTool(input: {
+    readonly sessionId: string
+    readonly cwd: string
+    readonly tool: string
+    readonly arguments: Record<string, unknown>
+    readonly meta?: Record<string, unknown>
+  }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
+}
+
 export type CapabilityAuthResult =
   | { readonly ok: true; readonly binding: CapabilityTokenBinding }
   | { readonly ok: false; readonly status: 401 | 403; readonly error: string }
@@ -152,6 +169,7 @@ export interface InternalCapabilityBridgeOptions {
   readonly agentsHandler?: InternalAgentsCapabilityHandler
   readonly configHandler?: InternalConfigCapabilityHandler
   readonly workHandler?: InternalWorkCapabilityHandler
+  readonly skillsHandler?: InternalSkillsCapabilityHandler
   readonly authorizeToolCall?: CapabilityAuthorizer
   readonly maxBodyBytes?: number
   readonly now?: () => number
@@ -215,6 +233,8 @@ const VALID_SCOPES: ReadonlySet<string> = new Set<InternalCapabilityScope>([
   'work.read',
   'work.signal',
   'work.mutate',
+  'skills.read',
+  'skills.exec',
 ])
 
 const UNSAFE_JSON_KEYS: ReadonlySet<string> = new Set([
@@ -460,6 +480,19 @@ function matchCapabilityRoute(rawUrl: string | undefined): MatchedCapabilityRout
       server: 'metis-work',
     }
   }
+  if (subpath === '/skills/call') {
+    return {
+      requiredAnyScopes: ['skills.read', 'skills.exec'],
+      server: 'metis-skills',
+    }
+  }
+  return undefined
+}
+
+function requiredScopeForSkillsTool(tool: string): InternalCapabilityScope | undefined {
+  const normalized = tool.trim().toLowerCase()
+  if (normalized === 'skill_load') return 'skills.read'
+  if (normalized === 'skill_run') return 'skills.exec'
   return undefined
 }
 
@@ -611,6 +644,7 @@ export class InternalCapabilityBridge {
   private agentsHandler: InternalAgentsCapabilityHandler | undefined
   private configHandler: InternalConfigCapabilityHandler | undefined
   private workHandler: InternalWorkCapabilityHandler | undefined
+  private skillsHandler: InternalSkillsCapabilityHandler | undefined
   private authorizeToolCall: CapabilityAuthorizer | undefined
   private readonly maxBodyBytes: number
   private readonly now: () => number
@@ -631,6 +665,7 @@ export class InternalCapabilityBridge {
     this.agentsHandler = options.agentsHandler
     this.configHandler = options.configHandler
     this.workHandler = options.workHandler
+    this.skillsHandler = options.skillsHandler
     this.authorizeToolCall = options.authorizeToolCall
     this.maxBodyBytes =
       typeof options.maxBodyBytes === 'number' &&
@@ -660,6 +695,10 @@ export class InternalCapabilityBridge {
 
   setWorkHandler(handler: InternalWorkCapabilityHandler | undefined): void {
     this.workHandler = handler
+  }
+
+  setSkillsHandler(handler: InternalSkillsCapabilityHandler | undefined): void {
+    this.skillsHandler = handler
   }
 
   setAuthorizeToolCall(authorizer: CapabilityAuthorizer | undefined): void {
@@ -994,6 +1033,26 @@ export class InternalCapabilityBridge {
       }
     }
 
+    if (route.server === 'metis-skills') {
+      const requiredSkillScope = requiredScopeForSkillsTool(tool)
+      if (!requiredSkillScope) {
+        sendJsonResponse(res, 400, {
+          ok: false,
+          isError: true,
+          error: `Unknown metis-skills tool: ${tool}`,
+        })
+        return
+      }
+      if (!auth.binding.allowedCapabilities.has(requiredSkillScope)) {
+        sendJsonResponse(res, 403, {
+          ok: false,
+          isError: true,
+          error: `Capability token lacks required scope '${requiredSkillScope}' for tool '${tool}'`,
+        })
+        return
+      }
+    }
+
     const rawArgs = rawBody.arguments === undefined ? {} : rawBody.arguments
     if (!isPlainObject(rawArgs)) {
       sendJsonResponse(res, 400, {
@@ -1066,7 +1125,9 @@ export class InternalCapabilityBridge {
             ? this.agentsHandler
             : route.server === 'metis-config'
               ? this.configHandler
-              : this.workHandler
+              : route.server === 'metis-skills'
+                ? this.skillsHandler
+                : this.workHandler
     if (!handler) {
       sendJsonResponse(res, 503, {
         ok: false,
@@ -1580,6 +1641,186 @@ export function createInternalConfigCapabilityHandler(
         tool,
         args,
       )
+    },
+  }
+}
+
+export interface CreateInternalSkillsCapabilityHandlerOptions {
+  readonly registry: MetisSkillRegistry
+  readonly terminalService?: MetisTerminalService
+  readonly getSessionRoleContext?: (sessionId: string) => {
+    readonly roleId?: string
+    readonly roleArchetype?: MetisRoleArchetype | string
+    readonly origin?: HostSessionOrigin
+    readonly hasTerminalExec?: boolean
+  }
+}
+
+/**
+ * Adapt `MetisSkillRegistry` + `MetisTerminalService` to `InternalSkillsCapabilityHandler`
+ * for the loopback `metis-skills` MCP bridge (`skill_load` and `skill_run`).
+ */
+export function createInternalSkillsCapabilityHandler(
+  options: CreateInternalSkillsCapabilityHandlerOptions,
+): InternalSkillsCapabilityHandler {
+  return {
+    async callTool(input) {
+      const tool = input.tool.trim().toLowerCase()
+      const args = stripMcpSyntheticInputKeys(input.arguments) ?? {}
+      const sessionCtx = options.getSessionRoleContext?.(input.sessionId)
+
+      try {
+        if (tool === 'skill_load') {
+          const name = readOptionalStringArg(args, ['name', 'skill', 'skill_name'])
+          if (!name) {
+            return {
+              result: { error: 'Field "name" is required for skill_load', code: 'INVALID_INPUT' },
+              isError: true,
+            }
+          }
+          const resourcePath = readOptionalStringArg(args, ['resource_path', 'resourcePath', 'path'])
+          const offset = readOptionalNumberArg(args, ['offset'])
+          const limitBytes = readOptionalNumberArg(args, ['limit_bytes', 'limitBytes'])
+          const inlineCommandExecutor = options.terminalService
+            ? async (
+                command: string,
+                execOpts: { readonly cwd?: string; readonly timeoutMs: number; readonly maxOutputBytes: number },
+              ) => {
+                const res = await options.terminalService!.runCommand({
+                  sessionId: input.sessionId,
+                  command,
+                  cwd: execOpts.cwd || input.cwd,
+                  background: false,
+                  waitMs: execOpts.timeoutMs,
+                  timeoutMs: execOpts.timeoutMs,
+                })
+                return {
+                  stdout: res.output.slice(0, execOpts.maxOutputBytes),
+                  exitCode: res.exitCode ?? undefined,
+                }
+              }
+            : undefined
+
+          const loaded = await options.registry.loadSkill({
+            name,
+            ...(resourcePath ? { resourcePath } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+            ...(limitBytes !== undefined ? { limitBytes } : {}),
+            cwd: input.cwd,
+            origin: sessionCtx?.origin,
+            roleId: sessionCtx?.roleId,
+            roleArchetype: sessionCtx?.roleArchetype,
+            ...(inlineCommandExecutor ? { inlineCommandExecutor } : {}),
+          })
+
+          return {
+            result: {
+              ok: true,
+              action: loaded.action,
+              name: loaded.skill.name,
+              scope: loaded.skill.scope,
+              trustStatus: loaded.skill.trustStatus,
+              ...(loaded.skill.path ? { path: loaded.skill.path } : {}),
+              description: loaded.skill.description,
+              ...(loaded.resourcePath ? { resourcePath: loaded.resourcePath } : {}),
+              resources: loaded.skill.resources.map((r) => r.relativePath),
+              inlineCommandsExecuted: loaded.inlineCommandsExecuted,
+              truncated: loaded.truncated,
+              content: loaded.content,
+            },
+          }
+        }
+
+        if (tool === 'skill_run') {
+          if (!options.terminalService) {
+            return {
+              result: { error: 'Terminal service unavailable for skill_run', code: 'TERMINAL_UNAVAILABLE' },
+              isError: true,
+            }
+          }
+          const name = readOptionalStringArg(args, ['name', 'skill', 'skill_name'])
+          const script = readOptionalStringArg(args, ['script', 'script_path'])
+          if (!name || !script) {
+            return {
+              result: {
+                error: 'Fields "name" and "script" are required for skill_run',
+                code: 'INVALID_INPUT',
+              },
+              isError: true,
+            }
+          }
+          const rawScriptArgs = Array.isArray(args.args)
+            ? args.args.map((item) => String(item))
+            : []
+          const requestedCwd = readOptionalStringArg(args, ['cwd'])
+          const sessionCwd = input.cwd?.trim() || undefined
+          let execCwd = sessionCwd
+          if (requestedCwd) {
+            if (requestedCwd.includes('\0')) {
+              return {
+                result: { error: 'Invalid cwd containing NUL byte', code: 'INVALID_INPUT' },
+                isError: true,
+              }
+            }
+            const resolvedReq = resolve(sessionCwd ?? process.cwd(), requestedCwd)
+            if (sessionCwd) {
+              const canonSession = resolveCanonicalPath(sessionCwd) ?? resolve(sessionCwd)
+              const canonReq = resolveCanonicalPath(resolvedReq) ?? resolvedReq
+              const rel = relative(canonSession, canonReq)
+              if (rel.startsWith('..') || isAbsolute(rel)) {
+                return {
+                  result: {
+                    error: 'skill_run cwd must stay within the session workspace',
+                    code: 'SKILL_CWD_OUTSIDE_WORKSPACE',
+                  },
+                  isError: true,
+                }
+              }
+              execCwd = canonReq
+            } else {
+              execCwd = resolvedReq
+            }
+          }
+          const timeoutMs = readOptionalNumberArg(args, ['timeout_ms', 'timeoutMs'])
+
+          const runOut = await executeSkillScript({
+            registry: options.registry,
+            terminalService: options.terminalService,
+            sessionId: input.sessionId,
+            name,
+            script,
+            args: rawScriptArgs,
+            // Trust lookup ALWAYS uses authoritative session binding cwd, never caller-controlled args.cwd.
+            cwd: sessionCwd,
+            ...(execCwd ? { execCwd } : {}),
+            ...(sessionCtx?.hasTerminalExec === false ? { requireTrusted: true } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            origin: sessionCtx?.origin,
+            roleId: sessionCtx?.roleId,
+            roleArchetype: sessionCtx?.roleArchetype,
+          })
+
+          return {
+            result: runOut,
+            isError: !runOut.ok,
+          }
+        }
+
+        return {
+          result: { error: `Unknown metis-skills tool: ${input.tool}`, code: 'INVALID_INPUT' },
+          isError: true,
+        }
+      } catch (err) {
+        const code = err instanceof MetisSkillRegistryError ? err.code : 'SKILL_TOOL_ERROR'
+        return {
+          result: {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          isError: true,
+        }
+      }
     },
   }
 }

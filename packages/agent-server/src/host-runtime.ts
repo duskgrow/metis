@@ -5,6 +5,7 @@ import {
   isMetisWorkSidecarPath,
   resolveMetisWorkSidecarDir,
 } from '@metis/dsh-adapter'
+import { KNOWN_BUILTIN_AGY_COMMANDS } from '@metis/acp-runtime'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   DEFAULT_METIS_ROLE_ID,
@@ -15,6 +16,7 @@ import {
   METIS_RUNTIME_ROUTES,
   createDefaultFastModelConfig,
   deriveCompatPermissionModeFromRole,
+  formatExecutionContextEnvelope,
   formatMetisInlineContextPart,
   isValidMetisCapabilityId,
   isValidRoleId,
@@ -31,6 +33,7 @@ import {
   parseMetisUpdateEnvSettingsRequest,
   parseSlashCommandLine,
   resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
   sanitizeExternalElicitationUrl,
   wrapMetisUserMessageEnvelope,
   type FastModelConfigResponse,
@@ -117,6 +120,7 @@ import {
   type MetisEnvSettingsResponse,
   type MetisGlobalPermissionBaseline,
   type MetisMessageAttachment,
+  type MetisExecutionContextKind,
   type MetisOnAskPolicy,
   type MetisPermissionRequestOption,
   type MetisPlanSnapshot,
@@ -132,6 +136,26 @@ import {
   type MetisUpdateEnvSettingsRequest,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
+  type RuntimeSkillAuditRequest,
+  type RuntimeSkillAuditResponse,
+  type RuntimeSkillCheckUpdatesRequest,
+  type RuntimeSkillCheckUpdatesResponse,
+  type RuntimeSkillDeleteResponse,
+  type RuntimeSkillDiscoverLocalRequest,
+  type RuntimeSkillDiscoverLocalResponse,
+  type RuntimeSkillGetResponse,
+  type RuntimeSkillInstallApplyRequest,
+  type RuntimeSkillInstallApplyResponse,
+  type RuntimeSkillInstallPreviewRequest,
+  type RuntimeSkillInstallPreviewResponse,
+  type RuntimeSkillInstallTrustSelection,
+  type RuntimeSkillMutateRequest,
+  type RuntimeSkillMutateResponse,
+  type RuntimeSkillsListResponse,
+  type RuntimeSkillUpdateApplyRequest,
+  type RuntimeSkillUpdateApplyResponse,
+  type RuntimeSkillUpdatePreviewRequest,
+  type RuntimeSkillUpdatePreviewResponse,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
   type SlashCommandExecuteResult,
@@ -195,6 +219,11 @@ import {
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
 } from './mcp-catalog.ts'
+import { formatAvailableSkillsXml } from '@metis/protocol/skills'
+import type { MetisSkillRegistry } from './skills.ts'
+import type { MetisSkillPackageManager } from './skill-package-manager.ts'
+import { SkillArchiveError } from './skill-archive.ts'
+import type { MetisTerminalService } from './metis-terminal-service.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -273,7 +302,7 @@ export interface HostSlashCommandExecuteResult extends SlashCommandExecuteResult
 export interface HostExecutionContextNotice {
   readonly label: string
   readonly detail: string
-  readonly kind: WorkExecutionContextKind
+  readonly kind: MetisExecutionContextKind
 }
 
 export interface HostPromptInternalOptions {
@@ -282,6 +311,7 @@ export interface HostPromptInternalOptions {
   readonly wakeupSenderSessionId?: string
   readonly wirePrefixText?: string
   readonly executionContextWireText?: string
+  readonly executionContextWireTexts?: readonly string[]
   readonly wrapUserMessageEnvelope?: boolean
   readonly executionContextNotice?: HostExecutionContextNotice
   readonly onAsyncFailure?: () => void
@@ -820,6 +850,8 @@ export interface CreateAcpEngineRuntimeOptions {
   readonly roleRegistry?: MetisRoleRegistry
   /** Optional session policy registry (used to preserve `onAsk` during `/compact` rollover and compute delegation depth). */
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  /** Optional unified Metis skill registry so non-agy ACP drivers strip all Metis-managed skill commands (including disabled/role-restricted). */
+  readonly skillRegistry?: MetisSkillRegistry
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,20 +1485,31 @@ function stripLeadingSlash(name: string): string {
   return name.trim().replace(/^\/+/, '')
 }
 
-function classifyAcpCommandSource(
+function isEngineSkillCommand(
   name: string,
-  description: string,
   category?: string,
-): SlashCommandSource {
-  if (category && category.toLowerCase().includes('skill')) return 'skill'
-  if (name.toLowerCase().startsWith('skill:')) return 'skill'
-  if (/\bskill\b|技能/i.test(description)) return 'skill'
-  return 'engine'
+  source?: string,
+  metisSkillNames?: ReadonlySet<string>,
+): boolean {
+  const lower = name.toLowerCase()
+  if (source && source.toLowerCase() === 'skill') return true
+  if (category && category.toLowerCase().includes('skill')) return true
+  if (lower.startsWith('skill:')) return true
+  if (metisSkillNames?.has(lower)) return true
+  return false
 }
 
 function normalizeAcpCommands(
   rawCommands: readonly AcpSlashCommandLike[],
+  opts?: {
+    readonly driverId?: string
+    readonly knownBuiltinCommands?: ReadonlySet<string>
+    readonly metisSkillNames?: ReadonlySet<string>
+  },
 ): SlashCommandDescriptor[] {
+  const allowlist =
+    opts?.knownBuiltinCommands ??
+    (opts?.driverId === 'agy' ? KNOWN_BUILTIN_AGY_COMMANDS : undefined)
   const seen = new Set<string>()
   const out: SlashCommandDescriptor[] = []
   for (const cmd of rawCommands) {
@@ -1474,13 +1517,21 @@ function normalizeAcpCommands(
     if (!name) continue
     const key = name.toLowerCase()
     if (seen.has(key)) continue
+
+    // Strip engine-native skill slash commands so Metis Host owns 100% of the skill surface.
+    if (allowlist) {
+      if (!allowlist.has(key)) continue
+    } else if (isEngineSkillCommand(name, cmd.category, undefined, opts?.metisSkillNames)) {
+      continue
+    }
+
     seen.add(key)
     const description = cmd.description?.trim() ?? ''
     const inputHint = cmd.inputHint?.trim() || cmd.input?.hint?.trim() || undefined
     out.push({
       name,
       description,
-      source: classifyAcpCommandSource(name, description, cmd.category),
+      source: 'engine',
       ...(inputHint ? { inputHint } : {}),
       executionKind: 'prompt',
     })
@@ -4170,22 +4221,32 @@ export function createDshEngineRuntime(
       const requestId = optStr(req.requestId) ?? nextId()
       const baseContent = buildDshPromptContent(req.text, req.attachments, req.contentParts)
       const executionContextWireText = internalOpts?.executionContextWireText?.trim()
+      const executionContextWireTexts = (
+        internalOpts?.executionContextWireTexts && internalOpts.executionContextWireTexts.length > 0
+          ? internalOpts.executionContextWireTexts
+          : executionContextWireText
+            ? [executionContextWireText]
+            : []
+      )
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
       const wirePrefixText = internalOpts?.wirePrefixText?.trim()
       let content: DshPromptContentPartLike[]
       if (internalOpts?.promptOrigin === 'system_execution') {
-        const execBody = executionContextWireText || req.text.trim()
-        content = [
-          {
-            type: 'text',
-            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(execBody)}\n</system-reminder>`,
-          },
-        ]
+        const execParts =
+          executionContextWireTexts.length > 0
+            ? executionContextWireTexts
+            : [req.text.trim()].filter((part) => part.length > 0)
+        content = execParts.map((part) => ({
+          type: 'text',
+          text: `<system-reminder>\n${sanitizeDshSystemReminderBody(part)}\n</system-reminder>`,
+        }))
       } else {
         const prefixParts: DshPromptContentPartLike[] = []
-        if (executionContextWireText) {
+        for (const execPart of executionContextWireTexts) {
           prefixParts.push({
             type: 'text',
-            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(executionContextWireText)}\n</system-reminder>`,
+            text: `<system-reminder>\n${sanitizeDshSystemReminderBody(execPart)}\n</system-reminder>`,
           })
         }
         if (wirePrefixText) {
@@ -4195,7 +4256,7 @@ export function createDshEngineRuntime(
           })
         }
         const shouldWrapUserEnvelope =
-          internalOpts?.wrapUserMessageEnvelope === true && Boolean(executionContextWireText)
+          internalOpts?.wrapUserMessageEnvelope === true && executionContextWireTexts.length > 0
         let wrappedFirstText = false
         const preparedBase: DshPromptContentPartLike[] = shouldWrapUserEnvelope
           ? baseContent.map((part) => {
@@ -5896,7 +5957,13 @@ function resolveAcpPermissionDispatch(
   }
 }
 
-export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
+export function toAcpHostSessionSummary(
+  session: AcpSessionViewLike,
+  opts?: {
+    readonly knownBuiltinCommands?: ReadonlySet<string>
+    readonly metisSkillNames?: ReadonlySet<string>
+  },
+): HostSessionSummary {
   const archived = Boolean(session.archived)
   const pendingPermissions = toHostPendingPermissions(session.pendingPermissions)
   const state =
@@ -5917,7 +5984,11 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
   const configOptions = toHostSessionConfigOptions(session.configOptions)
   const pendingQuestions = toHostPendingQuestions(session)
   const availableCommands = Array.isArray(session.availableCommands)
-    ? normalizeAcpCommands(session.availableCommands)
+    ? normalizeAcpCommands(session.availableCommands, {
+        driverId: session.driverId,
+        ...(opts?.knownBuiltinCommands ? { knownBuiltinCommands: opts.knownBuiltinCommands } : {}),
+        ...(opts?.metisSkillNames ? { metisSkillNames: opts.metisSkillNames } : {}),
+      })
     : undefined
   const usage = toHostUsageSummary(session.usage)
   const lastTelemetry = toHostTelemetrySummary(session.lastTelemetry)
@@ -6048,6 +6119,35 @@ export function createAcpEngineRuntime(
     return mergeKnownMcpServers(sessionServerNames, catalogNames, BUILTIN_KNOWN_MCP_SERVERS)
   }
 
+  const getKnownBuiltin = (driverId: string): ReadonlySet<string> | undefined => {
+    const driverLookup = (
+      acpService as {
+        getDriver?(
+          id: string,
+        ): { readonly vendorPlugin?: { readonly knownBuiltinCommands?: ReadonlySet<string> } } | undefined
+      }
+    ).getDriver
+    return driverLookup?.call(acpService, driverId)?.vendorPlugin?.knownBuiltinCommands
+  }
+
+  const getAllMetisSkillNames = (cwd?: string): ReadonlySet<string> | undefined => {
+    if (!options?.skillRegistry) return undefined
+    const listed = options.skillRegistry.listSkills({
+      ...(cwd ? { cwd } : {}),
+      includeDisabled: true,
+    })
+    const names = new Set<string>()
+    for (const s of listed.skills) names.add(s.name.toLowerCase())
+    for (const sh of listed.shadowed) names.add(sh.name.toLowerCase())
+    return names
+  }
+
+  const toSessionSummary = (session: AcpSessionViewLike): HostSessionSummary =>
+    toAcpHostSessionSummary(session, {
+      knownBuiltinCommands: getKnownBuiltin(session.driverId),
+      metisSkillNames: getAllMetisSkillNames(session.cwd),
+    })
+
   async function applyAcpConfig(
     req: HostSessionConfigRequest,
     opts?: { readonly allowInitialSubagentConfig?: boolean },
@@ -6125,7 +6225,7 @@ export function createAcpEngineRuntime(
       ...(finalModel ? { model: finalModel } : {}),
       ...(finalEffort ? { reasoningEffort: finalEffort } : {}),
       ...(resolvedConfigOptions.length > 0 ? { configOptions: resolvedConfigOptions } : {}),
-      session: toAcpHostSessionSummary(updated),
+      session: toSessionSummary(updated),
     }
   }
 
@@ -6309,13 +6409,13 @@ export function createAcpEngineRuntime(
       if (typeof acpService.refreshAgySubagents === 'function') {
         await acpService.refreshAgySubagents().catch(() => {})
       }
-      return acpService.listSessions().map(toAcpHostSessionSummary)
+      return acpService.listSessions().map(toSessionSummary)
     },
 
     async getSessionSummary(sessionId: string): Promise<HostSessionSummary | undefined> {
       await ensureLoaded()
       const session = acpService.getSessionSummary(sessionId)
-      return session ? toAcpHostSessionSummary(session) : undefined
+      return session ? toSessionSummary(session) : undefined
     },
 
     async createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse> {
@@ -6544,7 +6644,7 @@ export function createAcpEngineRuntime(
       return {
         ok: true,
         sessionId: created.sessionId,
-        session: toAcpHostSessionSummary(latest),
+        session: toSessionSummary(latest),
       }
       } catch (err) {
         pendingDelegatedInitialPrompts.delete(created.sessionId)
@@ -6758,7 +6858,7 @@ export function createAcpEngineRuntime(
       return {
         ok: true,
         sessionId: req.sessionId,
-        ...(rawSession ? { session: toAcpHostSessionSummary(rawSession) } : {}),
+        ...(rawSession ? { session: toSessionSummary(rawSession) } : {}),
         ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
       }
     },
@@ -6782,7 +6882,7 @@ export function createAcpEngineRuntime(
       return {
         ok: true,
         sessionId: req.sessionId,
-        ...(rawSession ? { session: toAcpHostSessionSummary(rawSession) } : {}),
+        ...(rawSession ? { session: toSessionSummary(rawSession) } : {}),
         ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
       }
     },
@@ -6893,7 +6993,7 @@ export function createAcpEngineRuntime(
         sessionId: req.sessionId,
         requestId: req.requestId,
         decision: req.decision,
-        ...(updated ? { session: toAcpHostSessionSummary(updated) } : {}),
+        ...(updated ? { session: toSessionSummary(updated) } : {}),
       }
     },
 
@@ -6997,7 +7097,7 @@ export function createAcpEngineRuntime(
           ? sessionMaxSeq
           : sinceSeq
 
-      const summary = toAcpHostSessionSummary(raw.session)
+      const summary = toSessionSummary(raw.session)
       const availableCommands = summary.availableCommands ?? []
       const pendingQuestions = toHostPendingQuestions(raw.session)
       const turnTelemetry = toMetisTurnTelemetry(raw.session.lastTelemetry)
@@ -7146,7 +7246,11 @@ export function createAcpEngineRuntime(
       if (query.sessionId) {
         const session = acpService.getSessionSummary(query.sessionId)
         if (!session) return []
-        return normalizeAcpCommands(session.availableCommands)
+        return normalizeAcpCommands(session.availableCommands, {
+          driverId: session.driverId,
+          knownBuiltinCommands: getKnownBuiltin(session.driverId),
+          metisSkillNames: getAllMetisSkillNames(query.cwd ?? session.cwd),
+        })
       }
 
       if (query.provider && query.provider.startsWith('acp:')) {
@@ -7166,7 +7270,11 @@ export function createAcpEngineRuntime(
           driverSessions.find((session) => !session.archived && session.origin !== 'sidecar') ??
           driverSessions[0]
         if (!active) return []
-        return normalizeAcpCommands(active.availableCommands)
+        return normalizeAcpCommands(active.availableCommands, {
+          driverId: active.driverId,
+          knownBuiltinCommands: getKnownBuiltin(active.driverId),
+          metisSkillNames: getAllMetisSkillNames(query.cwd ?? active.cwd),
+        })
       }
 
       return []
@@ -7190,7 +7298,12 @@ export function createAcpEngineRuntime(
         throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话暂不支持斜杠命令')
       }
 
-      const matched = session.availableCommands.find(
+      const allowedNative = normalizeAcpCommands(session.availableCommands, {
+        driverId: session.driverId,
+        knownBuiltinCommands: getKnownBuiltin(session.driverId),
+        metisSkillNames: getAllMetisSkillNames(session.cwd),
+      })
+      const matched = allowedNative.find(
         (cmd) => stripLeadingSlash(cmd.name).toLowerCase() === parsed.name,
       )
       if (!matched) {
@@ -7525,6 +7638,12 @@ export interface MetisHostRuntimeOptions {
   readonly fastDecisionService?: FastDecisionPort
   /** Optional Work OS session execution context & atomic bind bridge. */
   readonly workSessionBridge?: WorkSessionExecutionBridge
+  /** Optional unified Metis Agent Skills registry. */
+  readonly skillRegistry?: MetisSkillRegistry
+  /** Optional unified Metis Agent Skills package manager (install / update / local discovery / LLM audit). */
+  readonly skillPackageManager?: MetisSkillPackageManager
+  /** Optional host terminal service used for trusted skill inline command evaluation. */
+  readonly terminalService?: MetisTerminalService
   /** Optional lazy lister of host credential store reference identifiers (keys only, never values). */
   readonly listAvailableCredentialRefs?: () =>
     | Promise<readonly string[] | undefined>
@@ -7935,6 +8054,10 @@ export class MetisHostRuntime {
   private delegationService?: HostDelegationServiceLike
   private fastDecisionService?: FastDecisionPort
   private workSessionBridge?: WorkSessionExecutionBridge
+  private skillRegistry?: MetisSkillRegistry
+  private skillPackageManager?: MetisSkillPackageManager
+  private terminalService?: MetisTerminalService
+  private readonly deliveredSkillsCatalogDigestBySession = new Map<string, string>()
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -7961,11 +8084,104 @@ export class MetisHostRuntime {
     this.delegationService = options.delegationService
     this.fastDecisionService = options.fastDecisionService
     this.workSessionBridge = options.workSessionBridge
+    this.skillRegistry = options.skillRegistry
+    this.skillPackageManager = options.skillPackageManager
+    this.terminalService = options.terminalService
   }
 
   /** Late-bind the Work OS session execution context bridge after WorkService construction. */
   setWorkSessionBridge(bridge?: WorkSessionExecutionBridge): void {
     this.workSessionBridge = bridge
+  }
+
+  /** Late-bind the unified Metis Agent Skills registry. */
+  setSkillRegistry(registry?: MetisSkillRegistry): void {
+    this.skillRegistry = registry
+    this.deliveredSkillsCatalogDigestBySession.clear()
+  }
+
+  /** Late-bind the unified Metis Agent Skills package manager. */
+  setSkillPackageManager(manager?: MetisSkillPackageManager): void {
+    this.skillPackageManager = manager
+  }
+
+  /** Invalidate cached per-session `<available_skills>` SHA-256 delivery digests after any skill mutation. */
+  invalidateSkillsCatalogCache(sessionId?: string): void {
+    if (sessionId) {
+      this.deliveredSkillsCatalogDigestBySession.delete(sessionId)
+    } else {
+      this.deliveredSkillsCatalogDigestBySession.clear()
+    }
+  }
+
+  private resolveSessionRoleAndCwd(
+    sessionId?: string,
+    explicitCwd?: string,
+  ): {
+    readonly roleId?: string
+    readonly roleArchetype?: string
+    readonly cwd?: string
+    readonly origin?: HostSessionOrigin
+  } {
+    const binding = sessionId ? this.sessionPolicyRegistry?.getSessionBinding(sessionId) : undefined
+    const role = binding?.roleId ? this.roleRegistry?.getRole(binding.roleId) : undefined
+    const effectiveRole =
+      role ??
+      (this.roleRegistry
+        ? this.roleRegistry.getRole(this.roleRegistry.getDefaultRoleId())
+        : undefined)
+    return {
+      ...(effectiveRole ? { roleId: effectiveRole.id, roleArchetype: resolveMetisRoleArchetype(effectiveRole) } : binding?.roleId ? { roleId: binding.roleId } : {}),
+      ...(explicitCwd ?? binding?.cwd ? { cwd: explicitCwd ?? binding?.cwd } : {}),
+      ...(binding?.origin ? { origin: binding.origin } : {}),
+    }
+  }
+
+  private prepareSkillsCatalogExecutionContext(
+    sessionId: string,
+  ): { readonly wireText: string; readonly rollback: () => void } | null {
+    if (!this.skillRegistry) return null
+    const binding = this.sessionPolicyRegistry?.getSessionBinding(sessionId)
+    if (this.sessionPolicyRegistry?.isSidecarBinding(binding) || binding?.origin === 'sidecar') {
+      return null
+    }
+    const ctx = this.resolveSessionRoleAndCwd(sessionId)
+    const listed = this.skillRegistry.listSkills({
+      cwd: ctx.cwd,
+      roleId: ctx.roleId,
+      roleArchetype: ctx.roleArchetype,
+      includeDisabled: false,
+      origin: ctx.origin,
+    })
+    const modelSkills = listed.skills.filter((s) => s.invocation.modelInvocable !== false)
+    const prevDigest = this.deliveredSkillsCatalogDigestBySession.get(sessionId)
+    if (modelSkills.length === 0 && !prevDigest) {
+      return null
+    }
+    if (prevDigest === listed.catalogDigest) {
+      return null
+    }
+    const xml = formatAvailableSkillsXml(modelSkills)
+    const body =
+      xml.length > 0
+        ? xml
+        : '<available_skills><!-- No skills currently enabled for this role --></available_skills>'
+    const wireText = formatExecutionContextEnvelope({
+      kind: 'skills_catalog',
+      ...(ctx.roleId ? { role: ctx.roleId } : {}),
+      body,
+    })
+    this.deliveredSkillsCatalogDigestBySession.set(sessionId, listed.catalogDigest)
+    return {
+      wireText,
+      rollback: () => {
+        if (prevDigest !== undefined) {
+          this.deliveredSkillsCatalogDigestBySession.set(sessionId, prevDigest)
+        } else {
+          this.deliveredSkillsCatalogDigestBySession.delete(sessionId)
+        }
+      },
+    }
   }
 
   private getSidecarIsolationOverlayOptions(): SidecarIsolationOverlayOptions {
@@ -8230,6 +8446,141 @@ export class MetisHostRuntime {
     const saved = this.requireRoleRegistry().saveGlobalBaseline(baseline)
     this.internalCapabilityBridge?.clearAllApprovalTickets()
     return { baseline: saved }
+  }
+
+  private requireSkillRegistry(): MetisSkillRegistry {
+    if (!this.skillRegistry) {
+      throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', '技能注册服务不可用')
+    }
+    return this.skillRegistry
+  }
+
+  private requireSkillPackageManager(): MetisSkillPackageManager {
+    if (!this.skillPackageManager) {
+      throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', '技能包管理服务不可用')
+    }
+    return this.skillPackageManager
+  }
+
+  listSkills(query: {
+    readonly cwd?: string
+    readonly roleId?: string
+    readonly includeDisabled?: boolean
+  } = {}): RuntimeSkillsListResponse {
+    const registry = this.requireSkillRegistry()
+    const roleId = optStr(query.roleId)
+    const roleSpec = roleId ? this.roleRegistry?.getRole(roleId) : undefined
+    const roleArchetype = roleSpec ? resolveMetisRoleArchetype(roleSpec) : undefined
+    const listed = registry.listSkills({
+      ...(optStr(query.cwd) ? { cwd: optStr(query.cwd) } : {}),
+      ...(roleId ? { roleId } : {}),
+      ...(roleArchetype ? { roleArchetype } : {}),
+      includeDisabled: query.includeDisabled ?? true,
+    })
+    return {
+      ok: true,
+      skills: listed.skills,
+      shadowed: listed.shadowed,
+      diagnostics: listed.diagnostics,
+      catalogDigest: listed.catalogDigest,
+    }
+  }
+
+  getSkill(query: { readonly name: string; readonly cwd?: string }): RuntimeSkillGetResponse {
+    const registry = this.requireSkillRegistry()
+    const detail = registry.getSkill(query.name, {
+      ...(optStr(query.cwd) ? { cwd: optStr(query.cwd) } : {}),
+      includeDisabled: true,
+    })
+    if (!detail) {
+      throw new HostRuntimeError(404, 'NOT_FOUND', `Unknown skill: ${query.name}`)
+    }
+    return { ok: true, skill: detail }
+  }
+
+  mutateSkill(req: RuntimeSkillMutateRequest): RuntimeSkillMutateResponse {
+    const registry = this.requireSkillRegistry()
+    let skill
+    switch (req.action) {
+      case 'set_enabled':
+        skill = registry.setSkillEnabled(req.name, req.enabled, { cwd: req.cwd })
+        break
+      case 'set_role_scope':
+        skill = registry.setSkillRoleScope(req.name, req.allowedRoles, { cwd: req.cwd })
+        break
+      case 'set_trust':
+        skill = registry.setSkillTrust({
+          name: req.name,
+          trustLevel: req.trustLevel,
+          expectedContentHash: req.expectedContentHash,
+          cwd: req.cwd,
+        })
+        break
+      case 'upsert':
+        skill = registry.saveUserSkill({
+          name: req.name,
+          content: req.content,
+          ...(req.allowedRoles !== undefined ? { allowedRoles: req.allowedRoles } : {}),
+          ...(req.trustCurrentVersion !== undefined
+            ? { trustCurrentVersion: req.trustCurrentVersion }
+            : {}),
+          cwd: req.cwd,
+        })
+        break
+    }
+    this.invalidateSkillsCatalogCache()
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return { ok: true, skill }
+  }
+
+  deleteSkill(query: { readonly name: string; readonly cwd?: string }): RuntimeSkillDeleteResponse {
+    const registry = this.requireSkillRegistry()
+    registry.deleteUserSkill(query.name, query.cwd ? { cwd: query.cwd } : undefined)
+    this.invalidateSkillsCatalogCache()
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return { ok: true, name: query.name, deleted: true }
+  }
+
+  async installSkill(
+    req: RuntimeSkillInstallPreviewRequest | RuntimeSkillInstallApplyRequest,
+  ): Promise<RuntimeSkillInstallPreviewResponse | RuntimeSkillInstallApplyResponse> {
+    const pm = this.requireSkillPackageManager()
+    if (req.phase === 'preview') {
+      return pm.previewInstall(req)
+    }
+    const res = await pm.applyInstall(req)
+    this.invalidateSkillsCatalogCache()
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return res
+  }
+
+  async checkSkillUpdates(
+    req: RuntimeSkillCheckUpdatesRequest = {},
+  ): Promise<RuntimeSkillCheckUpdatesResponse> {
+    return this.requireSkillPackageManager().checkUpdates(req)
+  }
+
+  async updateSkill(
+    req: RuntimeSkillUpdatePreviewRequest | RuntimeSkillUpdateApplyRequest,
+  ): Promise<RuntimeSkillUpdatePreviewResponse | RuntimeSkillUpdateApplyResponse> {
+    const pm = this.requireSkillPackageManager()
+    if (req.phase === 'preview') {
+      return pm.previewUpdate(req)
+    }
+    const res = await pm.applyUpdate(req)
+    this.invalidateSkillsCatalogCache()
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return res
+  }
+
+  discoverLocalSkills(
+    req: RuntimeSkillDiscoverLocalRequest = {},
+  ): RuntimeSkillDiscoverLocalResponse {
+    return this.requireSkillPackageManager().discoverLocalSkills(req)
+  }
+
+  async auditSkill(req: RuntimeSkillAuditRequest): Promise<RuntimeSkillAuditResponse> {
+    return this.requireSkillPackageManager().auditInstalledSkill(req)
   }
 
   listSessionGrants(sessionId: string): {
@@ -8984,10 +9335,25 @@ export class MetisHostRuntime {
       ? this.commitDeliveredWorkCursor(req.sessionId, preparedWorkCtx)
       : undefined
 
+    const preparedSkillsCtx =
+      extraInternalOpts?.promptOrigin !== 'delegation_wakeup' &&
+      extraInternalOpts?.promptOrigin !== 'system_execution'
+        ? this.prepareSkillsCatalogExecutionContext(req.sessionId)
+        : null
+
+    const extraExecParts =
+      extraInternalOpts?.executionContextWireTexts &&
+      extraInternalOpts.executionContextWireTexts.length > 0
+        ? extraInternalOpts.executionContextWireTexts.map((part) => part.trim())
+        : [extraInternalOpts?.executionContextWireText?.trim() || preparedWorkCtx?.wireText]
+    const combinedExecCtxParts = [preparedSkillsCtx?.wireText, ...extraExecParts].filter(
+      (part): part is string => Boolean(part && part.length > 0),
+    )
     const executionContextWireText =
-      extraInternalOpts?.executionContextWireText?.trim() || preparedWorkCtx?.wireText
+      combinedExecCtxParts.length > 0 ? combinedExecCtxParts.join('\n\n') : undefined
     const wrapUserMessageEnvelope =
-      extraInternalOpts?.wrapUserMessageEnvelope ?? Boolean(preparedWorkCtx)
+      extraInternalOpts?.wrapUserMessageEnvelope ??
+      Boolean(preparedWorkCtx || preparedSkillsCtx)
     const executionContextNotice =
       extraInternalOpts?.executionContextNotice ?? preparedWorkCtx?.notice
 
@@ -9008,6 +9374,9 @@ export class MetisHostRuntime {
           promptOrigin: extraInternalOpts?.promptOrigin ?? 'user',
           ...(mergedWirePrefix.length > 0 ? { wirePrefixText: mergedWirePrefix } : {}),
           ...(executionContextWireText ? { executionContextWireText } : {}),
+          ...(combinedExecCtxParts.length > 0
+            ? { executionContextWireTexts: combinedExecCtxParts }
+            : {}),
           ...(wrapUserMessageEnvelope ? { wrapUserMessageEnvelope: true } : {}),
           ...(executionContextNotice ? { executionContextNotice } : {}),
           ...(extraInternalOpts?.wakeupDisplayText ?? piggyback?.displayText
@@ -9019,11 +9388,15 @@ export class MetisHostRuntime {
                   extraInternalOpts?.wakeupSenderSessionId ?? piggyback?.senderSessionId,
               }
             : {}),
-          ...(piggyback?.rollback || rollbackWorkCursor || extraInternalOpts?.onAsyncFailure
+          ...(piggyback?.rollback ||
+          rollbackWorkCursor ||
+          preparedSkillsCtx?.rollback ||
+          extraInternalOpts?.onAsyncFailure
             ? {
                 onAsyncFailure: () => {
                   piggyback?.rollback?.()
                   rollbackWorkCursor?.()
+                  preparedSkillsCtx?.rollback?.()
                   extraInternalOpts?.onAsyncFailure?.()
                 },
               }
@@ -9035,6 +9408,7 @@ export class MetisHostRuntime {
     } catch (err) {
       piggyback?.rollback?.()
       rollbackWorkCursor?.()
+      preparedSkillsCtx?.rollback?.()
       throw err
     }
   }
@@ -9065,19 +9439,33 @@ export class MetisHostRuntime {
     const rollbackWorkCursor = preparedWorkCtx
       ? this.commitDeliveredWorkCursor(sessionId, preparedWorkCtx)
       : undefined
-    const internalOpts: HostPromptInternalOptions | undefined = preparedWorkCtx
+    const preparedSkillsCtx = this.prepareSkillsCatalogExecutionContext(sessionId)
+    const combinedDelegatedParts = [preparedSkillsCtx?.wireText, preparedWorkCtx?.wireText].filter(
+      (part): part is string => Boolean(part && part.length > 0),
+    )
+    const combinedDelegatedCtx = combinedDelegatedParts.join('\n\n')
+    const internalOpts: HostPromptInternalOptions | undefined = combinedDelegatedCtx
       ? {
           promptOrigin: 'user',
-          executionContextWireText: preparedWorkCtx.wireText,
+          executionContextWireText: combinedDelegatedCtx,
+          executionContextWireTexts: combinedDelegatedParts,
           wrapUserMessageEnvelope: true,
-          ...(preparedWorkCtx.notice ? { executionContextNotice: preparedWorkCtx.notice } : {}),
-          ...(rollbackWorkCursor ? { onAsyncFailure: rollbackWorkCursor } : {}),
+          ...(preparedWorkCtx?.notice ? { executionContextNotice: preparedWorkCtx.notice } : {}),
+          ...(rollbackWorkCursor || preparedSkillsCtx?.rollback
+            ? {
+                onAsyncFailure: () => {
+                  rollbackWorkCursor?.()
+                  preparedSkillsCtx?.rollback?.()
+                },
+              }
+            : {}),
         }
       : undefined
     try {
       return await runtime.sendPrompt({ sessionId, text }, undefined, internalOpts)
     } catch (err) {
       rollbackWorkCursor?.()
+      preparedSkillsCtx?.rollback?.()
       throw err
     }
   }
@@ -9323,6 +9711,7 @@ export class MetisHostRuntime {
     }
     for (const sid of deletedIds) {
       this.delegationService?.forgetSession?.(sid)
+      this.deliveredSkillsCatalogDigestBySession.delete(sid)
     }
     for (const parentId of prevParentIds) {
       this.getEventBus()?.notify(parentId)
@@ -9602,15 +9991,55 @@ export class MetisHostRuntime {
     const nativeCommands = runtime ? await runtime.listNativeCommands(query) : []
 
     const seen = new Set<string>(SHADOWED_PLATFORM_COMMANDS)
+    const allMetisSkillNames = new Set<string>()
+    const skillCommands: SlashCommandDescriptor[] = []
+    if (this.skillRegistry) {
+      const ctx = this.resolveSessionRoleAndCwd(query.sessionId, query.cwd)
+      // Always collect ALL Metis-managed skill names (including disabled, non-userInvocable,
+      // role-restricted, and shadowed) so non-agy ACP drivers can never leak them back into the menu.
+      const allListed = this.skillRegistry.listSkills({
+        cwd: ctx.cwd,
+        includeDisabled: true,
+      })
+      for (const s of allListed.skills) allMetisSkillNames.add(s.name.toLowerCase())
+      for (const sh of allListed.shadowed) allMetisSkillNames.add(sh.name.toLowerCase())
+
+      if (ctx.origin !== 'sidecar') {
+        const listed = this.skillRegistry.listSkills({
+          cwd: ctx.cwd,
+          roleId: ctx.roleId,
+          roleArchetype: ctx.roleArchetype,
+          includeDisabled: false,
+          origin: ctx.origin,
+        })
+        for (const skill of listed.skills) {
+          if (skill.invocation.userInvocable === false) continue
+          const key = skill.name.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          skillCommands.push({
+            name: skill.name,
+            description: skill.description,
+            source: 'skill',
+            ...(skill.inputHint ? { inputHint: skill.inputHint } : {}),
+            executionKind: 'prompt',
+            skillScope: skill.scope,
+            allowedRoles: skill.allowedRoles,
+          })
+        }
+      }
+    }
+
     const filteredNative: SlashCommandDescriptor[] = []
     for (const descriptor of nativeCommands) {
+      if (descriptor.source === 'skill') continue
       const key = descriptor.name.toLowerCase()
-      if (seen.has(key)) continue
+      if (seen.has(key) || allMetisSkillNames.has(key)) continue
       seen.add(key)
       filteredNative.push(descriptor)
     }
 
-    return [...METIS_PLATFORM_COMMANDS, ...filteredNative]
+    return [...METIS_PLATFORM_COMMANDS, ...skillCommands, ...filteredNative]
   }
 
   async executeCommand(
@@ -9629,6 +10058,106 @@ export class MetisHostRuntime {
     const platformCommand = PLATFORM_COMMAND_LOOKUP.get(parsed.name)
     if (platformCommand) {
       return this.executePlatformCommand(platformCommand, runtime, req.sessionId, parsed, signal)
+    }
+
+    // Unified Metis Agent Skills slash invocation (`/<skill-name> [args]`) across BOTH DSH & ACP.
+    if (this.skillRegistry) {
+      const ctx = this.resolveSessionRoleAndCwd(req.sessionId)
+      if (ctx.origin !== 'sidecar') {
+        const listed = this.skillRegistry.listSkills({
+          cwd: ctx.cwd,
+          roleId: ctx.roleId,
+          roleArchetype: ctx.roleArchetype,
+          includeDisabled: false,
+          origin: ctx.origin,
+        })
+        const matchedSkill = listed.skills.find(
+          (skill) =>
+            skill.invocation.userInvocable !== false &&
+            skill.name.toLowerCase() === parsed.name,
+        )
+        if (matchedSkill) {
+          const inlineCommandExecutor = this.terminalService
+            ? async (
+                command: string,
+                execOpts: { readonly cwd?: string; readonly timeoutMs: number; readonly maxOutputBytes: number },
+              ) => {
+                const runRes = await this.terminalService!.runCommand({
+                  sessionId: req.sessionId,
+                  command,
+                  cwd: execOpts.cwd ?? ctx.cwd ?? process.cwd(),
+                  background: false,
+                  waitMs: execOpts.timeoutMs,
+                  timeoutMs: execOpts.timeoutMs,
+                })
+                return {
+                  stdout: runRes.output.slice(0, execOpts.maxOutputBytes),
+                  exitCode: runRes.exitCode ?? undefined,
+                }
+              }
+            : undefined
+          const loaded = await this.skillRegistry.loadSkill({
+            name: matchedSkill.name,
+            cwd: ctx.cwd,
+            origin: ctx.origin,
+            roleId: ctx.roleId,
+            roleArchetype: ctx.roleArchetype,
+            slashArgs: parsed.args,
+            ...(inlineCommandExecutor ? { inlineCommandExecutor } : {}),
+          })
+          const skillEnvelope = formatExecutionContextEnvelope({
+            kind: 'skill_invocation',
+            skill: matchedSkill.name,
+            ...(ctx.roleId ? { role: ctx.roleId } : {}),
+            body: loaded.content,
+          })
+          const userPromptText =
+            parsed.args.trim().length > 0 ? parsed.args : `/${matchedSkill.name}`
+          await this.sendPrompt(
+            {
+              sessionId: req.sessionId,
+              text: userPromptText,
+            },
+            signal,
+            {
+              executionContextWireText: skillEnvelope,
+              wrapUserMessageEnvelope: true,
+              executionContextNotice: {
+                kind: 'skill_invocation',
+                label: '技能',
+                detail: `✦ 已激活技能 /${matchedSkill.name}`,
+              },
+            },
+          )
+          return {
+            outcome: 'dispatched',
+            commandName: matchedSkill.name,
+            message: `✦ 已激活技能 /${matchedSkill.name}`,
+          }
+        }
+      }
+
+      // Block fallthrough to engine-native slash commands for any disabled, non-userInvocable,
+      // sidecar-blocked, or role-restricted Metis skill so non-agy ACP engines cannot bypass Metis policy.
+      const allKnown = this.skillRegistry.listSkills({
+        cwd: ctx.cwd,
+        includeDisabled: true,
+      })
+      const blockedKnownSkill =
+        allKnown.skills.find((skill) => skill.name.toLowerCase() === parsed.name) ??
+        allKnown.shadowed.find((skill) => skill.name.toLowerCase() === parsed.name)
+      if (blockedKnownSkill) {
+        const disabled = 'enabled' in blockedKnownSkill && !blockedKnownSkill.enabled
+        return {
+          outcome: 'unmatched',
+          message:
+            ctx.origin === 'sidecar'
+              ? `当前辅助会话不允许调用技能 /${blockedKnownSkill.name}`
+              : disabled
+                ? `技能 /${blockedKnownSkill.name} 已被停用`
+                : `当前角色无权或无法通过斜杠命令调用技能 /${blockedKnownSkill.name}`,
+        }
+      }
     }
 
     const nativeResult = await runtime.executeNativeCommand(req, signal)
@@ -10011,6 +10540,7 @@ export class MetisHostRuntime {
 // ---------------------------------------------------------------------------
 
 export const MAX_HOST_RUNTIME_BODY_BYTES = 20 * 1024 * 1024
+export const MAX_SKILL_INSTALL_BODY_BYTES = 35 * 1024 * 1024
 
 function parsePromptAttachments(raw: unknown): MetisPromptAttachment[] | undefined {
   if (raw === undefined) return undefined
@@ -10312,9 +10842,9 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
 
 async function readJsonObject(
   request: Request,
-  options?: { readonly allowEmpty?: boolean },
+  options?: { readonly allowEmpty?: boolean; readonly maxBytes?: number },
 ): Promise<Record<string, unknown>> {
-  const rawText = await readBoundedText(request, MAX_HOST_RUNTIME_BODY_BYTES)
+  const rawText = await readBoundedText(request, options?.maxBytes ?? MAX_HOST_RUNTIME_BODY_BYTES)
   if (options?.allowEmpty && rawText.trim().length === 0) {
     return {}
   }
@@ -10333,6 +10863,9 @@ async function readJsonObject(
 function mapErrorToResponse(err: unknown): Response {
   if (err instanceof HostRuntimeError) {
     return jsonResponse({ ok: false, code: err.code, error: err.message }, err.status)
+  }
+  if (err instanceof SkillArchiveError) {
+    return jsonResponse({ ok: false, code: err.code, error: err.message }, 400)
   }
   if (err instanceof FastModelValidationError) {
     return jsonResponse({ ok: false, code: err.code, error: err.message }, 400)
@@ -10520,6 +11053,344 @@ export function createHostRuntimeFetchHandler(
           )
         }
         const result = hostRuntime.deleteRole(id)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skills && method === 'GET') {
+        const cwd = optStr(url.searchParams.get('cwd'))
+        if (url.searchParams.has('name')) {
+          const name = optStr(url.searchParams.get('name'))
+          if (!name) {
+            return jsonResponse(
+              { ok: false, code: 'BAD_REQUEST', error: 'Missing required query param: name' },
+              400,
+            )
+          }
+          const result = hostRuntime.getSkill({ name, ...(cwd ? { cwd } : {}) })
+          return jsonResponse(result)
+        }
+        const roleId = optStr(url.searchParams.get('roleId'))
+        const rawIncludeDisabled = url.searchParams.get('includeDisabled')
+        const includeDisabled =
+          rawIncludeDisabled === '0' || rawIncludeDisabled === 'false' ? false : true
+        const result = hostRuntime.listSkills({
+          ...(cwd ? { cwd } : {}),
+          ...(roleId ? { roleId } : {}),
+          includeDisabled,
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skills && method === 'PUT') {
+        const body = await readJsonObject(request)
+        const action = optStr(body.action)
+        const name = optStr(body.name)
+        const cwd = optStr(body.cwd)
+        if (!action || !name) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required fields: action and name' },
+            400,
+          )
+        }
+        if (action === 'set_enabled') {
+          if (typeof body.enabled !== 'boolean') {
+            return jsonResponse(
+              { ok: false, code: 'BAD_REQUEST', error: 'Field "enabled" must be a boolean' },
+              400,
+            )
+          }
+          return jsonResponse(
+            hostRuntime.mutateSkill({
+              action: 'set_enabled',
+              name,
+              enabled: body.enabled,
+              ...(cwd ? { cwd } : {}),
+            }),
+          )
+        }
+        if (action === 'set_role_scope') {
+          if (
+            !Array.isArray(body.allowedRoles) ||
+            body.allowedRoles.some((r) => typeof r !== 'string')
+          ) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Field "allowedRoles" must be an array of strings',
+              },
+              400,
+            )
+          }
+          return jsonResponse(
+            hostRuntime.mutateSkill({
+              action: 'set_role_scope',
+              name,
+              allowedRoles: body.allowedRoles as string[],
+              ...(cwd ? { cwd } : {}),
+            }),
+          )
+        }
+        if (action === 'set_trust') {
+          const trustLevel = body.trustLevel
+          const expectedContentHash = optStr(body.expectedContentHash)
+          if (
+            (trustLevel !== 'trusted' && trustLevel !== 'read_only' && trustLevel !== 'revoke') ||
+            !expectedContentHash
+          ) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error:
+                  'Field "trustLevel" (trusted | read_only | revoke) and "expectedContentHash" are required',
+              },
+              400,
+            )
+          }
+          return jsonResponse(
+            hostRuntime.mutateSkill({
+              action: 'set_trust',
+              name,
+              trustLevel,
+              expectedContentHash,
+              ...(cwd ? { cwd } : {}),
+            }),
+          )
+        }
+        if (action === 'upsert') {
+          if (typeof body.content !== 'string') {
+            return jsonResponse(
+              { ok: false, code: 'BAD_REQUEST', error: 'Field "content" must be a string' },
+              400,
+            )
+          }
+          const allowedRoles =
+            Array.isArray(body.allowedRoles) &&
+            body.allowedRoles.every((r): r is string => typeof r === 'string')
+              ? body.allowedRoles
+              : undefined
+          return jsonResponse(
+            hostRuntime.mutateSkill({
+              action: 'upsert',
+              name,
+              content: body.content,
+              ...(allowedRoles !== undefined ? { allowedRoles } : {}),
+              ...(typeof body.trustCurrentVersion === 'boolean'
+                ? { trustCurrentVersion: body.trustCurrentVersion }
+                : {}),
+              ...(cwd ? { cwd } : {}),
+            }),
+          )
+        }
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'BAD_REQUEST',
+            error: `Unsupported skill mutation action: ${action}`,
+          },
+          400,
+        )
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skills && method === 'DELETE') {
+        const name = optStr(url.searchParams.get('name'))
+        const cwd = optStr(url.searchParams.get('cwd'))
+        if (!name) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required query param: name' },
+            400,
+          )
+        }
+        return jsonResponse(hostRuntime.deleteSkill({ name, ...(cwd ? { cwd } : {}) }))
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skillsInstall && method === 'POST') {
+        const body = await readJsonObject(request, { maxBytes: MAX_SKILL_INSTALL_BODY_BYTES })
+        const phase = optStr(body.phase)
+        const cwd = optStr(body.cwd)
+        if (phase === 'preview') {
+          const source = optStr(body.source)
+          const archiveBase64 = typeof body.archiveBase64 === 'string' ? body.archiveBase64 : undefined
+          const archiveFilename = optStr(body.archiveFilename)
+          const localPaths =
+            Array.isArray(body.localPaths) &&
+            body.localPaths.every((p): p is string => typeof p === 'string')
+              ? body.localPaths
+              : undefined
+          const result = await hostRuntime.installSkill({
+            phase: 'preview',
+            ...(source ? { source } : {}),
+            ...(archiveBase64 ? { archiveBase64 } : {}),
+            ...(archiveFilename ? { archiveFilename } : {}),
+            ...(localPaths ? { localPaths } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(typeof body.skipLlmAudit === 'boolean' ? { skipLlmAudit: body.skipLlmAudit } : {}),
+          })
+          return jsonResponse(result)
+        }
+        if (phase === 'apply') {
+          const stageId = optStr(body.stageId)
+          if (
+            !stageId ||
+            !Array.isArray(body.selectedNames) ||
+            body.selectedNames.some((n) => typeof n !== 'string')
+          ) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Missing required fields: stageId and selectedNames[]',
+              },
+              400,
+            )
+          }
+          const targetScope =
+            body.targetScope === 'workspace' || body.targetScope === 'user'
+              ? body.targetScope
+              : undefined
+          let trustSelection: Record<string, RuntimeSkillInstallTrustSelection> | undefined
+          if (isRecord(body.trustSelection)) {
+            trustSelection = {}
+            for (const [skillName, rawSel] of Object.entries(body.trustSelection)) {
+              if (!isRecord(rawSel)) continue
+              const tl = rawSel.trustLevel
+              const hash = optStr(rawSel.expectedContentHash)
+              if ((tl === 'trusted' || tl === 'read_only') && hash) {
+                const ar =
+                  Array.isArray(rawSel.allowedRoles) &&
+                  rawSel.allowedRoles.every((r): r is string => typeof r === 'string')
+                    ? rawSel.allowedRoles
+                    : undefined
+                trustSelection[skillName] = {
+                  trustLevel: tl,
+                  expectedContentHash: hash,
+                  ...(ar !== undefined ? { allowedRoles: ar } : {}),
+                }
+              }
+            }
+          }
+          const result = await hostRuntime.installSkill({
+            phase: 'apply',
+            stageId,
+            selectedNames: body.selectedNames as string[],
+            ...(targetScope ? { targetScope } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(trustSelection ? { trustSelection } : {}),
+          })
+          return jsonResponse(result)
+        }
+        return jsonResponse(
+          { ok: false, code: 'BAD_REQUEST', error: 'Invalid phase (preview | apply)' },
+          400,
+        )
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skillsCheckUpdates && method === 'POST') {
+        const body = await readJsonObject(request, { allowEmpty: true })
+        const cwd = optStr(body.cwd)
+        const names =
+          Array.isArray(body.names) && body.names.every((n): n is string => typeof n === 'string')
+            ? body.names
+            : undefined
+        const result = await hostRuntime.checkSkillUpdates({
+          ...(names ? { names } : {}),
+          ...(cwd ? { cwd } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skillsUpdate && method === 'POST') {
+        const body = await readJsonObject(request)
+        const phase = optStr(body.phase)
+        const name = optStr(body.name)
+        const cwd = optStr(body.cwd)
+        if (!name) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required field: name' },
+            400,
+          )
+        }
+        if (phase === 'preview') {
+          const result = await hostRuntime.updateSkill({
+            phase: 'preview',
+            name,
+            ...(cwd ? { cwd } : {}),
+            ...(typeof body.skipLlmAudit === 'boolean' ? { skipLlmAudit: body.skipLlmAudit } : {}),
+          })
+          return jsonResponse(result)
+        }
+        if (phase === 'apply') {
+          const stageId = optStr(body.stageId)
+          const expectedNewContentHash = optStr(body.expectedNewContentHash)
+          const trustLevel = body.trustLevel
+          if (
+            !stageId ||
+            !expectedNewContentHash ||
+            (trustLevel !== 'trusted' && trustLevel !== 'read_only')
+          ) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error:
+                  'Missing required fields: stageId, expectedNewContentHash, and trustLevel (trusted | read_only)',
+              },
+              400,
+            )
+          }
+          const allowedRoles =
+            Array.isArray(body.allowedRoles) &&
+            body.allowedRoles.every((r): r is string => typeof r === 'string')
+              ? body.allowedRoles
+              : undefined
+          const result = await hostRuntime.updateSkill({
+            phase: 'apply',
+            stageId,
+            name,
+            expectedNewContentHash,
+            trustLevel,
+            ...(allowedRoles !== undefined ? { allowedRoles } : {}),
+            ...(typeof body.overwriteLocalChanges === 'boolean'
+              ? { overwriteLocalChanges: body.overwriteLocalChanges }
+              : {}),
+            ...(cwd ? { cwd } : {}),
+          })
+          return jsonResponse(result)
+        }
+        return jsonResponse(
+          { ok: false, code: 'BAD_REQUEST', error: 'Invalid phase (preview | apply)' },
+          400,
+        )
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skillsDiscoverLocal && method === 'POST') {
+        const body = await readJsonObject(request, { allowEmpty: true })
+        const cwd = optStr(body.cwd)
+        const result = hostRuntime.discoverLocalSkills({
+          ...(cwd ? { cwd } : {}),
+          ...(typeof body.includeNodeModules === 'boolean'
+            ? { includeNodeModules: body.includeNodeModules }
+            : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.skillsAudit && method === 'POST') {
+        const body = await readJsonObject(request)
+        const name = optStr(body.name)
+        const cwd = optStr(body.cwd)
+        if (!name) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required field: name' },
+            400,
+          )
+        }
+        const result = await hostRuntime.auditSkill({
+          name,
+          ...(cwd ? { cwd } : {}),
+          ...(typeof body.skipLlmAudit === 'boolean' ? { skipLlmAudit: body.skipLlmAudit } : {}),
+        })
         return jsonResponse(result)
       }
 

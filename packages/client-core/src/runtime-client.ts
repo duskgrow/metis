@@ -159,6 +159,25 @@ import {
   type QuotaCreditsSummary,
   type QuotaMeter,
   type QuotaPool,
+  type RuntimeSkillAuditRequest,
+  type RuntimeSkillAuditResponse,
+  type RuntimeSkillCheckUpdatesRequest,
+  type RuntimeSkillCheckUpdatesResponse,
+  type RuntimeSkillDeleteResponse,
+  type RuntimeSkillDiscoverLocalRequest,
+  type RuntimeSkillDiscoverLocalResponse,
+  type RuntimeSkillGetResponse,
+  type RuntimeSkillInstallApplyRequest,
+  type RuntimeSkillInstallApplyResponse,
+  type RuntimeSkillInstallPreviewRequest,
+  type RuntimeSkillInstallPreviewResponse,
+  type RuntimeSkillMutateRequest,
+  type RuntimeSkillMutateResponse,
+  type RuntimeSkillsListResponse,
+  type RuntimeSkillUpdateApplyRequest,
+  type RuntimeSkillUpdateApplyResponse,
+  type RuntimeSkillUpdatePreviewRequest,
+  type RuntimeSkillUpdatePreviewResponse,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
   type SlashCommandExecuteResult,
@@ -200,6 +219,39 @@ export interface MetisRuntimeClient {
     readonly patch?: MetisRoleOverridePatch
   }): Promise<{ role: MetisRoleSpec; markdown: string }>
   deleteRole(id: string): Promise<{ deleted: true; id: string; revertedToBuiltin: boolean }>
+  listSkills(query?: {
+    readonly cwd?: string
+    readonly roleId?: string
+    readonly includeDisabled?: boolean
+  }): Promise<RuntimeSkillsListResponse>
+  getSkill(query: {
+    readonly name: string
+    readonly cwd?: string
+  }): Promise<RuntimeSkillGetResponse>
+  mutateSkill(req: RuntimeSkillMutateRequest): Promise<RuntimeSkillMutateResponse>
+  deleteSkill(query: {
+    readonly name: string
+    readonly cwd?: string
+  }): Promise<RuntimeSkillDeleteResponse>
+  previewInstallSkill(
+    req: RuntimeSkillInstallPreviewRequest,
+  ): Promise<RuntimeSkillInstallPreviewResponse>
+  applyInstallSkill(
+    req: RuntimeSkillInstallApplyRequest,
+  ): Promise<RuntimeSkillInstallApplyResponse>
+  checkSkillUpdates(
+    req?: RuntimeSkillCheckUpdatesRequest,
+  ): Promise<RuntimeSkillCheckUpdatesResponse>
+  previewSkillUpdate(
+    req: RuntimeSkillUpdatePreviewRequest,
+  ): Promise<RuntimeSkillUpdatePreviewResponse>
+  applySkillUpdate(
+    req: RuntimeSkillUpdateApplyRequest,
+  ): Promise<RuntimeSkillUpdateApplyResponse>
+  discoverLocalSkills(
+    req?: RuntimeSkillDiscoverLocalRequest,
+  ): Promise<RuntimeSkillDiscoverLocalResponse>
+  auditSkill(req: RuntimeSkillAuditRequest): Promise<RuntimeSkillAuditResponse>
   getPermissionsBaseline(): Promise<{ baseline: MetisGlobalPermissionBaseline }>
   savePermissionsBaseline(
     baseline: MetisGlobalPermissionBaseline,
@@ -1981,6 +2033,13 @@ function normalizeSlashCommandDescriptor(value: unknown): SlashCommandDescriptor
   const inputHint = nonEmptyString(value.inputHint)
   const acceptsAttachments =
     typeof value.acceptsAttachments === 'boolean' ? value.acceptsAttachments : undefined
+  const skillScope =
+    value.skillScope === 'workspace' ||
+    value.skillScope === 'user' ||
+    value.skillScope === 'builtin'
+      ? value.skillScope
+      : undefined
+  const allowedRoles = normalizeUniqueStringList(value.allowedRoles)
 
   return {
     name,
@@ -1989,6 +2048,8 @@ function normalizeSlashCommandDescriptor(value: unknown): SlashCommandDescriptor
     ...(aliases ? { aliases } : {}),
     ...(inputHint !== undefined ? { inputHint } : {}),
     ...(acceptsAttachments !== undefined ? { acceptsAttachments } : {}),
+    ...(skillScope !== undefined ? { skillScope } : {}),
+    ...(allowedRoles !== undefined && allowedRoles.length > 0 ? { allowedRoles } : {}),
     executionKind,
   }
 }
@@ -2826,6 +2887,39 @@ export function buildRolePath(id: string): string {
   return `${METIS_RUNTIME_ROUTES.roles}?${params.toString()}`
 }
 
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.skills`. */
+export function buildSkillsListPath(query?: {
+  readonly cwd?: string
+  readonly roleId?: string
+  readonly includeDisabled?: boolean
+}): string {
+  if (!query) return METIS_RUNTIME_ROUTES.skills
+  const params = new URLSearchParams()
+  const cwd = nonEmptyString(query.cwd)
+  const roleId = nonEmptyString(query.roleId)
+  if (cwd) params.set('cwd', cwd)
+  if (roleId) params.set('roleId', roleId)
+  if (query.includeDisabled === false) params.set('includeDisabled', '0')
+  const qs = params.toString()
+  return qs.length > 0 ? `${METIS_RUNTIME_ROUTES.skills}?${qs}` : METIS_RUNTIME_ROUTES.skills
+}
+
+/** Build the GET/DELETE path + encoded query string for one skill on `METIS_RUNTIME_ROUTES.skills`. */
+export function buildSkillDetailPath(query: {
+  readonly name: string
+  readonly cwd?: string
+}): string {
+  const name = nonEmptyString(query.name)
+  if (!name) {
+    throw new Error('metis-client: buildSkillDetailPath requires a non-empty skill name')
+  }
+  const params = new URLSearchParams()
+  params.set('name', name)
+  const cwd = nonEmptyString(query.cwd)
+  if (cwd) params.set('cwd', cwd)
+  return `${METIS_RUNTIME_ROUTES.skills}?${params.toString()}`
+}
+
 /** Build the GET/PUT path + optional encoded `cwd` query string for `METIS_RUNTIME_ROUTES.envSettings`. */
 export function buildEnvSettingsPath(options?: { readonly cwd?: string }): string {
   const cwd = nonEmptyString(options?.cwd)
@@ -3149,6 +3243,161 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         id: resolvedId,
         revertedToBuiltin: raw.revertedToBuiltin,
       }
+    },
+
+    async listSkills(query?: {
+      readonly cwd?: string
+      readonly roleId?: string
+      readonly includeDisabled?: boolean
+    }): Promise<RuntimeSkillsListResponse> {
+      const raw = await transport.fetchJson(buildSkillsListPath(query))
+      assertNotErrorResponse(raw, 'listSkills')
+      if (!isRecord(raw) || !Array.isArray(raw.skills)) {
+        throw new Error('metis-client: listSkills response missing skills array')
+      }
+      return raw as unknown as RuntimeSkillsListResponse
+    },
+
+    async getSkill(query: {
+      readonly name: string
+      readonly cwd?: string
+    }): Promise<RuntimeSkillGetResponse> {
+      const raw = await transport.fetchJson(buildSkillDetailPath(query))
+      assertNotErrorResponse(raw, 'getSkill')
+      if (!isRecord(raw) || !isRecord(raw.skill)) {
+        throw new Error('metis-client: getSkill response missing skill')
+      }
+      return raw as unknown as RuntimeSkillGetResponse
+    },
+
+    async mutateSkill(req: RuntimeSkillMutateRequest): Promise<RuntimeSkillMutateResponse> {
+      const name = nonEmptyString(req.name)
+      if (!name) {
+        throw new Error('metis-client: mutateSkill requires a non-empty skill name')
+      }
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.skills, jsonPutInit({ ...req, name }))
+      assertNotErrorResponse(raw, 'mutateSkill')
+      if (!isRecord(raw) || !isRecord(raw.skill)) {
+        throw new Error('metis-client: mutateSkill response missing skill')
+      }
+      return raw as unknown as RuntimeSkillMutateResponse
+    },
+
+    async deleteSkill(query: {
+      readonly name: string
+      readonly cwd?: string
+    }): Promise<RuntimeSkillDeleteResponse> {
+      const raw = await transport.fetchJson(buildSkillDetailPath(query), { method: 'DELETE' })
+      assertNotErrorResponse(raw, 'deleteSkill')
+      if (!isRecord(raw) || raw.deleted !== true) {
+        throw new Error('metis-client: deleteSkill response missing deleted: true')
+      }
+      return raw as unknown as RuntimeSkillDeleteResponse
+    },
+
+    async previewInstallSkill(
+      req: RuntimeSkillInstallPreviewRequest,
+    ): Promise<RuntimeSkillInstallPreviewResponse> {
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsInstall,
+        jsonPostInit({ ...req, phase: 'preview' }),
+      )
+      assertNotErrorResponse(raw, 'previewInstallSkill')
+      if (!isRecord(raw) || !nonEmptyString(raw.stageId) || !Array.isArray(raw.candidates)) {
+        throw new Error('metis-client: previewInstallSkill response missing stageId or candidates')
+      }
+      return raw as unknown as RuntimeSkillInstallPreviewResponse
+    },
+
+    async applyInstallSkill(
+      req: RuntimeSkillInstallApplyRequest,
+    ): Promise<RuntimeSkillInstallApplyResponse> {
+      if (!nonEmptyString(req.stageId) || !Array.isArray(req.selectedNames)) {
+        throw new Error('metis-client: applyInstallSkill requires stageId and selectedNames')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsInstall,
+        jsonPostInit({ ...req, phase: 'apply' }),
+      )
+      assertNotErrorResponse(raw, 'applyInstallSkill')
+      if (!isRecord(raw) || !Array.isArray(raw.installed)) {
+        throw new Error('metis-client: applyInstallSkill response missing installed array')
+      }
+      return raw as unknown as RuntimeSkillInstallApplyResponse
+    },
+
+    async checkSkillUpdates(
+      req: RuntimeSkillCheckUpdatesRequest = {},
+    ): Promise<RuntimeSkillCheckUpdatesResponse> {
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsCheckUpdates,
+        jsonPostInit(req),
+      )
+      assertNotErrorResponse(raw, 'checkSkillUpdates')
+      if (!isRecord(raw) || !Array.isArray(raw.entries)) {
+        throw new Error('metis-client: checkSkillUpdates response missing entries')
+      }
+      return raw as unknown as RuntimeSkillCheckUpdatesResponse
+    },
+
+    async previewSkillUpdate(
+      req: RuntimeSkillUpdatePreviewRequest,
+    ): Promise<RuntimeSkillUpdatePreviewResponse> {
+      if (!nonEmptyString(req.name)) {
+        throw new Error('metis-client: previewSkillUpdate requires skill name')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsUpdate,
+        jsonPostInit({ ...req, phase: 'preview' }),
+      )
+      assertNotErrorResponse(raw, 'previewSkillUpdate')
+      if (!isRecord(raw) || !nonEmptyString(raw.stageId)) {
+        throw new Error('metis-client: previewSkillUpdate response missing stageId')
+      }
+      return raw as unknown as RuntimeSkillUpdatePreviewResponse
+    },
+
+    async applySkillUpdate(
+      req: RuntimeSkillUpdateApplyRequest,
+    ): Promise<RuntimeSkillUpdateApplyResponse> {
+      if (!nonEmptyString(req.stageId) || !nonEmptyString(req.name)) {
+        throw new Error('metis-client: applySkillUpdate requires stageId and name')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsUpdate,
+        jsonPostInit({ ...req, phase: 'apply' }),
+      )
+      assertNotErrorResponse(raw, 'applySkillUpdate')
+      if (!isRecord(raw) || !isRecord(raw.skill)) {
+        throw new Error('metis-client: applySkillUpdate response missing skill')
+      }
+      return raw as unknown as RuntimeSkillUpdateApplyResponse
+    },
+
+    async discoverLocalSkills(
+      req: RuntimeSkillDiscoverLocalRequest = {},
+    ): Promise<RuntimeSkillDiscoverLocalResponse> {
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.skillsDiscoverLocal,
+        jsonPostInit(req),
+      )
+      assertNotErrorResponse(raw, 'discoverLocalSkills')
+      if (!isRecord(raw) || !Array.isArray(raw.candidates)) {
+        throw new Error('metis-client: discoverLocalSkills response missing candidates')
+      }
+      return raw as unknown as RuntimeSkillDiscoverLocalResponse
+    },
+
+    async auditSkill(req: RuntimeSkillAuditRequest): Promise<RuntimeSkillAuditResponse> {
+      if (!nonEmptyString(req.name)) {
+        throw new Error('metis-client: auditSkill requires skill name')
+      }
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.skillsAudit, jsonPostInit(req))
+      assertNotErrorResponse(raw, 'auditSkill')
+      if (!isRecord(raw) || !isRecord(raw.audit)) {
+        throw new Error('metis-client: auditSkill response missing audit')
+      }
+      return raw as unknown as RuntimeSkillAuditResponse
     },
 
     async getPermissionsBaseline(): Promise<{ baseline: MetisGlobalPermissionBaseline }> {

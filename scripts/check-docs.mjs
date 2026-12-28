@@ -6,30 +6,61 @@ const ALLOWED_FRONTMATTER_KEYS = new Set([
   'name',
   'description',
   'license',
+  'compatibility',
   'allowed-tools',
   'metadata',
 ])
 
+const AGENT_SKILL_NAME_RE = /^[\p{Ll}\p{Nd}]+(?:-[\p{Ll}\p{Nd}]+)*$/u
+const MAX_SKILL_NAME_LEN = 64
+const MAX_SKILL_DESC_LEN = 1024
+const MAX_SKILL_LICENSE_LEN = 256
+const MAX_SKILL_COMPAT_LEN = 500
+const MAX_SKILL_RECOMMENDED_LINES = 500
+
+function countLeadingSpaces(line) {
+  let n = 0
+  while (n < line.length && line[n] === ' ') n += 1
+  return n
+}
+
+function unquoteScalar(rawVal) {
+  if (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) {
+    return { value: rawVal.slice(1, -1).replace(/\\"/g, '"'), quoted: true }
+  }
+  if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2) {
+    return { value: rawVal.slice(1, -1).replace(/''/g, "'"), quoted: true }
+  }
+  return { value: rawVal, quoted: false }
+}
+
 /**
- * Parse top-level YAML frontmatter in SKILL.md and catch unquoted `: ` scalars
- * that break strict YAML parsers.
+ * Parse top-level YAML frontmatter in SKILL.md against the `agentskills/agentskills`
+ * strict 6-field specification (supports multiline block scalars `|`/`>` and 1-level `metadata`).
  */
 export function parseSkillFrontmatter(content) {
-  const normalized = content.replace(/\r\n/g, '\n')
+  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
   if (!normalized.startsWith('---\n')) {
     return { error: 'missing opening YAML frontmatter delimiter (`---`)' }
   }
-  const endIdx = normalized.indexOf('\n---\n', 4)
-  if (endIdx === -1) {
+  const endMatch = /\n(?:---|\.\.\.)(?:\n|$)/.exec(normalized.slice(3))
+  if (!endMatch) {
     return { error: 'missing closing YAML frontmatter delimiter (`---`)' }
   }
-  const rawBlock = normalized.slice(4, endIdx)
+  const rawBlock = normalized.slice(4, 3 + endMatch.index)
   const fields = {}
   const errors = []
+  const warnings = []
+  const lines = rawBlock.split('\n')
 
-  for (const [idx, line] of rawBlock.split('\n').entries()) {
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx]
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
+    if (countLeadingSpaces(line) > 0) {
+      errors.push(`frontmatter line ${idx + 2}: unexpected indentation`)
+      continue
+    }
     const sep = trimmed.indexOf(':')
     if (sep <= 0) {
       errors.push(`frontmatter line ${idx + 2}: expected \`key: value\``)
@@ -41,22 +72,139 @@ export function parseSkillFrontmatter(content) {
       errors.push(`frontmatter key \`${key}\` is outside allowlist`)
       continue
     }
+
+    // Multiline block scalars (|, |-, |+, >, >-, >+)
+    if (/^[|>][+-]?$/.test(rawVal)) {
+      const folded = rawVal.startsWith('>')
+      const collected = []
+      let contentIndent
+      let nextIdx = idx + 1
+      while (nextIdx < lines.length) {
+        const sub = lines[nextIdx]
+        if (sub.trim() === '') {
+          collected.push('')
+          nextIdx += 1
+          continue
+        }
+        const ind = countLeadingSpaces(sub)
+        if (ind === 0) break
+        if (contentIndent === undefined) contentIndent = ind
+        collected.push(sub.slice(Math.min(ind, contentIndent)))
+        nextIdx += 1
+      }
+      idx = nextIdx - 1
+      const joined = folded ? collected.join(' ').replace(/\s+/g, ' ').trim() : collected.join('\n').trim()
+      if (!joined) {
+        errors.push(`frontmatter key \`${key}\` is empty`)
+        continue
+      }
+      fields[key] = joined
+      continue
+    }
+
+    // Indented 1-level `metadata` map or `allowed-tools` list
     if (!rawVal) {
+      if (key === 'metadata') {
+        const meta = {}
+        let nextIdx = idx + 1
+        let blockIndent
+        while (nextIdx < lines.length) {
+          const sub = lines[nextIdx]
+          const subTrim = sub.trim()
+          if (!subTrim || subTrim.startsWith('#')) {
+            nextIdx += 1
+            continue
+          }
+          const ind = countLeadingSpaces(sub)
+          if (ind === 0) break
+          if (blockIndent === undefined) blockIndent = ind
+          if (ind > blockIndent) {
+            errors.push(`frontmatter line ${nextIdx + 2}: \`metadata\` must be a 1-level string map in strict mode`)
+            nextIdx += 1
+            continue
+          }
+          const subSep = subTrim.indexOf(':')
+          if (subSep <= 0) {
+            errors.push(`frontmatter line ${nextIdx + 2}: expected \`key: value\` under \`metadata\``)
+            nextIdx += 1
+            continue
+          }
+          const mk = subTrim.slice(0, subSep).trim()
+          const mv = subTrim.slice(subSep + 1).trim()
+          if (!mv) {
+            errors.push(`frontmatter line ${nextIdx + 2}: \`metadata.${mk}\` must be a scalar string`)
+          } else {
+            meta[mk] = unquoteScalar(mv).value
+          }
+          nextIdx += 1
+        }
+        idx = nextIdx - 1
+        if (Object.keys(meta).length === 0) {
+          errors.push('frontmatter key `metadata` is empty')
+        } else {
+          fields.metadata = meta
+        }
+        continue
+      }
+      if (key === 'allowed-tools') {
+        const items = []
+        let nextIdx = idx + 1
+        while (nextIdx < lines.length) {
+          const sub = lines[nextIdx]
+          const subTrim = sub.trim()
+          if (!subTrim || subTrim.startsWith('#')) {
+            nextIdx += 1
+            continue
+          }
+          if (countLeadingSpaces(sub) === 0) break
+          if (subTrim.startsWith('- ')) {
+            items.push(unquoteScalar(subTrim.slice(2).trim()).value)
+          }
+          nextIdx += 1
+        }
+        idx = nextIdx - 1
+        if (items.length === 0) {
+          errors.push('frontmatter key `allowed-tools` is empty')
+        } else {
+          fields['allowed-tools'] = items
+        }
+        continue
+      }
       errors.push(`frontmatter key \`${key}\` is empty`)
       continue
     }
-    let value = rawVal
-    if (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) {
-      value = rawVal.slice(1, -1).replace(/\\"/g, '"')
-    } else if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2) {
-      value = rawVal.slice(1, -1).replace(/''/g, "'")
-    } else if (rawVal.includes(': ')) {
+
+    const { value, quoted } = unquoteScalar(rawVal)
+    if (!quoted && rawVal.includes(': ')) {
       errors.push(`frontmatter key \`${key}\` contains unquoted \`: \`; wrap it in quotes`)
     }
     fields[key] = value
   }
 
-  return { fields, errors }
+  // Validate strict agentskills length & name constraints
+  if (typeof fields.name === 'string') {
+    const normName = fields.name.normalize('NFKC')
+    if (normName.length === 0 || normName.length > MAX_SKILL_NAME_LEN || !AGENT_SKILL_NAME_RE.test(normName)) {
+      errors.push(
+        `frontmatter \`name\` \`${fields.name}\` must be 1..${MAX_SKILL_NAME_LEN} lowercase alphanumeric chars separated by single hyphens`,
+      )
+    }
+  }
+  if (typeof fields.description === 'string' && fields.description.length > MAX_SKILL_DESC_LEN) {
+    errors.push(`frontmatter \`description\` exceeds ${MAX_SKILL_DESC_LEN} characters`)
+  }
+  if (typeof fields.license === 'string' && fields.license.length > MAX_SKILL_LICENSE_LEN) {
+    errors.push(`frontmatter \`license\` exceeds ${MAX_SKILL_LICENSE_LEN} characters`)
+  }
+  if (typeof fields.compatibility === 'string' && fields.compatibility.length > MAX_SKILL_COMPAT_LEN) {
+    errors.push(`frontmatter \`compatibility\` exceeds ${MAX_SKILL_COMPAT_LEN} characters`)
+  }
+  const lineCount = normalized.split('\n').length
+  if (lineCount > MAX_SKILL_RECOMMENDED_LINES) {
+    warnings.push(`SKILL.md exceeds ${MAX_SKILL_RECOMMENDED_LINES} lines (${lineCount})`)
+  }
+
+  return { fields, errors, warnings }
 }
 
 /** Extract skill names listed under `## Skills` in AGENTS.md. */

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -34,6 +35,7 @@ import { MetisSelect } from "./primitives/index";
 import { SchemaForm } from "./SchemaForm";
 import { SettingsEnvironmentTab } from "./SettingsEnvironmentTab";
 import { SettingsRolesTab } from "./SettingsRolesTab";
+import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import { WorkspaceSettingsSection } from "./WorkspaceSettingsSection";
 import {
   formatHostStatusFull,
@@ -45,6 +47,7 @@ import {
 export type SettingsTab =
   | "models"
   | "roles"
+  | "skills"
   | "environment"
   | "appearance"
   | "hosts"
@@ -208,6 +211,7 @@ export interface SettingsModalProps {
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型" },
   { id: "roles", label: "角色与权限" },
+  { id: "skills", label: "技能" },
   { id: "environment", label: "环境" },
   { id: "appearance", label: "外观" },
   { id: "hosts", label: "节点" },
@@ -573,6 +577,8 @@ export function SettingsModal({
       <Cpu size={14} />
     ) : id === "roles" ? (
       <Shield size={14} />
+    ) : id === "skills" ? (
+      <BookOpen size={14} />
     ) : id === "environment" ? (
       <Terminal size={14} />
     ) : id === "appearance" ? (
@@ -628,7 +634,9 @@ export function SettingsModal({
               <X size={15} />
             </button>
           </header>
-          <div className="settings-body">
+          <div
+            className={`settings-body ${tab === "skills" ? "is-skills-tab" : ""}`}
+          >
             {tab === "models" && (
               <ModelSettingsTab
                 snapshot={snapshot}
@@ -641,6 +649,13 @@ export function SettingsModal({
             )}
             {tab === "roles" && (
               <SettingsRolesTab
+                snapshot={snapshot}
+                nodeId={effectiveNodeId}
+                onChangeNodeId={setNodeId}
+              />
+            )}
+            {tab === "skills" && (
+              <SettingsSkillsTab
                 snapshot={snapshot}
                 nodeId={effectiveNodeId}
                 onChangeNodeId={setNodeId}

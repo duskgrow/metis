@@ -539,6 +539,12 @@ export interface AcpVendorPlugin {
   readonly subagentSidecarKind?: 'agy-brain'
   /** Optional local filesystem sidecar strategy for session artifact discovery when the agent stores artifacts on disk. */
   readonly artifactSidecarKind?: 'agy-brain'
+  /**
+   * Optional allowlist of canonical non-skill built-in slash commands shipped
+   * by this ACP engine. Commands outside this set (e.g. engine-discovered
+   * `~/.agents/skills/*`) are stripped so Metis Host owns the skill surface.
+   */
+  readonly knownBuiltinCommands?: ReadonlySet<string>
   /** Detect vendor-specific tool calls that spawn/delegate a subagent. */
   isSubagentTriggerTool?(tool: {
     readonly name?: string

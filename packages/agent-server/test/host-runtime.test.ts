@@ -291,13 +291,11 @@ test('listCommands puts Metis platform commands first, shadows plan/permission/c
   const acpCommands = await hostRuntime.listCommands({ sessionId: 'acp-claude-1' })
   assert.deepEqual(
     acpCommands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr'],
   )
   assert.equal(acpCommands[6]?.source, 'engine')
   assert.equal(acpCommands[6]?.executionKind, 'prompt')
   assert.equal(acpCommands[6]?.inputHint, '[pr-number]')
-  assert.equal(acpCommands[7]?.source, 'skill')
-  assert.equal(acpCommands[7]?.executionKind, 'prompt')
 })
 
 test('listCommands supports draft mode for ACP provider and DSH provider', async () => {
@@ -306,7 +304,7 @@ test('listCommands supports draft mode for ACP provider and DSH provider', async
   const acpDraft = await hostRuntime.listCommands({ provider: 'acp:claude' })
   assert.deepEqual(
     acpDraft.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr'],
   )
 
   const acpUnknownDriver = await hostRuntime.listCommands({ provider: 'acp:unknown-driver' })
@@ -589,7 +587,7 @@ test('createHostRuntimeFetchHandler handles GET commands, POST execute, POST per
   const listJson = (await listRes.json()) as SlashCommandListResponse
   assert.deepEqual(
     listJson.commands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr'],
   )
 
   // POST /api/metis/commands/execute (valid)

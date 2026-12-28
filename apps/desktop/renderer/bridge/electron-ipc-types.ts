@@ -12,6 +12,25 @@ import type {
   MetisSessionGrant,
   MetisShellSetting,
   MetisUpdateEnvSettingsRequest,
+  RuntimeSkillAuditRequest,
+  RuntimeSkillAuditResponse,
+  RuntimeSkillCheckUpdatesRequest,
+  RuntimeSkillCheckUpdatesResponse,
+  RuntimeSkillDeleteResponse,
+  RuntimeSkillDiscoverLocalRequest,
+  RuntimeSkillDiscoverLocalResponse,
+  RuntimeSkillGetResponse,
+  RuntimeSkillInstallApplyRequest,
+  RuntimeSkillInstallApplyResponse,
+  RuntimeSkillInstallPreviewRequest,
+  RuntimeSkillInstallPreviewResponse,
+  RuntimeSkillMutateRequest,
+  RuntimeSkillMutateResponse,
+  RuntimeSkillsListResponse,
+  RuntimeSkillUpdateApplyRequest,
+  RuntimeSkillUpdateApplyResponse,
+  RuntimeSkillUpdatePreviewRequest,
+  RuntimeSkillUpdatePreviewResponse,
 } from "@metis/protocol";
 import type {
   HostAuthTerminalResponse,
@@ -628,6 +647,54 @@ export interface ElectronDesktopApi {
       readonly id: string;
       readonly revertedToBuiltin: boolean;
     }>;
+    skillsList?(req: {
+      nodeId: string;
+      cwd?: string;
+      roleId?: string;
+      includeDisabled?: boolean;
+    }): RpcRes<RuntimeSkillsListResponse & { readonly supported?: boolean }>;
+    skillGet?(req: {
+      nodeId: string;
+      name: string;
+      cwd?: string;
+    }): RpcRes<RuntimeSkillGetResponse>;
+    skillMutate?(
+      req: { readonly nodeId: string } & RuntimeSkillMutateRequest,
+    ): RpcRes<RuntimeSkillMutateResponse>;
+    skillDelete?(req: {
+      nodeId: string;
+      name: string;
+      cwd?: string;
+    }): RpcRes<RuntimeSkillDeleteResponse>;
+    skillInstall?(
+      req: { readonly nodeId: string } & (
+        | RuntimeSkillInstallPreviewRequest
+        | RuntimeSkillInstallApplyRequest
+      ),
+    ): RpcRes<
+      RuntimeSkillInstallPreviewResponse | RuntimeSkillInstallApplyResponse
+    >;
+    skillCheckUpdates?(
+      req: { readonly nodeId: string } & RuntimeSkillCheckUpdatesRequest,
+    ): RpcRes<
+      RuntimeSkillCheckUpdatesResponse & { readonly supported?: boolean }
+    >;
+    skillUpdate?(
+      req: { readonly nodeId: string } & (
+        | RuntimeSkillUpdatePreviewRequest
+        | RuntimeSkillUpdateApplyRequest
+      ),
+    ): RpcRes<
+      RuntimeSkillUpdatePreviewResponse | RuntimeSkillUpdateApplyResponse
+    >;
+    skillDiscoverLocal?(
+      req: { readonly nodeId: string } & RuntimeSkillDiscoverLocalRequest,
+    ): RpcRes<
+      RuntimeSkillDiscoverLocalResponse & { readonly supported?: boolean }
+    >;
+    skillAudit?(
+      req: { readonly nodeId: string } & RuntimeSkillAuditRequest,
+    ): RpcRes<RuntimeSkillAuditResponse>;
     permissionsGet?(req: {
       nodeId: string;
     }): RpcRes<{

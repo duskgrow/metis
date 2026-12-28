@@ -511,7 +511,7 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
           {
             capability: 'metis.config',
             effect: 'deny',
-            match: { configOps: ['write_role', 'write_permissions', 'write_env'] },
+            match: { configOps: ['write_role', 'write_permissions', 'write_env', 'write_skill'] },
             reason: 'Hard-lock Metis config edits',
           },
         ],

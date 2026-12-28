@@ -1349,6 +1349,15 @@ export function createDesktopCommands(
         when: (ctx) => !ctx.hasOverlay,
         run: () => ref.current.openSettings("models"),
       },
+      {
+        id: "chord.skills",
+        title: "打开技能管理",
+        category: "视图",
+        keywords: ["skills", "skill", "agentskills", "技能", "安装", "设置"],
+        defaultBindings: [],
+        when: (ctx) => !ctx.hasOverlay,
+        run: () => ref.current.openSettings("skills"),
+      },
       ...(hasActivePlan
         ? [
             {

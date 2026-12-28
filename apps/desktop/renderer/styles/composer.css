@@ -2977,6 +2977,7 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  white-space: nowrap;
   height: 17px;
   padding: 0 5px;
   border-radius: 4px;
@@ -3014,6 +3015,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.composer-suggest-footer {
+  border-top: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  margin-top: 4px;
+  padding-top: 4px;
+}
+.composer-suggest-manage-skills {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+  white-space: nowrap;
+}
+.composer-suggest-manage-skills:hover {
+  color: var(--metis-text-primary);
 }
 .composer-textarea {
   width: 100%;

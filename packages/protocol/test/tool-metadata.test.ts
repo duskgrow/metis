@@ -238,6 +238,7 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
       'metis-search',
       'metis-agents',
       'metis-config',
+      'metis-skills',
     ])
     assert.deepEqual(
       [...MCP_SYNTHETIC_INPUT_KEYS].sort(),

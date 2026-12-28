@@ -20,6 +20,7 @@ import {
   buildMockEnvSettings,
   DEFAULT_MOCK_PERMISSIONS_BASELINE,
   DEFAULT_MOCK_ROLES,
+  DEFAULT_MOCK_SKILLS,
   mockCommandsForSession,
 } from "./mock-fixtures";
 import { createMockWorkActions } from "./mock-work";
@@ -116,6 +117,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
   state.diffRevisionByCwd = {};
   const hydrationTarget =
     fixture === "hydrating" ? buildFixtureSnapshot("normal") : null;
+  const mockSkillsByNode = new Map<string, import("./types").MetisSkillDetail[]>();
+  const getMockSkillsForNode = (nodeId: string): import("./types").MetisSkillDetail[] => {
+    let list = mockSkillsByNode.get(nodeId);
+    if (!list) {
+      list = DEFAULT_MOCK_SKILLS.map((s) => ({ ...s, allowedRoles: [...s.allowedRoles] }));
+      mockSkillsByNode.set(nodeId, list);
+    }
+    return list;
+  };
   const listeners = new Set<(snapshot: DesktopSnapshot) => void>();
   let seqCounter = 100;
   const nextId = (prefix: string): string => `${prefix}-${++seqCounter}`;
@@ -1953,6 +1963,263 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       syncDraftSessionWithRolePreset(state, nodeId, { force: true });
       emit();
       return { ok: true, id: roleId, revertedToBuiltin: false };
+    },
+    async listSkills(nodeId) {
+      const list = getMockSkillsForNode(nodeId);
+      return {
+        ok: true,
+        skills: list.map(
+          ({
+            rawMarkdown: _r,
+            body: _b,
+            audit: _a,
+            resources: _res,
+            trustRecord: _tr,
+            editable: _ed,
+            deletable: _del,
+            extensions: _ext,
+            ...summary
+          }) => {
+            void _r;
+            void _b;
+            void _a;
+            void _res;
+            void _tr;
+            void _ed;
+            void _del;
+            void _ext;
+            return summary;
+          },
+        ),
+        shadowed: [],
+        diagnostics: [],
+        catalogDigest: `mock-digest-${list.length}`,
+        supported: true,
+      };
+    },
+    async getSkill(nodeId, query) {
+      const found = getMockSkillsForNode(nodeId).find((s) => s.name === query.name);
+      if (!found) return { ok: false, error: `未找到技能 ${query.name}` };
+      return { ok: true, skill: { ...found } };
+    },
+    async mutateSkill(nodeId, req) {
+      const list = getMockSkillsForNode(nodeId);
+      const idx = list.findIndex((s) => s.name === req.name);
+      if (req.action === "upsert") {
+        const nextSkill: import("./types").MetisSkillDetail = {
+          ...(idx >= 0 ? list[idx]! : DEFAULT_MOCK_SKILLS[0]!),
+          name: req.name,
+          scope: "user",
+          enabled: true,
+          editable: true,
+          deletable: true,
+          rawMarkdown: req.content,
+          body: req.content,
+          allowedRoles: req.allowedRoles ? [...req.allowedRoles] : ["*"],
+          hasExplicitRoleScope: Boolean(req.allowedRoles),
+          trustStatus: req.trustCurrentVersion ? "trusted" : "untrusted",
+          trustDrifted: false,
+          contentHash: `sha256:mock-${req.name}-${Date.now()}`,
+        };
+        if (idx >= 0) list[idx] = nextSkill;
+        else list.push(nextSkill);
+        return { ok: true, skill: nextSkill };
+      }
+      if (idx < 0) return { ok: false, error: `未找到技能 ${req.name}` };
+      const cur = list[idx]!;
+      let updated = cur;
+      if (req.action === "set_enabled") {
+        updated = { ...cur, enabled: req.enabled };
+      } else if (req.action === "set_role_scope") {
+        updated = { ...cur, allowedRoles: [...req.allowedRoles] };
+      } else if (req.action === "set_trust") {
+        updated = {
+          ...cur,
+          trustStatus: req.trustLevel === "revoke" ? "untrusted" : req.trustLevel,
+          trustDrifted: false,
+        };
+      }
+      list[idx] = updated;
+      return { ok: true, skill: updated };
+    },
+    async deleteSkill(nodeId, query) {
+      const list = getMockSkillsForNode(nodeId);
+      const idx = list.findIndex((s) => s.name === query.name);
+      if (idx < 0) return { ok: false, error: `未找到技能 ${query.name}` };
+      if (list[idx]!.scope !== "user") {
+        return { ok: false, error: "仅支持删除全局托管技能" };
+      }
+      list.splice(idx, 1);
+      return { ok: true, name: query.name, deleted: true };
+    },
+    async previewInstallSkill(_nodeId, req) {
+      const name =
+        req.source?.split("#")[1] ||
+        req.source?.split("/").pop()?.replace(/\.git$/i, "") ||
+        "imported-skill";
+      const cleanName = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "imported-skill";
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          phase: "preview",
+          stageId: `mock-stage-${Date.now()}`,
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          warnings: [],
+          candidates: [
+            {
+              name: cleanName,
+              description: `来自 ${req.source || req.archiveFilename || "本机目录"} 的预检技能。`,
+              dialect: "agentskills",
+              sourceType: req.source?.startsWith("npm:") ? "npm" : "github",
+              sourceUri: req.source || req.archiveFilename || "local",
+              defaultAllowedRoles: ["*"],
+              rawMarkdown: `---\nname: ${cleanName}\ndescription: 预检技能\n---\n\n# ${cleanName}\n`,
+              audit: {
+                contentHash: `sha256:mock-preview-${cleanName}`,
+                scripts: [],
+                inlineCommands: [],
+                hasHooks: false,
+                declaredRequirements: {},
+                stegoFindings: [],
+                riskFindings: [],
+                l0Risk: "low_risk",
+                finalRisk: "low_risk",
+                coverage: "full",
+                defaultTrustRecommended: true,
+                llmAudit: {
+                  status: "completed",
+                  summary: "纯指令文档技能，未包含脚本或敏感权限要求。",
+                  claimedVsActualMatch: true,
+                  discrepancies: [],
+                  capabilitiesObserved: ["文档指引"],
+                  promptInjectionDetected: false,
+                  verdict: "low_risk",
+                  coverage: "full",
+                  modelLabel: "mock-auditor",
+                  auditedAt: new Date().toISOString(),
+                },
+              },
+              diagnostics: [],
+            },
+          ],
+        },
+      };
+    },
+    async applyInstallSkill(nodeId, req) {
+      const list = getMockSkillsForNode(nodeId);
+      const installed: import("./types").MetisSkillDetail[] = [];
+      for (const name of req.selectedNames) {
+        const trust = req.trustSelection?.[name];
+        const next: import("./types").MetisSkillDetail = {
+          ...DEFAULT_MOCK_SKILLS[0]!,
+          name,
+          description: `已安装技能 ${name}`,
+          scope: req.targetScope === "workspace" ? "workspace" : "user",
+          enabled: true,
+          editable: req.targetScope !== "workspace",
+          deletable: req.targetScope !== "workspace",
+          allowedRoles: trust?.allowedRoles ? [...trust.allowedRoles] : ["*"],
+          hasExplicitRoleScope: Boolean(trust?.allowedRoles),
+          trustStatus: trust?.trustLevel ?? "read_only",
+          trustDrifted: false,
+          contentHash: trust?.expectedContentHash ?? `sha256:mock-${name}`,
+        };
+        const idx = list.findIndex((s) => s.name === name);
+        if (idx >= 0) list[idx] = next;
+        else list.push(next);
+        installed.push(next);
+      }
+      return { ok: true, installed };
+    },
+    async checkSkillUpdates() {
+      return {
+        ok: true,
+        checkedAt: new Date().toISOString(),
+        supported: true,
+        entries: [
+          {
+            name: "firecrawl-search",
+            scope: "user",
+            sourceType: "github",
+            sourceUri: "firecrawl/agent-skills",
+            currentRevision: "a1b2c3d",
+            latestRevision: "d4e5f6a",
+            currentHash: "sha256:mock-firecrawl-v1",
+            lockedHash: "sha256:mock-firecrawl-v1",
+            locallyModified: false,
+            updateAvailable: true,
+            status: "update_available",
+          },
+        ],
+      };
+    },
+    async previewSkillUpdate(_nodeId, req) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          phase: "preview",
+          stageId: `mock-update-${Date.now()}`,
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          name: req.name,
+          scope: "user",
+          currentHash: "sha256:mock-firecrawl-v1",
+          newContentHash: "sha256:mock-firecrawl-v2",
+          currentRevision: "a1b2c3d",
+          latestRevision: "d4e5f6a",
+          locallyModified: false,
+          diffs: [
+            {
+              relativePath: "scripts/fetch.mjs",
+              status: "modified",
+              isScript: true,
+              unifiedDiff:
+                "--- a/scripts/fetch.mjs\n+++ b/scripts/fetch.mjs\n@@ -1,2 +1,3 @@\n const url = process.argv[2];\n+const timeoutMs = 15000;\n console.log('Fetched:', url);",
+            },
+          ],
+          newScriptsAdded: [],
+          newRisksAdded: 0,
+          audit: DEFAULT_MOCK_SKILLS[1]!.audit,
+        },
+      };
+    },
+    async applySkillUpdate(nodeId, req) {
+      const list = getMockSkillsForNode(nodeId);
+      const idx = list.findIndex((s) => s.name === req.name);
+      if (idx < 0) return { ok: false, error: `未找到技能 ${req.name}` };
+      const updated = {
+        ...list[idx]!,
+        contentHash: req.expectedNewContentHash,
+        trustStatus: req.trustLevel,
+        trustDrifted: false,
+      };
+      list[idx] = updated;
+      return { ok: true, skill: updated };
+    },
+    async discoverLocalSkills() {
+      return {
+        ok: true,
+        supported: true,
+        scannedRoots: ["~/.claude/skills", "~/.agents/skills"],
+        candidates: [
+          {
+            name: "postgres-tuning",
+            description: "PostgreSQL 执行计划分析与索引优化检查清单。",
+            sourceType: "local",
+            sourceLabel: "~/.claude/skills",
+            path: "~/.claude/skills/postgres-tuning",
+            dialect: "claude-code",
+            hasScripts: false,
+            alreadyInstalled: false,
+          },
+        ],
+      };
+    },
+    async auditSkill(nodeId, req) {
+      const found = getMockSkillsForNode(nodeId).find((s) => s.name === req.name);
+      if (!found) return { ok: false, error: `未找到技能 ${req.name}` };
+      return { ok: true, audit: found.audit };
     },
     async getPermissionsBaseline(nodeId) {
       if (!state.permissionsBaselineByNode) {

@@ -6276,8 +6276,27 @@ export function AskUserToolCard({
 }
 
 /* ---------------------------------------------------------------------------
- * 10. Skill Semantic View (Metadata Only — NEVER dumps raw 500-line SKILL.md)
+ * 10. Skill Semantic View (skill_load metadata & skill_run script execution)
+ *     NEVER dumps raw 500-line SKILL.md into the chat stream.
  * ------------------------------------------------------------------------- */
+function formatSkillScopeText(
+  scope: "workspace" | "user" | "builtin" | undefined,
+): string | undefined {
+  if (scope === "workspace") return "工作区";
+  if (scope === "user") return "全局";
+  if (scope === "builtin") return "内置";
+  return undefined;
+}
+
+function formatSkillTrustText(status: string | undefined): string | undefined {
+  if (status === "trusted") return "已信任";
+  if (status === "builtin") return "内置";
+  if (status === "read_only") return "仅只读";
+  if (status === "drifted") return "已变更";
+  if (status === "untrusted") return "待信任";
+  return undefined;
+}
+
 export function SkillToolCard({
   tool,
   isExpanded,
@@ -6289,10 +6308,37 @@ export function SkillToolCard({
     return p?.kind === "skill" ? p : undefined;
   }, [tool]);
 
+  const isRun =
+    payload?.action === "run" ||
+    (tool.mcpTool ?? tool.name).trim().toLowerCase().endsWith("skill_run");
   const skillName = payload?.name || tool.summary?.trim() || tool.name;
   const skillPath = payload?.path || tool.locations?.[0]?.path;
   const skillDesc = payload?.description;
-  const hasDetail = Boolean(skillName || skillPath || skillDesc);
+  const scopeLabel = formatSkillScopeText(payload?.scope);
+  const trustLabel = formatSkillTrustText(payload?.trustStatus);
+  const scriptPath = payload?.script;
+  const scriptArgs = payload?.args;
+  const runOutput =
+    [payload?.stdout, payload?.stderr].filter(Boolean).join("\n") || undefined;
+  const effectiveExitCode = payload?.exitCode ?? tool.exitCode;
+  const resourcePath = payload?.resourcePath;
+  const resources = payload?.resources;
+  const inlineCommandsExecuted = payload?.inlineCommandsExecuted;
+
+  const verb = isRun
+    ? "运行技能脚本"
+    : resourcePath
+      ? "读取技能参考"
+      : "加载技能";
+  const hasDetail = Boolean(
+    skillName ||
+      skillPath ||
+      skillDesc ||
+      scriptPath ||
+      runOutput ||
+      resourcePath ||
+      (resources && resources.length > 0),
+  );
 
   return (
     <CollapsibleSpineBlock
@@ -6318,15 +6364,34 @@ export function SkillToolCard({
           <span className="tool-spine-row-main">
             {inlineChevron}
             <ToolStatusDot status={tool.status} />
-            <KindStrokeIcon kind="skill" size={12} status={tool.status} />
-            <span className="tool-verb">加载技能</span>
+            <KindStrokeIcon
+              kind={isRun ? "execute" : "skill"}
+              size={12}
+              status={tool.status}
+            />
+            <span className="tool-verb">{verb}</span>
             <span className="tool-skill-name mono">{skillName}</span>
+            {isRun && scriptPath && (
+              <span className="tool-brief mono is-truncate">{scriptPath}</span>
+            )}
+            {!isRun && resourcePath && (
+              <span className="tool-brief mono is-truncate">{resourcePath}</span>
+            )}
+            {!isRun && scopeLabel && (
+              <span className="tool-brief">· {scopeLabel}</span>
+            )}
+            {isRun && trustLabel && (
+              <span className="tool-brief">· {trustLabel}</span>
+            )}
             <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
-            {tool.status === "error" && (
+            {(tool.status === "error" ||
+              (effectiveExitCode !== undefined && effectiveExitCode !== 0)) && (
               <span className="tool-exit-inline">
-                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+                {effectiveExitCode !== undefined
+                  ? `exit ${effectiveExitCode}`
+                  : "ERR"}
               </span>
             )}
             {tool.status !== "running" && tool.durationMs > 0 && (
@@ -6338,37 +6403,98 @@ export function SkillToolCard({
         </button>
       )}
     >
-      <div className="tool-skill-meta" data-testid="tool-skill-meta">
-        <div className="tool-skill-row">
-          <span className="tool-skill-key">技能名</span>
-          <span className="tool-skill-val mono">{skillName}</span>
-        </div>
-        {skillDesc && (
-          <div className="tool-skill-row">
-            <span className="tool-skill-key">说明</span>
-            <span className="tool-skill-val">{skillDesc}</span>
-          </div>
-        )}
-        {skillPath && (
-          <div className="tool-skill-row">
-            <span className="tool-skill-key">路径</span>
-            {onOpenFile ? (
-              <button
-                type="button"
-                className="tool-inline-file-link mono"
-                data-testid="tool-file-link"
-                data-file-ref={skillPath}
-                title={`打开文件 ${skillPath}`}
-                onClick={() => onOpenFile({ rawPath: skillPath })}
-              >
-                {skillPath}
-              </button>
-            ) : (
-              <span className="tool-skill-val mono">{skillPath}</span>
+      {isRun ? (
+        <div
+          className="tool-terminal-surface"
+          data-testid="tool-skill-run-surface"
+        >
+          <div className="tool-skill-meta" data-testid="tool-skill-meta">
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">脚本</span>
+              <span className="tool-skill-val mono">
+                {skillName}/{scriptPath ?? "scripts/"}
+              </span>
+            </div>
+            {scriptArgs && scriptArgs.length > 0 && (
+              <div className="tool-skill-row">
+                <span className="tool-skill-key">参数</span>
+                <span className="tool-skill-val mono">
+                  {scriptArgs.join(" ")}
+                </span>
+              </div>
+            )}
+            {trustLabel && (
+              <div className="tool-skill-row">
+                <span className="tool-skill-key">信任状态</span>
+                <span className="tool-skill-val">{trustLabel}</span>
+              </div>
             )}
           </div>
-        )}
-      </div>
+          {runOutput && (
+            <pre className="tool-terminal-pre mono">{runOutput}</pre>
+          )}
+          {payload?.truncated && (
+            <div className="tool-truncation-note">输出已按体积上限截断</div>
+          )}
+        </div>
+      ) : (
+        <div className="tool-skill-meta" data-testid="tool-skill-meta">
+          <div className="tool-skill-row">
+            <span className="tool-skill-key">技能名</span>
+            <span className="tool-skill-val mono">
+              {skillName}
+              {scopeLabel ? `（${scopeLabel}）` : ""}
+            </span>
+          </div>
+          {resourcePath && (
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">参考文件</span>
+              <span className="tool-skill-val mono">{resourcePath}</span>
+            </div>
+          )}
+          {skillDesc && (
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">说明</span>
+              <span className="tool-skill-val">{skillDesc}</span>
+            </div>
+          )}
+          {skillPath && (
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">路径</span>
+              {onOpenFile ? (
+                <button
+                  type="button"
+                  className="tool-inline-file-link mono"
+                  data-testid="tool-file-link"
+                  data-file-ref={skillPath}
+                  title={`打开文件 ${skillPath}`}
+                  onClick={() => onOpenFile({ rawPath: skillPath })}
+                >
+                  {skillPath}
+                </button>
+              ) : (
+                <span className="tool-skill-val mono">{skillPath}</span>
+              )}
+            </div>
+          )}
+          {resources && resources.length > 0 && (
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">配套文件</span>
+              <span className="tool-skill-val mono">
+                {resources.join(", ")}
+              </span>
+            </div>
+          )}
+          {inlineCommandsExecuted !== undefined && inlineCommandsExecuted > 0 && (
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">预处理命令</span>
+              <span className="tool-skill-val tnum">
+                已执行 {inlineCommandsExecuted} 条受信行内命令
+              </span>
+            </div>
+          )}
+        </div>
+      )}
     </CollapsibleSpineBlock>
   );
 }

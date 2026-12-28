@@ -1544,7 +1544,7 @@ test('agent/created registers role-gated native delegation and config tools and 
   assert.deepEqual(
     (configReadTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
       .target?.enum,
-    ['roles', 'role', 'permissions', 'env'],
+    ['roles', 'role', 'permissions', 'env', 'skills', 'skill'],
   )
   assert.deepEqual((configProposeTool.parameters as { required: string[] }).required, [
     'target',
@@ -1553,12 +1553,12 @@ test('agent/created registers role-gated native delegation and config tools and 
   assert.deepEqual(
     (configProposeTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
       .target?.enum,
-    ['role', 'permissions', 'env'],
+    ['role', 'permissions', 'env', 'skill'],
   )
   assert.deepEqual(
     (configProposeTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
       .action?.enum,
-    ['upsert', 'delete'],
+    ['upsert', 'delete', 'set_enabled'],
   )
 
   // Concurrency safety: read-only tools opt in, mutating tools do not

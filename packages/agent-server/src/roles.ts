@@ -114,6 +114,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
         'Pure architecture specification with no code edits (use planner)',
         'Single-shot defect audit of completed diffs (use reviewer)',
       ],
+      recommendedSkills: ['metis-config'],
       outputContract:
         'Verified implementation or deliverable with exact modified paths, real verification outputs, and residual risks.',
     },
@@ -357,6 +358,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
         'Implementing fixes or running test suites (use worker or orchestrator)',
         'Multi-turn interactive exploration or general codebase lookup (use explorer)',
       ],
+      recommendedSkills: ['review'],
       outputContract:
         'Single-shot severity-ranked findings (Critical / Major / Minor) with file:line, concrete failure scenario, surgical fix, and verified blindspots.',
     },
@@ -389,6 +391,7 @@ const PROTECTED_METIS_CONFIG_WRITE_OPS = [
   'write_role',
   'write_permissions',
   'write_env',
+  'write_skill',
 ] as const
 
 const METIS_CONFIG_BASELINE_PROBE_ROLE: MetisRoleSpec = parseMetisRoleSpec({
@@ -1038,7 +1041,57 @@ export class MetisRoleRegistry {
 
     try {
       const parsed: unknown = JSON.parse(rawText)
-      return parseMetisGlobalPermissionBaseline(parsed)
+      const baseline = parseMetisGlobalPermissionBaseline(parsed)
+      // Backward-compatible upgrade for persisted permissions.json written prior to `write_skill`:
+      // if an existing baseline protects `write_role` + `write_permissions` + `write_env` under
+      // `ask_strict`/`deny` but omits `write_skill`, transparently augment that rule with `write_skill`
+      // so existing hosts keep the immutable redline intact without breaking save/load.
+      const writeSkillCheck = evaluateMetisPermission({
+        role: METIS_CONFIG_BASELINE_PROBE_ROLE,
+        request: { capability: 'metis.config', configOp: 'write_skill' },
+        globalBaseline: baseline,
+      })
+      if (
+        writeSkillCheck.effectiveDecision !== 'ask_strict' &&
+        writeSkillCheck.effectiveDecision !== 'deny'
+      ) {
+        let patchedAny = false
+        const upgradedRules = baseline.rules.map((rule) => {
+          if (
+            rule.capability === 'metis.config' &&
+            (rule.effect === 'ask_strict' || rule.effect === 'deny') &&
+            Array.isArray(rule.match?.configOps) &&
+            rule.match.configOps.includes('write_role') &&
+            !rule.match.configOps.includes('write_skill')
+          ) {
+            patchedAny = true
+            return {
+              ...rule,
+              match: {
+                ...rule.match,
+                configOps: [...rule.match.configOps, 'write_skill'],
+              },
+            }
+          }
+          return rule
+        })
+        if (patchedAny) {
+          return { ...baseline, rules: upgradedRules }
+        }
+        return {
+          ...baseline,
+          rules: [
+            ...baseline.rules,
+            {
+              capability: 'metis.config',
+              effect: 'ask_strict',
+              match: { configOps: ['write_skill'] },
+              reason: 'Global redline: modifying Metis skills requires strict confirmation',
+            },
+          ],
+        }
+      }
+      return baseline
     } catch (err) {
       this.warn(
         `[metis-roles] invalid permissions baseline ${filePath}; falling back to defaults: ${

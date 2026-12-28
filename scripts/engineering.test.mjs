@@ -75,14 +75,21 @@ describe('engineering scripts', () => {
   })
 
   it('parses skill frontmatter strictly and rejects unquoted colons', () => {
-    const good = '---\nname: doc-maintenance\ndescription: "Keep docs clean: canonical rules"\n---\n# Body\n'
+    const good = '---\nname: doc-maintenance\ndescription: "Keep docs clean: canonical rules"\ncompatibility: Node 24+\nmetadata:\n  owner: metis\n---\n# Body\n'
     const parsedGood = parseSkillFrontmatter(good)
     assert.deepEqual(parsedGood.errors, [])
     assert.equal(parsedGood.fields.name, 'doc-maintenance')
+    assert.equal(parsedGood.fields.compatibility, 'Node 24+')
+    assert.deepEqual(parsedGood.fields.metadata, { owner: 'metis' })
 
-    const bad = '---\nname: doc-maintenance\ndescription: Keep docs clean: unquoted colon\n---\n# Body\n'
+    const multiline = '---\nname: multi-skill\ndescription: >\n  Line one\n  line two\n---\n# Body\n'
+    const parsedMulti = parseSkillFrontmatter(multiline)
+    assert.deepEqual(parsedMulti.errors, [])
+    assert.equal(parsedMulti.fields.description, 'Line one line two')
+
+    const bad = '---\nname: doc--maintenance\ndescription: Keep docs clean: unquoted colon\n---\n# Body\n'
     const parsedBad = parseSkillFrontmatter(bad)
-    assert.ok(parsedBad.errors.length > 0)
+    assert.ok(parsedBad.errors.length >= 2)
   })
 
   it('extracts listed skills and relative markdown links while skipping fenced code blocks', () => {

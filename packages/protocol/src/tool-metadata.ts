@@ -276,6 +276,8 @@ export const THINK_TOOL_NAMES: ReadonlySet<string> = new Set([
 export const SKILL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'skill',
   'skills',
+  'skill_load',
+  'skill_run',
   'load_skill',
   'loadskill',
   'use_skill',
@@ -361,6 +363,9 @@ export const METIS_AGENTS_MCP_SERVER = 'metis-agents' as const
 /** Canonical MCP server name for the Metis built-in config management runtime. */
 export const METIS_CONFIG_MCP_SERVER = 'metis-config' as const
 
+/** Canonical MCP server name for the Metis built-in unified Agent Skills runtime. */
+export const METIS_SKILLS_MCP_SERVER = 'metis-skills' as const
+
 /** Built-in Metis-owned MCP server names always known for prefix disambiguation & canonicalization. */
 export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = [
   METIS_WORK_MCP_SERVER,
@@ -368,6 +373,7 @@ export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = [
   METIS_SEARCH_MCP_SERVER,
   METIS_AGENTS_MCP_SERVER,
   METIS_CONFIG_MCP_SERVER,
+  METIS_SKILLS_MCP_SERVER,
 ]
 
 /** Model-injected synthetic summary keys that are not real MCP tool arguments. */
@@ -467,7 +473,7 @@ const SUBAGENT_MANAGEMENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 const SUBAGENT_MANAGEMENT_TOOL_SUFFIX_RE =
   /(?:^|[:/._-])(manage_subagents|manage_subagent|list_subagents|agent_status|agent_cancel)$/
 const SKILL_TOOL_SUFFIX_RE =
-  /(?:^|[:/._-])(load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/
+  /(?:^|[:/._-])(skill_load|skill_run|load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/
 const FILE_MODIFYING_TOOL_NAME_RE =
   /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i
 
@@ -600,6 +606,13 @@ export function isMetisConfigMcpServer(server: string | undefined): boolean {
   return norm === 'metis-config' || norm === 'metis_config'
 }
 
+/** Return true when `server` refers to the built-in `metis-skills` MCP server. */
+export function isMetisSkillsMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-skills' || norm === 'metis_skills'
+}
+
 function collectKnownMcpServers(
   knownMcpServers?: readonly string[],
   extraServers?: readonly (string | undefined)[],
@@ -632,9 +645,9 @@ function collectKnownMcpServers(
 }
 
 const HASHED_BUILTIN_MCP_SERVER_RE =
-  /^(metis[-_](?:work|terminal|search|agents|config))_([0-9a-f]{8})$/i
+  /^(metis[-_](?:work|terminal|search|agents|config|skills))_([0-9a-f]{8})$/i
 const HASHED_BUILTIN_MCP_TOOL_RE =
-  /^(metis[-_](?:work|terminal|search|agents|config))_([0-9a-f]{8})_(.+)$/i
+  /^(metis[-_](?:work|terminal|search|agents|config|skills))_([0-9a-f]{8})_(.+)$/i
 const LOWER_HEX8_RE = /^[0-9a-f]{8}$/
 
 /** Returns `true` when `server` is one of Metis's built-in capability MCP servers. */
@@ -644,7 +657,8 @@ export function isAnyBuiltinMcpServer(server: string | undefined): boolean {
     isMetisTerminalMcpServer(server) ||
     isMetisSearchMcpServer(server) ||
     isMetisAgentsMcpServer(server) ||
-    isMetisConfigMcpServer(server)
+    isMetisConfigMcpServer(server) ||
+    isMetisSkillsMcpServer(server)
   )
 }
 
@@ -1144,6 +1158,16 @@ export function classifyMcpSemanticKind(
     }
   }
 
+  if (isMetisSkillsMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'skill_load':
+      case 'skill_run':
+        return 'skill'
+      default:
+        break
+    }
+  }
+
   const normalizedRawKind = optStr(input.rawKind)?.toLowerCase()
   if (
     normalizedRawKind &&
@@ -1221,6 +1245,10 @@ export function classifyMcpToolAccess(input: ClassifyMcpSemanticsInput): MetisMc
     if (toolLower === 'config_read') return 'read'
     if (toolLower === 'config_propose') return 'write'
   }
+  if (isMetisSkillsMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'skill_load') return 'read'
+    if (toolLower === 'skill_run') return 'write'
+  }
 
   return 'unknown'
 }
@@ -1297,7 +1325,8 @@ export function isFileModifyingToolName(
           isMetisSearchMcpServer(candidateServer) ||
           isMetisTerminalMcpServer(candidateServer) ||
           isMetisAgentsMcpServer(candidateServer) ||
-          isMetisConfigMcpServer(candidateServer)
+          isMetisConfigMcpServer(candidateServer) ||
+          isMetisSkillsMcpServer(candidateServer)
         ) {
           effectiveMcpServer = candidateServer
           if (!effectiveMcpTool) effectiveMcpTool = rawName.slice(slashIdx + 1)
@@ -1332,6 +1361,14 @@ export function isFileModifyingToolName(
     }
     if (effectiveMcpToolLower === 'config_read') {
       return false
+    }
+  }
+  if (isMetisSkillsMcpServer(effectiveMcpServer)) {
+    if (effectiveMcpToolLower === 'skill_load') {
+      return false
+    }
+    if (effectiveMcpToolLower === 'skill_run') {
+      return true
     }
   }
   if (isMetisAgentsMcpServer(effectiveMcpServer)) {

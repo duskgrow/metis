@@ -6,6 +6,9 @@ import {
   AuthorizedDeviceStore,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
+  resolveMetisRoleArchetype,
+  type HostSessionOrigin,
+  type MetisRoleArchetype,
   type NodeHealthSnapshot,
   type NodePlatform,
   type NodeRegisterPayload,
@@ -23,8 +26,10 @@ import {
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
+  shouldAttachMetisSkills,
   shouldAttachMetisTerminal,
   shouldAttachMetisWork,
+  shouldEnableMetisSkillRun,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
@@ -175,6 +180,7 @@ import {
   createInternalCapabilityAuthorizer,
   createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
+  createInternalSkillsCapabilityHandler,
   createInternalTerminalCapabilityHandler,
   createInternalWorkCapabilityHandler,
   isHttpLoopbackOrigin,
@@ -191,6 +197,7 @@ import {
   type CapabilityTokenBinding,
   type ConsumeApprovalTicketInput,
   type CreateInternalCapabilityAuthorizerOptions,
+  type CreateInternalSkillsCapabilityHandlerOptions,
   type CreateInternalTerminalCapabilityHandlerOptions,
   type InternalAgentsCapabilityHandler,
   type InternalCapabilityBridgeOptions,
@@ -198,6 +205,7 @@ import {
   type InternalCapabilityServerName,
   type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
+  type InternalSkillsCapabilityHandler,
   type InternalTerminalCapabilityHandler,
   type InternalWorkCapabilityHandler,
   type IssueCapabilityTokenInput,
@@ -212,6 +220,7 @@ import {
   MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
   MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
+  MAX_SKILLS_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
   MAX_WORK_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
@@ -395,6 +404,7 @@ import {
   DSH_RUNTIME_CAPABILITIES,
   HostRuntimeError,
   MAX_HOST_RUNTIME_BODY_BYTES,
+  MAX_SKILL_INSTALL_BODY_BYTES,
   METIS_PLATFORM_COMMANDS,
   MetisHostRuntime,
   createAcpEngineRuntime,
@@ -798,6 +808,63 @@ import {
   type WorkspacePathCheckEntry,
   type WorkspacePathsCheckWireResponse,
 } from "./workspace-git.ts";
+import {
+  BUILTIN_METIS_SKILLS,
+  BUILTIN_METIS_SKILL_MAP,
+  type BuiltinMetisSkillDefinition,
+} from "./builtin-skills.ts";
+import {
+  MetisSkillRegistry,
+  MetisSkillRegistryError,
+  auditSkillDirectory,
+  buildSkillTrustKey,
+  computeSkillDirectoryHash,
+  resolveProjectRootForSkills,
+  safeRemoveSkillTree,
+  type LoadSkillResult,
+  type MetisSkillRegistryOptions,
+} from "./skills.ts";
+import {
+  executeSkillScript,
+  resolveSkillScriptExecPlan,
+  type ExecuteSkillScriptInput,
+  type ExecuteSkillScriptResult,
+  type SkillScriptExecPlan,
+} from "./skill-runner.ts";
+import {
+  MAX_SKILL_ARCHIVE_ENTRIES,
+  MAX_SKILL_ARCHIVE_UNCOMPRESSED_BYTES,
+  SkillArchiveError,
+  buildTarGzBuffer,
+  buildZipBuffer,
+  extractSkillArchiveBuffer,
+  extractTarBuffer,
+  extractTarGzBuffer,
+  extractZipBuffer,
+  writeArchiveEntriesToDir,
+  type ExtractArchiveOptions,
+  type ExtractedArchiveEntry,
+} from "./skill-archive.ts";
+import {
+  DEFAULT_LLM_AUDIT_TIMEOUT_MS,
+  DEFAULT_MAX_LLM_AUDIT_BYTES,
+  MetisSkillLlmAuditor,
+  encodeUntrustedSkillForAudit,
+  type EncodedUntrustedSkillPayload,
+  type MetisSkillLlmAuditorOptions,
+  type SkillAuditInputFile,
+  type SkillLlmAuditPromptCall,
+  type SkillLlmAuditRawResponse,
+  type SkillSidecarLlmCaller,
+} from "./skill-auditor.ts";
+import {
+  MetisSkillPackageManager,
+  buildSimpleUnifiedDiff,
+  parseExternalSkillSource,
+  type ExecGitFn,
+  type MetisSkillPackageManagerOptions,
+  type ParsedExternalSkillSource,
+} from "./skill-package-manager.ts";
 
 export {
   AuthorizedDeviceStore,
@@ -1008,8 +1075,10 @@ export {
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
+  shouldAttachMetisSkills,
   shouldAttachMetisTerminal,
   shouldAttachMetisWork,
+  shouldEnableMetisSkillRun,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
@@ -1160,6 +1229,7 @@ export {
   createInternalCapabilityAuthorizer,
   createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
+  createInternalSkillsCapabilityHandler,
   createInternalTerminalCapabilityHandler,
   createInternalWorkCapabilityHandler,
   isHttpLoopbackOrigin,
@@ -1176,6 +1246,7 @@ export {
   type CapabilityTokenBinding,
   type ConsumeApprovalTicketInput,
   type CreateInternalCapabilityAuthorizerOptions,
+  type CreateInternalSkillsCapabilityHandlerOptions,
   type CreateInternalTerminalCapabilityHandlerOptions,
   type InternalAgentsCapabilityHandler,
   type InternalCapabilityBridgeOptions,
@@ -1183,6 +1254,7 @@ export {
   type InternalCapabilityServerName,
   type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
+  type InternalSkillsCapabilityHandler,
   type InternalTerminalCapabilityHandler,
   type InternalWorkCapabilityHandler,
   type IssueCapabilityTokenInput,
@@ -1197,6 +1269,7 @@ export {
   MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
   MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
+  MAX_SKILLS_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
   MAX_WORK_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
@@ -1552,6 +1625,63 @@ export {
   type WorkspaceGitWorktreesWireResponse,
   type WorkspacePathCheckEntry,
   type WorkspacePathsCheckWireResponse,
+};
+export {
+  BUILTIN_METIS_SKILLS,
+  BUILTIN_METIS_SKILL_MAP,
+  type BuiltinMetisSkillDefinition,
+};
+export {
+  MetisSkillRegistry,
+  MetisSkillRegistryError,
+  auditSkillDirectory,
+  buildSkillTrustKey,
+  computeSkillDirectoryHash,
+  resolveProjectRootForSkills,
+  safeRemoveSkillTree,
+  type LoadSkillResult,
+  type MetisSkillRegistryOptions,
+};
+export {
+  executeSkillScript,
+  resolveSkillScriptExecPlan,
+  type ExecuteSkillScriptInput,
+  type ExecuteSkillScriptResult,
+  type SkillScriptExecPlan,
+};
+export {
+  MAX_SKILL_ARCHIVE_ENTRIES,
+  MAX_SKILL_ARCHIVE_UNCOMPRESSED_BYTES,
+  SkillArchiveError,
+  buildTarGzBuffer,
+  buildZipBuffer,
+  extractSkillArchiveBuffer,
+  extractTarBuffer,
+  extractTarGzBuffer,
+  extractZipBuffer,
+  writeArchiveEntriesToDir,
+  type ExtractArchiveOptions,
+  type ExtractedArchiveEntry,
+};
+export {
+  DEFAULT_LLM_AUDIT_TIMEOUT_MS,
+  DEFAULT_MAX_LLM_AUDIT_BYTES,
+  MetisSkillLlmAuditor,
+  encodeUntrustedSkillForAudit,
+  type EncodedUntrustedSkillPayload,
+  type MetisSkillLlmAuditorOptions,
+  type SkillAuditInputFile,
+  type SkillLlmAuditPromptCall,
+  type SkillLlmAuditRawResponse,
+  type SkillSidecarLlmCaller,
+};
+export {
+  MetisSkillPackageManager,
+  buildSimpleUnifiedDiff,
+  parseExternalSkillSource,
+  type ExecGitFn,
+  type MetisSkillPackageManagerOptions,
+  type ParsedExternalSkillSource,
 };
 
 export const name = "metis-server";
@@ -2090,9 +2220,20 @@ export function apply(
     rolesDir: resolveMetisRolesDir(metisHome),
     hostConfigDir: resolveMetisHostConfigDir(metisHome),
   });
+  let hostRuntimeRef: MetisHostRuntime | undefined;
+  let internalCapabilityBridgeRef: InternalCapabilityBridge | undefined;
+  const skillRegistry = new MetisSkillRegistry({
+    metisHome,
+    getGlobalBaseline: () => roleRegistry.getGlobalBaseline(),
+    onMutated: () => {
+      hostRuntimeRef?.invalidateSkillsCatalogCache();
+      internalCapabilityBridgeRef?.clearAllApprovalTickets();
+    },
+  });
   const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
     metisHome,
     roleRegistry,
+    skillRegistry,
     metisDelegationEnabled: true,
   });
   const envSettingsStore = new EnvSettingsStore({ metisHome });
@@ -2110,6 +2251,35 @@ export function apply(
       acpServiceRef?.pushLiveMcpTerminalOutput(ev);
     },
   });
+  const resolveSessionRoleContextForSkills = (sessionId: string): {
+    readonly roleId?: string;
+    readonly roleArchetype?: MetisRoleArchetype;
+    readonly origin?: HostSessionOrigin;
+    readonly hasTerminalExec?: boolean;
+  } => {
+    const binding = sessionPolicyRegistry.getSessionBinding(sessionId);
+    const boundRole = binding?.roleId ? roleRegistry.getRole(binding.roleId) : undefined;
+    const effectiveRole = boundRole ?? roleRegistry.getRole(roleRegistry.getDefaultRoleId());
+    return {
+      ...(effectiveRole
+        ? {
+            roleId: effectiveRole.id,
+            roleArchetype: resolveMetisRoleArchetype(effectiveRole),
+            hasTerminalExec:
+              effectiveRole.capabilities.includes("terminal.exec") &&
+              !isTerminalExecDeniedInRole(effectiveRole),
+          }
+        : binding?.roleId
+          ? { roleId: binding.roleId }
+          : {}),
+      ...(binding?.origin ? { origin: binding.origin } : {}),
+    };
+  };
+  const internalSkillsHandler = createInternalSkillsCapabilityHandler({
+    registry: skillRegistry,
+    terminalService: metisTerminalService,
+    getSessionRoleContext: resolveSessionRoleContextForSkills,
+  });
   const internalCapabilityBridge = new InternalCapabilityBridge({
     terminalHandler: createInternalTerminalCapabilityHandler(metisTerminalService, {
       allowOutsideWorkspace: (sessionId) => {
@@ -2121,12 +2291,16 @@ export function apply(
       },
     }),
     searchHandler: createInternalSearchCapabilityHandler(metisSearchService),
+    skillsHandler: internalSkillsHandler,
   });
+  internalCapabilityBridgeRef = internalCapabilityBridge;
   const metisConfigService = new MetisConfigService({
     roleRegistry,
+    skillRegistry,
     envSettingsStore,
     projectEnvResolver,
     onConfigMutated: () => {
+      hostRuntimeRef?.invalidateSkillsCatalogCache();
       internalCapabilityBridge.clearAllApprovalTickets();
     },
   });
@@ -2163,6 +2337,7 @@ export function apply(
     eventBus: sessionEventBus,
     mcpCatalogProvider,
     roleRegistry,
+    skillRegistry,
     sessionPolicyRegistry,
     agyRoleCompiler,
     projectEnvResolver,
@@ -2245,7 +2420,9 @@ export function apply(
   }
 
   let metisDelegationServiceRef: MetisDelegationService | undefined;
+  let skillPackageManagerRef: MetisSkillPackageManager | undefined;
   const disposeHostResources = (): void => {
+    skillPackageManagerRef?.dispose();
     metisDelegationServiceRef?.dispose();
     sessionEventBus.dispose();
     projectEnvResolver.dispose();
@@ -2277,6 +2454,7 @@ export function apply(
         mcpCatalogProvider,
         roleRegistry,
         sessionPolicyRegistry,
+        skillRegistry,
       }),
       createDshEngineRuntime(ctx, {
         eventBus: sessionEventBus,
@@ -2296,10 +2474,13 @@ export function apply(
       internalCapabilityBridge,
       fileArtifactStore,
       fastModelStore,
+      skillRegistry,
+      terminalService: metisTerminalService,
       listAvailableCredentialRefs,
       metisHome,
     },
   );
+  hostRuntimeRef = hostRuntime;
   const fastDecisionService = new FastDecisionService({
     store: fastModelStore,
     metisHome,
@@ -2312,6 +2493,16 @@ export function apply(
     },
   });
   hostRuntime.setFastDecisionService(fastDecisionService);
+  const skillAuditor = new MetisSkillLlmAuditor({
+    callSidecarLlm: (call) => fastDecisionService.runSidecarAuditCompletion(call),
+  });
+  const skillPackageManager = new MetisSkillPackageManager({
+    registry: skillRegistry,
+    metisHome,
+    auditor: skillAuditor,
+  });
+  skillPackageManagerRef = skillPackageManager;
+  hostRuntime.setSkillPackageManager(skillPackageManager);
   const listRegisteredWorkspacePaths = (): readonly string[] => {
     const seen = new Set<string>();
     const paths: string[] = [];
@@ -2442,15 +2633,49 @@ export function apply(
   provideHostService(ctx, "metisTerminalService", metisTerminalService);
   provideHostService(ctx, "metisDelegationService", metisDelegationService);
   provideHostService(ctx, "metisConfigService", metisConfigService);
+  provideHostService(ctx, "metisSkillsService", {
+    callTool: (
+      toolCtx: { readonly sessionId: string; readonly cwd?: string },
+      tool: "skill_load" | "skill_run",
+      args: Record<string, unknown>,
+    ) =>
+      internalSkillsHandler.callTool({
+        sessionId: toolCtx.sessionId,
+        cwd: toolCtx.cwd ?? process.cwd(),
+        tool,
+        arguments: args,
+      }),
+    shouldExposeSkillRun: (sessionId: string, cwd?: string): boolean => {
+      const roleCtx = resolveSessionRoleContextForSkills(sessionId);
+      if (!roleCtx.roleId) return false;
+      return skillRegistry.hasRunnableSkillsForRole({
+        ...(cwd ? { cwd } : {}),
+        roleId: roleCtx.roleId,
+        ...(roleCtx.roleArchetype ? { roleArchetype: roleCtx.roleArchetype } : {}),
+        ...(roleCtx.origin ? { origin: roleCtx.origin } : {}),
+      });
+    },
+  });
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
   const hostRuntimeRouteDefs: ReadonlyArray<{
     readonly path: string;
     readonly methods: readonly string[];
+    readonly maxBodyBytes?: number;
   }> = [
     { path: METIS_RUNTIME_ROUTES.engines, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.quotas, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.mcpCatalog, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.roles, methods: ["GET", "PUT", "DELETE"] },
+    { path: METIS_RUNTIME_ROUTES.skills, methods: ["GET", "PUT", "DELETE"] },
+    {
+      path: METIS_RUNTIME_ROUTES.skillsInstall,
+      methods: ["POST"],
+      maxBodyBytes: MAX_SKILL_INSTALL_BODY_BYTES,
+    },
+    { path: METIS_RUNTIME_ROUTES.skillsCheckUpdates, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.skillsUpdate, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.skillsDiscoverLocal, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.skillsAudit, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.permissionsBaseline, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.envSettings, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthStatus, methods: ["GET"] },
@@ -2522,6 +2747,7 @@ export function apply(
               res,
               def.path,
               hostRuntimeFetchHandler,
+              def.maxBodyBytes ?? MAX_HOST_RUNTIME_BODY_BYTES,
             );
           },
         }),

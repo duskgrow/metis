@@ -1,3 +1,4 @@
+import { parseAgentSkillFrontmatter } from '@metis/protocol/skills'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   MCP_SYNTHETIC_INPUT_KEYS,
@@ -23,7 +24,7 @@ import {
   isValidMetisCapabilityId,
   mapDshPermissionPreset,
   normalizeSubagentMode,
-  parseExecutionContextEnvelope,
+  parseExecutionContextEnvelopes,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
@@ -167,6 +168,13 @@ function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelo
         ? `隔离分支变基重测 · 冲突文件：${conflicts.slice(0, 140)}`
         : '隔离分支合入冲突，正在隔离环境变基并重跑验证'
       return { label: '合入变基', detail }
+    }
+    case 'skill_invocation': {
+      const skillName = parsed.skill ? `/${parsed.skill}` : '技能'
+      return { label: '技能', detail: `✦ 已激活技能 ${skillName}` }
+    }
+    case 'skills_catalog': {
+      return { label: '技能目录', detail: '已同步可用技能目录' }
     }
     case 'work_delta':
     case 'work_snapshot': {
@@ -2590,23 +2598,10 @@ function parseSkillFrontmatter(text: string): {
 } {
   const trimmed = text.trimStart()
   if (!trimmed.startsWith('---')) return {}
-  const match = /^---\r?\n([\s\S]{1,4096}?)\r?\n---/.exec(trimmed)
-  if (!match) return {}
-  const block = match[1]!
-  let name: string | undefined
-  let description: string | undefined
-  for (const line of block.split(/\r?\n/)) {
-    const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line)
-    if (!kv) continue
-    const key = kv[1]!.toLowerCase()
-    const val = kv[2]!.trim().replace(/^["']|["']$/g, '').trim()
-    if (!val) continue
-    if (key === 'name' && !name) name = val
-    if (key === 'description' && !description) description = val
-  }
+  const parsed = parseAgentSkillFrontmatter(trimmed, { mode: 'tolerant' })
   return {
-    ...(name ? { name } : {}),
-    ...(description ? { description } : {}),
+    ...(parsed.frontmatter.name ? { name: parsed.frontmatter.name } : {}),
+    ...(parsed.frontmatter.description ? { description: parsed.frontmatter.description } : {}),
   }
 }
 
@@ -3159,6 +3154,11 @@ function buildToolViewPayloadForKind(
     }
 
     case 'skill': {
+      const parsedOutObj = isRecord(rawOutput)
+        ? rawOutput
+        : fullOutputText
+          ? parseMetisJsonObjectLenient(fullOutputText)?.record
+          : undefined
       const frontmatter = fullOutputText ? parseSkillFrontmatter(fullOutputText) : {}
       const path =
         (structuredInput
@@ -3167,7 +3167,7 @@ function buildToolViewPayloadForKind(
             optStr(structuredInput.skill_path) ??
             normalizeLocationPath(structuredInput)
           : undefined) ??
-        (isRecord(rawOutput) ? optStr(rawOutput.path) ?? optStr(rawOutput.skillPath) : undefined) ??
+        (parsedOutObj ? optStr(parsedOutObj.path) ?? optStr(parsedOutObj.skillPath) : undefined) ??
         locations[0]?.path
       let pathDerivedName: string | undefined
       if (path) {
@@ -3187,8 +3187,8 @@ function buildToolViewPayloadForKind(
             optStr(structuredInput.skill_name) ??
             optStr(structuredInput.id)
           : undefined) ??
-        (isRecord(rawOutput)
-          ? optStr(rawOutput.name) ?? optStr(rawOutput.skillName) ?? optStr(rawOutput.skill)
+        (parsedOutObj
+          ? optStr(parsedOutObj.name) ?? optStr(parsedOutObj.skillName) ?? optStr(parsedOutObj.skill)
           : undefined) ??
         frontmatter.name ??
         pathDerivedName
@@ -3198,18 +3198,76 @@ function buildToolViewPayloadForKind(
       if (!skillName) return undefined
       const rawDesc =
         (structuredInput ? optStr(structuredInput.description) : undefined) ??
-        (isRecord(rawOutput)
-          ? optStr(rawOutput.description) ?? optStr(rawOutput.summary)
+        (parsedOutObj
+          ? optStr(parsedOutObj.description) ?? optStr(parsedOutObj.summary)
           : undefined) ??
         frontmatter.description
       const description = rawDesc
         ? truncateBoundedText(rawDesc, MAX_TOOL_VIEW_SKILL_DESC_CHARS)
         : undefined
+      const toolLower = effectiveName ? stripToolNamespace(effectiveName).toLowerCase() : ''
+      const script =
+        (structuredInput ? optStr(structuredInput.script) ?? optStr(structuredInput.script_path) : undefined) ??
+        (parsedOutObj ? optStr(parsedOutObj.script) : undefined)
+      const resourcePath =
+        (structuredInput
+          ? optStr(structuredInput.resource_path) ?? optStr(structuredInput.resourcePath)
+          : undefined) ??
+        (parsedOutObj ? optStr(parsedOutObj.resourcePath) : undefined)
+      const action =
+        toolLower === 'skill_run' || script !== undefined
+          ? 'run'
+          : resourcePath !== undefined || parsedOutObj?.action === 'load_resource'
+            ? 'load_resource'
+            : 'load'
+      const scope = parsedOutObj ? optStr(parsedOutObj.scope) : undefined
+      const trustStatus = parsedOutObj ? optStr(parsedOutObj.trustStatus) : undefined
+      const resources =
+        parsedOutObj && Array.isArray(parsedOutObj.resources)
+          ? parsedOutObj.resources.filter((r): r is string => typeof r === 'string')
+          : undefined
+      const rawArgs =
+        (structuredInput && Array.isArray(structuredInput.args) ? structuredInput.args : undefined) ??
+        (parsedOutObj && Array.isArray(parsedOutObj.args) ? parsedOutObj.args : undefined)
+      const args = rawArgs ? rawArgs.map((a) => String(a)) : undefined
+      const exitCode =
+        parsedOutObj && typeof parsedOutObj.exitCode === 'number' && Number.isInteger(parsedOutObj.exitCode)
+          ? parsedOutObj.exitCode
+          : undefined
+      const stdout =
+        action === 'run'
+          ? (parsedOutObj && typeof parsedOutObj.output === 'string'
+              ? parsedOutObj.output
+              : parsedOutObj && typeof parsedOutObj.stdout === 'string'
+                ? parsedOutObj.stdout
+                : undefined)
+          : undefined
+      const stderr =
+        action === 'run' && parsedOutObj && typeof parsedOutObj.stderr === 'string'
+          ? parsedOutObj.stderr
+          : undefined
+      const truncated = parsedOutObj?.truncated === true ? true : undefined
+      const inlineCommandsExecuted =
+        parsedOutObj && typeof parsedOutObj.inlineCommandsExecuted === 'number'
+          ? parsedOutObj.inlineCommandsExecuted
+          : undefined
       return parseMetisToolViewPayload({
         kind: 'skill',
         name: skillName,
+        action,
         ...(path ? { path } : {}),
         ...(description ? { description } : {}),
+        ...(scope ? { scope } : {}),
+        ...(trustStatus ? { trustStatus } : {}),
+        ...(resourcePath ? { resourcePath } : {}),
+        ...(resources && resources.length > 0 ? { resources } : {}),
+        ...(script ? { script } : {}),
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(stdout !== undefined ? { stdout } : {}),
+        ...(stderr !== undefined ? { stderr } : {}),
+        ...(truncated ? { truncated: true } : {}),
+        ...(inlineCommandsExecuted !== undefined ? { inlineCommandsExecuted } : {}),
       })
     }
 
@@ -5383,23 +5441,26 @@ export function normalizeDshEventsToMetis(
           const stripped = trimmed.replace(SYSTEM_REMINDER_RE, '').trim()
           const reminderBlocks = extractAllSystemReminderBlocks(trimmed)
           for (const blockInner of reminderBlocks) {
-            const parsedExec = parseExecutionContextEnvelope(blockInner)
-            if (parsedExec) {
+            const parsedExecList = parseExecutionContextEnvelopes(blockInner)
+            if (parsedExecList.length > 0) {
               sawExecutionContext = true
-              const shouldEmitNotice =
-                !stripped ||
-                parsedExec.kind === 'work_transition' ||
-                parsedExec.kind === 'review_feedback' ||
-                parsedExec.kind === 'missing_outputs_nudge'
-              if (shouldEmitNotice) {
-                const notice = formatExecutionContextSystemNotice(parsedExec)
-                out.push({
-                  ...base,
-                  kind: 'system_notice',
-                  label: notice.label,
-                  detail: notice.detail,
-                  form: 'notice',
-                })
+              for (const parsedExec of parsedExecList) {
+                const shouldEmitNotice =
+                  !stripped ||
+                  parsedExec.kind === 'work_transition' ||
+                  parsedExec.kind === 'review_feedback' ||
+                  parsedExec.kind === 'missing_outputs_nudge' ||
+                  parsedExec.kind === 'skill_invocation'
+                if (shouldEmitNotice) {
+                  const notice = formatExecutionContextSystemNotice(parsedExec)
+                  out.push({
+                    ...base,
+                    kind: 'system_notice',
+                    label: notice.label,
+                    detail: notice.detail,
+                    form: 'notice',
+                  })
+                }
               }
               continue
             }

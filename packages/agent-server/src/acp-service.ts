@@ -22,6 +22,7 @@ import {
   isMetisAgentsMcpServer,
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
+  isMetisSkillsMcpServer,
   isMetisTerminalMcpServer,
   isRedundantToolBrief,
   isSubagentDelegationToolName,
@@ -40,6 +41,7 @@ import {
   parseMetisSessionArtifactSource,
   parseMetisToolViewPayload,
   resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
   sanitizeExternalElicitationUrl,
   stripMcpSyntheticInputKeys,
   wrapMetisUserMessageEnvelope,
@@ -149,12 +151,15 @@ import {
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
+  shouldAttachMetisSkills,
   shouldAttachMetisTerminal,
   shouldAttachMetisWork,
+  shouldEnableMetisSkillRun,
   type AgyBackendMode,
   type AgyRoleCompiler,
   type CompiledAgyRole,
 } from './agy-role-compiler.ts'
+import type { MetisSkillRegistry } from './skills.ts'
 import {
   composeMetisPromptStack,
   type MetisPromptDelegationContext,
@@ -789,6 +794,8 @@ export interface MetisAcpServiceOptions {
   readonly delegationBackend?: AgyBackendMode
   /** Optional Phase 2C host configuration service for validating & previewing `metis-config/config_propose`. */
   readonly metisConfigService?: MetisConfigService
+  /** Optional unified Agent Skills registry for attaching `metis-skills` MCP. */
+  readonly skillRegistry?: MetisSkillRegistry
   /** Optional callback returning the preferred loopback HTTP origin of the host web server. */
   readonly getPreferredLoopbackOrigin?: () => string | undefined
   /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
@@ -2008,6 +2015,8 @@ function extractCapabilityApprovalTicket(
     server = 'metis-agents'
   } else if (isMetisConfigMcpServer(parsed.mcpServer)) {
     server = 'metis-config'
+  } else if (isMetisSkillsMcpServer(parsed.mcpServer)) {
+    server = 'metis-skills'
   }
   if (!server) return undefined
 
@@ -3411,6 +3420,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly terminalBackend: AgyBackendMode
   private readonly delegationBackend: AgyBackendMode
   private readonly metisConfigService?: MetisConfigService
+  private skillRegistry?: MetisSkillRegistry
   private readonly getPreferredLoopbackOrigin?: () => string | undefined
   private readonly platform: NodeJS.Platform
   private readonly sessionIndex: AcpSessionIndexStore
@@ -3516,6 +3526,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.terminalBackend = options.terminalBackend ?? 'native'
     this.delegationBackend = options.delegationBackend ?? 'native'
     this.metisConfigService = options.metisConfigService
+    this.skillRegistry = options.skillRegistry
     this.getPreferredLoopbackOrigin = options.getPreferredLoopbackOrigin
     this.platform = options.platform ?? process.platform
     this.sessionIndex = new AcpSessionIndexStore(this.sessionsDir)
@@ -3862,6 +3873,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const attachConfig =
         (this.delegationBackend === 'metis-mcp' || this.metisConfigService !== undefined) &&
         (effectiveRole ? shouldAttachMetisConfig(effectiveRole) : false)
+      const attachSkills =
+        this.skillRegistry !== undefined &&
+        shouldAttachMetisSkills(effectiveRole, params.origin)
+      const hasRunnableSkills =
+        attachSkills && effectiveRole
+          ? this.skillRegistry!.hasRunnableSkillsForRole({
+              cwd: params.cwd,
+              roleId: effectiveRole.id,
+              roleArchetype: resolveMetisRoleArchetype(effectiveRole),
+              origin: params.origin,
+            })
+          : false
+      const enableSkillRun =
+        attachSkills &&
+        shouldEnableMetisSkillRun(effectiveRole, params.origin, hasRunnableSkills)
 
       // Rotate any previously issued tokens for this session on every spawn/respawn.
       this.internalCapabilityBridge.revokeSessionTokens(params.sessionId)
@@ -3885,6 +3911,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (canMessage) allowedCapabilities.push('agents.message')
       }
       if (attachConfig) allowedCapabilities.push('metis.config')
+      if (attachSkills) {
+        allowedCapabilities.push('skills.read')
+        if (enableSkillRun) allowedCapabilities.push('skills.exec')
+      }
       if (attachWork && effectiveRole) {
         if (
           effectiveRole.capabilities.includes('work.read') &&
@@ -3944,7 +3974,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             estimatedSchemaBytes:
               server === 'metis-work'
                 ? getCapabilityMcpToolsByteSize('metis-work', workPolicyOrRole ?? 'explorer')
-                : getCapabilityMcpToolsByteSize(server),
+                : server === 'metis-skills'
+                  ? getCapabilityMcpToolsByteSize('metis-skills', 'orchestrator', enableSkillRun)
+                  : getCapabilityMcpToolsByteSize(server),
           })
           attachedBuiltinSet.add(server)
         }
@@ -3952,6 +3984,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (attachSearch) appendServer('metis-search')
         if (attachAgents) appendServer('metis-agents')
         if (attachConfig) appendServer('metis-config')
+        if (attachSkills) {
+          appendServer(
+            'metis-skills',
+            enableSkillRun ? { METIS_SKILLS_ENABLE_RUN: '1' } : undefined,
+          )
+        }
         if (attachWork) {
           const workMcpRole = resolveWorkMcpRoleForSession(effectiveRole, params.origin)
           const workPolicy = resolveWorkToolPolicyForMetisRole(effectiveRole, {
@@ -4455,6 +4493,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   hasDriver(driverId: string): boolean {
     return this.getDriver(driverId) !== undefined
+  }
+
+  private collectAllMetisSkillNames(cwd?: string): ReadonlySet<string> | undefined {
+    if (!this.skillRegistry) return undefined
+    const listed = this.skillRegistry.listSkills({
+      ...(cwd ? { cwd } : {}),
+      includeDisabled: true,
+    })
+    const names = new Set<string>()
+    for (const s of listed.skills) names.add(s.name.toLowerCase())
+    for (const sh of listed.shadowed) names.add(sh.name.toLowerCase())
+    return names
   }
 
   private toHostEngineAuthStatus(
@@ -8366,7 +8416,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       throw err
     }
 
-    const summary = toAcpHostSessionSummary(this.toSessionSummary(forkedTracked))
+    const summary = toAcpHostSessionSummary(this.toSessionSummary(forkedTracked), {
+      knownBuiltinCommands: this.getDriver(forkedTracked.driverId)?.vendorPlugin?.knownBuiltinCommands,
+      metisSkillNames: this.collectAllMetisSkillNames(forkedTracked.cwd),
+    })
     return {
       ok: true,
       supported: true,
@@ -8488,7 +8541,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         result.configOptions && result.configOptions.length > 0
           ? toHostSessionConfigOptions(result.configOptions)
           : undefined
-      const summary = toAcpHostSessionSummary(this.toSessionSummary(tracked))
+      const summary = toAcpHostSessionSummary(this.toSessionSummary(tracked), {
+        knownBuiltinCommands: this.getDriver(tracked.driverId)?.vendorPlugin?.knownBuiltinCommands,
+        metisSkillNames: this.collectAllMetisSkillNames(tracked.cwd),
+      })
 
       return {
         ok: true,
@@ -10718,13 +10774,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       knownMcpServers,
       ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
     }
+    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, mcpParseOpts)
+    const isMetisSkillsCall = isMetisSkillsMcpServer(parsedMcp.mcpServer)
     const actionClass = classifyAcpPermissionRequest(effectiveReq, mcpParseOpts)
-    const grantKey = permissionGrantKeyForRequest(
-      effectiveReq,
-      knownMcpServers,
-      actionClass,
-      hashedBuiltinMcpServers,
-    )
+    // Never derive a legacy session grantKey for metis-skills calls (`skill_run` / `skill_load`),
+    // so rememberSession=true can never silently bypass per-script trust verification or leak shell grants.
+    const grantKey = isMetisSkillsCall
+      ? undefined
+      : permissionGrantKeyForRequest(
+          effectiveReq,
+          knownMcpServers,
+          actionClass,
+          hashedBuiltinMcpServers,
+        )
 
     const boundRoleId =
       tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionKey)?.roleId
@@ -10744,68 +10806,71 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       })
       evalCapability = evalReq.capability
       const hasSimpleWildcard = (v: string): boolean => v.includes('*') || v.includes('?')
-      if (evalReq.capability === 'terminal.exec' && evalReq.command) {
-        evalScopeKey = `terminal.exec:${evalReq.command}`
-        evalGrantMatch = { commands: [escapeCommandPatternLiteral(evalReq.command)] }
-      } else if (evalReq.capability === 'fs.write') {
-        if (evalReq.inWorkspace === true) {
-          evalScopeKey = 'fs.write:workspace'
-          evalGrantMatch = { scope: 'workspace' }
-        } else if (evalReq.path) {
-          evalScopeKey = `fs.write:${evalReq.path}`
+      const skipSessionGrant = isMetisSkillsCall || isMetisSkillsMcpServer(evalReq.mcpServer)
+      if (!skipSessionGrant) {
+        if (evalReq.capability === 'terminal.exec' && evalReq.command) {
+          evalScopeKey = `terminal.exec:${evalReq.command}`
+          evalGrantMatch = { commands: [escapeCommandPatternLiteral(evalReq.command)] }
+        } else if (evalReq.capability === 'fs.write') {
+          if (evalReq.inWorkspace === true) {
+            evalScopeKey = 'fs.write:workspace'
+            evalGrantMatch = { scope: 'workspace' }
+          } else if (evalReq.path) {
+            evalScopeKey = `fs.write:${evalReq.path}`
+            evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+          }
+        } else if (evalReq.capability === 'fs.read' && evalReq.path) {
+          evalScopeKey = `fs.read:${evalReq.path}`
           evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+        } else if (evalReq.capability === 'search.code' && evalReq.path) {
+          evalScopeKey = `search.code:${evalReq.path}`
+          evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+        } else if (
+          (evalReq.capability.startsWith('mcp:') ||
+            evalReq.capability === 'work.read' ||
+            evalReq.capability === 'work.signal') &&
+          evalReq.mcpServer &&
+          evalReq.mcpTool &&
+          !hasSimpleWildcard(evalReq.mcpServer) &&
+          !hasSimpleWildcard(evalReq.mcpTool)
+        ) {
+          evalScopeKey = `mcp:${evalReq.mcpServer}/${evalReq.mcpTool}`
+          evalGrantMatch = {
+            mcpServers: [evalReq.mcpServer],
+            mcpTools: [evalReq.mcpTool],
+          }
+        } else if (
+          evalReq.capability === 'agents.delegate' &&
+          evalReq.targetRole &&
+          !hasSimpleWildcard(evalReq.targetRole)
+        ) {
+          evalScopeKey = `agents.delegate:${evalReq.targetRole}`
+          evalGrantMatch = { roles: [evalReq.targetRole] }
+        } else if (
+          evalReq.capability === 'web.search' &&
+          evalReq.domain &&
+          !hasSimpleWildcard(evalReq.domain)
+        ) {
+          evalScopeKey = `web.search:${evalReq.domain}`
+          evalGrantMatch = { domains: [evalReq.domain] }
+        } else if (
+          evalReq.capability === 'work.mutate' &&
+          evalReq.workOp &&
+          !hasSimpleWildcard(evalReq.workOp)
+        ) {
+          evalScopeKey = `work.mutate:${evalReq.workOp}`
+          evalGrantMatch = { workOps: [evalReq.workOp] }
+        } else if (
+          evalReq.capability === 'metis.config' &&
+          evalReq.configOp &&
+          !hasSimpleWildcard(evalReq.configOp)
+        ) {
+          evalScopeKey = `metis.config:${evalReq.configOp}`
+          evalGrantMatch = { configOps: [evalReq.configOp] }
         }
-      } else if (evalReq.capability === 'fs.read' && evalReq.path) {
-        evalScopeKey = `fs.read:${evalReq.path}`
-        evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
-      } else if (evalReq.capability === 'search.code' && evalReq.path) {
-        evalScopeKey = `search.code:${evalReq.path}`
-        evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
-      } else if (
-        (evalReq.capability.startsWith('mcp:') ||
-          evalReq.capability === 'work.read' ||
-          evalReq.capability === 'work.signal') &&
-        evalReq.mcpServer &&
-        evalReq.mcpTool &&
-        !hasSimpleWildcard(evalReq.mcpServer) &&
-        !hasSimpleWildcard(evalReq.mcpTool)
-      ) {
-        evalScopeKey = `mcp:${evalReq.mcpServer}/${evalReq.mcpTool}`
-        evalGrantMatch = {
-          mcpServers: [evalReq.mcpServer],
-          mcpTools: [evalReq.mcpTool],
-        }
-      } else if (
-        evalReq.capability === 'agents.delegate' &&
-        evalReq.targetRole &&
-        !hasSimpleWildcard(evalReq.targetRole)
-      ) {
-        evalScopeKey = `agents.delegate:${evalReq.targetRole}`
-        evalGrantMatch = { roles: [evalReq.targetRole] }
-      } else if (
-        evalReq.capability === 'web.search' &&
-        evalReq.domain &&
-        !hasSimpleWildcard(evalReq.domain)
-      ) {
-        evalScopeKey = `web.search:${evalReq.domain}`
-        evalGrantMatch = { domains: [evalReq.domain] }
-      } else if (
-        evalReq.capability === 'work.mutate' &&
-        evalReq.workOp &&
-        !hasSimpleWildcard(evalReq.workOp)
-      ) {
-        evalScopeKey = `work.mutate:${evalReq.workOp}`
-        evalGrantMatch = { workOps: [evalReq.workOp] }
-      } else if (
-        evalReq.capability === 'metis.config' &&
-        evalReq.configOp &&
-        !hasSimpleWildcard(evalReq.configOp)
-      ) {
-        evalScopeKey = `metis.config:${evalReq.configOp}`
-        evalGrantMatch = { configOps: [evalReq.configOp] }
       }
-      // If none of the specific scopes above matched, leave evalGrantMatch undefined
-      // so respondPermission({ rememberSession: true }) will NOT record an unscoped blanket grant.
+      // If none of the specific scopes above matched (or call targets metis-skills), leave
+      // evalGrantMatch undefined so respondPermission({ rememberSession: true }) records no grant.
       if (tracked.origin === 'sidecar') {
         decision = 'deny'
         evalReason = 'Sidecar session operates in strict zero-tool read-only mode'
@@ -10842,7 +10907,6 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, mcpParseOpts)
     const isConfigPropose =
       isMetisConfigMcpServer(parsedMcp.mcpServer) &&
       parsedMcp.mcpTool?.trim().toLowerCase() === 'config_propose'
@@ -10864,7 +10928,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
                 : undefined
           proposeArgs = stripMcpSyntheticInputKeys(extractRawInputRecordForTicket(rawInputVal))
         }
-        configProposePreview = this.metisConfigService.previewPropose(proposeArgs ?? {})
+        configProposePreview = this.metisConfigService.previewPropose(
+          proposeArgs ?? {},
+          tracked.cwd ? { cwd: tracked.cwd } : undefined,
+        )
         if (configProposePreview.valid === false) {
           const optionId = pickRejectPermissionOption(req.options)
           return Promise.resolve(

@@ -179,7 +179,7 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 const BUILTIN_METIS_MCP_PREFIX_RE =
-  /^(?:metis[-_](?:terminal|search|work|agents|config))[:/.]/i
+  /^(?:metis[-_](?:terminal|search|work|agents|config|skills))[:/.]/i
 
 function isMcpPrefixLower(lower: string): boolean {
   return (

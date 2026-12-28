@@ -1,5 +1,11 @@
 - id: bash-sandbox
   disabled: true
+- id: skill
+  name: "@metis/dsh-adapter/null-skills"
+- id: skill-office
+  disabled: true
+- id: ui-skill
+  disabled: true
 - id: permission
   name: "@deepseek-ai/dsh-permission-presets"
   config:

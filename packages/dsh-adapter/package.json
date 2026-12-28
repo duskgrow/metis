@@ -18,6 +18,10 @@
     "./shell-tool": {
       "types": "./dist/user-shell-tool.d.ts",
       "default": "./dist/user-shell-tool.js"
+    },
+    "./null-skills": {
+      "types": "./dist/null-skills.d.ts",
+      "default": "./dist/null-skills.js"
     }
   },
   "scripts": {

@@ -623,6 +623,7 @@ function RoleFormBody({
   draft,
   isOverridingUnmodifiedBuiltin,
   roles,
+  availableSkillNames,
   externalEngines,
   modelCatalog,
   saving,
@@ -634,6 +635,7 @@ function RoleFormBody({
   readonly draft: RoleEditorDraft;
   readonly isOverridingUnmodifiedBuiltin: boolean;
   readonly roles: readonly MetisRoleSpec[];
+  readonly availableSkillNames?: readonly string[];
   readonly externalEngines: readonly ExternalEngineInfo[];
   readonly modelCatalog: readonly ModelCatalogEntry[];
   readonly saving: boolean;
@@ -1218,16 +1220,46 @@ function RoleFormBody({
             />
 
             <label className="st-field-label" htmlFor={`role-skills-${draft.id}`}>推荐技能</label>
-            <input
-              id={`role-skills-${draft.id}`}
-              type="text"
-              className="st-input st-field-grow mono"
-              value={draft.dispatchRecommendedSkills}
-              placeholder="逗号分隔，例如 ui-design, review"
-              onChange={(e) =>
-                onChangeDraft({ ...draft, dispatchRecommendedSkills: e.target.value })
-              }
-            />
+            <div className="st-field-stack">
+              <input
+                id={`role-skills-${draft.id}`}
+                type="text"
+                className="st-input st-field-grow mono"
+                value={draft.dispatchRecommendedSkills}
+                placeholder="逗号分隔，例如 ui-design, review"
+                onChange={(e) =>
+                  onChangeDraft({ ...draft, dispatchRecommendedSkills: e.target.value })
+                }
+              />
+              {availableSkillNames && availableSkillNames.length > 0 && (
+                <div className="st-role-skill-chips" data-testid={`role-skill-suggestions-${draft.id}`}>
+                  {availableSkillNames.map((skillName) => {
+                    const selectedList = splitCommaList(draft.dispatchRecommendedSkills);
+                    const active = selectedList.includes(skillName);
+                    return (
+                      <button
+                        key={skillName}
+                        type="button"
+                        aria-pressed={active}
+                        className={`st-model-chip ${active ? "active" : ""}`}
+                        onClick={() => {
+                          const next = active
+                            ? selectedList.filter((s) => s !== skillName)
+                            : [...selectedList, skillName];
+                          onChangeDraft({
+                            ...draft,
+                            dispatchRecommendedSkills: next.join(", "),
+                          });
+                        }}
+                      >
+                        {active && <Check size={11} />}
+                        <span>{skillName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             <span className="st-field-label">允许被委派</span>
             <div>
@@ -1476,6 +1508,7 @@ export function SettingsRolesTab({
   const [confirmActionRoleId, setConfirmActionRoleId] = useState<string | null>(null);
   const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
   const [convertingRoleId, setConvertingRoleId] = useState<string | null>(null);
+  const [availableSkillNames, setAvailableSkillNames] = useState<readonly string[]>([]);
 
   const mapBaseline = (b?: MetisGlobalPermissionBaseline) =>
     b ? b.rules.map((rule, idx) => ruleToEditableRow(rule, idx, { lockProtectedConfigRedline: true })) : [];
@@ -1514,16 +1547,32 @@ export function SettingsRolesTab({
     let alive = true;
     setLoading(true);
     setLoadError(null);
-    void Promise.all([bridge.listRoles?.(nodeId), bridge.getPermissionsBaseline?.(nodeId)])
-      .then(([rolesRes, baseRes]) => {
+    const activeWsCwd =
+      (snapshot.activeWorkspace?.hostId === nodeId
+        ? snapshot.activeWorkspace.cwd
+        : undefined) ??
+      snapshot.sessions.find((s) => s.id === snapshot.activeSessionId && s.hostId === nodeId)?.cwd ??
+      host?.workspaceEntries?.[0]?.cwd ??
+      host?.projects?.[0];
+    void Promise.all([
+      bridge.listRoles?.(nodeId),
+      bridge.getPermissionsBaseline?.(nodeId),
+      bridge.listSkills?.(nodeId, { cwd: activeWsCwd }),
+    ])
+      .then(([rolesRes, baseRes, skillsRes]) => {
         if (!alive) return;
         setSupported(!(rolesRes?.supported === false || baseRes?.supported === false));
         if (rolesRes && !rolesRes.ok) setLoadError(rolesRes.error ?? "加载角色列表失败");
         else if (baseRes && !baseRes.ok) setLoadError(baseRes.error ?? "加载全局权限基线失败");
+        if (skillsRes?.ok && Array.isArray(skillsRes.skills)) {
+          setAvailableSkillNames(skillsRes.skills.filter((s) => s.enabled).map((s) => s.name));
+        } else {
+          setAvailableSkillNames([]);
+        }
       })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [bridge, nodeId, hostOffline]);
+  }, [bridge, nodeId, hostOffline, host, snapshot.activeSessionId, snapshot.activeWorkspace, snapshot.sessions]);
 
   useEffect(() => {
     if (!baselineDirty) setBaselineRows(mapBaseline(baseline));
@@ -1796,6 +1845,7 @@ export function SettingsRolesTab({
               draft={createDraft}
               isOverridingUnmodifiedBuiltin={false}
               roles={roles}
+              availableSkillNames={availableSkillNames}
               externalEngines={externalEngines}
               modelCatalog={modelCatalog}
               saving={savingRole}
@@ -1873,6 +1923,7 @@ export function SettingsRolesTab({
                           draft={editingDraft}
                           isOverridingUnmodifiedBuiltin={origin === "builtin"}
                           roles={roles}
+                          availableSkillNames={availableSkillNames}
                           externalEngines={externalEngines}
                           modelCatalog={modelCatalog}
                           saving={savingRole}

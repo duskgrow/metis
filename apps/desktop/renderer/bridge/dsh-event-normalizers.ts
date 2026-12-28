@@ -4,7 +4,7 @@ import {
   isMetisWorkMcpServer,
   isSubagentDelegationToolName,
   mergeSubagentToolViewPayload,
-  parseExecutionContextEnvelope,
+  parseExecutionContextEnvelopes,
   parseMetisCommandCategory,
   parseMetisPromptContentParts,
   unwrapMetisUserMessageEnvelope,
@@ -1272,6 +1272,19 @@ function buildExecutionContextSystemNote(
       env.revision !== undefined
         ? `事项变更同步 · v${env.revision}`
         : "事项变更同步";
+  } else if (env.kind === "skill_invocation") {
+    const skillName = env.skill ? `/${env.skill}` : "技能";
+    return {
+      label: "技能",
+      detail: `✦ 已激活技能 ${skillName}`,
+      form: "notice",
+    };
+  } else if (env.kind === "skills_catalog") {
+    return {
+      label: "技能目录",
+      detail: "已同步可用技能目录",
+      form: "notice",
+    };
   } else if (env.kind === "work_snapshot") {
     label =
       env.stage === "review" && env.role === "reviewer"
@@ -1308,9 +1321,9 @@ function parseDshExecutionContextTurn(
   let remaining = rawText.replace(
     SYSTEM_REMINDER_BLOCK_RE,
     (fullMatch, innerRaw: string) => {
-      const parsed = parseExecutionContextEnvelope(innerRaw ?? "");
-      if (!parsed) return fullMatch;
-      envelopes.push(parsed);
+      const parsedList = parseExecutionContextEnvelopes(innerRaw ?? "");
+      if (parsedList.length === 0) return fullMatch;
+      envelopes.push(...parsedList);
       strippedExecutionContext = true;
       return "";
     },
@@ -1318,9 +1331,9 @@ function parseDshExecutionContextTurn(
 
   // Also handle direct (non-<system-reminder>-wrapped) pure execution context envelopes.
   if (!strippedExecutionContext) {
-    const direct = parseExecutionContextEnvelope(rawText);
-    if (direct) {
-      envelopes.push(direct);
+    const directList = parseExecutionContextEnvelopes(rawText);
+    if (directList.length > 0) {
+      envelopes.push(...directList);
       strippedExecutionContext = true;
       remaining = "";
     }
@@ -1344,7 +1357,9 @@ function parseDshExecutionContextTurn(
   const visibleNotices: SystemContextNote[] = [];
   for (const env of envelopes) {
     const isSilentWithUser =
-      env.kind === "work_snapshot" || env.kind === "work_delta";
+      env.kind === "work_snapshot" ||
+      env.kind === "work_delta" ||
+      env.kind === "skills_catalog";
     if (isSystemOnlyTurn || !isSilentWithUser) {
       visibleNotices.push(buildExecutionContextSystemNote(env));
     }
@@ -1377,11 +1392,13 @@ function extractUnwrappedExecutionContextTextFromRawBlocks(
     SYSTEM_REMINDER_BLOCK_RE.lastIndex = 0;
     const stripped = rawText
       .replace(SYSTEM_REMINDER_BLOCK_RE, (fullMatch, innerRaw: string) =>
-        parseExecutionContextEnvelope(innerRaw ?? "") ? "" : fullMatch,
+        parseExecutionContextEnvelopes(innerRaw ?? "").length > 0
+          ? ""
+          : fullMatch,
       )
       .trim();
     if (!stripped) continue;
-    if (parseExecutionContextEnvelope(stripped)) continue;
+    if (parseExecutionContextEnvelopes(stripped).length > 0) continue;
     let textOut = stripped;
     if (!unwrappedFirst) {
       unwrappedFirst = true;
@@ -1408,11 +1425,13 @@ function cleanExecutionContextUserContentParts(
     SYSTEM_REMINDER_BLOCK_RE.lastIndex = 0;
     const stripped = part.text
       .replace(SYSTEM_REMINDER_BLOCK_RE, (fullMatch, innerRaw: string) =>
-        parseExecutionContextEnvelope(innerRaw ?? "") ? "" : fullMatch,
+        parseExecutionContextEnvelopes(innerRaw ?? "").length > 0
+          ? ""
+          : fullMatch,
       )
       .trim();
     if (!stripped) continue;
-    if (parseExecutionContextEnvelope(stripped)) continue;
+    if (parseExecutionContextEnvelopes(stripped).length > 0) continue;
     let textOut = stripped;
     if (!unwrappedFirstText) {
       unwrappedFirstText = true;

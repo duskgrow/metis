@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   METIS_RUNTIME_ROUTES,
+  formatExecutionContextEnvelope,
+  wrapMetisUserMessageEnvelope,
   type HostSessionEventsResponse,
 } from '@metis/protocol'
 import {
@@ -2268,6 +2270,7 @@ test('buildMetisToolViewPayload covers all 10 tool kinds with ANSI preservation 
   })
   assert.deepEqual(skillPayload, {
     kind: 'skill',
+    action: 'load',
     name: 'ui-design',
     path: '.agents/skills/ui-design/SKILL.md',
     description: 'Proportional UI/UX process for Metis surfaces',
@@ -4294,4 +4297,96 @@ test('normalizes bare DSH work_* tools identically to ACP, strips synthetic tool
     lazyPartial.rawInput,
     '{"ServerName":"metis-work","ToolName":"work_query","Arguments":{"op":"list',
   )
+})
+
+test('Review R4-F01: DSH Turn-1 /<skill> emits separate <system-reminder> blocks and preserves activation notice across both separate and legacy concatenated blocks', async () => {
+  const skillsCatalogEnv = formatExecutionContextEnvelope({
+    kind: 'skills_catalog',
+    body: '<available_skills><skill><name>review</name><description>Review diff</description></skill></available_skills>',
+  })
+  const skillInvocationEnv = formatExecutionContextEnvelope({
+    kind: 'skill_invocation',
+    skill: 'review',
+    body: '<SKILL_INVOCATION name="review">Review carefully</SKILL_INVOCATION>',
+  })
+  const userWrapped = wrapMetisUserMessageEnvelope('/review check auth')
+
+  // 1. New wire format: two separate <system-reminder> blocks + <USER_MESSAGE>
+  const separateEvents = normalizeDshEventsToMetis('dsh-skill-turn1', [
+    {
+      type: 'user/message',
+      seq: 1,
+      time: 1_000,
+      data: {
+        message: {
+          content: [
+            { type: 'text', text: `<system-reminder>\n${skillsCatalogEnv}\n</system-reminder>` },
+            { type: 'text', text: `<system-reminder>\n${skillInvocationEnv}\n</system-reminder>` },
+            { type: 'text', text: userWrapped },
+          ],
+        },
+      },
+    },
+  ])
+  const separateNotices = separateEvents.filter((e) => e.kind === 'system_notice')
+  assert.equal(separateNotices.length, 1, 'skills_catalog stays silent; skill_invocation emits notice')
+  assert.equal(separateNotices[0]?.label, '技能')
+  assert.equal(separateNotices[0]?.detail, '✦ 已激活技能 /review')
+  const separateUser = separateEvents.find((e) => e.kind === 'user_message')
+  assert.ok(separateUser && separateUser.kind === 'user_message')
+  assert.equal(separateUser.text, '/review check auth')
+
+  // 2. Legacy persisted format: both envelopes concatenated inside ONE <system-reminder> block
+  const legacyEvents = normalizeDshEventsToMetis('dsh-skill-legacy', [
+    {
+      type: 'user/message',
+      seq: 2,
+      time: 2_000,
+      data: {
+        message: {
+          content: [
+            {
+              type: 'text',
+              text: `<system-reminder>\n${skillsCatalogEnv}\n\n${skillInvocationEnv}\n</system-reminder>`,
+            },
+            { type: 'text', text: userWrapped },
+          ],
+        },
+      },
+    },
+  ])
+  const legacyNotices = legacyEvents.filter((e) => e.kind === 'system_notice')
+  assert.equal(legacyNotices.length, 1, 'legacy concatenated block still emits skill_invocation notice')
+  assert.equal(legacyNotices[0]?.label, '技能')
+  assert.equal(legacyNotices[0]?.detail, '✦ 已激活技能 /review')
+  const legacyUser = legacyEvents.find((e) => e.kind === 'user_message')
+  assert.ok(legacyUser && legacyUser.kind === 'user_message')
+  assert.equal(legacyUser.text, '/review check auth')
+
+  // 3. createDshEngineRuntime.sendPrompt emits one <system-reminder> per executionContextWireTexts entry
+  const capturedPayloads: unknown[] = []
+  const dshRuntime = createDshEngineRuntime({
+    sessionController: {
+      prompt: async (params: unknown) => {
+        capturedPayloads.push(params)
+        return { accepted: true }
+      },
+    },
+  } as unknown as DshHostContextLike)
+  await dshRuntime.sendPrompt(
+    { sessionId: 'ses-dsh-r4', text: '/review check auth' },
+    undefined,
+    {
+      promptOrigin: 'user',
+      executionContextWireText: `${skillsCatalogEnv}\n\n${skillInvocationEnv}`,
+      executionContextWireTexts: [skillsCatalogEnv, skillInvocationEnv],
+      wrapUserMessageEnvelope: true,
+    },
+  )
+  assert.equal(capturedPayloads.length, 1)
+  const sentContent = (capturedPayloads[0] as { content: readonly { type: string; text?: string }[] }).content
+  assert.equal(sentContent.length, 3)
+  assert.ok(sentContent[0]?.text?.startsWith('<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="skills_catalog"'))
+  assert.ok(sentContent[1]?.text?.startsWith('<system-reminder>\n<METIS_EXECUTION_CONTEXT kind="skill_invocation"'))
+  assert.equal(sentContent[2]?.text, userWrapped)
 })

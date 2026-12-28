@@ -22,11 +22,13 @@ import {
   isMetisAgentsMcpServer,
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
+  isMetisSkillsMcpServer,
   isMetisTerminalMcpServer,
   isValidMetisCapabilityId,
   parseHostPermissionMode,
   parseMcpToolCall,
   resolveCanonicalRoleId,
+  resolveMetisRoleArchetype,
   stripMcpSyntheticInputKeys,
   type HostPermissionMode,
   type McpToolAnnotations,
@@ -61,7 +63,7 @@ const EDIT_TOOL_NAME_PATTERN =
 const COMMAND_TOOL_NAME_PATTERN =
   /(?:^|[^a-z0-9])(?:run_command|bash|shell|terminal|execute|command|exec|pwsh|powershell|zsh|fish|sh|cmd)(?:$|[^a-z0-9])/i
 const DIRECT_BUILTIN_MCP_SLASH_RE =
-  /^((?:metis[-_](?:terminal|search|work|agents|config))(?:_[0-9a-f]{8})?)\/([A-Za-z0-9_.-]+)$/i
+  /^((?:metis[-_](?:terminal|search|work|agents|config|skills))(?:_[0-9a-f]{8})?)\/([A-Za-z0-9_.-]+)$/i
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
 const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
 
@@ -682,7 +684,9 @@ export function buildPermissionEvalRequestFromMcpCall(
             ? 'write_permissions'
             : target === 'env'
               ? 'write_env'
-              : undefined
+              : target === 'skill'
+                ? 'write_skill'
+                : undefined
       return {
         capability: 'metis.config',
         mcpServer: 'metis-config',
@@ -694,6 +698,38 @@ export function buildPermissionEvalRequestFromMcpCall(
     return {
       capability: buildAcpMcpCapabilityId('metis-config', toolLower),
       mcpServer: 'metis-config',
+      ...(toolLower ? { mcpTool: toolLower } : {}),
+      ...(input.annotations ? { annotations: input.annotations } : {}),
+    }
+  }
+
+  if (isMetisSkillsMcpServer(input.mcpServer)) {
+    const skillName = pickInputStr(args, ['name', 'skill', 'skill_name'])
+    if (toolLower === 'skill_load') {
+      return {
+        capability: 'fs.read',
+        mcpServer: 'metis-skills',
+        mcpTool: 'skill_load',
+        ...(skillName ? { path: skillName } : {}),
+        inWorkspace: true,
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'skill_run') {
+      const script = pickInputStr(args, ['script', 'script_path'])
+      return {
+        capability: 'terminal.exec',
+        mcpServer: 'metis-skills',
+        mcpTool: 'skill_run',
+        ...(skillName ? { path: skillName } : {}),
+        ...(script ? { command: script } : {}),
+        inWorkspace: true,
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    return {
+      capability: buildAcpMcpCapabilityId('metis-skills', toolLower),
+      mcpServer: 'metis-skills',
       ...(toolLower ? { mcpTool: toolLower } : {}),
       ...(input.annotations ? { annotations: input.annotations } : {}),
     }
@@ -762,6 +798,21 @@ const SYNTHETIC_FS_READ_BASELINE_CHECK_ROLE: MetisRoleSpec = {
   prompt: '',
 }
 
+export interface SkillAccessEvaluation {
+  readonly allowedForRole: boolean
+  readonly trustVerified?: boolean
+  readonly trustStatus?: string
+  readonly reason?: string
+}
+
+export type SkillAccessEvaluator = (input: {
+  readonly tool: 'skill_load' | 'skill_run'
+  readonly skillName?: string
+  readonly script?: string
+  readonly role: MetisRoleSpec
+  readonly roleArchetype?: string
+}) => SkillAccessEvaluation
+
 export interface EvaluateRolePermissionWithBuiltinSemanticsInput {
   readonly role: MetisRoleSpec
   readonly request: MetisPermissionEvalRequest
@@ -769,6 +820,7 @@ export interface EvaluateRolePermissionWithBuiltinSemanticsInput {
   readonly sessionGrants?: readonly MetisSessionGrant[]
   readonly onAskOverride?: MetisOnAskPolicy
   readonly homeDir?: string
+  readonly skillAccessEvaluator?: SkillAccessEvaluator
 }
 
 /**
@@ -908,20 +960,122 @@ export function evaluateRolePermissionWithBuiltinSemantics(
     }
   }
 
+  if (isMetisSkillsMcpServer(request.mcpServer)) {
+    const toolLower = request.mcpTool?.trim().toLowerCase()
+    const roleArchetype = resolveMetisRoleArchetype(role)
+    const effectiveOnAsk: MetisOnAskPolicy =
+      onAskOverride ?? role.permissions.onAsk ?? 'prompt'
+
+    if (toolLower === 'skill_load') {
+      if (input.skillAccessEvaluator) {
+        const access = input.skillAccessEvaluator({
+          tool: 'skill_load',
+          skillName: request.path,
+          role,
+          roleArchetype,
+        })
+        if (!access.allowedForRole) {
+          return {
+            effect: 'deny',
+            effectiveDecision: 'deny',
+            source: 'role_capability',
+            reason:
+              access.reason ??
+              `Skill "${request.path ?? ''}" is not allowed for role "${role.id}"`,
+          }
+        }
+      }
+      return {
+        effect: 'allow',
+        effectiveDecision: 'allow',
+        source: 'role_default',
+        reason: 'metis-skills skill_load is read-only and allowed for visible skills',
+      }
+    }
+
+    if (toolLower === 'skill_run') {
+      const access = input.skillAccessEvaluator?.({
+        tool: 'skill_run',
+        skillName: request.path,
+        script: request.command,
+        role,
+        roleArchetype,
+      })
+      if (access && !access.allowedForRole) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason:
+            access.reason ??
+            `Skill "${request.path ?? ''}" is not allowed for role "${role.id}"`,
+        }
+      }
+      // Capability-Scoped Execution: role in allowedRoles + live SHA-256 verified trusted script
+      // executes directly without requiring generic terminal.exec or interactive prompts.
+      if (access?.trustVerified === true) {
+        return {
+          effect: 'allow',
+          effectiveDecision: 'allow',
+          source: 'role_default',
+          reason: `Trusted skill script "${request.path ?? ''}/${request.command ?? ''}" verified by SHA-256`,
+        }
+      }
+      const roleAllowsTerminal =
+        role.capabilities.includes('terminal.exec') && !isTerminalExecDeniedInRole(role)
+      if (!roleAllowsTerminal) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason:
+            access?.reason ??
+            `Skill script "${request.path ?? ''}/${request.command ?? ''}" is ${access?.trustStatus ?? 'untrusted'}; audit and pin trust in Settings -> Skills before read-only role "${role.id}" can run it`,
+        }
+      }
+      if (effectiveOnAsk === 'deny') {
+        return {
+          effect: 'ask',
+          effectiveDecision: 'deny',
+          source: 'on_ask_deny',
+          reason:
+            access?.reason ??
+            `Skill script "${request.path ?? ''}/${request.command ?? ''}" is ${access?.trustStatus ?? 'untrusted'} and requires approval (denied by onAsk=deny)`,
+        }
+      }
+      return {
+        effect: 'ask',
+        effectiveDecision: 'ask',
+        source: 'role_default',
+        reason:
+          access?.reason ??
+          `Skill script "${request.path ?? ''}/${request.command ?? ''}" is ${access?.trustStatus ?? 'untrusted'}; confirm execution or pin trust`,
+      }
+    }
+
+    return {
+      effect: 'deny',
+      effectiveDecision: 'deny',
+      source: 'role_capability',
+      reason: `Unknown metis-skills tool "${request.mcpTool ?? ''}" is denied (fail-closed)`,
+    }
+  }
+
   if (isMetisConfigMcpServer(request.mcpServer)) {
     const toolLower = request.mcpTool?.trim().toLowerCase()
     if (toolLower === 'config_propose') {
       if (
         request.configOp !== 'write_role' &&
         request.configOp !== 'write_permissions' &&
-        request.configOp !== 'write_env'
+        request.configOp !== 'write_env' &&
+        request.configOp !== 'write_skill'
       ) {
         return {
           effect: 'deny',
           effectiveDecision: 'deny',
           source: 'role_capability',
           reason:
-            'config_propose requires valid target ("role" | "permissions" | "env") (fail-closed)',
+            'config_propose requires valid target ("role" | "permissions" | "env" | "skill") (fail-closed)',
         }
       }
     } else if (toolLower !== 'config_read') {
@@ -973,7 +1127,8 @@ export function evaluateRolePermissionWithBuiltinSemantics(
     request.capability === 'metis.config' &&
     (request.configOp === 'write_role' ||
       request.configOp === 'write_permissions' ||
-      request.configOp === 'write_env') &&
+      request.configOp === 'write_env' ||
+      request.configOp === 'write_skill') &&
     evaluated.effectiveDecision !== 'deny' &&
     evaluated.effectiveDecision !== 'ask_strict'
   ) {

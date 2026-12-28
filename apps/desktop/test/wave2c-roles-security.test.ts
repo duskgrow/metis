@@ -1112,7 +1112,7 @@ test("C5: isProtectedConfigRedlineRule detects metis.config write redlines accur
     isProtectedConfigRedlineRule({
       capability: "metis.config",
       effect: "ask_strict",
-      match: { configOps: ["write_role", "write_permissions", "write_env"] },
+      match: { configOps: ["write_role", "write_permissions", "write_env", "write_skill"] },
     }),
     true,
   );

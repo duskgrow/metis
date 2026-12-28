@@ -5246,6 +5246,9 @@ export function ConversationPane({
             textareaRef={composerTextareaRef}
             onFocusComposer={onFocusComposer}
             onOpenModelSettings={onOpenModelSettings}
+            onOpenSkillsSettings={
+              onOpenSettings ? () => onOpenSettings("skills") : undefined
+            }
             onCompactContext={onCompactContext}
             onExecuteArtifactCommand={handleExecuteArtifactCommand}
             activeModels={nodeModels}

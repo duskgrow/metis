@@ -35,6 +35,25 @@ import type {
   MetisSessionGrant,
   MetisShellSetting,
   MetisUpdateEnvSettingsRequest,
+  RuntimeSkillAuditRequest,
+  RuntimeSkillAuditResponse,
+  RuntimeSkillCheckUpdatesRequest,
+  RuntimeSkillCheckUpdatesResponse,
+  RuntimeSkillDeleteResponse,
+  RuntimeSkillDiscoverLocalRequest,
+  RuntimeSkillDiscoverLocalResponse,
+  RuntimeSkillGetResponse,
+  RuntimeSkillInstallApplyRequest,
+  RuntimeSkillInstallApplyResponse,
+  RuntimeSkillInstallPreviewRequest,
+  RuntimeSkillInstallPreviewResponse,
+  RuntimeSkillMutateRequest,
+  RuntimeSkillMutateResponse,
+  RuntimeSkillsListResponse,
+  RuntimeSkillUpdateApplyRequest,
+  RuntimeSkillUpdateApplyResponse,
+  RuntimeSkillUpdatePreviewRequest,
+  RuntimeSkillUpdatePreviewResponse,
   SidecarAskRequest,
   SidecarAskResponse,
   SidecarCancelRequest,
@@ -236,6 +255,15 @@ export const METIS_IPC_CHANNELS = {
   runtimeRoleGet: "metis:runtime:roleGet",
   runtimeRoleSave: "metis:runtime:roleSave",
   runtimeRoleDelete: "metis:runtime:roleDelete",
+  runtimeSkillsList: "metis:runtime:skillsList",
+  runtimeSkillGet: "metis:runtime:skillGet",
+  runtimeSkillMutate: "metis:runtime:skillMutate",
+  runtimeSkillDelete: "metis:runtime:skillDelete",
+  runtimeSkillInstall: "metis:runtime:skillInstall",
+  runtimeSkillCheckUpdates: "metis:runtime:skillCheckUpdates",
+  runtimeSkillUpdate: "metis:runtime:skillUpdate",
+  runtimeSkillDiscoverLocal: "metis:runtime:skillDiscoverLocal",
+  runtimeSkillAudit: "metis:runtime:skillAudit",
   runtimePermissionsGet: "metis:runtime:permissionsGet",
   runtimePermissionsSave: "metis:runtime:permissionsSave",
   runtimeEnvSettingsGet: "metis:runtime:envSettingsGet",
@@ -714,6 +742,34 @@ export interface RuntimeFastModelSaveRequest
 export interface RuntimeFastSlotsSuggestRequest
   extends NodeScopedRequest,
     FastSlotsRequest {}
+export interface RuntimeSkillsListRequest extends NodeScopedRequest {
+  readonly cwd?: string;
+  readonly roleId?: string;
+  readonly includeDisabled?: boolean;
+}
+export interface RuntimeSkillGetRequest extends NodeScopedRequest {
+  readonly name: string;
+  readonly cwd?: string;
+}
+export type RuntimeSkillMutateIpcRequest = NodeScopedRequest &
+  RuntimeSkillMutateRequest;
+export interface RuntimeSkillDeleteRequest extends NodeScopedRequest {
+  readonly name: string;
+  readonly cwd?: string;
+}
+export type RuntimeSkillInstallIpcRequest = NodeScopedRequest &
+  (RuntimeSkillInstallPreviewRequest | RuntimeSkillInstallApplyRequest);
+export interface RuntimeSkillCheckUpdatesIpcRequest
+  extends NodeScopedRequest,
+    RuntimeSkillCheckUpdatesRequest {}
+export type RuntimeSkillUpdateIpcRequest = NodeScopedRequest &
+  (RuntimeSkillUpdatePreviewRequest | RuntimeSkillUpdateApplyRequest);
+export interface RuntimeSkillDiscoverLocalIpcRequest
+  extends NodeScopedRequest,
+    RuntimeSkillDiscoverLocalRequest {}
+export interface RuntimeSkillAuditIpcRequest
+  extends NodeScopedRequest,
+    RuntimeSkillAuditRequest {}
 export type RuntimeSessionGrantsListRequest = SessionScopedRequest;
 export interface RuntimeSessionGrantAddRequest extends SessionScopedRequest {
   readonly grant: Omit<MetisSessionGrant, "id" | "createdAt"> & {
@@ -1490,6 +1546,49 @@ export interface MetisDesktopBridge {
         readonly revertedToBuiltin: boolean;
       }>
     >;
+    skillsList(
+      req: RuntimeSkillsListRequest,
+    ): Promise<IpcResult<RuntimeSkillsListResponse & { readonly supported?: boolean }>>;
+    skillGet(
+      req: RuntimeSkillGetRequest,
+    ): Promise<IpcResult<RuntimeSkillGetResponse>>;
+    skillMutate(
+      req: RuntimeSkillMutateIpcRequest,
+    ): Promise<IpcResult<RuntimeSkillMutateResponse>>;
+    skillDelete(
+      req: RuntimeSkillDeleteRequest,
+    ): Promise<IpcResult<RuntimeSkillDeleteResponse>>;
+    skillInstall(
+      req: RuntimeSkillInstallIpcRequest,
+    ): Promise<
+      IpcResult<
+        RuntimeSkillInstallPreviewResponse | RuntimeSkillInstallApplyResponse
+      >
+    >;
+    skillCheckUpdates(
+      req: RuntimeSkillCheckUpdatesIpcRequest,
+    ): Promise<
+      IpcResult<
+        RuntimeSkillCheckUpdatesResponse & { readonly supported?: boolean }
+      >
+    >;
+    skillUpdate(
+      req: RuntimeSkillUpdateIpcRequest,
+    ): Promise<
+      IpcResult<
+        RuntimeSkillUpdatePreviewResponse | RuntimeSkillUpdateApplyResponse
+      >
+    >;
+    skillDiscoverLocal(
+      req: RuntimeSkillDiscoverLocalIpcRequest,
+    ): Promise<
+      IpcResult<
+        RuntimeSkillDiscoverLocalResponse & { readonly supported?: boolean }
+      >
+    >;
+    skillAudit(
+      req: RuntimeSkillAuditIpcRequest,
+    ): Promise<IpcResult<RuntimeSkillAuditResponse>>;
     permissionsGet(
       req: NodeScopedRequest,
     ): Promise<

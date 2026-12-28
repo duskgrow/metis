@@ -103,7 +103,7 @@ export const DEFAULT_GLOBAL_PERMISSION_BASELINE: MetisGlobalPermissionBaseline =
       capability: 'metis.config',
       effect: 'ask_strict',
       match: {
-        configOps: ['write_role', 'write_permissions', 'write_env'],
+        configOps: ['write_role', 'write_permissions', 'write_env', 'write_skill'],
       },
       reason: 'Global redline: modifying Metis security/config requires strict confirmation',
     },

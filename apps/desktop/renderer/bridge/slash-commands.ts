@@ -6,6 +6,7 @@ import {
   type SlashCommandDescriptor,
   type SlashCommandSource,
 } from "@metis/protocol/runtime";
+import { isRoleAllowedForSkill } from "@metis/protocol/skills";
 import { serializePromptWithAttachments } from "./context-serialization";
 import {
   classifySlashCommandCategory,
@@ -393,16 +394,22 @@ export function slashCommandsSignature(
   return commands
     .map(
       (cmd) =>
-        `${cmd.name}|${cmd.source}|${cmd.description}|${cmd.inputHint ?? ""}|${(cmd.aliases ?? []).join(",")}|${cmd.acceptsAttachments ? "1" : "0"}|${cmd.executionKind}`,
+        `${cmd.name}|${cmd.source}|${cmd.description}|${cmd.inputHint ?? ""}|${(cmd.aliases ?? []).join(",")}|${cmd.acceptsAttachments ? "1" : "0"}|${cmd.executionKind}|${cmd.skillScope ?? ""}|${(cmd.allowedRoles ?? []).join(",")}`,
     )
     .join("\n");
 }
 
 export function formatSlashCommandSourceLabel(
   source: SlashCommandSource,
+  skillScope?: SlashCommandDescriptor["skillScope"],
 ): string {
   if (source === "metis") return "平台";
-  if (source === "skill") return "技能";
+  if (source === "skill") {
+    if (skillScope === "workspace") return "工作区技能";
+    if (skillScope === "builtin") return "内置技能";
+    if (skillScope === "user") return "全局技能";
+    return "技能";
+  }
   return "引擎";
 }
 
@@ -450,10 +457,26 @@ export function detectComposerTriggerToken(
 export function filterSlashCommands(
   commands: readonly SlashCommandDescriptor[],
   rawQuery: string,
+  opts?: {
+    readonly roleId?: string;
+    readonly roleArchetype?: string;
+  },
 ): SlashCommandDescriptor[] {
+  const roleFiltered = opts?.roleId
+    ? commands.filter((cmd) => {
+        if (cmd.source !== "skill" || !cmd.allowedRoles || cmd.allowedRoles.length === 0) {
+          return true;
+        }
+        return isRoleAllowedForSkill(
+          opts.roleId!,
+          opts.roleArchetype,
+          cmd.allowedRoles,
+        );
+      })
+    : commands;
   const q = rawQuery.trim().toLowerCase();
-  if (!q) return [...commands];
-  return commands.filter((cmd) => {
+  if (!q) return [...roleFiltered];
+  return roleFiltered.filter((cmd) => {
     if (cmd.name.toLowerCase().includes(q)) return true;
     if (cmd.aliases?.some((alias) => alias.toLowerCase().includes(q))) {
       return true;

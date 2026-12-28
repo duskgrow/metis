@@ -337,7 +337,7 @@ const MATCH_FIELD_TO_KEY: Record<RuleMatchField, EditableMatchKey> = {
 };
 
 type MutablePermissionRuleMatch = { -readonly [K in keyof MetisPermissionRuleMatch]: MetisPermissionRuleMatch[K] };
-const PROTECTED_CONFIG_WRITE_OPS = ["write_role", "write_permissions", "write_env"] as const;
+const PROTECTED_CONFIG_WRITE_OPS = ["write_role", "write_permissions", "write_env", "write_skill"] as const;
 
 function configOpPatternMatches(pattern: string, op: string): boolean {
   const norm = pattern.trim().toLowerCase();

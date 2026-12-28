@@ -28,12 +28,16 @@ import {
   buildPermissionEvalRequestFromMcpCall,
   evaluateRolePermissionWithBuiltinSemantics,
   normalizeEvalPathAgainstCwd,
+  type SkillAccessEvaluator,
 } from './permission-policy.ts'
 import {
   composeMetisPromptStack,
   type MetisPromptDelegationContext,
 } from './prompt-stack.ts'
 import type { MetisRoleRegistry } from './roles.ts'
+import { isRoleAllowedForSkill } from '@metis/protocol/skills'
+import type { MetisSkillRegistry } from './skills.ts'
+import { MetisSkillRegistryError } from './skills.ts'
 import type { MetisHostDshSessionPolicy } from './work-executor-driver.ts'
 
 export { normalizeEvalPathAgainstCwd }
@@ -188,6 +192,7 @@ export interface MetisSessionPolicyRegistryOptions {
    * Defaults to `false` for backward compatibility with Phase 2A unit tests.
    */
   readonly metisDelegationEnabled?: boolean
+  readonly skillRegistry?: MetisSkillRegistry
 }
 
 const DSH_FS_READ_TOOLS = new Set([
@@ -639,6 +644,7 @@ export class MetisSessionPolicyRegistry {
   private readonly idGen: () => string
   private readonly homeDir: string
   private readonly metisDelegationEnabled: boolean
+  private skillRegistry?: MetisSkillRegistry
 
   private loadedFromDisk = false
   private readonly bindings = new Map<string, SessionPolicyBinding>()
@@ -654,6 +660,11 @@ export class MetisSessionPolicyRegistry {
     this.idGen = options.idGen ?? (() => randomUUID())
     this.homeDir = options.homeDir ?? homedir()
     this.metisDelegationEnabled = options.metisDelegationEnabled === true
+    this.skillRegistry = options.skillRegistry
+  }
+
+  setSkillRegistry(registry: MetisSkillRegistry | undefined): void {
+    this.skillRegistry = registry
   }
 
   /**
@@ -1590,6 +1601,65 @@ export class MetisSessionPolicyRegistry {
 
     const globalBaseline = this.roleRegistry.getGlobalBaseline()
     const sessionGrants = this.listGrants(sessionId)
+    const skillRegistry = this.skillRegistry
+    const sessionCwd = binding.cwd
+    const skillAccessEvaluator: SkillAccessEvaluator | undefined = skillRegistry
+      ? (skillInput) => {
+          if (!skillInput.skillName) {
+            return { allowedForRole: false, reason: 'Skill name is required' }
+          }
+          if (skillInput.tool === 'skill_load') {
+            const detail = skillRegistry.getSkill(skillInput.skillName, {
+              cwd: sessionCwd,
+              includeDisabled: false,
+            })
+            if (!detail) {
+              return {
+                allowedForRole: false,
+                reason: `Skill "${skillInput.skillName}" not found or disabled`,
+              }
+            }
+            const allowed = isRoleAllowedForSkill(
+              skillInput.role.id,
+              skillInput.roleArchetype,
+              detail.allowedRoles,
+            )
+            return {
+              allowedForRole: allowed,
+              trustStatus: detail.trustStatus,
+              ...(allowed
+                ? {}
+                : {
+                    reason: `Skill "${detail.name}" is not allowed for role "${skillInput.role.id}"`,
+                  }),
+            }
+          }
+          if (!skillInput.script) {
+            return { allowedForRole: false, reason: 'Script path is required for skill_run' }
+          }
+          try {
+            const resolved = skillRegistry.resolveScriptForRun({
+              name: skillInput.skillName,
+              script: skillInput.script,
+              cwd: sessionCwd,
+              origin: binding.origin,
+              roleId: skillInput.role.id,
+              roleArchetype: skillInput.roleArchetype,
+            })
+            return {
+              allowedForRole: true,
+              trustVerified: resolved.trustVerified,
+              trustStatus: resolved.trustStatus,
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            if (err instanceof MetisSkillRegistryError && err.code === 'SKILL_NOT_ALLOWED_FOR_ROLE') {
+              return { allowedForRole: false, reason: msg }
+            }
+            return { allowedForRole: false, reason: msg }
+          }
+        }
+      : undefined
 
     return evaluateRolePermissionWithBuiltinSemantics({
       role,
@@ -1598,6 +1668,7 @@ export class MetisSessionPolicyRegistry {
       sessionGrants,
       homeDir: this.homeDir,
       ...(binding.onAsk ? { onAskOverride: binding.onAsk } : {}),
+      ...(skillAccessEvaluator ? { skillAccessEvaluator } : {}),
     })
   }
 
@@ -1915,13 +1986,15 @@ export class MetisSessionPolicyRegistry {
             ? 'write_permissions'
             : target === 'env'
               ? 'write_env'
-              : undefined
+              : target === 'skill'
+                ? 'write_skill'
+                : undefined
       if (!configOp) {
         return {
           kind: 'decision',
           decision: 'deny',
           reason:
-            'Blocked: config_propose requires valid target ("role" | "permissions" | "env") (fail-closed)',
+            'Blocked: config_propose requires valid target ("role" | "permissions" | "env" | "skill") (fail-closed)',
         }
       }
       return {
@@ -1934,6 +2007,29 @@ export class MetisSessionPolicyRegistry {
             configOp,
           },
         ],
+      }
+    }
+
+    if (toolName === 'skill_load' || toolName === 'skill_run') {
+      return {
+        kind: 'requests',
+        requests: [
+          buildPermissionEvalRequestFromMcpCall({
+            mcpServer: 'metis-skills',
+            mcpTool: toolName,
+            args,
+            ...(cwd ? { cwd } : {}),
+            homeDir: this.homeDir,
+          }),
+        ],
+      }
+    }
+
+    if (toolName === 'skill' || toolName === 'skill_search') {
+      return {
+        kind: 'decision',
+        decision: 'deny',
+        reason: `Blocked: native "${toolName}" tool is disabled; use Metis skill_load / skill_run`,
       }
     }
 
@@ -2080,6 +2176,7 @@ export class MetisSessionPolicyRegistry {
           role,
           availableRoles: this.roleRegistry.listRoles(),
           delegationContext,
+          ...(binding.origin ? { origin: binding.origin } : {}),
           ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
           ...(this.brandName ? { brandName: this.brandName } : {}),
           includeIdentity: false,
@@ -2121,6 +2218,10 @@ export class MetisSessionPolicyRegistry {
               'work_recall',
               'work_signal',
               'work_mutate',
+              'skill',
+              'skill_search',
+              'skill_load',
+              'skill_run',
               'mcp__metis-work__work_query',
               'mcp__metis-work__work_recall',
               'mcp__metis-work__work_signal',
@@ -2131,6 +2232,8 @@ export class MetisSessionPolicyRegistry {
               'mcp__metis-agents__agent_send',
               'mcp__metis-agents__agent_status',
               'mcp__metis-agents__agent_cancel',
+              'mcp__metis-skills__skill_load',
+              'mcp__metis-skills__skill_run',
               'mcp__*',
             ]),
           ]
@@ -2204,6 +2307,9 @@ export class MetisSessionPolicyRegistry {
         if (!capSet.has('work.mutate')) {
           denied.add('work_mutate')
         }
+        // Always deny legacy DSH native skill tools so Metis unified skill_load / skill_run own the surface.
+        denied.add('skill')
+        denied.add('skill_search')
 
         return denied.size > 0 ? [...denied] : undefined
       },

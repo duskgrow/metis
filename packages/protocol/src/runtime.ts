@@ -8,6 +8,19 @@ import type {
   MetisOnAskPolicy,
   MetisSessionGrant,
 } from './roles.js'
+import type {
+  AgentSkillDialect,
+  MetisShadowedSkill,
+  MetisSkillDetail,
+  MetisSkillDiagnostic,
+  MetisSkillLockEntry,
+  MetisSkillScope,
+  MetisSkillSecurityAudit,
+  MetisSkillSourceType,
+  MetisSkillSummary,
+  MetisSkillTrustRecord,
+  MetisSkillTrustStatus,
+} from './skills.js'
 
 /** Canonical Metis host permission modes shared across Server, Desktop, TUI, and Mobile. */
 export const HOST_PERMISSION_MODES = ['plan', 'default', 'auto-edit', 'full-access'] as const
@@ -27,6 +40,12 @@ export const METIS_RUNTIME_ROUTES = {
   quotas: '/api/metis/runtime/quotas',
   mcpCatalog: '/api/metis/runtime/mcp',
   roles: '/api/metis/runtime/roles',
+  skills: '/api/metis/runtime/skills',
+  skillsInstall: '/api/metis/runtime/skills/install',
+  skillsCheckUpdates: '/api/metis/runtime/skills/check-updates',
+  skillsUpdate: '/api/metis/runtime/skills/update',
+  skillsDiscoverLocal: '/api/metis/runtime/skills/discover-local',
+  skillsAudit: '/api/metis/runtime/skills/audit',
   permissionsBaseline: '/api/metis/runtime/permissions',
   envSettings: '/api/metis/runtime/env-settings',
   fastModel: '/api/metis/runtime/fast-model',
@@ -451,6 +470,17 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
 
+/** Canonical kinds for Metis unified Agent Skills execution context envelopes. */
+export const SKILL_EXECUTION_CONTEXT_KINDS = [
+  'skills_catalog',
+  'skill_invocation',
+] as const
+
+export type SkillExecutionContextKind = (typeof SKILL_EXECUTION_CONTEXT_KINDS)[number]
+
+/** Union of all canonical `<METIS_EXECUTION_CONTEXT>` envelope kinds. */
+export type MetisExecutionContextKind = WorkExecutionContextKind | SkillExecutionContextKind
+
 /** Narrow an arbitrary value to a canonical `WorkExecutionContextKind`. */
 export function parseWorkExecutionContextKind(
   value: unknown,
@@ -458,6 +488,17 @@ export function parseWorkExecutionContextKind(
   if (typeof value !== 'string') return undefined
   const normalized = value.trim().toLowerCase()
   return WORK_EXECUTION_CONTEXT_KINDS.find((kind) => kind === normalized)
+}
+
+/** Narrow an arbitrary value to any canonical `MetisExecutionContextKind`. */
+export function parseMetisExecutionContextKind(
+  value: unknown,
+): MetisExecutionContextKind | undefined {
+  const workKind = parseWorkExecutionContextKind(value)
+  if (workKind) return workKind
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return SKILL_EXECUTION_CONTEXT_KINDS.find((kind) => kind === normalized)
 }
 
 /** Canonical delivery states for per-session Work execution context injection. */
@@ -1390,6 +1431,10 @@ export interface SlashCommandDescriptor {
   readonly inputHint?: string
   readonly acceptsAttachments?: boolean
   readonly executionKind: SlashCommandExecutionKind
+  /** Optional origin scope for `source === 'skill'` commands (`workspace` | `user` | `builtin`). */
+  readonly skillScope?: MetisSkillScope
+  /** Optional normalized `allowedRoles` scope list for `source === 'skill'` commands. */
+  readonly allowedRoles?: readonly string[]
 }
 
 export type HostSlashCommandDescriptor = SlashCommandDescriptor
@@ -2172,6 +2217,18 @@ export type MetisToolViewPayload =
       readonly name: string
       readonly path?: string
       readonly description?: string
+      readonly action?: 'load' | 'load_resource' | 'run'
+      readonly scope?: MetisSkillScope
+      readonly trustStatus?: MetisSkillTrustStatus
+      readonly resourcePath?: string
+      readonly resources?: readonly string[]
+      readonly script?: string
+      readonly args?: readonly string[]
+      readonly exitCode?: number
+      readonly stdout?: string
+      readonly stderr?: string
+      readonly truncated?: boolean
+      readonly inlineCommandsExecuted?: number
     }
   | MetisToolSubagentViewPayload
   | {
@@ -2765,11 +2822,74 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
       if (!name) return undefined
       const path = parseViewTrimmedString(value.path)
       const description = parseViewTrimmedString(value.description, MAX_TOOL_VIEW_SHORT_CHARS)
+      const rawAction = parseViewTrimmedString(value.action, 32)
+      const action =
+        rawAction === 'load' || rawAction === 'load_resource' || rawAction === 'run'
+          ? rawAction
+          : undefined
+      const rawScope = parseViewTrimmedString(value.scope, 32)
+      const scope =
+        rawScope === 'workspace' || rawScope === 'user' || rawScope === 'builtin'
+          ? rawScope
+          : undefined
+      const rawTrust = parseViewTrimmedString(value.trustStatus, 32)
+      const trustStatus =
+        rawTrust === 'trusted' ||
+        rawTrust === 'read_only' ||
+        rawTrust === 'untrusted' ||
+        rawTrust === 'drifted'
+          ? rawTrust
+          : undefined
+      const resourcePath = parseViewTrimmedString(value.resourcePath)
+      const resources = Array.isArray(value.resources)
+        ? value.resources
+            .map((item) => parseViewTrimmedString(item, 256))
+            .filter((item): item is string => item !== undefined)
+            .slice(0, 64)
+        : undefined
+      const script = parseViewTrimmedString(value.script, 512)
+      const args = Array.isArray(value.args)
+        ? value.args
+            .map((item) => (typeof item === 'string' ? item.slice(0, 512) : undefined))
+            .filter((item): item is string => item !== undefined)
+            .slice(0, 64)
+        : undefined
+      const exitCode =
+        typeof value.exitCode === 'number' && Number.isInteger(value.exitCode)
+          ? value.exitCode
+          : undefined
+      const stdout =
+        typeof value.stdout === 'string'
+          ? value.stdout.slice(0, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          : undefined
+      const stderr =
+        typeof value.stderr === 'string'
+          ? value.stderr.slice(0, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          : undefined
+      const truncated = value.truncated === true ? true : undefined
+      const inlineCommandsExecuted =
+        typeof value.inlineCommandsExecuted === 'number' &&
+        Number.isInteger(value.inlineCommandsExecuted) &&
+        value.inlineCommandsExecuted >= 0
+          ? value.inlineCommandsExecuted
+          : undefined
       return {
         kind: 'skill',
         name,
         ...(path !== undefined ? { path } : {}),
         ...(description !== undefined ? { description } : {}),
+        ...(action !== undefined ? { action } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        ...(trustStatus !== undefined ? { trustStatus } : {}),
+        ...(resourcePath !== undefined ? { resourcePath } : {}),
+        ...(resources !== undefined && resources.length > 0 ? { resources } : {}),
+        ...(script !== undefined ? { script } : {}),
+        ...(args !== undefined ? { args } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(stdout !== undefined ? { stdout } : {}),
+        ...(stderr !== undefined ? { stderr } : {}),
+        ...(truncated !== undefined ? { truncated } : {}),
+        ...(inlineCommandsExecuted !== undefined ? { inlineCommandsExecuted } : {}),
       }
     }
 
@@ -4414,20 +4534,7 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
 // ---------------------------------------------------------------------------
 
 export interface ExecutionContextEnvelopeInput {
-  readonly kind: WorkExecutionContextKind
-  readonly workId: string
-  readonly stage?: string
-  readonly revision?: number
-  readonly role?: string
-  readonly from?: string
-  readonly to?: string
-  readonly round?: string
-  readonly reviewArtifactId?: string
-  readonly body: string
-}
-
-export interface ParsedExecutionContextEnvelope {
-  readonly kind: WorkExecutionContextKind
+  readonly kind: MetisExecutionContextKind
   readonly workId?: string
   readonly stage?: string
   readonly revision?: number
@@ -4436,6 +4543,21 @@ export interface ParsedExecutionContextEnvelope {
   readonly to?: string
   readonly round?: string
   readonly reviewArtifactId?: string
+  readonly skill?: string
+  readonly body: string
+}
+
+export interface ParsedExecutionContextEnvelope {
+  readonly kind: MetisExecutionContextKind
+  readonly workId?: string
+  readonly stage?: string
+  readonly revision?: number
+  readonly role?: string
+  readonly from?: string
+  readonly to?: string
+  readonly round?: string
+  readonly reviewArtifactId?: string
+  readonly skill?: string
   readonly attrs: Readonly<Record<string, string>>
   readonly body: string
   readonly raw: string
@@ -4487,6 +4609,7 @@ export function formatExecutionContextEnvelope(input: ExecutionContextEnvelopeIn
     ['to', input.to],
     ['round', input.round],
     ['review_artifact_id', input.reviewArtifactId],
+    ['skill', input.skill],
   ])
   const sanitizedBody = sanitizeExecutionContextBody(input.body.trim())
   const headerComment = '<!-- System-injected Metis execution context; not a human message -->'
@@ -4504,11 +4627,15 @@ export function wrapMetisUserMessageEnvelope(userText: string): string {
 
 const EXEC_CTX_ENVELOPE_RE =
   /^<METIS_EXECUTION_CONTEXT\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/METIS_EXECUTION_CONTEXT>$/
+const EXEC_CTX_CLOSE_TAG = '</METIS_EXECUTION_CONTEXT>'
+const EXEC_CTX_MULTI_ENVELOPE_RE =
+  /<METIS_EXECUTION_CONTEXT\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/METIS_EXECUTION_CONTEXT>/g
 const EXEC_CTX_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"/g
 
 /**
- * Strictly parse a `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>`
- * wire block (ignoring outer whitespace). Returns `undefined` if not a valid envelope.
+ * Strictly parse a single `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>`
+ * wire block (ignoring outer whitespace). Returns `undefined` if not a valid single
+ * envelope or if the body contains an embedded closing `</METIS_EXECUTION_CONTEXT>` tag.
  */
 export function parseExecutionContextEnvelope(
   raw: string,
@@ -4519,6 +4646,8 @@ export function parseExecutionContextEnvelope(
 
   const attrStr = match[1] ?? ''
   const rawBody = match[2] ?? ''
+  // Reject matching across an embedded closing tag (e.g., two concatenated envelopes).
+  if (rawBody.includes(EXEC_CTX_CLOSE_TAG)) return undefined
   const attrs: Record<string, string> = {}
   EXEC_CTX_ATTR_RE.lastIndex = 0
   let attrMatch: RegExpExecArray | null = EXEC_CTX_ATTR_RE.exec(attrStr)
@@ -4531,7 +4660,7 @@ export function parseExecutionContextEnvelope(
     attrMatch = EXEC_CTX_ATTR_RE.exec(attrStr)
   }
 
-  const kind = parseWorkExecutionContextKind(attrs.kind)
+  const kind = parseMetisExecutionContextKind(attrs.kind)
   if (!kind) return undefined
 
   const revNum = attrs.revision !== undefined ? Number(attrs.revision) : undefined
@@ -4550,10 +4679,43 @@ export function parseExecutionContextEnvelope(
     ...(attrs.to ? { to: attrs.to } : {}),
     ...(attrs.round ? { round: attrs.round } : {}),
     ...(attrs.review_artifact_id ? { reviewArtifactId: attrs.review_artifact_id } : {}),
+    ...(attrs.skill ? { skill: attrs.skill } : {}),
     attrs,
     body: rawBody,
     raw: trimmed,
   }
+}
+
+/**
+ * Strictly parse one or more consecutive `<METIS_EXECUTION_CONTEXT ...>...</METIS_EXECUTION_CONTEXT>`
+ * envelopes separated only by whitespace. Returns `[]` if any non-whitespace text appears
+ * outside valid envelopes or if any block is malformed.
+ */
+export function parseExecutionContextEnvelopes(
+  raw: string,
+): readonly ParsedExecutionContextEnvelope[] {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('<METIS_EXECUTION_CONTEXT')) return []
+
+  const results: ParsedExecutionContextEnvelope[] = []
+  EXEC_CTX_MULTI_ENVELOPE_RE.lastIndex = 0
+  let cursor = 0
+  let match: RegExpExecArray | null = EXEC_CTX_MULTI_ENVELOPE_RE.exec(trimmed)
+  while (match !== null) {
+    // Reject any non-whitespace text between consecutive envelopes.
+    if (trimmed.slice(cursor, match.index).trim().length > 0) {
+      return []
+    }
+    const parsed = parseExecutionContextEnvelope(match[0])
+    if (!parsed) return []
+    results.push(parsed)
+    cursor = match.index + match[0].length
+    match = EXEC_CTX_MULTI_ENVELOPE_RE.exec(trimmed)
+  }
+  if (results.length === 0 || trimmed.slice(cursor).trim().length > 0) {
+    return []
+  }
+  return results
 }
 
 const USER_MESSAGE_OPEN_TAG = '<USER_MESSAGE>'
@@ -4587,8 +4749,236 @@ export function unwrapMetisUserMessageEnvelope(text: string): string {
   return inner
 }
 
+// ---------------------------------------------------------------------------
+// Unified Agent Skills Runtime HTTP Contracts (`/api/metis/runtime/skills*`)
+// ---------------------------------------------------------------------------
+
+export interface RuntimeSkillsListResponse {
+  readonly ok: true
+  readonly skills: readonly MetisSkillSummary[]
+  readonly shadowed: readonly MetisShadowedSkill[]
+  readonly diagnostics: readonly MetisSkillDiagnostic[]
+  readonly catalogDigest: string
+}
+
+export interface RuntimeSkillGetResponse {
+  readonly ok: true
+  readonly skill: MetisSkillDetail
+}
+
+export type RuntimeSkillMutateRequest =
+  | {
+      readonly action: 'set_enabled'
+      readonly name: string
+      readonly enabled: boolean
+      readonly cwd?: string
+    }
+  | {
+      readonly action: 'set_role_scope'
+      readonly name: string
+      readonly allowedRoles: readonly string[]
+      readonly cwd?: string
+    }
+  | {
+      readonly action: 'set_trust'
+      readonly name: string
+      readonly trustLevel: 'trusted' | 'read_only' | 'revoke'
+      readonly expectedContentHash: string
+      readonly cwd?: string
+    }
+  | {
+      readonly action: 'upsert'
+      readonly name: string
+      readonly content: string
+      readonly allowedRoles?: readonly string[]
+      readonly trustCurrentVersion?: boolean
+      readonly cwd?: string
+    }
+
+export interface RuntimeSkillMutateResponse {
+  readonly ok: true
+  readonly skill: MetisSkillDetail
+}
+
+export interface RuntimeSkillDeleteResponse {
+  readonly ok: true
+  readonly name: string
+  readonly deleted: true
+}
+
+export interface RuntimeSkillInstallPreviewRequest {
+  readonly phase: 'preview'
+  readonly source?: string
+  readonly archiveBase64?: string
+  readonly archiveFilename?: string
+  readonly localPaths?: readonly string[]
+  readonly cwd?: string
+  readonly skipLlmAudit?: boolean
+}
+
+export interface RuntimeSkillInstallPreviewCandidate {
+  readonly name: string
+  readonly description: string
+  readonly dialect: AgentSkillDialect
+  readonly sourceType: MetisSkillSourceType
+  readonly sourceUri: string
+  readonly subpath?: string
+  readonly requestedRef?: string
+  readonly resolvedRevision?: string
+  readonly integrity?: string
+  readonly conflictScope?: MetisSkillScope
+  readonly defaultAllowedRoles: readonly string[]
+  readonly rawMarkdown: string
+  readonly audit: MetisSkillSecurityAudit
+  readonly skippedItems?: readonly string[]
+  readonly diagnostics: readonly MetisSkillDiagnostic[]
+}
+
+export interface RuntimeSkillInstallPreviewResponse {
+  readonly ok: true
+  readonly phase: 'preview'
+  readonly stageId: string
+  readonly expiresAt: string
+  readonly candidates: readonly RuntimeSkillInstallPreviewCandidate[]
+  readonly warnings: readonly string[]
+}
+
+export interface RuntimeSkillInstallTrustSelection {
+  readonly trustLevel: 'trusted' | 'read_only'
+  readonly expectedContentHash: string
+  readonly allowedRoles?: readonly string[]
+}
+
+export interface RuntimeSkillInstallApplyRequest {
+  readonly phase: 'apply'
+  readonly stageId: string
+  readonly selectedNames: readonly string[]
+  readonly targetScope?: 'user' | 'workspace'
+  readonly cwd?: string
+  readonly trustSelection?: Readonly<Record<string, RuntimeSkillInstallTrustSelection>>
+}
+
+export interface RuntimeSkillInstallApplyResponse {
+  readonly ok: true
+  readonly phase: 'apply'
+  readonly installed: readonly MetisSkillDetail[]
+}
+
+export interface RuntimeSkillCheckUpdatesRequest {
+  readonly names?: readonly string[]
+  readonly cwd?: string
+}
+
+export interface RuntimeSkillUpdateStatusEntry {
+  readonly name: string
+  readonly scope: MetisSkillScope
+  readonly sourceType: MetisSkillSourceType
+  readonly sourceUri: string
+  readonly currentRevision?: string
+  readonly latestRevision?: string
+  readonly currentHash: string
+  readonly lockedHash: string
+  readonly locallyModified: boolean
+  readonly updateAvailable: boolean
+  readonly status: 'up_to_date' | 'update_available' | 'error' | 'untracked'
+  readonly error?: string
+}
+
+export interface RuntimeSkillCheckUpdatesResponse {
+  readonly ok: true
+  readonly checkedAt: string
+  readonly entries: readonly RuntimeSkillUpdateStatusEntry[]
+}
+
+export interface RuntimeSkillUpdatePreviewRequest {
+  readonly phase: 'preview'
+  readonly name: string
+  readonly cwd?: string
+  readonly skipLlmAudit?: boolean
+}
+
+export interface RuntimeSkillUpdateFileDiff {
+  readonly relativePath: string
+  readonly status: 'added' | 'modified' | 'deleted'
+  readonly unifiedDiff: string
+  readonly isScript: boolean
+}
+
+export interface RuntimeSkillUpdatePreviewResponse {
+  readonly ok: true
+  readonly phase: 'preview'
+  readonly stageId: string
+  readonly expiresAt: string
+  readonly name: string
+  readonly scope: MetisSkillScope
+  readonly currentHash: string
+  readonly newContentHash: string
+  readonly currentRevision?: string
+  readonly latestRevision?: string
+  readonly locallyModified: boolean
+  readonly diffs: readonly RuntimeSkillUpdateFileDiff[]
+  readonly newScriptsAdded: readonly string[]
+  readonly newRisksAdded: number
+  readonly audit: MetisSkillSecurityAudit
+  readonly lockEntry?: MetisSkillLockEntry
+  readonly trustRecord?: MetisSkillTrustRecord
+}
+
+export interface RuntimeSkillUpdateApplyRequest {
+  readonly phase: 'apply'
+  readonly stageId: string
+  readonly name: string
+  readonly expectedNewContentHash: string
+  readonly trustLevel: 'trusted' | 'read_only'
+  readonly allowedRoles?: readonly string[]
+  readonly overwriteLocalChanges?: boolean
+  readonly cwd?: string
+}
+
+export interface RuntimeSkillUpdateApplyResponse {
+  readonly ok: true
+  readonly phase: 'apply'
+  readonly skill: MetisSkillDetail
+}
+
+export interface RuntimeSkillDiscoverLocalRequest {
+  readonly cwd?: string
+  readonly includeNodeModules?: boolean
+}
+
+export interface RuntimeLocalSkillCandidate {
+  readonly name: string
+  readonly description: string
+  readonly sourceType: 'local' | 'node_modules'
+  readonly sourceLabel: string
+  readonly path: string
+  readonly dialect: AgentSkillDialect
+  readonly hasScripts: boolean
+  readonly alreadyInstalled: boolean
+}
+
+export interface RuntimeSkillDiscoverLocalResponse {
+  readonly ok: true
+  readonly candidates: readonly RuntimeLocalSkillCandidate[]
+  readonly scannedRoots: readonly string[]
+}
+
+export interface RuntimeSkillAuditRequest {
+  readonly name: string
+  readonly cwd?: string
+  readonly skipLlmAudit?: boolean
+}
+
+export interface RuntimeSkillAuditResponse {
+  readonly ok: true
+  readonly name: string
+  readonly scope: MetisSkillScope
+  readonly audit: MetisSkillSecurityAudit
+}
+
 export * from './transport-errors.js'
 export * from './tool-metadata.js'
 export * from './roles.js'
 export * from './permissions.js'
 export * from './env-settings.js'
+export * from './skills.js'

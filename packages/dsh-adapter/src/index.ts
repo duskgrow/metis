@@ -44,12 +44,14 @@ export const DSH_UPSTREAM_CONTRACT = {
     "@deepseek-ai/dsh-shell",
   ],
   referencedRowIds: {
-    dshBase: ["system-prompt", "agent-default-model"],
+    dshBase: ["system-prompt", "agent-default-model", "skill"],
     dshWebApp: [
       "webserver",
       "connection",
       ...DSH_WEB_UI_DISABLED_ROW_IDS,
       "ui-brand-official",
+      "skill-office",
+      "ui-skill",
     ],
   },
   connectionMethods: [
@@ -174,3 +176,10 @@ export {
   type NodeConnectionConfig,
   type NodeConnectionState,
 } from "./node-connection-pool.ts";
+export {
+  NullSkillRegistry,
+  type NullSkillCatalogSnapshot,
+  type NullSkillProviderControl,
+  type NullSkillProviderLike,
+  type NullSkillsConfig,
+} from "./null-skills.ts";

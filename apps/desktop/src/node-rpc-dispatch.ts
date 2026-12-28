@@ -56,6 +56,14 @@ import {
   type MetisRoleSpec,
   type MetisSessionGrant,
   type MetisUpdateEnvSettingsRequest,
+  type RuntimeSkillAuditRequest,
+  type RuntimeSkillCheckUpdatesRequest,
+  type RuntimeSkillDiscoverLocalRequest,
+  type RuntimeSkillInstallApplyRequest,
+  type RuntimeSkillInstallPreviewRequest,
+  type RuntimeSkillMutateRequest,
+  type RuntimeSkillUpdateApplyRequest,
+  type RuntimeSkillUpdatePreviewRequest,
   type SidecarAskRequest,
   type SidecarCancelRequest,
   type SidecarPromoteRequest,
@@ -3932,6 +3940,233 @@ export async function dispatchNodeRpc(
               ok: false,
               code: "UNSUPPORTED_OPERATION",
               error: "远端节点版本过旧，暂不支持删除角色配置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillsList": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const cwd = strTrim(p, "cwd");
+          const roleId = strTrim(p, "roleId");
+          const includeDisabled =
+            typeof p.includeDisabled === "boolean"
+              ? p.includeDisabled
+              : undefined;
+          const data = await runtimeClient.listSkills({
+            ...(cwd ? { cwd } : {}),
+            ...(roleId ? { roleId } : {}),
+            ...(includeDisabled !== undefined ? { includeDisabled } : {}),
+          });
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              skills: [],
+              shadowed: [],
+              diagnostics: [],
+              catalogDigest: "",
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillGet": {
+        const name = strTrim(p, "name");
+        if (!name) return invalid("missing_skill_name");
+        const cwd = strTrim(p, "cwd");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.getSkill({
+              name,
+              ...(cwd ? { cwd } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持读取技能详情",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillMutate": {
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        if (!strTrim(p, "action") || !strTrim(p, "name")) {
+          return invalid("missing_skill_mutation_fields");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.mutateSkill(
+              rest as unknown as RuntimeSkillMutateRequest,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持修改技能配置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillDelete": {
+        const name = strTrim(p, "name");
+        if (!name) return invalid("missing_skill_name");
+        const cwd = strTrim(p, "cwd");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.deleteSkill({
+              name,
+              ...(cwd ? { cwd } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持删除技能",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillInstall": {
+        const phase = strTrim(p, "phase");
+        if (phase !== "preview" && phase !== "apply") {
+          return invalid("invalid_skill_install_phase");
+        }
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          if (phase === "preview") {
+            return ok(
+              await runtimeClient.previewInstallSkill(
+                rest as unknown as RuntimeSkillInstallPreviewRequest,
+              ),
+            );
+          }
+          return ok(
+            await runtimeClient.applyInstallSkill(
+              rest as unknown as RuntimeSkillInstallApplyRequest,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持安装技能",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillCheckUpdates": {
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.checkSkillUpdates(
+            rest as unknown as RuntimeSkillCheckUpdatesRequest,
+          );
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              checkedAt: new Date().toISOString(),
+              entries: [],
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillUpdate": {
+        const phase = strTrim(p, "phase");
+        if (phase !== "preview" && phase !== "apply") {
+          return invalid("invalid_skill_update_phase");
+        }
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          if (phase === "preview") {
+            return ok(
+              await runtimeClient.previewSkillUpdate(
+                rest as unknown as RuntimeSkillUpdatePreviewRequest,
+              ),
+            );
+          }
+          return ok(
+            await runtimeClient.applySkillUpdate(
+              rest as unknown as RuntimeSkillUpdateApplyRequest,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持更新技能",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillDiscoverLocal": {
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.discoverLocalSkills(
+            rest as unknown as RuntimeSkillDiscoverLocalRequest,
+          );
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              candidates: [],
+              scannedRoots: [],
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:skillAudit": {
+        const { nodeId: _ignoredNodeId, ...rest } = p;
+        void _ignoredNodeId;
+        if (!strTrim(p, "name")) return invalid("missing_skill_name");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.auditSkill(
+              rest as unknown as RuntimeSkillAuditRequest,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持执行技能安全审查",
             };
           }
           return toAcpHttpError(error);

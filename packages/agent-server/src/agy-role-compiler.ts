@@ -12,6 +12,7 @@ import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  SKILL_TOOL_NAMES,
   type HostSessionOrigin,
   type MetisGlobalPermissionBaseline,
   type MetisRoleSpec,
@@ -435,6 +436,47 @@ export function shouldAttachMetisConfig(role: MetisRoleSpec): boolean {
   return isCapabilityPermittedByRole(role, 'metis.config')
 }
 
+/**
+ * SSOT predicate determining whether a session should have the built-in
+ * `metis-skills` unified Agent Skills MCP attached. Always `false` for `origin === 'sidecar'`.
+ */
+export function shouldAttachMetisSkills(
+  role: MetisRoleSpec | undefined,
+  origin?: HostSessionOrigin,
+): boolean {
+  if (origin === 'sidecar') return false
+  return role !== undefined
+}
+
+/**
+ * SSOT predicate determining whether `metis-skills` should expose `skill_run`
+ * alongside `skill_load`. True when the role has at least one visible skill with
+ * bundled `scripts/*` OR permits `terminal.exec`; always `false` for `sidecar`.
+ */
+export function shouldEnableMetisSkillRun(
+  role: MetisRoleSpec | undefined,
+  origin?: HostSessionOrigin,
+  hasRunnableSkills?: boolean,
+): boolean {
+  if (origin === 'sidecar' || !role) return false
+  return hasRunnableSkills === true || shouldAttachMetisTerminal(role)
+}
+
+/** Unmanaged host skill directories fenced from direct ACP engine reads unless cwd is inside them. */
+export const UNMANAGED_HOST_SKILL_READ_DENY_PATTERNS: readonly string[] = [
+  '~/.agents/skills/**',
+  '~/.claude/skills/**',
+  '~/.dsh/skills/**',
+]
+
+/** Bare engine-native skill tools always denied so Metis Host owns the skill surface. */
+export const DENIED_NATIVE_SKILL_TOOLS: readonly string[] = [
+  ...new Set([
+    ...[...SKILL_TOOL_NAMES].filter((t) => t !== 'skill_load' && t !== 'skill_run'),
+    'skill_search',
+  ]),
+]
+
 function deriveEagerMcpServers(
   role: MetisRoleSpec,
   attachedMcpServers?: readonly string[],
@@ -468,7 +510,7 @@ function deriveEagerMcpServers(
     if (delegationBackend === 'metis-mcp' && server === 'metis-agents') {
       return true
     }
-    if (server === 'metis-config' || server === 'metis-work') {
+    if (server === 'metis-config' || server === 'metis-work' || server === 'metis-skills') {
       return true
     }
     return false
@@ -531,6 +573,10 @@ function deriveEagerMcpServers(
 
   if (shouldAttachMetisConfig(role) && attachedSet?.has('metis-config')) {
     eager.add('metis-config')
+  }
+
+  if (shouldAttachMetisSkills(role, options?.origin) && attachedSet?.has('metis-skills')) {
+    eager.add('metis-skills')
   }
 
   return [...eager]
@@ -782,6 +828,7 @@ export class AgyRoleCompiler {
       ...(options.delegationContext ? { delegationContext: options.delegationContext } : {}),
       ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
       ...(this.brandName ? { brandName: this.brandName } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
       includeIdentity: true,
     })
 
@@ -825,9 +872,16 @@ export class AgyRoleCompiler {
     } else {
       deniedToolsSet.delete('manage_task')
     }
-    // `swarm` and `run_workflow` are never emitted by default.
+    // `swarm`, `run_workflow`, and bare engine-native skill tools are always denied.
     deniedToolsSet.add('swarm')
     deniedToolsSet.add('run_workflow')
+    for (const nativeSkillTool of DENIED_NATIVE_SKILL_TOOLS) {
+      deniedToolsSet.add(nativeSkillTool)
+    }
+    if (isSidecar) {
+      deniedToolsSet.add('skill_load')
+      deniedToolsSet.add('skill_run')
+    }
 
     const deniedTools = [...deniedToolsSet].sort((a, b) => a.localeCompare(b))
     const allowedSubagentTypes = deriveAllowedSubagentTypes(role, toolSet)
@@ -835,6 +889,19 @@ export class AgyRoleCompiler {
 
     const writeSessionPolicy = (driverSessionId: string, cwd?: string): string => {
       const policyPath = this.resolvePolicyFilePath(driverSessionId)
+      const normalizedCwd = cwd ? resolve(cwd) : undefined
+      const hostSkillFencePatterns = UNMANAGED_HOST_SKILL_READ_DENY_PATTERNS.filter((pattern) => {
+        if (!normalizedCwd) return true
+        const rootRel = pattern.replace(/^~\//, '').replace(/\/\*\*$/, '')
+        const absRoot = resolve(this.homeDir, rootRel)
+        const cmpCwd = process.platform === 'win32' ? normalizedCwd.toLowerCase() : normalizedCwd
+        const cmpRoot = process.platform === 'win32' ? absRoot.toLowerCase() : absRoot
+        return cmpCwd !== cmpRoot && !cmpCwd.startsWith(`${cmpRoot}${sep}`)
+      })
+      const roleReadDenyRules: AgyHookPathRule[] =
+        hostSkillFencePatterns.length > 0
+          ? [...pathRules.roleReadDenyRules, { paths: hostSkillFencePatterns }]
+          : [...pathRules.roleReadDenyRules]
       const payload: AgySessionHookPolicyFile = {
         schemaVersion: 1,
         sessionId: driverSessionId,
@@ -845,7 +912,7 @@ export class AgyRoleCompiler {
         ...(allowedSubagentTypes !== undefined ? { allowedSubagentTypes } : {}),
         baselineReadDenyRules: pathRules.baselineReadDenyRules,
         baselineWriteDenyRules: pathRules.baselineWriteDenyRules,
-        roleReadDenyRules: pathRules.roleReadDenyRules,
+        roleReadDenyRules,
         roleWriteAllowRules: pathRules.roleWriteAllowRules,
         roleWriteDenyRules: pathRules.roleWriteDenyRules,
       }

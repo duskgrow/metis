@@ -2607,6 +2607,220 @@ export function createElectronBridge(
         revertedToBuiltin: res.data.revertedToBuiltin,
       };
     },
+    async listSkills(nodeId, query) {
+      if (!api.runtime?.skillsList) {
+        return { ok: true, skills: [], shadowed: [], diagnostics: [], supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillsList?.({
+          nodeId,
+          ...(query?.cwd ? { cwd: query.cwd } : {}),
+          ...(query?.roleId ? { roleId: query.roleId } : {}),
+          ...(query?.includeDisabled !== undefined
+            ? { includeDisabled: query.includeDisabled }
+            : {}),
+        }),
+      );
+      if (!res?.ok || !res.data || !Array.isArray(res.data.skills)) {
+        return {
+          ok: false,
+          skills: [],
+          error: res?.error ? formatUserError(res.error) : "获取技能列表失败",
+        };
+      }
+      return {
+        ok: true,
+        skills: [...res.data.skills],
+        shadowed: [...(res.data.shadowed ?? [])],
+        diagnostics: [...(res.data.diagnostics ?? [])],
+        catalogDigest: res.data.catalogDigest,
+        supported: res.data.supported !== false,
+      };
+    },
+    async getSkill(nodeId, query) {
+      if (!api.runtime?.skillGet) {
+        return { ok: false, error: "当前宿主暂不支持读取技能详情" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillGet?.({
+          nodeId,
+          name: query.name,
+          ...(query.cwd ? { cwd: query.cwd } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data?.skill) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "读取技能详情失败",
+        };
+      }
+      return { ok: true, skill: res.data.skill };
+    },
+    async mutateSkill(nodeId, req) {
+      if (!api.runtime?.skillMutate) {
+        return { ok: false, error: "当前宿主暂不支持修改技能配置" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillMutate?.({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data?.skill) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "更新技能失败",
+        };
+      }
+      if (state.draftSession?.hostId === nodeId) {
+        void refreshCommandsForSession(state.draftSession);
+      }
+      const active = state.sessions.find((s) => s.id === state.activeSessionId);
+      if (active && active.hostId === nodeId) {
+        void refreshCommandsForSession(active);
+      }
+      return { ok: true, skill: res.data.skill };
+    },
+    async deleteSkill(nodeId, query) {
+      if (!api.runtime?.skillDelete) {
+        return { ok: false, error: "当前宿主暂不支持删除技能" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillDelete?.({
+          nodeId,
+          name: query.name,
+          ...(query.cwd ? { cwd: query.cwd } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data?.deleted) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "删除技能失败",
+        };
+      }
+      if (state.draftSession?.hostId === nodeId) {
+        void refreshCommandsForSession(state.draftSession);
+      }
+      return { ok: true, name: res.data.name, deleted: true };
+    },
+    async previewInstallSkill(nodeId, req) {
+      if (!api.runtime?.skillInstall) {
+        return { ok: false, error: "当前宿主暂不支持安装技能" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillInstall?.({ nodeId, ...req, phase: "preview" }),
+      );
+      if (!res?.ok || !res.data || res.data.phase !== "preview") {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "预检外部技能失败",
+        };
+      }
+      return { ok: true, data: res.data };
+    },
+    async applyInstallSkill(nodeId, req) {
+      if (!api.runtime?.skillInstall) {
+        return { ok: false, error: "当前宿主暂不支持安装技能" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillInstall?.({ nodeId, ...req, phase: "apply" }),
+      );
+      if (!res?.ok || !res.data || res.data.phase !== "apply") {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "安装技能失败",
+        };
+      }
+      if (state.draftSession?.hostId === nodeId) {
+        void refreshCommandsForSession(state.draftSession);
+      }
+      return { ok: true, installed: [...res.data.installed] };
+    },
+    async checkSkillUpdates(nodeId, req) {
+      if (!api.runtime?.skillCheckUpdates) {
+        return { ok: true, entries: [], supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillCheckUpdates?.({ nodeId, ...(req ?? {}) }),
+      );
+      if (!res?.ok || !res.data || !Array.isArray(res.data.entries)) {
+        return {
+          ok: false,
+          entries: [],
+          error: res?.error ? formatUserError(res.error) : "检查技能更新失败",
+        };
+      }
+      return {
+        ok: true,
+        checkedAt: res.data.checkedAt,
+        entries: [...res.data.entries],
+        supported: res.data.supported !== false,
+      };
+    },
+    async previewSkillUpdate(nodeId, req) {
+      if (!api.runtime?.skillUpdate) {
+        return { ok: false, error: "当前宿主暂不支持更新技能" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillUpdate?.({ nodeId, ...req, phase: "preview" }),
+      );
+      if (!res?.ok || !res.data || res.data.phase !== "preview") {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "预检技能更新差异失败",
+        };
+      }
+      return { ok: true, data: res.data };
+    },
+    async applySkillUpdate(nodeId, req) {
+      if (!api.runtime?.skillUpdate) {
+        return { ok: false, error: "当前宿主暂不支持更新技能" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillUpdate?.({ nodeId, ...req, phase: "apply" }),
+      );
+      if (!res?.ok || !res.data || res.data.phase !== "apply") {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "应用技能更新失败",
+        };
+      }
+      return { ok: true, skill: res.data.skill };
+    },
+    async discoverLocalSkills(nodeId, req) {
+      if (!api.runtime?.skillDiscoverLocal) {
+        return { ok: true, candidates: [], scannedRoots: [], supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillDiscoverLocal?.({ nodeId, ...(req ?? {}) }),
+      );
+      if (!res?.ok || !res.data || !Array.isArray(res.data.candidates)) {
+        return {
+          ok: false,
+          candidates: [],
+          scannedRoots: [],
+          error: res?.error ? formatUserError(res.error) : "扫描本机技能目录失败",
+        };
+      }
+      return {
+        ok: true,
+        candidates: [...res.data.candidates],
+        scannedRoots: [...res.data.scannedRoots],
+        supported: res.data.supported !== false,
+      };
+    },
+    async auditSkill(nodeId, req) {
+      if (!api.runtime?.skillAudit) {
+        return { ok: false, error: "当前宿主暂不支持执行安全审查" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.skillAudit?.({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data?.audit) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "技能安全审查失败",
+        };
+      }
+      return { ok: true, audit: res.data.audit };
+    },
     async getPermissionsBaseline(nodeId) {
       if (!api.runtime?.permissionsGet) {
         return {

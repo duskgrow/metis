@@ -23,6 +23,12 @@ import {
 import type { EnvSettingsStore } from './env-settings.ts'
 import type { ProjectEnvResolver } from './project-env-resolver.ts'
 import { BUILTIN_METIS_ROLES, type MetisRoleRegistry } from './roles.ts'
+import {
+  isValidAgentSkillName,
+  normalizeRoleScopeList,
+  parseAgentSkillDocument,
+} from '@metis/protocol/skills'
+import type { MetisSkillRegistry } from './skills.ts'
 
 export const MAX_CONFIG_TOOL_JSON_BYTES = 8_704 // 8.5 KiB (under agy's 10,240 B spill cliff)
 export const DEFAULT_UNIFIED_DIFF_MAX_LINES = 120
@@ -50,7 +56,12 @@ const BUILTIN_ROLE_BY_ID: ReadonlyMap<string, MetisRoleSpec> = new Map(
   BUILTIN_METIS_ROLES.map((role) => [role.id, role]),
 )
 
-const PROTECTED_CONFIG_WRITE_OPS = ['write_role', 'write_permissions', 'write_env'] as const
+const PROTECTED_CONFIG_WRITE_OPS = [
+  'write_role',
+  'write_permissions',
+  'write_env',
+  'write_skill',
+] as const
 
 const CONFIG_REDLINE_PROBE_ROLE: MetisRoleSpec = parseMetisRoleSpec({
   schemaVersion: 1,
@@ -92,12 +103,14 @@ export interface MetisConfigProposePreview {
 
 export interface ApplyMetisConfigProposeOptions {
   readonly expectedBeforeSha256?: string
+  readonly cwd?: string
 }
 
 export interface MetisConfigServiceOptions {
   readonly roleRegistry: MetisRoleRegistry
   readonly envSettingsStore: EnvSettingsStore
   readonly projectEnvResolver: Pick<ProjectEnvResolver, 'getStatus'>
+  readonly skillRegistry?: MetisSkillRegistry
   readonly onConfigMutated?: () => void
   readonly maxJsonBytes?: number
   readonly now?: () => number
@@ -156,6 +169,46 @@ type ValidatedConfigProposal =
       readonly action: 'upsert'
       readonly configOp: 'write_env'
       readonly patch: MetisUpdateEnvSettingsRequest
+      readonly targetLabel: string
+      readonly diff: string
+      readonly beforeSha256: string
+      readonly summary?: string
+    }
+  | {
+      readonly valid: true
+      readonly target: 'skill'
+      readonly action: 'upsert'
+      readonly configOp: 'write_skill'
+      readonly skillName: string
+      readonly content: string
+      readonly allowedRoles?: readonly string[]
+      readonly cwd?: string
+      readonly targetLabel: string
+      readonly diff: string
+      readonly beforeSha256: string
+      readonly summary?: string
+    }
+  | {
+      readonly valid: true
+      readonly target: 'skill'
+      readonly action: 'delete'
+      readonly configOp: 'write_skill'
+      readonly skillName: string
+      readonly cwd?: string
+      readonly targetLabel: string
+      readonly diff: string
+      readonly beforeSha256: string
+      readonly summary?: string
+    }
+  | {
+      readonly valid: true
+      readonly target: 'skill'
+      readonly action: 'set_enabled'
+      readonly configOp: 'write_skill'
+      readonly skillName: string
+      readonly enabled?: boolean
+      readonly allowedRoles?: readonly string[]
+      readonly cwd?: string
       readonly targetLabel: string
       readonly diff: string
       readonly beforeSha256: string
@@ -596,6 +649,7 @@ export class MetisConfigService {
   private readonly roleRegistry: MetisRoleRegistry
   private readonly envSettingsStore: EnvSettingsStore
   private readonly projectEnvResolver: Pick<ProjectEnvResolver, 'getStatus'>
+  private skillRegistry?: MetisSkillRegistry
   private readonly onConfigMutated?: () => void
   private readonly maxJsonBytes: number
   private readonly now: () => number
@@ -605,6 +659,7 @@ export class MetisConfigService {
     this.roleRegistry = options.roleRegistry
     this.envSettingsStore = options.envSettingsStore
     this.projectEnvResolver = options.projectEnvResolver
+    this.skillRegistry = options.skillRegistry
     this.onConfigMutated = options.onConfigMutated
     this.maxJsonBytes =
       typeof options.maxJsonBytes === 'number' &&
@@ -643,7 +698,10 @@ export class MetisConfigService {
     return this.recentPreviewDigests.get(argsDigest)?.beforeSha256
   }
 
-  private validateProposal(args: Record<string, unknown>): ValidatedConfigProposal {
+  private validateProposal(
+    args: Record<string, unknown>,
+    opts?: { readonly cwd?: string },
+  ): ValidatedConfigProposal {
     if (!isPlainRecord(args)) {
       return { valid: false, error: 'Arguments must be an object' }
     }
@@ -655,16 +713,22 @@ export class MetisConfigService {
     const action = optTrimmedStr(args.action)
     const summary = optTrimmedStr(args.summary)
 
-    if (target !== 'role' && target !== 'permissions' && target !== 'env') {
+    if (target !== 'role' && target !== 'permissions' && target !== 'env' && target !== 'skill') {
       return {
         valid: false,
-        error: 'Invalid target: expected one of "role", "permissions", "env"',
+        error: 'Invalid target: expected one of "role", "permissions", "env", "skill"',
       }
     }
-    if (action !== 'upsert' && action !== 'delete') {
+    if (action !== 'upsert' && action !== 'delete' && action !== 'set_enabled') {
       return {
         valid: false,
-        error: 'Invalid action: expected "upsert" or "delete"',
+        error: 'Invalid action: expected "upsert", "delete", or "set_enabled"',
+      }
+    }
+    if (action === 'set_enabled' && target !== 'skill') {
+      return {
+        valid: false,
+        error: 'Action "set_enabled" is only valid for target="skill"',
       }
     }
 
@@ -933,6 +997,182 @@ export class MetisConfigService {
       }
     }
 
+    if (target === 'skill') {
+      const configOp = 'write_skill' as const
+      if (!this.skillRegistry) {
+        return {
+          valid: false,
+          configOp,
+          error: 'Skill registry is not configured on this host',
+        }
+      }
+      const rawData = args.data
+      const cleanData = isPlainRecord(rawData) ? sanitizePlainObject(rawData) : undefined
+      const skillName =
+        optTrimmedStr(args.skill_name) ??
+        optTrimmedStr(args.name) ??
+        (cleanData ? optTrimmedStr(cleanData.name) : undefined)
+      if (!skillName || !isValidAgentSkillName(skillName)) {
+        return {
+          valid: false,
+          configOp,
+          error: 'target="skill" requires a valid kebab-case skill_name (1..64 lowercase chars)',
+        }
+      }
+      const skillCwd = optTrimmedStr(args.cwd) ?? optTrimmedStr(opts?.cwd)
+      const existing = this.skillRegistry.getSkill(skillName, {
+        ...(skillCwd ? { cwd: skillCwd } : {}),
+        includeDisabled: true,
+      })
+
+      if (action === 'delete') {
+        if (!existing) {
+          return {
+            valid: false,
+            configOp,
+            error: `Skill "${skillName}" was not found`,
+          }
+        }
+        if (existing.scope !== 'user') {
+          return {
+            valid: false,
+            configOp,
+            error:
+              existing.scope === 'builtin'
+                ? `Built-in skill "${skillName}" cannot be deleted (use set_enabled instead)`
+                : `Workspace skill "${skillName}" is owned by the repository and cannot be deleted via config_propose`,
+          }
+        }
+        const beforeText = existing.rawMarkdown
+        const targetLabel = `agents/skills/${skillName}/SKILL.md`
+        const diff = buildUnifiedTextDiff(beforeText, '', targetLabel)
+        return {
+          valid: true,
+          target: 'skill',
+          action: 'delete',
+          configOp,
+          skillName,
+          targetLabel,
+          diff,
+          beforeSha256: sha256Hex(beforeText),
+          ...(summary !== undefined ? { summary } : {}),
+        }
+      }
+
+      if (action === 'set_enabled') {
+        if (!existing) {
+          return {
+            valid: false,
+            configOp,
+            error: `Skill "${skillName}" was not found`,
+          }
+        }
+        const enabled =
+          cleanData && typeof cleanData.enabled === 'boolean' ? cleanData.enabled : undefined
+        const hasAllowedRolesInput = cleanData !== undefined && Array.isArray(cleanData.allowedRoles)
+        const allowedRoles = hasAllowedRolesInput
+          ? normalizeRoleScopeList(
+              (cleanData.allowedRoles as unknown[]).filter((v): v is string => typeof v === 'string'),
+            )
+          : undefined
+        if (hasAllowedRolesInput && (!allowedRoles || allowedRoles.length === 0)) {
+          return {
+            valid: false,
+            configOp,
+            error: 'data.allowedRoles must include at least one role ID or "*" (use enabled=false to disable)',
+          }
+        }
+        if (enabled === undefined && allowedRoles === undefined) {
+          return {
+            valid: false,
+            configOp,
+            error: 'set_enabled requires data.enabled (boolean) and/or data.allowedRoles (string[])',
+          }
+        }
+        const beforeObj = {
+          name: existing.name,
+          enabled: existing.enabled,
+          allowedRoles: existing.allowedRoles,
+        }
+        const afterObj = {
+          name: existing.name,
+          enabled: enabled ?? existing.enabled,
+          allowedRoles: allowedRoles ?? existing.allowedRoles,
+        }
+        const beforeJson = `${JSON.stringify(beforeObj, null, 2)}\n`
+        const afterJson = `${JSON.stringify(afterObj, null, 2)}\n`
+        const targetLabel = `host/skills-config.json (${skillName})`
+        const diff = buildUnifiedTextDiff(beforeJson, afterJson, targetLabel)
+        return {
+          valid: true,
+          target: 'skill',
+          action: 'set_enabled',
+          configOp,
+          skillName,
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(allowedRoles !== undefined ? { allowedRoles } : {}),
+          ...(skillCwd ? { cwd: skillCwd } : {}),
+          targetLabel,
+          diff,
+          beforeSha256: sha256Hex(beforeJson),
+          ...(summary !== undefined ? { summary } : {}),
+        }
+      }
+
+      // action === 'upsert'
+      if (!cleanData || typeof cleanData.content !== 'string' || !cleanData.content.trim()) {
+        return {
+          valid: false,
+          configOp,
+          error: 'Skill upsert requires data.content containing a valid agentskills SKILL.md document',
+        }
+      }
+      if ('trustLevel' in cleanData || 'trusted' in cleanData) {
+        return {
+          valid: false,
+          configOp,
+          error:
+            'Security policy: config_propose cannot directly sign trusted script execution status; review and pin trust in Settings -> Skills',
+        }
+      }
+      const parsed = parseAgentSkillDocument(cleanData.content, {
+        mode: 'strict',
+        expectedName: skillName,
+      })
+      if (!parsed.valid) {
+        const errs = parsed.diagnostics
+          .filter((d) => d.severity === 'error')
+          .map((d) => d.message)
+          .join('; ')
+        return {
+          valid: false,
+          configOp,
+          error: `Invalid SKILL.md: ${errs}`,
+        }
+      }
+      const allowedRoles = Array.isArray(cleanData.allowedRoles)
+        ? normalizeRoleScopeList(
+            cleanData.allowedRoles.filter((v): v is string => typeof v === 'string'),
+          )
+        : undefined
+      const beforeText = existing && existing.scope === 'user' ? existing.rawMarkdown : ''
+      const targetLabel = `agents/skills/${skillName}/SKILL.md`
+      const diff = buildUnifiedTextDiff(beforeText, cleanData.content, targetLabel)
+      return {
+        valid: true,
+        target: 'skill',
+        action: 'upsert',
+        configOp,
+        skillName,
+        content: cleanData.content,
+        ...(allowedRoles !== undefined ? { allowedRoles } : {}),
+        targetLabel,
+        diff,
+        beforeSha256: sha256Hex(beforeText),
+        ...(summary !== undefined ? { summary } : {}),
+      }
+    }
+
     // target === 'env'
     const configOp = 'write_env' as const
     if (action !== 'upsert') {
@@ -1033,8 +1273,11 @@ export class MetisConfigService {
    * Synchronously validate a `config_propose` call and build its unified diff preview
    * before showing a strict confirmation prompt to the user.
    */
-  previewPropose(args: Record<string, unknown>): MetisConfigProposePreview {
-    const plan = this.validateProposal(args)
+  previewPropose(
+    args: Record<string, unknown>,
+    opts?: { readonly cwd?: string },
+  ): MetisConfigProposePreview {
+    const plan = this.validateProposal(args, opts)
     if (!plan.valid) {
       return {
         valid: false,
@@ -1299,10 +1542,96 @@ export class MetisConfigService {
       }
     }
 
+    if (target === 'skills') {
+      if (!this.skillRegistry) {
+        return { isError: true, result: { error: 'Skill registry is not configured on this host' } }
+      }
+      const cwd = optTrimmedStr(args.cwd) ?? optTrimmedStr(ctx?.cwd)
+      const listed = this.skillRegistry.listSkills({ cwd, includeDisabled: true })
+      const compactSkills = listed.skills.map((s) => ({
+        name: s.name,
+        scope: s.scope,
+        enabled: s.enabled,
+        dialect: s.dialect,
+        trustStatus: s.trustStatus,
+        allowedRoles: s.allowedRoles,
+        hasScripts: s.hasScripts,
+        description: truncateUtf8ToBytes(s.description, 200),
+      }))
+      const included: typeof compactSkills = []
+      let truncated = false
+      for (const item of compactSkills) {
+        included.push(item)
+        if (jsonBytes({ target: 'skills', skills: included, total: compactSkills.length }) > this.maxJsonBytes) {
+          included.pop()
+          truncated = true
+          break
+        }
+      }
+      return {
+        result: {
+          target: 'skills',
+          skills: included,
+          total: compactSkills.length,
+          ...(truncated ? { truncated: true } : {}),
+        },
+      }
+    }
+
+    if (target === 'skill') {
+      if (!this.skillRegistry) {
+        return { isError: true, result: { error: 'Skill registry is not configured on this host' } }
+      }
+      const skillName = optTrimmedStr(args.skill_name) ?? optTrimmedStr(args.name)
+      if (!skillName) {
+        return {
+          isError: true,
+          result: { error: 'Field "skill_name" is required when target="skill"' },
+        }
+      }
+      const cwd = optTrimmedStr(args.cwd) ?? optTrimmedStr(ctx?.cwd)
+      const detail = this.skillRegistry.getSkill(skillName, { cwd, includeDisabled: true })
+      if (!detail) {
+        return { isError: true, result: { error: `Skill "${skillName}" was not found` } }
+      }
+      const baseResult = {
+        target: 'skill' as const,
+        name: detail.name,
+        scope: detail.scope,
+        enabled: detail.enabled,
+        dialect: detail.dialect,
+        trustStatus: detail.trustStatus,
+        trustDrifted: detail.trustDrifted,
+        allowedRoles: detail.allowedRoles,
+        contentHash: detail.contentHash,
+        resources: detail.resources.map((r) => r.relativePath),
+        audit: {
+          l0Risk: detail.audit.l0Risk,
+          finalRisk: detail.audit.finalRisk,
+          scriptCount: detail.audit.scripts.length,
+          inlineCommandCount: detail.audit.inlineCommands.length,
+          hasHooks: detail.audit.hasHooks,
+          riskFindingsCount: detail.audit.riskFindings.length,
+        },
+      }
+      const fullPayload = { ...baseResult, rawMarkdown: detail.rawMarkdown }
+      if (jsonBytes(fullPayload) <= this.maxJsonBytes) {
+        return { result: fullPayload }
+      }
+      const budget = Math.max(256, this.maxJsonBytes - jsonBytes(baseResult) - 64)
+      return {
+        result: {
+          ...baseResult,
+          rawMarkdown: truncateUtf8ToBytes(detail.rawMarkdown, budget),
+          truncated: true,
+        },
+      }
+    }
+
     return {
       isError: true,
       result: {
-        error: 'Invalid target: expected one of "roles", "role", "permissions", "env"',
+        error: 'Invalid target: expected one of "roles", "role", "permissions", "env", "skills", "skill"',
       },
     }
   }
@@ -1317,7 +1646,7 @@ export class MetisConfigService {
     options?: ApplyMetisConfigProposeOptions,
   ): Promise<MetisConfigNativeToolResult> {
     const argsDigest = isPlainRecord(args) ? computeCanonicalArgsDigest(args) : undefined
-    const plan = this.validateProposal(args)
+    const plan = this.validateProposal(args, options)
     if (!plan.valid) {
       return {
         isError: true,
@@ -1355,6 +1684,36 @@ export class MetisConfigService {
         }
       } else if (plan.target === 'permissions') {
         this.roleRegistry.saveGlobalBaseline(plan.baseline)
+      } else if (plan.target === 'skill') {
+        if (!this.skillRegistry) {
+          throw new Error('Skill registry is not configured on this host')
+        }
+        if (plan.action === 'delete') {
+          this.skillRegistry.deleteUserSkill(plan.skillName, plan.cwd ? { cwd: plan.cwd } : undefined)
+        } else if (plan.action === 'set_enabled') {
+          if (plan.enabled !== undefined) {
+            this.skillRegistry.setSkillEnabled(
+              plan.skillName,
+              plan.enabled,
+              plan.cwd ? { cwd: plan.cwd } : undefined,
+            )
+          }
+          if (plan.allowedRoles !== undefined) {
+            this.skillRegistry.setSkillRoleScope(
+              plan.skillName,
+              plan.allowedRoles,
+              plan.cwd ? { cwd: plan.cwd } : undefined,
+            )
+          }
+        } else {
+          this.skillRegistry.saveUserSkill({
+            name: plan.skillName,
+            content: plan.content,
+            ...(plan.allowedRoles !== undefined ? { allowedRoles: plan.allowedRoles } : {}),
+            ...(plan.cwd ? { cwd: plan.cwd } : {}),
+            trustCurrentVersion: false,
+          })
+        }
       } else {
         this.envSettingsStore.saveSettings(plan.patch)
       }
@@ -1415,7 +1774,7 @@ export class MetisConfigService {
       return this.readConfig(args, ctx)
     }
     if (tool === 'config_propose') {
-      return this.applyPropose(args)
+      return this.applyPropose(args, ctx.cwd ? { cwd: ctx.cwd } : undefined)
     }
     return {
       isError: true,

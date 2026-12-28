@@ -632,10 +632,33 @@ export function parseAgyModelsProbeOutput(stdout: string): readonly AcpModelCata
   })
 }
 
+/**
+ * Canonical 14 built-in non-skill slash commands shipped by `agy acp`.
+ * All other slash commands reported by `agy` originate from host/workspace
+ * skill discovery and are stripped in favor of Metis Host's unified skill registry.
+ */
+export const KNOWN_BUILTIN_AGY_COMMANDS: ReadonlySet<string> = new Set([
+  'agy-customizations',
+  'antigravity-guide',
+  'boost',
+  'browser',
+  'compact',
+  'goal',
+  'grill-me',
+  'learn',
+  'plan',
+  'run-workflow',
+  'schedule',
+  'swarm',
+  'teamwork',
+  'usage',
+])
+
 export const AGY_VENDOR_PLUGIN: AcpVendorPlugin = {
   effortConfigIds: ['thought_level', 'reasoning_effort', 'thinking_level'],
   subagentSidecarKind: 'agy-brain',
   artifactSidecarKind: 'agy-brain',
+  knownBuiltinCommands: KNOWN_BUILTIN_AGY_COMMANDS,
   isSubagentTriggerTool(tool) {
     if (
       tool.isSubagentTool ||

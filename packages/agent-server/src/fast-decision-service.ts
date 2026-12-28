@@ -242,6 +242,14 @@ export interface FastDecisionPort {
     onDelta: (delta: string) => void,
     signal?: AbortSignal,
   ): Promise<FastAskResult>
+  runSidecarAuditCompletion?(
+    input: {
+      readonly systemPrompt: string
+      readonly userPrompt: string
+      readonly timeoutMs?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly text: string; readonly modelLabel: string } | null>
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,6 +2374,58 @@ export class FastDecisionService implements FastDecisionPort {
     }
   }
 
+  /**
+   * Zero-tool isolated sidecar JSON completion used by `MetisSkillLlmAuditor` for L1
+   * semantic skill security audits. Uses the `ask` slot when enabled, falling back to
+   * the `decision` slot; returns `null` if no sidecar slot is available so callers
+   * degrade cleanly to deterministic L0-only audit.
+   */
+  async runSidecarAuditCompletion(
+    input: {
+      readonly systemPrompt: string
+      readonly userPrompt: string
+      readonly timeoutMs?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly text: string; readonly modelLabel: string } | null> {
+    if (signal?.aborted) return null
+    const config = this.store.getConfig()
+    let resolved = resolveEffectiveSlotConfig(config, 'ask')
+    if (resolved.tier === 'off') {
+      resolved = resolveEffectiveSlotConfig(config, 'decision')
+    }
+    if (resolved.tier === 'off') {
+      return null
+    }
+    const timeoutMs = Math.max(
+      2_000,
+      Math.min(60_000, Math.trunc(input.timeoutMs ?? resolved.timeoutMs ?? 30_000)),
+    )
+    const messages: readonly OpenAiChatMessage[] = [
+      { role: 'system', content: input.systemPrompt },
+      { role: 'user', content: input.userPrompt },
+    ]
+    const modelLabel = formatSlotModelLabel(resolved)
+    if (resolved.tier === 'engine_reuse') {
+      const text = await this.runEngineReuse({
+        resolved,
+        promptText: buildEngineReusePromptText(messages),
+        sessionTitle: 'Skill Security Audit',
+        timeoutMs,
+        signal,
+      })
+      return { text, modelLabel }
+    }
+    const text = await this.runOpenAiJsonCompletion({
+      resolved,
+      messages,
+      timeoutMs,
+      maxTokens: 1_536,
+      signal,
+    })
+    return { text, modelLabel }
+  }
+
   // -------------------------------------------------------------------------
   // Internal Execution Drivers
   // -------------------------------------------------------------------------
@@ -2500,6 +2560,7 @@ export class FastDecisionService implements FastDecisionPort {
     readonly resolved: ResolvedFastModelSlot
     readonly messages: readonly OpenAiChatMessage[]
     readonly timeoutMs: number
+    readonly maxTokens?: number
     readonly signal?: AbortSignal
   }): Promise<string> {
     const prepared = await this.prepareOpenAiRequest(params.resolved)
@@ -2525,7 +2586,7 @@ export class FastDecisionService implements FastDecisionPort {
             messages: params.messages,
             stream: false,
             temperature: 0,
-            max_tokens: 512,
+            max_tokens: params.maxTokens ?? 512,
           }),
           signal: linked.signal,
         })

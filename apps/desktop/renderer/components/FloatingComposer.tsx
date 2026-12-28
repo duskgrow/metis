@@ -188,6 +188,7 @@ interface FloatingComposerProps {
     | Promise<{ readonly ok: boolean; readonly error?: string }>
     | { readonly ok: boolean; readonly error?: string };
   onOpenRoleSettings?: () => void;
+  onOpenSkillsSettings?: () => void;
   onRevokeSessionGrant?: (grantId: string) => void | Promise<unknown>;
   onSetConfigOption?: (
     configId: string,
@@ -562,6 +563,7 @@ export function FloatingComposer({
   onSelectRole,
   onSaveRolePreset,
   onOpenRoleSettings,
+  onOpenSkillsSettings,
   onRevokeSessionGrant,
   onSetConfigOption,
   queuedMessages = [],
@@ -1282,17 +1284,26 @@ export function FloatingComposer({
       return [];
     if (activeTrigger.kind === "slash") {
       if (isSubagent) return [];
-      return filterSlashCommands(availableCommands, activeTrigger.query).map(
-        (cmd) => ({
-          id: `/${cmd.name}`,
-          label: `/${cmd.name}`,
-          detail: cmd.description,
-          inputHint: cmd.inputHint,
-          source: cmd.source,
-          sourceLabel: formatSlashCommandSourceLabel(cmd.source),
-          kind: "cmd" as const,
-        }),
-      );
+      const activeRoleId = session.roleId;
+      const matchedRole = activeRoleId
+        ? availableRoles.find((r) => r.id === activeRoleId)
+        : undefined;
+      const activeRoleArchetype = matchedRole?.dispatch?.archetype;
+      return filterSlashCommands(
+        availableCommands,
+        activeTrigger.query,
+        activeRoleId
+          ? { roleId: activeRoleId, roleArchetype: activeRoleArchetype }
+          : undefined,
+      ).map((cmd) => ({
+        id: `/${cmd.name}`,
+        label: `/${cmd.name}`,
+        detail: cmd.description,
+        inputHint: cmd.inputHint,
+        source: cmd.source,
+        sourceLabel: formatSlashCommandSourceLabel(cmd.source, cmd.skillScope),
+        kind: "cmd" as const,
+      }));
     }
     const candidateFiles =
       liveAtSearch && liveAtSearch.query === activeAtQuery
@@ -1319,6 +1330,8 @@ export function FloatingComposer({
     });
   }, [
     availableCommands,
+    availableRoles,
+    session.roleId,
     activeTrigger,
     activeTokenKey,
     activeAtQuery,
@@ -2750,6 +2763,22 @@ export function FloatingComposer({
                   )}
                 </button>
               ))}
+              {activeTrigger?.kind === "slash" && onOpenSkillsSettings && (
+                <div className="composer-suggest-footer">
+                  <button
+                    type="button"
+                    className="popover-item composer-suggest-manage-skills"
+                    data-testid="composer-manage-skills-btn"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setDismissedTokenKey(activeTokenKey);
+                      onOpenSkillsSettings();
+                    }}
+                  >
+                    <span>管理技能…</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
           {inspectedNode && inspectedNode.kind !== "image" && (

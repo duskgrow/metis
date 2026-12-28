@@ -30,6 +30,7 @@ import {
   type MetisToolLocation,
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
+import { parseAgentSkillFrontmatter } from "@metis/protocol/skills";
 import {
   buildStreamingToolViewPayload,
   extractPartialJsonStrings,
@@ -1702,24 +1703,12 @@ function parseSkillFrontmatter(text: string): {
   readonly name?: string;
   readonly description?: string;
 } {
-  const trimmed = text.trimStart();
-  if (!trimmed.startsWith("---")) return {};
-  const match = /^---\r?\n([\s\S]{1,4096}?)\r?\n---/.exec(trimmed);
-  if (!match) return {};
-  let name: string | undefined;
-  let description: string | undefined;
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1]!.toLowerCase();
-    const val = kv[2]!.trim().replace(/^["']|["']$/g, "").trim();
-    if (!val) continue;
-    if (key === "name" && !name) name = val;
-    if (key === "description" && !description) description = val;
-  }
+  const parsed = parseAgentSkillFrontmatter(text);
   return {
-    ...(name ? { name } : {}),
-    ...(description ? { description } : {}),
+    ...(parsed.frontmatter.name ? { name: parsed.frontmatter.name } : {}),
+    ...(parsed.frontmatter.description
+      ? { description: parsed.frontmatter.description }
+      : {}),
   };
 }
 
@@ -2437,9 +2426,22 @@ function buildSemanticDesktopToolViewPayload(params: {
     }
 
     case "skill": {
+      const parsedOutRec = isRecord(rawOutput)
+        ? rawOutput
+        : fullOutputText
+          ? parseMetisJsonObjectLenient(fullOutputText).record
+          : undefined;
       const frontmatter = fullOutputText
         ? parseSkillFrontmatter(fullOutputText)
         : {};
+      const toolLeaf = stripToolNamespace(mcpTool ?? name).toLowerCase();
+      const rawAction = parsedOutRec ? optStr(parsedOutRec.action) : undefined;
+      const action: "load" | "run" =
+        rawAction === "run" ||
+        toolLeaf === "skill_run" ||
+        Boolean(structuredInput && optStr(structuredInput.script))
+          ? "run"
+          : "load";
       const path =
         (structuredInput
           ? (optStr(structuredInput.path) ??
@@ -2447,8 +2449,8 @@ function buildSemanticDesktopToolViewPayload(params: {
             optStr(structuredInput.skill_path) ??
             normalizeLocationPath(structuredInput))
           : undefined) ??
-        (isRecord(rawOutput)
-          ? (optStr(rawOutput.path) ?? optStr(rawOutput.skillPath))
+        (parsedOutRec
+          ? (optStr(parsedOutRec.path) ?? optStr(parsedOutRec.skillPath))
           : undefined) ??
         locations[0]?.path;
       let pathDerivedName: string | undefined;
@@ -2469,10 +2471,10 @@ function buildSemanticDesktopToolViewPayload(params: {
             optStr(structuredInput.skill_name) ??
             optStr(structuredInput.id))
           : undefined) ??
-        (isRecord(rawOutput)
-          ? (optStr(rawOutput.name) ??
-            optStr(rawOutput.skillName) ??
-            optStr(rawOutput.skill))
+        (parsedOutRec
+          ? (optStr(parsedOutRec.name) ??
+            optStr(parsedOutRec.skillName) ??
+            optStr(parsedOutRec.skill))
           : undefined) ??
         frontmatter.name ??
         pathDerivedName;
@@ -2482,18 +2484,93 @@ function buildSemanticDesktopToolViewPayload(params: {
       if (!skillName) return undefined;
       const rawDesc =
         (structuredInput ? optStr(structuredInput.description) : undefined) ??
-        (isRecord(rawOutput)
-          ? (optStr(rawOutput.description) ?? optStr(rawOutput.summary))
+        (parsedOutRec
+          ? (optStr(parsedOutRec.description) ?? optStr(parsedOutRec.summary))
           : undefined) ??
         frontmatter.description;
       const description = rawDesc
         ? truncateBoundedText(rawDesc, MAX_DESKTOP_VIEW_SKILL_DESC_CHARS)
         : undefined;
+      const scopeRaw = parsedOutRec ? optStr(parsedOutRec.scope) : undefined;
+      const scope =
+        scopeRaw === "workspace" || scopeRaw === "user" || scopeRaw === "builtin"
+          ? scopeRaw
+          : undefined;
+      const resourcePath =
+        (structuredInput
+          ? (optStr(structuredInput.resource_path) ??
+            optStr(structuredInput.resourcePath))
+          : undefined) ??
+        (parsedOutRec ? optStr(parsedOutRec.resourcePath) : undefined);
+      const resources =
+        parsedOutRec && Array.isArray(parsedOutRec.resources)
+          ? parsedOutRec.resources
+              .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+              .slice(0, 16)
+          : undefined;
+      const inlineCommandsExecuted =
+        parsedOutRec &&
+        typeof parsedOutRec.inlineCommandsExecuted === "number" &&
+        Number.isFinite(parsedOutRec.inlineCommandsExecuted)
+          ? Math.max(0, Math.floor(parsedOutRec.inlineCommandsExecuted))
+          : undefined;
+      const script =
+        (structuredInput
+          ? (optStr(structuredInput.script) ?? optStr(structuredInput.script_path))
+          : undefined) ??
+        (parsedOutRec ? optStr(parsedOutRec.script) : undefined);
+      const rawArgs =
+        (structuredInput && Array.isArray(structuredInput.args)
+          ? structuredInput.args
+          : undefined) ??
+        (parsedOutRec && Array.isArray(parsedOutRec.args)
+          ? parsedOutRec.args
+          : undefined);
+      const args = rawArgs
+        ? rawArgs.map((a) => String(a)).slice(0, 16)
+        : undefined;
+      const trustStatus = parsedOutRec ? optStr(parsedOutRec.trustStatus) : undefined;
+      const runExitCode =
+        parsedOutRec &&
+        typeof parsedOutRec.exitCode === "number" &&
+        Number.isFinite(parsedOutRec.exitCode)
+          ? parsedOutRec.exitCode
+          : undefined;
+      const runStdout =
+        action === "run"
+          ? (parsedOutRec && typeof parsedOutRec.stdout === "string"
+              ? parsedOutRec.stdout
+              : parsedOutRec && typeof parsedOutRec.output === "string"
+                ? parsedOutRec.output
+                : fullOutputText)
+          : undefined;
+      const runStderr =
+        action === "run"
+          ? (parsedOutRec && typeof parsedOutRec.stderr === "string"
+              ? parsedOutRec.stderr
+              : typeof parsedOutRec?.error === "string"
+                ? parsedOutRec.error
+                : undefined)
+          : undefined;
+      const truncated = parsedOutRec?.truncated === true ? true : undefined;
+
       return parseMetisToolViewPayload({
         kind: "skill",
+        ...(action !== "load" ? { action } : {}),
         name: skillName,
         ...(path ? { path } : {}),
         ...(description ? { description } : {}),
+        ...(scope ? { scope } : {}),
+        ...(resourcePath ? { resourcePath } : {}),
+        ...(resources && resources.length > 0 ? { resources } : {}),
+        ...(inlineCommandsExecuted !== undefined ? { inlineCommandsExecuted } : {}),
+        ...(script ? { script } : {}),
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(trustStatus ? { trustStatus } : {}),
+        ...(runExitCode !== undefined ? { exitCode: runExitCode } : {}),
+        ...(runStdout ? { stdout: runStdout } : {}),
+        ...(runStderr ? { stderr: runStderr } : {}),
+        ...(truncated ? { truncated } : {}),
       });
     }
 

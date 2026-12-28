@@ -17,13 +17,16 @@ export type CapabilityMcpServerKind =
   | 'metis-agents'
   | 'metis-config'
   | 'metis-work'
+  | 'metis-skills'
 
 export const CAPABILITY_MCP_PROTOCOL_VERSION = '2024-11-05'
 export const MAX_TERMINAL_TOOLS_SCHEMA_BYTES = 2_200
 export const MAX_SEARCH_TOOLS_SCHEMA_BYTES = 1_400
 export const MAX_AGENTS_TOOLS_SCHEMA_BYTES = 2_000
-export const MAX_CONFIG_TOOLS_SCHEMA_BYTES = 1_100
+export const MAX_CONFIG_TOOLS_SCHEMA_BYTES = 1_250
 export const MAX_WORK_TOOLS_SCHEMA_BYTES = 2_560
+export const MAX_SKILLS_TOOLS_SCHEMA_BYTES = 1_050
+export const MAX_SKILLS_LOAD_ONLY_SCHEMA_BYTES = 550
 export const MAX_CAPABILITY_TOOL_OUTPUT_BYTES = 9_200
 export const DEFAULT_MAX_SHIM_LINE_BYTES = 1024 * 1024
 
@@ -61,6 +64,7 @@ export interface CapabilityMcpShimDispatcherOptions {
   readonly token: string
   readonly workRole?: WorkMcpRole
   readonly workPolicy?: WorkToolPolicySpec
+  readonly skillsEnableRun?: boolean
   readonly maxOutputBytes?: number
   readonly fetchImpl?: typeof fetch
 }
@@ -267,12 +271,16 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
 const CONFIG_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   {
     name: 'config_read',
-    description: 'Read Metis roles, permissions, or env config.',
+    description: 'Read Metis roles, permissions, env, or skills.',
     inputSchema: {
       type: 'object',
       properties: {
-        target: { type: 'string', enum: ['roles', 'role', 'permissions', 'env'], description: 'Resource.' },
-        role_id: { type: 'string', description: 'Role ID.' },
+        target: {
+          type: 'string',
+          enum: ['roles', 'role', 'permissions', 'env', 'skills', 'skill'],
+        },
+        role_id: { type: 'string' },
+        skill_name: { type: 'string' },
       },
       required: ['target'],
       additionalProperties: false,
@@ -281,21 +289,63 @@ const CONFIG_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   },
   {
     name: 'config_propose',
-    description: 'Propose validated Metis config update for diff approval.',
+    description: 'Propose Metis config or skill update for diff approval.',
     inputSchema: {
       type: 'object',
       properties: {
-        target: { type: 'string', enum: ['role', 'permissions', 'env'], description: 'Resource.' },
-        action: { type: 'string', enum: ['upsert', 'delete'], description: 'Action.' },
-        role_id: { type: 'string', description: 'Role ID.' },
-        data: { type: 'object', additionalProperties: true, description: 'Config payload.' },
-        summary: { type: 'string', description: 'Change summary.' },
+        target: { type: 'string', enum: ['role', 'permissions', 'env', 'skill'] },
+        action: { type: 'string', enum: ['upsert', 'delete', 'set_enabled'] },
+        role_id: { type: 'string' },
+        skill_name: { type: 'string' },
+        data: { type: 'object', additionalProperties: true },
+        summary: { type: 'string' },
       },
       required: ['target', 'action'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
+]
+
+const SKILL_LOAD_MCP_TOOL: CapabilityMcpToolDefinition = {
+  name: 'skill_load',
+  description: 'Load a Metis skill or relative resource file.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      resource_path: { type: 'string' },
+      offset: { type: 'integer' },
+      limit_bytes: { type: 'integer' },
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, idempotentHint: true },
+}
+
+const SKILL_RUN_MCP_TOOL: CapabilityMcpToolDefinition = {
+  name: 'skill_run',
+  description: 'Run a bundled script from an allowed Metis skill.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      script: { type: 'string' },
+      args: { type: 'array', items: { type: 'string' } },
+      cwd: { type: 'string' },
+      timeout_ms: { type: 'integer' },
+    },
+    required: ['name', 'script'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: false, destructiveHint: true },
+}
+
+const SKILLS_LOAD_ONLY_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [SKILL_LOAD_MCP_TOOL]
+const SKILLS_ALL_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
+  SKILL_LOAD_MCP_TOOL,
+  SKILL_RUN_MCP_TOOL,
 ]
 
 const TRUNCATION_SUFFIX = '\n...[truncated]'
@@ -315,6 +365,7 @@ export function parseWorkMcpRoleEnv(raw: string | undefined): WorkMcpRole {
 export function getCapabilityMcpTools(
   server: CapabilityMcpServerKind,
   workRoleOrPolicy: WorkToolPolicyInput = 'orchestrator',
+  skillsEnableRun = true,
 ): readonly CapabilityMcpToolDefinition[] {
   switch (server) {
     case 'metis-terminal':
@@ -325,6 +376,8 @@ export function getCapabilityMcpTools(
       return AGENTS_MCP_TOOLS
     case 'metis-config':
       return CONFIG_MCP_TOOLS
+    case 'metis-skills':
+      return skillsEnableRun ? SKILLS_ALL_MCP_TOOLS : SKILLS_LOAD_ONLY_MCP_TOOLS
     case 'metis-work':
       return getWorkMcpToolDefinitions(
         workRoleOrPolicy,
@@ -336,11 +389,15 @@ export function getCapabilityMcpTools(
 export function getCapabilityMcpToolsByteSize(
   server: CapabilityMcpServerKind,
   workRoleOrPolicy: WorkToolPolicyInput = 'orchestrator',
+  skillsEnableRun = true,
 ): number {
   if (server === 'metis-work') {
     return measureWorkMcpToolsBytes(workRoleOrPolicy, { format: 'mcp_envelope' })
   }
-  return Buffer.byteLength(JSON.stringify(getCapabilityMcpTools(server)), 'utf8')
+  return Buffer.byteLength(
+    JSON.stringify(getCapabilityMcpTools(server, workRoleOrPolicy, skillsEnableRun)),
+    'utf8',
+  )
 }
 
 function truncateUtf8Safe(text: string, maxBytes: number): string {
@@ -454,10 +511,11 @@ export function parseCapabilityMcpShimArgs(
     rawServer !== 'metis-search' &&
     rawServer !== 'metis-agents' &&
     rawServer !== 'metis-config' &&
-    rawServer !== 'metis-work'
+    rawServer !== 'metis-work' &&
+    rawServer !== 'metis-skills'
   ) {
     throw new Error(
-      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal', 'metis-search', 'metis-agents', 'metis-config', or 'metis-work'`,
+      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal', 'metis-search', 'metis-agents', 'metis-config', 'metis-work', or 'metis-skills'`,
     )
   }
   return { server: rawServer }
@@ -475,6 +533,8 @@ function endpointSubpathForServer(server: CapabilityMcpServerKind): string {
       return 'config'
     case 'metis-work':
       return 'work'
+    case 'metis-skills':
+      return 'skills'
   }
 }
 
@@ -484,6 +544,7 @@ export function createCapabilityMcpShimDispatcher(
   const server = options.server
   const workRoleOrPolicy: WorkToolPolicyInput =
     options.workPolicy ?? options.workRole ?? 'explorer'
+  const skillsEnableRun = options.skillsEnableRun !== false
   const normalizedBaseUrl = options.baseUrl.replace(/\/+$/, '')
   const endpoint = `${normalizedBaseUrl}/${endpointSubpathForServer(server)}/call`
   const token = options.token
@@ -677,7 +738,7 @@ export function createCapabilityMcpShimDispatcher(
 
       case 'tools/list':
         return resultResponse(id, {
-          tools: getCapabilityMcpTools(server, workRoleOrPolicy),
+          tools: getCapabilityMcpTools(server, workRoleOrPolicy, skillsEnableRun),
         })
 
       case 'tools/call':
@@ -952,6 +1013,7 @@ export async function runCapabilityMcpShimCli(
   try {
     const workRole = parseWorkMcpRoleEnv(env.METIS_WORK_MCP_ROLE)
     const workPolicy = parseWorkToolPolicyEnv(env.METIS_WORK_TOOL_POLICY)
+    const skillsEnableRun = env.METIS_SKILLS_ENABLE_RUN === '1'
     const dispatcher = createCapabilityMcpShimDispatcher({
       server: parsedArgs.server,
       baseUrl,
@@ -959,6 +1021,7 @@ export async function runCapabilityMcpShimCli(
       ...(parsedArgs.server === 'metis-work'
         ? { workRole, ...(workPolicy ? { workPolicy } : {}) }
         : {}),
+      ...(parsedArgs.server === 'metis-skills' ? { skillsEnableRun } : {}),
       fetchImpl: deps.fetchImpl,
     })
     await serveCapabilityMcpStdio({

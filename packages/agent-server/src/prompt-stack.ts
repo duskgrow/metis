@@ -2,6 +2,7 @@ import {
   METIS_ROLE_ARCHETYPES,
   resolveCanonicalRoleId,
   resolveMetisRoleArchetype,
+  type HostSessionOrigin,
   type MetisRoleArchetype,
   type MetisRoleSpec,
 } from '@metis/protocol'
@@ -30,6 +31,7 @@ export interface ComposeMetisPromptStackInput {
   readonly delegationContext?: MetisPromptDelegationContext
   readonly modelId?: string
   readonly brandName?: string
+  readonly origin?: HostSessionOrigin
   readonly includeIdentity?: boolean
 }
 
@@ -296,6 +298,7 @@ function buildLayer2BRuntimeBoundaries(
   role: MetisRoleSpec,
   availableRoles?: readonly MetisRoleSpec[],
   delegationContext?: MetisPromptDelegationContext,
+  origin?: HostSessionOrigin,
 ): string {
   const blocks: string[] = []
 
@@ -426,6 +429,21 @@ function buildLayer2BRuntimeBoundaries(
     }
   }
 
+  if (origin !== 'sidecar') {
+    const skillLines: string[] = [
+      '<SKILL_PROTOCOL>',
+      '- Authoritative skills for your role appear in `<available_skills>` inside `<METIS_EXECUTION_CONTEXT>`; ignore any legacy engine `<skills>` blocks.',
+      '- Call `skill_load({ name, resource_path? })` on demand before applying a relevant skill or reading its `references/` files.',
+      '- Call `skill_run({ name, script, args? })` for bundled `scripts/*` of allowed skills (trusted scripts run directly without shell expansion).',
+    ]
+    const recommended = role.dispatch?.recommendedSkills
+    if (recommended && recommended.length > 0) {
+      skillLines.push(`- Recommended Skills for this role: ${recommended.join(', ')}`)
+    }
+    skillLines.push('</SKILL_PROTOCOL>')
+    blocks.push(skillLines.join('\n'))
+  }
+
   return blocks.join('\n\n')
 }
 
@@ -462,6 +480,7 @@ export function composeMetisPromptStack(
     input.role,
     input.availableRoles,
     input.delegationContext,
+    input.origin,
   )
   if (boundaries.length > 0) {
     sections.push({

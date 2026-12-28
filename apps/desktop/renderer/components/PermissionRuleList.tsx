@@ -21,6 +21,7 @@ const PROTECTED_CONFIG_WRITE_OPS = [
   "write_role",
   "write_permissions",
   "write_env",
+  "write_skill",
 ] as const;
 
 function configOpPatternMatches(pattern: string, op: string): boolean {

@@ -42,6 +42,52 @@ import type {
   MetisShellDialect,
   MetisShellSetting,
   MetisUpdateEnvSettingsRequest,
+  AgentSkillDialect,
+  AgentSkillFrontmatter,
+  AgentSkillInvocationPolicy,
+  MetisShadowedSkill,
+  MetisSkillDeclaredRequirements,
+  MetisSkillDetail,
+  MetisSkillDiagnostic,
+  MetisSkillInlineCommand,
+  MetisSkillLlmAuditFinding,
+  MetisSkillLlmAuditReport,
+  MetisSkillLockEntry,
+  MetisSkillResourceFile,
+  MetisSkillRiskFinding,
+  MetisSkillRiskLevel,
+  MetisSkillRiskSeverity,
+  MetisSkillScope,
+  MetisSkillScriptEntry,
+  MetisSkillSecurityAudit,
+  MetisSkillSourceType,
+  MetisSkillSummary,
+  MetisSkillTrustRecord,
+  MetisSkillTrustStatus,
+  RuntimeLocalSkillCandidate,
+  RuntimeSkillAuditRequest,
+  RuntimeSkillAuditResponse,
+  RuntimeSkillCheckUpdatesRequest,
+  RuntimeSkillCheckUpdatesResponse,
+  RuntimeSkillDeleteResponse,
+  RuntimeSkillDiscoverLocalRequest,
+  RuntimeSkillDiscoverLocalResponse,
+  RuntimeSkillGetResponse,
+  RuntimeSkillInstallApplyRequest,
+  RuntimeSkillInstallApplyResponse,
+  RuntimeSkillInstallPreviewCandidate,
+  RuntimeSkillInstallPreviewRequest,
+  RuntimeSkillInstallPreviewResponse,
+  RuntimeSkillInstallTrustSelection,
+  RuntimeSkillMutateRequest,
+  RuntimeSkillMutateResponse,
+  RuntimeSkillsListResponse,
+  RuntimeSkillUpdateApplyRequest,
+  RuntimeSkillUpdateApplyResponse,
+  RuntimeSkillUpdateFileDiff,
+  RuntimeSkillUpdatePreviewRequest,
+  RuntimeSkillUpdatePreviewResponse,
+  RuntimeSkillUpdateStatusEntry,
 } from "@metis/protocol";
 import type {
   HostAuthTerminalResponse,
@@ -404,6 +450,52 @@ export type {
   MetisShellDialect,
   MetisShellSetting,
   MetisUpdateEnvSettingsRequest,
+  AgentSkillDialect,
+  AgentSkillFrontmatter,
+  AgentSkillInvocationPolicy,
+  MetisShadowedSkill,
+  MetisSkillDeclaredRequirements,
+  MetisSkillDetail,
+  MetisSkillDiagnostic,
+  MetisSkillInlineCommand,
+  MetisSkillLlmAuditFinding,
+  MetisSkillLlmAuditReport,
+  MetisSkillLockEntry,
+  MetisSkillResourceFile,
+  MetisSkillRiskFinding,
+  MetisSkillRiskLevel,
+  MetisSkillRiskSeverity,
+  MetisSkillScope,
+  MetisSkillScriptEntry,
+  MetisSkillSecurityAudit,
+  MetisSkillSourceType,
+  MetisSkillSummary,
+  MetisSkillTrustRecord,
+  MetisSkillTrustStatus,
+  RuntimeLocalSkillCandidate,
+  RuntimeSkillAuditRequest,
+  RuntimeSkillAuditResponse,
+  RuntimeSkillCheckUpdatesRequest,
+  RuntimeSkillCheckUpdatesResponse,
+  RuntimeSkillDeleteResponse,
+  RuntimeSkillDiscoverLocalRequest,
+  RuntimeSkillDiscoverLocalResponse,
+  RuntimeSkillGetResponse,
+  RuntimeSkillInstallApplyRequest,
+  RuntimeSkillInstallApplyResponse,
+  RuntimeSkillInstallPreviewCandidate,
+  RuntimeSkillInstallPreviewRequest,
+  RuntimeSkillInstallPreviewResponse,
+  RuntimeSkillInstallTrustSelection,
+  RuntimeSkillMutateRequest,
+  RuntimeSkillMutateResponse,
+  RuntimeSkillsListResponse,
+  RuntimeSkillUpdateApplyRequest,
+  RuntimeSkillUpdateApplyResponse,
+  RuntimeSkillUpdateFileDiff,
+  RuntimeSkillUpdatePreviewRequest,
+  RuntimeSkillUpdatePreviewResponse,
+  RuntimeSkillUpdateStatusEntry,
 };
 
 export type {
@@ -1259,6 +1351,107 @@ export interface RendererBridge {
     ok: boolean;
     id?: string;
     revertedToBuiltin?: boolean;
+    error?: string;
+  }>;
+  listSkills?(
+    nodeId: string,
+    query?: {
+      readonly cwd?: string;
+      readonly roleId?: string;
+      readonly includeDisabled?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    skills: readonly MetisSkillSummary[];
+    shadowed?: readonly MetisShadowedSkill[];
+    diagnostics?: readonly MetisSkillDiagnostic[];
+    catalogDigest?: string;
+    supported?: boolean;
+    error?: string;
+  }>;
+  getSkill?(
+    nodeId: string,
+    query: { readonly name: string; readonly cwd?: string },
+  ): Promise<{
+    ok: boolean;
+    skill?: MetisSkillDetail;
+    error?: string;
+  }>;
+  mutateSkill?(
+    nodeId: string,
+    req: RuntimeSkillMutateRequest,
+  ): Promise<{
+    ok: boolean;
+    skill?: MetisSkillDetail;
+    error?: string;
+  }>;
+  deleteSkill?(
+    nodeId: string,
+    query: { readonly name: string; readonly cwd?: string },
+  ): Promise<{
+    ok: boolean;
+    name?: string;
+    deleted?: boolean;
+    error?: string;
+  }>;
+  previewInstallSkill?(
+    nodeId: string,
+    req: RuntimeSkillInstallPreviewRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: RuntimeSkillInstallPreviewResponse;
+    error?: string;
+  }>;
+  applyInstallSkill?(
+    nodeId: string,
+    req: RuntimeSkillInstallApplyRequest,
+  ): Promise<{
+    ok: boolean;
+    installed?: readonly MetisSkillDetail[];
+    error?: string;
+  }>;
+  checkSkillUpdates?(
+    nodeId: string,
+    req?: RuntimeSkillCheckUpdatesRequest,
+  ): Promise<{
+    ok: boolean;
+    checkedAt?: string;
+    entries: readonly RuntimeSkillUpdateStatusEntry[];
+    supported?: boolean;
+    error?: string;
+  }>;
+  previewSkillUpdate?(
+    nodeId: string,
+    req: RuntimeSkillUpdatePreviewRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: RuntimeSkillUpdatePreviewResponse;
+    error?: string;
+  }>;
+  applySkillUpdate?(
+    nodeId: string,
+    req: RuntimeSkillUpdateApplyRequest,
+  ): Promise<{
+    ok: boolean;
+    skill?: MetisSkillDetail;
+    error?: string;
+  }>;
+  discoverLocalSkills?(
+    nodeId: string,
+    req?: RuntimeSkillDiscoverLocalRequest,
+  ): Promise<{
+    ok: boolean;
+    candidates: readonly RuntimeLocalSkillCandidate[];
+    scannedRoots: readonly string[];
+    supported?: boolean;
+    error?: string;
+  }>;
+  auditSkill?(
+    nodeId: string,
+    req: RuntimeSkillAuditRequest,
+  ): Promise<{
+    ok: boolean;
+    audit?: MetisSkillSecurityAudit;
     error?: string;
   }>;
   getPermissionsBaseline?(

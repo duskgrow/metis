@@ -315,6 +315,17 @@ export type MetisConfigToolName = 'config_read' | 'config_propose'
 
 export type MetisWorkToolName = 'work_query' | 'work_mutate' | 'work_recall' | 'work_signal'
 
+export type MetisSkillsToolName = 'skill_load' | 'skill_run'
+
+export interface MetisSkillsServiceLike {
+  callTool(
+    ctx: MetisNativeToolCallContext,
+    tool: MetisSkillsToolName,
+    args: Record<string, unknown>,
+  ): Promise<MetisNativeToolResult>
+  shouldExposeSkillRun?(sessionId: string, cwd?: string): boolean
+}
+
 export interface MetisDelegationServiceLike {
   callTool(
     ctx: MetisNativeToolCallContext,
@@ -353,7 +364,10 @@ export interface MetisConfigServiceLike {
     tool: MetisConfigToolName,
     args: Record<string, unknown>,
   ): Promise<MetisNativeToolResult>
-  previewPropose?(args: Record<string, unknown>): MetisConfigProposePreview
+  previewPropose?(
+    args: Record<string, unknown>,
+    opts?: { readonly cwd?: string },
+  ): MetisConfigProposePreview
 }
 
 export interface MetisSessionPolicyProvider {
@@ -468,6 +482,7 @@ export interface DshAgentContextLike {
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
   readonly metisWorkService?: MetisWorkServiceLike
+  readonly metisSkillsService?: MetisSkillsServiceLike
   get?(serviceName: string): unknown
 }
 
@@ -490,6 +505,7 @@ export interface AgentBaseContextLike {
   readonly metisDelegationService?: MetisDelegationServiceLike
   readonly metisConfigService?: MetisConfigServiceLike
   readonly metisWorkService?: MetisWorkServiceLike
+  readonly metisSkillsService?: MetisSkillsServiceLike
   readonly agents?: { get?(sessionId: string): DshAgentLike | undefined }
   readonly workingDirectory?: { get?(session: unknown): unknown }
   readonly systemPrompt?: DshSystemPromptServiceLike
@@ -720,6 +736,14 @@ function isWorkServiceLike(value: unknown): value is MetisWorkServiceLike {
   )
 }
 
+function isSkillsServiceLike(value: unknown): value is MetisSkillsServiceLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly callTool?: unknown }).callTool === 'function'
+  )
+}
+
 function isWorkingDirectoryServiceLike(
   value: unknown,
 ): value is { readonly get: (session: unknown) => unknown } {
@@ -817,6 +841,21 @@ function resolveMetisWorkService(
     ctx,
     scope,
     isWorkServiceLike,
+  )
+}
+
+function resolveMetisSkillsService(
+  ctx: AgentBaseContextLike,
+  scope?: {
+    readonly metisSkillsService?: MetisSkillsServiceLike
+    get?(serviceName: string): unknown
+  },
+): MetisSkillsServiceLike | undefined {
+  return resolveOptionalService<MetisSkillsServiceLike>(
+    'metisSkillsService',
+    ctx,
+    scope,
+    isSkillsServiceLike,
   )
 }
 
@@ -1107,18 +1146,22 @@ const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = 
   {
     name: 'config_read',
     description:
-      'Read Metis host configuration (roles, a specific role, permissions baseline, or environment settings).',
+      'Read Metis host configuration (roles, a specific role, permissions baseline, environment settings, or managed Agent Skills).',
     parameters: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          enum: ['roles', 'role', 'permissions', 'env'],
+          enum: ['roles', 'role', 'permissions', 'env', 'skills', 'skill'],
           description: 'Configuration resource to read.',
         },
         role_id: {
           type: 'string',
           description: 'Role ID when target is "role".',
+        },
+        skill_name: {
+          type: 'string',
+          description: 'Skill name when target is "skill".',
         },
       },
       required: ['target'],
@@ -1128,43 +1171,50 @@ const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = 
       const record = readObjectRecord(args)
       const target = nonEmptyTrimmedString(record?.target)
       const roleId = nonEmptyTrimmedString(record?.role_id)
+      const skillName = nonEmptyTrimmedString(record?.skill_name)
       return {
         card: 'generic',
         kind: 'read',
         title:
           target === 'role' && roleId
             ? `Read role "${roleId}"`
-            : target
-              ? `Read config (${target})`
-              : 'Read configuration',
+            : target === 'skill' && skillName
+              ? `Read skill "${skillName}"`
+              : target
+                ? `Read config (${target})`
+                : 'Read configuration',
       }
     },
   },
   {
     name: 'config_propose',
     description:
-      'Propose a validated Metis configuration update (role, permissions, or env) for strict user diff approval before applying.',
+      'Propose a validated Metis configuration update (role, permissions, env, or user skill) for strict user diff approval before applying.',
     parameters: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          enum: ['role', 'permissions', 'env'],
+          enum: ['role', 'permissions', 'env', 'skill'],
           description: 'Configuration resource to update.',
         },
         action: {
           type: 'string',
-          enum: ['upsert', 'delete'],
+          enum: ['upsert', 'delete', 'set_enabled'],
           description: 'Mutation action to propose.',
         },
         role_id: {
           type: 'string',
           description: 'Target role ID when target is "role".',
         },
+        skill_name: {
+          type: 'string',
+          description: 'Target skill name when target is "skill".',
+        },
         data: {
           type: 'object',
           additionalProperties: true,
-          description: 'Configuration payload for upsert actions.',
+          description: 'Configuration payload for upsert or set_enabled actions.',
         },
         summary: {
           type: 'string',
@@ -1186,6 +1236,95 @@ const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = 
           (target && action
             ? `Propose config ${action} (${target})`
             : 'Propose configuration change'),
+      }
+    },
+  },
+]
+
+const METIS_SKILLS_TOOL_SPECS: readonly NativeToolSpec<MetisSkillsToolName>[] = [
+  {
+    name: 'skill_load',
+    description:
+      'Load a Metis Agent Skill body (SKILL.md) or a relative reference/asset file within that skill.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Skill name from <available_skills>.',
+        },
+        resource_path: {
+          type: 'string',
+          description: 'Optional relative path (e.g. references/guide.md) to read.',
+        },
+        offset: {
+          type: 'integer',
+          description: 'Optional byte offset when paginating a resource file.',
+        },
+        limit_bytes: {
+          type: 'integer',
+          description: 'Optional byte limit when paginating a resource file.',
+        },
+      },
+      required: ['name'],
+    },
+    concurrencySafe: true,
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const name = nonEmptyTrimmedString(record?.name)
+      const resourcePath = nonEmptyTrimmedString(record?.resource_path)
+      return {
+        card: 'generic',
+        kind: 'read',
+        title:
+          name && resourcePath
+            ? `Read skill resource "${name}/${resourcePath}"`
+            : name
+              ? `Load skill "${name}"`
+              : 'Load skill',
+      }
+    },
+  },
+  {
+    name: 'skill_run',
+    description:
+      'Execute a bundled script under scripts/ of an allowed Metis Agent Skill with shell:false argv isolation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Skill name.',
+        },
+        script: {
+          type: 'string',
+          description: 'Relative script path under scripts/ (e.g. scripts/run.py).',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Literal argv arguments passed without shell expansion.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Optional execution timeout in milliseconds.',
+        },
+      },
+      required: ['name', 'script'],
+    },
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const name = nonEmptyTrimmedString(record?.name)
+      const script = nonEmptyTrimmedString(record?.script)
+      return {
+        card: 'generic',
+        kind: 'execute',
+        title:
+          name && script ? `Run skill script "${name} · ${script}"` : 'Run skill script',
       }
     },
   },
@@ -1937,7 +2076,8 @@ export function apply(
     const args: Record<string, unknown> =
       parsedArgs !== undefined ? { ...parsedArgs } : {}
     try {
-      return configService.previewPropose(args)
+      const agentCwd = resolveAgentCwd(ctx, exec.agent)
+      return configService.previewPropose(args, agentCwd ? { cwd: agentCwd } : undefined)
     } catch (error) {
       return {
         valid: false,
@@ -2338,13 +2478,10 @@ export function apply(
             )
           }
         }
-      } else if (
-        deniedRaw &&
-        deniedRaw.length > 0 &&
-        typeof agentTools?.restrict === 'function'
-      ) {
+      } else if (typeof agentTools?.restrict === 'function') {
+        const mergedDenied = [...new Set([...(deniedRaw ?? []), 'skill', 'skill_search'])]
         const validDenied = filterRestrictableToolNames(
-          deniedRaw,
+          mergedDenied,
           agentTools,
           agent,
         )
@@ -2478,6 +2615,43 @@ export function apply(
                     agent,
                     (callCtx, tool, args) =>
                       workService.callTool(callCtx, tool, args),
+                  ),
+                )
+                if (typeof disposeTool === 'function') {
+                  disposerBucket.nativeTools.push(disposeTool as () => void)
+                }
+              } catch (error) {
+                safeLogWarn(
+                  ctx,
+                  `[metis-base] failed to register native tool "${spec.name}" for session "${sessionId}": ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                )
+              }
+            }
+          }
+
+          const skillsService = resolveMetisSkillsService(ctx, agent.ctx)
+          if (skillsService !== undefined) {
+            const sessionCwd = resolveAgentCwd(ctx, agent)
+            const allowSkillLoad = !deniedSet.has('skill_load')
+            const allowSkillRun =
+              !deniedSet.has('skill_run') &&
+              (skillsService.shouldExposeSkillRun?.(sessionId, sessionCwd) === true ||
+                capabilitySet === undefined ||
+                capabilitySet.has('terminal.exec'))
+            for (const spec of METIS_SKILLS_TOOL_SPECS) {
+              if (spec.name === 'skill_load' && !allowSkillLoad) continue
+              if (spec.name === 'skill_run' && !allowSkillRun) continue
+              try {
+                const disposeTool = agentTools.register(
+                  buildNativeToolDefinition(
+                    spec,
+                    ctx,
+                    sessionId,
+                    agent,
+                    (callCtx, tool, args) =>
+                      skillsService.callTool(callCtx, tool, args),
                   ),
                 )
                 if (typeof disposeTool === 'function') {

@@ -36,6 +36,7 @@ import {
   formatMetisInlineContextPart,
   mergeSubagentToolViewPayload,
   parseExecutionContextEnvelope,
+  parseExecutionContextEnvelopes,
   parseHostWorkContextDeliveryMode,
   parseWorkExecutionContextKind,
   sanitizeExecutionContextBody,
@@ -170,12 +171,18 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
     assert.equal(parseHostSessionOrigin('sidecar'), 'sidecar')
     assert.equal(parseHostSessionOrigin(' SUBAGENT '), 'subagent')
     assert.equal(parseHostSessionOrigin('chief'), undefined)
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 31)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 37)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
       mcpCatalog: '/api/metis/runtime/mcp',
       roles: '/api/metis/runtime/roles',
+      skills: '/api/metis/runtime/skills',
+      skillsInstall: '/api/metis/runtime/skills/install',
+      skillsCheckUpdates: '/api/metis/runtime/skills/check-updates',
+      skillsUpdate: '/api/metis/runtime/skills/update',
+      skillsDiscoverLocal: '/api/metis/runtime/skills/discover-local',
+      skillsAudit: '/api/metis/runtime/skills/audit',
       permissionsBaseline: '/api/metis/runtime/permissions',
       envSettings: '/api/metis/runtime/env-settings',
       fastModel: '/api/metis/runtime/fast-model',
@@ -2230,6 +2237,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'metis-search',
       'metis-agents',
       'metis-config',
+      'metis-skills',
     ])
     assert.equal(MCP_SYNTHETIC_INPUT_KEYS.has('toolSummary'), true)
     assert.equal(METIS_MCP_SEMANTIC_KINDS.length, 12)
@@ -2580,5 +2588,31 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     const wrapped = wrapMetisUserMessageEnvelope(literalUser)
     assert.equal(unwrapMetisUserMessageEnvelope(wrapped), literalUser)
     assert.equal(unwrapMetisUserMessageEnvelope('no wrapper here'), 'no wrapper here')
+
+    // R4-F01: single-envelope parser must reject concatenated envelopes; multi-envelope parser splits cleanly
+    const skillsCatEnv = formatExecutionContextEnvelope({
+      kind: 'skills_catalog',
+      body: '<available_skills><skill><name>review</name></skill></available_skills>',
+    })
+    const skillInvEnv = formatExecutionContextEnvelope({
+      kind: 'skill_invocation',
+      skill: 'review',
+      body: '<SKILL_INVOCATION name="review">Inspect diff</SKILL_INVOCATION>',
+    })
+    const concatenated = `${skillsCatEnv}\n\n${skillInvEnv}`
+    assert.equal(
+      parseExecutionContextEnvelope(concatenated),
+      undefined,
+      'parseExecutionContextEnvelope must not swallow a second envelope into body',
+    )
+    const multiParsed = parseExecutionContextEnvelopes(concatenated)
+    assert.equal(multiParsed.length, 2)
+    assert.equal(multiParsed[0]?.kind, 'skills_catalog')
+    assert.equal(multiParsed[1]?.kind, 'skill_invocation')
+    assert.equal(multiParsed[1]?.skill, 'review')
+    assert.deepEqual(
+      parseExecutionContextEnvelopes(`${skillsCatEnv}\nstray user text\n${skillInvEnv}`),
+      [],
+    )
   })
 })

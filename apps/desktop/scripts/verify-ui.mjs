@@ -551,6 +551,36 @@ async function verifyInteractiveSmoke(page, baseUrl) {
       return document.documentElement.scrollWidth > document.documentElement.clientWidth || Boolean(body && body.scrollWidth > body.clientWidth + 1)
     })
     if (rolesEditOverflow) assertions.push('horizontal overflow detected on Settings 角色与权限 inline edit view')
+
+    // Settings 技能 tab (Master-Detail + in-place install preview, zero nested modals, zero raw <select>)
+    await settings.locator('.settings-nav-item', { hasText: /^技能$/ }).click()
+    await settings.locator('[data-testid="settings-skills-tab"]').waitFor({ state: 'visible', timeout: 5000 })
+    await settings.locator('[data-testid="skill-list-item-firecrawl-search"]').waitFor({ state: 'visible', timeout: 5000 })
+    await settings.locator('[data-testid="skill-list-item-firecrawl-search"] .st-skills-item-main').click()
+    await settings.locator('[data-testid="skill-audit-card"]').waitFor({ state: 'visible', timeout: 5000 })
+    const skillsJargon = findBannedJargonInText((await settings.textContent()) ?? '')
+    if (skillsJargon.length > 0) assertions.push(`settings 技能 tab leaked banned copy: ${skillsJargon.join(', ')}`)
+    const skillsDetailCheck = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="settings-skills-tab"]')
+      const rawSelects = root ? root.querySelectorAll('select').length : 0
+      const overflow =
+        document.documentElement.scrollWidth > document.documentElement.clientWidth ||
+        Boolean(root && root.scrollWidth > root.clientWidth + 1)
+      return { rawSelects, overflow }
+    })
+    if (skillsDetailCheck.rawSelects > 0) assertions.push('raw <select> detected on Settings 技能 tab')
+    if (skillsDetailCheck.overflow) assertions.push('horizontal overflow detected on Settings 技能 tab')
+
+    // In-place install preview flow (zero nested modal)
+    await settings.locator('[data-testid="skills-install-menu-btn"]').click()
+    await page.locator('[data-testid="skills-menu-install-source"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="skills-menu-install-source"]').click()
+    await settings.locator('[data-testid="skill-source-input"]').fill('demo/skills#sample')
+    await settings.locator('[data-testid="skill-source-preview-btn"]').click()
+    await settings.locator('[data-testid="skill-install-preview-pane"]').waitFor({ state: 'visible', timeout: 5000 })
+    const previewJargon = findBannedJargonInText((await settings.textContent()) ?? '')
+    if (previewJargon.length > 0) assertions.push(`settings 技能 install preview leaked banned copy: ${previewJargon.join(', ')}`)
+
     await settings.locator('.settings-nav-item', { hasText: /^环境$/ }).click()
     await settings.locator('[data-testid="settings-environment-tab"]').waitFor({ state: 'visible', timeout: 5000 })
     const envOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)

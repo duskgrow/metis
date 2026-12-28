@@ -25,6 +25,10 @@
     "./work": {
       "types": "./dist/work.d.ts",
       "default": "./dist/work.js"
+    },
+    "./skills": {
+      "types": "./dist/skills.d.ts",
+      "default": "./dist/skills.js"
     }
   },
   "scripts": {
