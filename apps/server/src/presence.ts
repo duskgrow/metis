@@ -136,11 +136,18 @@ export function readServerPresence(metisHome: string): ServerPresenceFile | null
   }
 }
 
-/** Atomically write the presence file (temp file + rename, overwriting any stale file). */
+/** Atomically write the presence file (temp file + rename, overwriting any stale file).
+ * Returns false without touching the file when another live process owns it. */
 export function writeServerPresence(
   metisHome: string,
   payload: ServerPresenceFile,
-): void {
+  options?: { readonly isProcessAlive?: (pid: number) => boolean },
+): boolean {
+  const existing = readServerPresence(metisHome);
+  const isAlive = options?.isProcessAlive ?? isProcessAlivePid;
+  if (existing && existing.pid !== payload.pid && isAlive(existing.pid)) {
+    return false;
+  }
   const hostDir = join(metisHome, "host");
   mkdirSync(hostDir, { recursive: true });
   const tmp = join(hostDir, SERVER_PRESENCE_TMP_FILENAME);
@@ -149,14 +156,35 @@ export function writeServerPresence(
     mode: 0o600,
   });
   renameSync(tmp, join(hostDir, SERVER_PRESENCE_FILENAME));
+  return true;
 }
 
-/** Remove the presence file; missing files are a no-op (idempotent cleanup). */
-export function removeServerPresence(metisHome: string): void {
+/** Best-effort process liveness check shared by presence ownership guards. */
+export function isProcessAlivePid(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
-    unlinkSync(serverPresencePath(metisHome));
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Remove the presence file only when it belongs to `expectedPid`; missing files are a no-op. */
+export function removeServerPresence(
+  metisHome: string,
+  expectedPid: number = process.pid,
+): boolean {
+  const path = serverPresencePath(metisHome);
+  if (!existsSync(path)) return false;
+  const existing = readServerPresence(metisHome);
+  if (!existing || existing.pid !== expectedPid) return false;
+  try {
+    unlinkSync(path);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
   }
 }
 
@@ -168,8 +196,9 @@ export function removeServerPresence(metisHome: string): void {
 export function registerServerPresenceCleanup(
   ctx: ServerPresenceContext,
   metisHome: string,
+  expectedPid: number = process.pid,
 ): void {
-  ctx.effect?.(() => () => removeServerPresence(metisHome));
+  ctx.effect?.(() => () => removeServerPresence(metisHome, expectedPid));
 }
 
 function readServerOrigin(ctx: ServerPresenceContext): string | undefined {
@@ -214,12 +243,14 @@ export interface ServerPresenceEnsureOptions {
   readonly startedAt?: string;
   readonly originTimeoutMs?: number;
   readonly originPollMs?: number;
+  readonly isProcessAlive?: (pid: number) => boolean;
 }
 
 /**
  * Wait for the HTTP server to listen, write the presence file with the actual
  * bound host and port, and hook its removal to graceful shutdown. Returns `false`
- * (and writes nothing) when no listener origin ever became available.
+ * (and writes nothing) when no listener origin ever became available or when
+ * another live server already owns the presence file.
  */
 export async function ensureServerPresence(
   metisHome: string,
@@ -244,18 +275,24 @@ export async function ensureServerPresence(
         ? 443
         : 80;
   const kind = options.kind ?? "persistent";
-  writeServerPresence(metisHome, {
-    nodeId: options.nodeId,
-    pid: options.pid ?? process.pid,
-    host: resolvedHost,
-    port: resolvedPort,
-    kind,
-    ownerDeviceId:
-      kind === "persistent" ? null : (options.ownerDeviceId ?? null),
-    hubUrl: options.hubUrl ?? null,
-    version: options.version ?? METIS_VERSION,
-    startedAt: options.startedAt ?? new Date().toISOString(),
-  });
-  registerServerPresenceCleanup(ctx, metisHome);
+  const pid = options.pid ?? process.pid;
+  const written = writeServerPresence(
+    metisHome,
+    {
+      nodeId: options.nodeId,
+      pid,
+      host: resolvedHost,
+      port: resolvedPort,
+      kind,
+      ownerDeviceId:
+        kind === "persistent" ? null : (options.ownerDeviceId ?? null),
+      hubUrl: options.hubUrl ?? null,
+      version: options.version ?? METIS_VERSION,
+      startedAt: options.startedAt ?? new Date().toISOString(),
+    },
+    options.isProcessAlive ? { isProcessAlive: options.isProcessAlive } : undefined,
+  );
+  if (!written) return false;
+  registerServerPresenceCleanup(ctx, metisHome, pid);
   return true;
 }

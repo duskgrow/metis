@@ -321,7 +321,7 @@ export async function finalizeServerReadiness(
     });
     if (!presenceWritten) {
       logger.warn(
-        "[metis-server] presence: HTTP origin unavailable after boot; skipping presence file",
+        "[metis-server] presence: skipped presence file (listener origin unavailable or another live server owns it)",
       );
     }
   } catch (error) {

@@ -247,6 +247,7 @@ test("PrivateLocalServerManager reuses live external server without spawning or 
         currentPid: 1,
         isPidAlive: () => externalAlive,
       }),
+    isPidAlive: () => externalAlive,
   });
 
   try {
@@ -302,6 +303,67 @@ test("PrivateLocalServerManager reuses live external server without spawning or 
     await manager.stopAndWait();
     serverA.close();
     serverB.close();
+    if (prevLog === undefined) delete process.env.FAKE_REUSE_LOG;
+    else process.env.FAKE_REUSE_LOG = prevLog;
+    safeRemoveTree(dir);
+  }
+});
+
+test("PrivateLocalServerManager refuses to spawn embedded server while recorded local server pid is alive but unhealthy", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-refuse-spawn-"));
+  const scriptPath = join(dir, "fake-embedded.mjs");
+  const logFile = join(dir, "spawns.log");
+  writeFileSync(scriptPath, FAKE_EMBEDDED_SERVER, "utf8");
+
+  const prevLog = process.env.FAKE_REUSE_LOG;
+  process.env.FAKE_REUSE_LOG = logFile;
+  const presencePath = writePresence(dir, {
+    nodeId: "local-box",
+    pid: 42_424,
+    port: 4790,
+    kind: "persistent",
+    ownerDeviceId: null,
+    hubUrl: null,
+    version: "0.2.0",
+    startedAt: new Date().toISOString(),
+  });
+  const initialPresenceRaw = readFileSync(presencePath, "utf8");
+
+  let processAlive = true;
+  const manager = new PrivateLocalServerManager({
+    serverBinPath: scriptPath,
+    metisHome: dir,
+    runtimeExecutable: process.execPath,
+    host: "127.0.0.1",
+    port: 0,
+    startupTimeoutMs: 5_000,
+    // Simulate a transient /metis/health failure from the recorded server.
+    probeLocalServer: async () => undefined,
+    isPidAlive: () => processAlive,
+  });
+
+  try {
+    const state = await manager.start();
+    assert.equal(state.phase, "error");
+    assert.match(state.error ?? "", /alive but did not answer \/metis\/health/u);
+    assert.equal(state.pid, 42_424);
+    assert.equal(state.nodeId, "local-box");
+    assert.equal(existsSync(logFile), false, "must not spawn embedded server");
+    assert.equal(
+      readFileSync(presencePath, "utf8"),
+      initialPresenceRaw,
+      "must not clobber live server presence",
+    );
+
+    // Once the recorded server is actually gone, retrying falls back to embedded spawn.
+    processAlive = false;
+    const fallback = await manager.start();
+    assert.equal(fallback.phase, "ready");
+    assert.equal(fallback.reusedExternal, false);
+    assert.equal(fallback.mode, "embedded-private");
+    assert.equal(existsSync(logFile), true);
+  } finally {
+    await manager.stopAndWait();
     if (prevLog === undefined) delete process.env.FAKE_REUSE_LOG;
     else process.env.FAKE_REUSE_LOG = prevLog;
     safeRemoveTree(dir);

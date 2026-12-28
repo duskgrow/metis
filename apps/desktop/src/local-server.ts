@@ -11,7 +11,9 @@ import { DesktopConfigStore } from "./config-store.js";
 import {
   DEFAULT_LOCAL_HEALTH_IDENTITY_TIMEOUT_MS,
   fetchLocalHealthIdentity,
+  isPidAlive,
   probeLocalPersistentServer,
+  readLocalServerPresence,
   type LocalHealthIdentity,
   type LocalServerPresenceKind,
   type ProbedLocalServer,
@@ -88,6 +90,8 @@ export interface ManagedLocalNodeOptions {
     originUrl: string,
     timeoutMs: number,
   ) => Promise<LocalHealthIdentity | undefined>;
+  /** Optional process liveness override for deterministic fallback-guard tests. */
+  readonly isPidAlive?: (pid: number) => boolean;
 }
 
 const DEFAULT_STOP_TIMEOUT_MS = 3_000;
@@ -325,6 +329,29 @@ export class PrivateLocalServerManager extends EventEmitter {
         return;
       }
       this.emit("external-probe-complete", undefined);
+
+      // Never spawn a second server on a METIS_HOME whose recorded server is
+      // still alive but just failed /metis/health (slow boot, transient stall,
+      // concurrent restart): the embedded private server would clobber the
+      // live server's presence, profile links, and shared SQLite state.
+      const persistedPresence = readLocalServerPresence(metisHome);
+      const checkPidAlive = this.options.isPidAlive ?? isPidAlive;
+      if (
+        persistedPresence &&
+        persistedPresence.pid !== process.pid &&
+        checkPidAlive(persistedPresence.pid)
+      ) {
+        const message = `Local Metis server (pid ${String(persistedPresence.pid)}) is alive but did not answer /metis/health; refusing to spawn a second server on the same METIS_HOME`;
+        this.pushLog(`[metis-desktop] ${message}`);
+        finish({
+          phase: "error",
+          error: message,
+          pid: persistedPresence.pid,
+          nodeId: persistedPresence.nodeId,
+          nodeKind: persistedPresence.kind,
+        });
+        return;
+      }
 
       const runtime = resolveLocalServerExecutable({
         explicitExecutable: this.options.runtimeExecutable,

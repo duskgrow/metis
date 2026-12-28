@@ -242,6 +242,7 @@ test("stale presence is overwritten atomically once the origin becomes available
       nodeId: "fresh-node",
       originTimeoutMs: 1_000,
       originPollMs: 5,
+      isProcessAlive: () => false,
     });
 
     assert.equal(written, true);
@@ -261,6 +262,102 @@ test("stale presence is overwritten atomically once the origin becomes available
       existsSync(join(metisHome, "host", SERVER_PRESENCE_TMP_FILENAME)),
       false,
     );
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("presence write refuses to clobber another live server's record", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-presence-conflict-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    const foreign: ServerPresenceFile = {
+      nodeId: "persistent-node",
+      pid: 11111,
+      host: "127.0.0.1",
+      port: 4790,
+      kind: "persistent",
+      ownerDeviceId: null,
+      hubUrl: null,
+      version: "0.1.0",
+      startedAt: "2026-12-28T00:00:00.000Z",
+    };
+    assert.equal(writeServerPresence(metisHome, foreign), true);
+
+    const livePid = (pid: number) => pid === foreign.pid;
+    const refused = writeServerPresence(
+      metisHome,
+      { ...foreign, nodeId: "embedded-private", pid: 22222, kind: "private" },
+      { isProcessAlive: livePid },
+    );
+    assert.equal(refused, false);
+    assert.equal(readPresence(metisHome).nodeId, "persistent-node");
+    assert.equal(readPresence(metisHome).pid, foreign.pid);
+
+    const { ctx, disposers } = createFakeContext({
+      getOrigin: () => "http://127.0.0.1:5300",
+    });
+    const written = await ensureServerPresence(metisHome, ctx, {
+      nodeId: "embedded-private",
+      pid: 22222,
+      kind: "private",
+      isProcessAlive: livePid,
+    });
+    assert.equal(written, false);
+    assert.equal(disposers.length, 0, "no cleanup should be registered without ownership");
+    assert.equal(readPresence(metisHome).nodeId, "persistent-node");
+    assert.equal(readPresence(metisHome).pid, foreign.pid);
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("graceful dispose only removes a presence still owned by the disposing process", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-presence-owner-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    const { ctx, disposers } = createFakeContext({
+      getOrigin: () => "http://127.0.0.1:5301",
+    });
+    const firstPid = 11111;
+    const secondPid = 22222;
+    const written = await ensureServerPresence(metisHome, ctx, {
+      nodeId: "embedded-private",
+      pid: firstPid,
+      kind: "private",
+    });
+    assert.equal(written, true);
+    assert.equal(disposers.length, 1);
+
+    // Another server instance takes over presence while the first is shutting down.
+    assert.equal(
+      writeServerPresence(
+        metisHome,
+        {
+          nodeId: "persistent-node",
+          pid: secondPid,
+          host: "127.0.0.1",
+          port: 4790,
+          kind: "persistent",
+          ownerDeviceId: null,
+          hubUrl: null,
+          version: "0.1.0",
+          startedAt: "2026-12-28T00:00:00.000Z",
+        },
+        { isProcessAlive: () => false },
+      ),
+      true,
+    );
+
+    for (const dispose of disposers) dispose();
+    assert.equal(existsSync(serverPresencePath(metisHome)), true);
+    assert.equal(readPresence(metisHome).pid, secondPid);
+    assert.equal(readPresence(metisHome).nodeId, "persistent-node");
+
+    assert.equal(removeServerPresence(metisHome, firstPid), false);
+    assert.equal(existsSync(serverPresencePath(metisHome)), true);
+    assert.equal(removeServerPresence(metisHome, secondPid), true);
+    assert.equal(existsSync(serverPresencePath(metisHome)), false);
   } finally {
     safeRemoveTree(tempDir);
   }
