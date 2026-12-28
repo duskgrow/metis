@@ -829,3 +829,100 @@ export function resolveWorkWorktreeContext(params: {
 
   return null;
 }
+
+export type WorkIntegrationConflictKind =
+  | "contract_drift_failed"
+  | "merge_conflict"
+  | "fast_forward_failed";
+
+export interface WorkIntegrationConflictInfo {
+  readonly kind: WorkIntegrationConflictKind;
+  readonly targetBranch?: string;
+  readonly conflictPaths: readonly string[];
+  readonly driftPaths: readonly string[];
+  readonly reason?: string;
+  readonly stderr?: string;
+  readonly summary?: string;
+  readonly attempts?: number;
+}
+
+/**
+ * Parse and classify `traits.integrationConflict` / `liveExecution.state === 'merge_conflict'`
+ * so Desktop surfaces distinguish shared contract drift verification failures from actual
+ * Git merge conflicts and fast-forward landing errors.
+ */
+export function resolveWorkIntegrationConflictInfo(
+  work: Pick<WorkRecordDto, "status" | "traits" | "liveExecution"> | null | undefined,
+): WorkIntegrationConflictInfo | null {
+  if (!work) return null;
+  const raw =
+    work.traits?.integrationConflict &&
+    typeof work.traits.integrationConflict === "object" &&
+    !Array.isArray(work.traits.integrationConflict)
+      ? (work.traits.integrationConflict as Record<string, unknown>)
+      : null;
+
+  const isLiveConflict = work.liveExecution?.state === "merge_conflict";
+  if (!raw && !(work.status === "review" && isLiveConflict)) {
+    return null;
+  }
+
+  const targetBranch =
+    typeof raw?.targetBranch === "string" && raw.targetBranch.trim().length > 0
+      ? raw.targetBranch.trim()
+      : undefined;
+  const conflictPaths = Array.isArray(raw?.conflictPaths)
+    ? raw.conflictPaths.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  const driftPaths = Array.isArray(raw?.driftPaths)
+    ? raw.driftPaths.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  const reason =
+    typeof raw?.reason === "string" && raw.reason.trim().length > 0
+      ? raw.reason.trim()
+      : undefined;
+  const stderr =
+    typeof raw?.stderr === "string" && raw.stderr.trim().length > 0
+      ? raw.stderr.trim()
+      : undefined;
+  const summary =
+    typeof raw?.summary === "string" && raw.summary.trim().length > 0
+      ? raw.summary.trim()
+      : typeof work.liveExecution?.summary === "string" &&
+          work.liveExecution.summary.trim().length > 0
+        ? work.liveExecution.summary.trim()
+        : undefined;
+  const attempts =
+    typeof raw?.attempts === "number" && Number.isFinite(raw.attempts)
+      ? Math.max(0, Math.trunc(raw.attempts))
+      : undefined;
+
+  let kind: WorkIntegrationConflictKind;
+  if (
+    reason === "contract_drift_failed" ||
+    (conflictPaths.length === 0 && driftPaths.length > 0 && reason !== "merge_conflict")
+  ) {
+    kind = "contract_drift_failed";
+  } else if (conflictPaths.length > 0) {
+    kind = "merge_conflict";
+  } else if (reason === "merge_conflict") {
+    kind = "fast_forward_failed";
+  } else {
+    kind = "merge_conflict";
+  }
+
+  return {
+    kind,
+    ...(targetBranch ? { targetBranch } : {}),
+    conflictPaths,
+    driftPaths,
+    ...(reason ? { reason } : {}),
+    ...(stderr ? { stderr } : {}),
+    ...(summary ? { summary } : {}),
+    ...(attempts !== undefined ? { attempts } : {}),
+  };
+}

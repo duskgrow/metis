@@ -210,6 +210,7 @@ import {
   type WorkToolPolicySpec,
   type WorkspaceMount,
 } from '@metis/work-core'
+import { EnvSettingsStore } from './env-settings.ts'
 import {
   FastDecisionError,
   MAX_DECISION_TIMEOUT_MS,
@@ -224,13 +225,18 @@ import {
   type PreparedTurnExecutionContext,
   type WorkSessionExecutionBridge,
 } from './host-runtime.ts'
-import { expandHostCwd, resolveHostCommandEnv } from './host-runtime-env.ts'
+import {
+  appendNixProfileFallbackPaths,
+  expandHostCwd,
+  resolveHostCommandEnv,
+} from './host-runtime-env.ts'
 import type {
   DelegationChildLifecycleEvent,
   DelegationWorkBinderLike,
 } from './metis-delegation-service.ts'
 import type { MetisFileArtifactStore } from './metis-file-artifact-store.ts'
 import { resolveCanonicalPath } from './permission-policy.ts'
+import { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 import type {
@@ -266,6 +272,7 @@ import { WorkLeaseCoordinator, type WorkLeaseGitServiceLike } from './work-lease
 import {
   WorkInPlaceCommitError,
   WorkIntegrationQueue,
+  type VerifyContractDriftContext,
 } from './work-integration-queue.ts'
 import {
   WorkLifecycleReactor,
@@ -356,11 +363,180 @@ export type SidecarAskRunner = (
   ctx: SidecarAskRunnerContext,
 ) => Promise<{ readonly contentMd: string; readonly modelLabel?: string }>
 
+export interface ContractTypecheckExecOptions {
+  readonly cwd: string
+  readonly env: NodeJS.ProcessEnv
+  readonly timeoutMs: number
+}
+
+export interface ContractTypecheckExecResult {
+  readonly ok: boolean
+  readonly stdout: string
+  readonly stderr: string
+  readonly errorMessage?: string
+}
+
+export type ContractTypecheckExecutor = (
+  cmd: string,
+  args: readonly string[],
+  options: ContractTypecheckExecOptions,
+) => Promise<ContractTypecheckExecResult>
+
+const CONTRACT_DRIFT_STRIPPED_ENV_KEYS = [
+  'DIRENV_DIR',
+  'DIRENV_FILE',
+  'DIRENV_WATCHES',
+  'DIRENV_DIFF',
+  'PWD',
+] as const
+
+export interface ResolveContractDriftCommandEnvOptions {
+  readonly checkoutPath: string
+  readonly repoRoot?: string
+  readonly envSettingsStore?: Pick<EnvSettingsStore, 'getSettings'>
+  readonly projectEnvResolver?: Pick<ProjectEnvResolver, 'resolveProjectEnv'>
+  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly platform?: NodeJS.Platform
+  readonly homeDir?: string
+  readonly userShellPathResolver?: () => Promise<string | undefined>
+  readonly pathExists?: (candidate: string) => boolean
+}
+
+function readNormalizedEnvPath(env: NodeJS.ProcessEnv): string | undefined {
+  if (typeof env.PATH === 'string') return env.PATH
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH' && typeof env[k] === 'string')
+  return key ? env[key] : undefined
+}
+
+function writeNormalizedEnvPath(env: NodeJS.ProcessEnv, value: string): void {
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH' && key !== 'PATH') {
+      delete env[key]
+    }
+  }
+  env.PATH = value
+}
+
+/**
+ * Resolve the subprocess environment for Refinery `verifyContractDrift` (`typecheck`).
+ *
+ * Layered resolution guarantees NixOS / direnv / custom shell toolchains work even when
+ * the isolated checkout lives inside `<METIS_HOME>/worktrees/...` (where `ProjectEnvResolver`
+ * intentionally skips `.envrc` and the user has only run `direnv allow` in the main `repoRoot`):
+ * 1. User configured login shell `PATH` (`MetisEnvSettings.shell`) + tail-appended POSIX Nix profile paths;
+ * 2. `ProjectEnvResolver.resolveProjectEnv({ cwd: checkoutPath, baseEnv })`;
+ * 3. If `direnvActive === false` and a distinct `repoRoot` is provided, fall back to
+ *    `ProjectEnvResolver.resolveProjectEnv({ cwd: repoRoot, baseEnv })`;
+ * 4. Strip directory-coupled `DIRENV_*` & `PWD` keys so `typecheck` strictly targets `cwd: checkoutPath`.
+ */
+export async function resolveContractDriftCommandEnv(
+  options: ResolveContractDriftCommandEnvOptions,
+): Promise<NodeJS.ProcessEnv> {
+  const platform = options.platform ?? process.platform
+  const settings = options.envSettingsStore?.getSettings()
+  const rawShellOverride = settings?.shell?.trim()
+  const shellOverride =
+    rawShellOverride && rawShellOverride.toLowerCase() !== 'auto'
+      ? rawShellOverride
+      : undefined
+
+  // Seed POSIX Nix Profile fallback paths onto `baseEnv` BEFORE probing login shell PATH
+  // so bare `MetisEnvSettings.shell` names (e.g. `'zsh'` or `'fish'`) can be located under
+  // minimal NixOS `systemd --user` daemons without losing user login shell PATH entries.
+  const seededBaseEnv: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) }
+  const seededBasePath = appendNixProfileFallbackPaths(readNormalizedEnvPath(seededBaseEnv), {
+    platform,
+    homeDir: options.homeDir,
+    env: seededBaseEnv,
+    pathExists: options.pathExists,
+  })
+  if (seededBasePath) {
+    writeNormalizedEnvPath(seededBaseEnv, seededBasePath)
+  }
+
+  const hostEnv = await resolveHostCommandEnv({
+    baseEnv: seededBaseEnv,
+    platform,
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(shellOverride ? { shellOverride } : {}),
+    ...(options.userShellPathResolver
+      ? { userShellPathResolver: options.userShellPathResolver }
+      : {}),
+  }).catch(() => ({ ...seededBaseEnv }))
+
+  const hostPathWithNix = appendNixProfileFallbackPaths(readNormalizedEnvPath(hostEnv), {
+    platform,
+    homeDir: options.homeDir,
+    env: hostEnv,
+    pathExists: options.pathExists,
+  })
+  if (hostPathWithNix) {
+    writeNormalizedEnvPath(hostEnv, hostPathWithNix)
+  }
+
+  let effectiveEnv: NodeJS.ProcessEnv = hostEnv
+
+  if (options.projectEnvResolver) {
+    const normalizePathForCompare = (raw: string): string => {
+      const canon = canonicalizePathWithAncestors(raw)
+      return platform === 'win32' ? canon.toLowerCase() : canon
+    }
+
+    const checkoutRes = await options.projectEnvResolver
+      .resolveProjectEnv({
+        cwd: options.checkoutPath,
+        baseEnv: hostEnv,
+      })
+      .catch(() => null)
+
+    let chosenRes = checkoutRes
+    const trimmedRepoRoot = options.repoRoot?.trim()
+    if (
+      (!checkoutRes || !checkoutRes.direnvActive) &&
+      trimmedRepoRoot &&
+      normalizePathForCompare(trimmedRepoRoot) !== normalizePathForCompare(options.checkoutPath)
+    ) {
+      const repoRes = await options.projectEnvResolver
+        .resolveProjectEnv({
+          cwd: trimmedRepoRoot,
+          baseEnv: hostEnv,
+        })
+        .catch(() => null)
+      if (repoRes && (repoRes.direnvActive || !chosenRes)) {
+        chosenRes = repoRes
+      }
+    }
+
+    if (chosenRes?.env) {
+      effectiveEnv = chosenRes.env
+    }
+  }
+
+  const finalEnv: NodeJS.ProcessEnv = { ...effectiveEnv }
+  const finalPathWithNix = appendNixProfileFallbackPaths(readNormalizedEnvPath(finalEnv), {
+    platform,
+    homeDir: options.homeDir,
+    env: finalEnv,
+    pathExists: options.pathExists,
+  })
+  if (finalPathWithNix) {
+    writeNormalizedEnvPath(finalEnv, finalPathWithNix)
+  }
+
+  for (const key of CONTRACT_DRIFT_STRIPPED_ENV_KEYS) {
+    delete finalEnv[key]
+  }
+  return finalEnv
+}
+
 export interface MetisWorkServiceOptions {
   readonly metisHome: string
   readonly dataDir?: string
   readonly hostRuntime?: MetisWorkHostRuntimeLike
   readonly workspaceGitService?: MetisWorkWorkspaceGitServiceLike
+  readonly envSettingsStore?: Pick<EnvSettingsStore, 'getSettings'>
+  readonly projectEnvResolver?: Pick<ProjectEnvResolver, 'resolveProjectEnv'>
+  readonly execContractTypecheck?: ContractTypecheckExecutor
   readonly roleRegistry?: MetisRoleRegistry
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
   readonly listRegisteredWorkspaces?: () => readonly string[]
@@ -1413,6 +1589,8 @@ export class MetisWorkService {
   private staleRunsReconcileInFlight: Promise<number> | null = null
   private readonly pendingTriageTimers = new Set<ReturnType<typeof setImmediate>>()
   private readonly pendingTriageControllers = new Set<AbortController>()
+  private ownedEnvSettingsStore: EnvSettingsStore | null = null
+  private ownedProjectEnvResolver: ProjectEnvResolver | null = null
   private disposed = false
 
   constructor(options: MetisWorkServiceOptions) {
@@ -1547,7 +1725,11 @@ export class MetisWorkService {
           await this.reactor.checkParentRollup(kernel, updatedWork.id).catch(() => {})
         }
       },
-      verifyContractDrift: async (checkoutPath, driftedPaths) => {
+      verifyContractDrift: async (
+        checkoutPath: string,
+        driftedPaths: readonly string[],
+        context?: VerifyContractDriftContext,
+      ) => {
         const pkgPath = join(checkoutPath, 'package.json')
         if (!existsSync(pkgPath) || !existsSync(join(checkoutPath, 'node_modules'))) {
           return {
@@ -1572,29 +1754,65 @@ export class MetisWorkService {
         }
         const usePnpm = existsSync(join(checkoutPath, 'pnpm-lock.yaml'))
         const cmd = usePnpm ? (process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm') : (process.platform === 'win32' ? 'npm.cmd' : 'npm')
-        const env = await resolveHostCommandEnv().catch(() => ({ ...process.env }))
-        return new Promise((resolvePromise) => {
-          execFile(
-            cmd,
-            ['run', 'typecheck'],
-            {
-              cwd: checkoutPath,
-              timeout: 60_000,
-              maxBuffer: 4 * 1024 * 1024,
-              encoding: 'utf8',
-              windowsHide: true,
-              env,
-            },
-            (err, stdout, stderr) => {
-              if (!err) {
-                resolvePromise({ ok: true, summary: `${cmd} run typecheck passed after contract drift` })
-                return
-              }
-              const detail = (stderr || stdout || err.message || 'typecheck failed').trim().slice(0, 320)
-              resolvePromise({ ok: false, summary: `${cmd} run typecheck failed after contract drift: ${detail}` })
-            },
-          )
-        })
+        const { envSettingsStore, projectEnvResolver } = this.ensureContractDriftEnvServices()
+        const env = await resolveContractDriftCommandEnv({
+          checkoutPath,
+          repoRoot: context?.repoRoot,
+          envSettingsStore,
+          projectEnvResolver,
+          homeDir: this.options.homeDir,
+        }).catch(() => ({ ...process.env }))
+        const runExec: ContractTypecheckExecutor =
+          this.options.execContractTypecheck ??
+          ((command, args, execOpts) =>
+            new Promise((resolvePromise) => {
+              execFile(
+                command,
+                [...args],
+                {
+                  cwd: execOpts.cwd,
+                  timeout: execOpts.timeoutMs,
+                  maxBuffer: 4 * 1024 * 1024,
+                  encoding: 'utf8',
+                  windowsHide: true,
+                  shell: process.platform === 'win32',
+                  env: execOpts.env,
+                },
+                (err, stdout, stderr) => {
+                  resolvePromise({
+                    ok: !err,
+                    stdout: stdout ?? '',
+                    stderr: stderr ?? '',
+                    ...(err ? { errorMessage: err.message } : {}),
+                  })
+                },
+              )
+            }))
+        const execResult = await runExec(cmd, ['run', 'typecheck'], {
+          cwd: checkoutPath,
+          env,
+          timeoutMs: 60_000,
+        }).catch((err) => ({
+          ok: false,
+          stdout: '',
+          stderr: '',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }))
+        if (execResult.ok) {
+          return { ok: true, summary: `${cmd} run typecheck passed after contract drift` }
+        }
+        const detail = (
+          execResult.stderr ||
+          execResult.stdout ||
+          execResult.errorMessage ||
+          'typecheck failed'
+        )
+          .trim()
+          .slice(0, 320)
+        return {
+          ok: false,
+          summary: `${cmd} run typecheck failed after contract drift: ${detail}`,
+        }
       },
       detachCheckoutSessions: async (checkoutPath, logicalRoot) => {
         const normalizeComparePath = (raw: string): string => {
@@ -1639,6 +1857,34 @@ export class MetisWorkService {
   /** Return the host-owned single-flight VCS integration queue (Refinery). */
   getIntegrationQueue(): WorkIntegrationQueue {
     return this.integrationQueue
+  }
+
+  private ensureContractDriftEnvServices(): {
+    readonly envSettingsStore: Pick<EnvSettingsStore, 'getSettings'>
+    readonly projectEnvResolver: Pick<ProjectEnvResolver, 'resolveProjectEnv'>
+  } {
+    const envSettingsStore =
+      this.options.envSettingsStore ??
+      (this.ownedEnvSettingsStore ??= new EnvSettingsStore({ metisHome: this.metisHome }))
+    if (this.options.projectEnvResolver) {
+      return {
+        envSettingsStore,
+        projectEnvResolver: this.options.projectEnvResolver,
+      }
+    }
+    if (!this.ownedProjectEnvResolver) {
+      this.ownedProjectEnvResolver = new ProjectEnvResolver({
+        ...(envSettingsStore instanceof EnvSettingsStore
+          ? { envSettingsStore }
+          : { getSettings: () => envSettingsStore.getSettings() }),
+        metisHome: this.metisHome,
+        homeDir: this.options.homeDir,
+      })
+    }
+    return {
+      envSettingsStore,
+      projectEnvResolver: this.ownedProjectEnvResolver,
+    }
   }
 
   /** Return the VCS-agnostic ExecutionLease coordinator. */
@@ -2246,6 +2492,9 @@ export class MetisWorkService {
     this.hostExecutorDriver?.dispose()
     this.hostExecutorDriver = null
     this.activeAskProvider = null
+    this.ownedProjectEnvResolver?.dispose()
+    this.ownedProjectEnvResolver = null
+    this.ownedEnvSettingsStore = null
 
     if (this.kernel) {
       try {

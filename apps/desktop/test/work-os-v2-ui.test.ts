@@ -111,13 +111,18 @@ const { ConversationPane } = await import(
 );
 const {
   UNLABELED_ARTIFACT_STAGE,
+  WorkIntegrationStatusBanner,
   formatArtifactStageGroupLabel,
   getStageSectionOrder,
   normalizeArtifactsWithoutGuessing,
   requiresApproveFriction,
   resolveEffectiveMainlineStage,
   resolvePrimaryTopLevelSession,
+  resolveWorkStagePrimaryAction,
 } = await import("../renderer/components/WorkSharedSections.tsx");
+const { resolveWorkIntegrationConflictInfo } = await import(
+  "../renderer/components/work-view-utils.ts"
+);
 const { dispatchNodeRpc } = await import("../dist/node-rpc-dispatch.js");
 
 // Minimal DOM harness matching existing desktop component tests
@@ -7092,6 +7097,302 @@ test("in_place_commit Tier 2 three-surface UI: WorkItemHomeView, WorkStageDrawer
         .querySelector('[data-testid="work-inplace-files-toggle"]')
         ?.textContent?.includes("已选 1/1"),
     );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("WorkIntegrationStatusBanner, stage bar, and WorkLedgerView distinguish contract_drift_failed from real Git merge conflicts", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const now = "2026-12-28T15:30:00Z";
+  const makeReviewWork = (
+    id: WorkId,
+    title: string,
+    integrationConflict: Record<string, unknown>,
+  ): WorkRecordDto => ({
+    id,
+    title,
+    summary: title,
+    status: "review",
+    cadence: "once",
+    autonomy: "observe",
+    projectKey: "metis",
+    workspaceMountId: "mnt-1",
+    parentId: null,
+    livingSpec: "",
+    acceptance: ["verify"],
+    expectedOutputs: [],
+    traits: { integrationConflict },
+    liveExecution: {
+      state: "merge_conflict",
+      runId: "run-1",
+      sessionId: null,
+      roleId: null,
+      stage: "review",
+      stopReason: "merge_conflict",
+      summary: String(integrationConflict.summary ?? ""),
+      updatedAt: now,
+    },
+    revision: 2,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const driftWork = makeReviewWork("wrk_drift_ui" as WorkId, "契约漂移校验失败事项", {
+    targetBranch: "main",
+    conflictPaths: [],
+    driftPaths: ["packages/protocol/src/work.ts"],
+    attempts: 2,
+    reason: "contract_drift_failed",
+    stderr: "TS2322: Type mismatch",
+    summary: "主干契约漂移导致增量校验失败（packages/protocol/src/work.ts），需人工介入",
+    updatedAt: now,
+  });
+
+  const gitConflictWork = makeReviewWork("wrk_git_conflict_ui" as WorkId, "真实代码合并冲突事项", {
+    targetBranch: "main",
+    conflictPaths: ["packages/agent-server/src/work-http.ts"],
+    driftPaths: [],
+    attempts: 2,
+    reason: "merge_conflict",
+    stderr: "CONFLICT (content): Merge conflict in work-http.ts",
+    summary: "与 main 存在合并冲突（packages/agent-server/src/work-http.ts），已保留隔离环境现场",
+    updatedAt: now,
+  });
+
+  const ffFailedWork = makeReviewWork("wrk_ff_failed_ui" as WorkId, "快进受阻事项", {
+    targetBranch: "main",
+    conflictPaths: [],
+    driftPaths: [],
+    attempts: 2,
+    reason: "merge_conflict",
+    stderr: "Target branch could not fast-forward",
+    updatedAt: now,
+  });
+
+  // 1. Pure classifier & stage primary action badge distinction
+  assert.equal(resolveWorkIntegrationConflictInfo(driftWork)?.kind, "contract_drift_failed");
+  assert.equal(resolveWorkIntegrationConflictInfo(gitConflictWork)?.kind, "merge_conflict");
+  assert.equal(resolveWorkIntegrationConflictInfo(ffFailedWork)?.kind, "fast_forward_failed");
+
+  const driftStageAction = resolveWorkStagePrimaryAction({
+    work: driftWork,
+    boundSessions: [],
+    surface: "page",
+  });
+  assert.equal(driftStageAction.statusBadge?.label, "契约校验未通过");
+  assert.equal(driftStageAction.statusBadge?.tone, "warn");
+
+  const conflictStageAction = resolveWorkStagePrimaryAction({
+    work: gitConflictWork,
+    boundSessions: [],
+    surface: "page",
+  });
+  assert.equal(conflictStageAction.statusBadge?.label, "合入冲突待处理");
+
+  const ffStageAction = resolveWorkStagePrimaryAction({
+    work: ffFailedWork,
+    boundSessions: [],
+    surface: "page",
+  });
+  assert.equal(ffStageAction.statusBadge?.label, "快进合入受阻");
+
+  const renderBanner = async (work: WorkRecordDto) => {
+    await act(async () => {
+      root.render(
+        React.createElement(WorkIntegrationStatusBanner, {
+          work,
+          isInPlaceGit: false,
+          commitInPlace: false,
+          commitMessage: "",
+          busy: false,
+          onToggleCommitInPlace: () => {},
+          onChangeCommitMessage: () => {},
+          onRetryLanding: () => {},
+          onEnterSession: () => {},
+        }),
+      );
+      await Promise.resolve();
+    });
+  };
+
+  try {
+    // 2. contract_drift_failed banner: warn tone, honest copy, driftPaths + stderr, zero conflictPaths
+    await renderBanner(driftWork);
+    const driftBanner = container.querySelector('[data-testid="work-integration-banner-conflict"]');
+    assert.ok(driftBanner);
+    assert.equal(driftBanner!.getAttribute("data-conflict-reason"), "contract_drift_failed");
+    assert.ok(driftBanner!.className.includes("tone-warn"));
+    assert.ok(driftBanner!.textContent?.includes("共享契约"));
+    assert.ok(driftBanner!.textContent?.includes("无代码合并冲突"));
+    assert.equal(container.querySelector('[data-testid="work-integration-conflict-paths"]'), null);
+    const driftPathsEl = container.querySelector('[data-testid="work-integration-drift-paths"]');
+    assert.ok(driftPathsEl?.textContent?.includes("packages/protocol/src/work.ts"));
+    const driftStderrEl = container.querySelector('[data-testid="work-integration-conflict-stderr"]');
+    assert.ok(driftStderrEl?.textContent?.includes("TS2322: Type mismatch"));
+
+    // 3. real Git merge_conflict banner: danger tone, code conflict copy, conflictPaths
+    await renderBanner(gitConflictWork);
+    const conflictBanner = container.querySelector('[data-testid="work-integration-banner-conflict"]');
+    assert.ok(conflictBanner);
+    assert.equal(conflictBanner!.getAttribute("data-conflict-reason"), "merge_conflict");
+    assert.ok(conflictBanner!.className.includes("tone-danger"));
+    assert.ok(conflictBanner!.textContent?.includes("代码合并冲突"));
+    const conflictPathsEl = container.querySelector('[data-testid="work-integration-conflict-paths"]');
+    assert.ok(conflictPathsEl?.textContent?.includes("冲突文件：packages/agent-server/src/work-http.ts"));
+
+    // 4. fast_forward_failed banner: danger tone, fast-forward failure copy + stderr reason
+    await renderBanner(ffFailedWork);
+    const ffBanner = container.querySelector('[data-testid="work-integration-banner-conflict"]');
+    assert.ok(ffBanner);
+    assert.equal(ffBanner!.getAttribute("data-conflict-reason"), "fast_forward_failed");
+    assert.ok(ffBanner!.className.includes("tone-danger"));
+    assert.ok(ffBanner!.textContent?.includes("自动快进合入"));
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-integration-conflict-stderr"]')
+        ?.textContent?.includes("Target branch could not fast-forward"),
+    );
+
+    // 5. WorkLedgerView list row & board card distinguish contract_drift_failed from real merge_conflict
+    const baseSnap = buildFixtureSnapshot("connected");
+    const makeSimpleCard = (w: WorkRecordDto): WorkGlassBoxCardDto => ({
+      workId: w.id,
+      kind: "execution",
+      l1: {
+        title: w.title,
+        status: w.status,
+        summary: w.summary,
+        risk: "low",
+        reversible: true,
+        intentionalFriction: false,
+      },
+      l2: {
+        acceptanceChecks: [],
+        artifacts: [],
+        activeLeases: [],
+        edges: [],
+      },
+    });
+    const ledgerSnap: DesktopSnapshot = {
+      ...baseSnap,
+      workByNode: {
+        ...baseSnap.workByNode,
+        local: {
+          ...baseSnap.workByNode?.local,
+          works: [driftWork, gitConflictWork],
+          cardsByWorkId: {
+            [driftWork.id]: makeSimpleCard(driftWork),
+            [gitConflictWork.id]: makeSimpleCard(gitConflictWork),
+          },
+          digest: {
+            ok: true as const,
+            counts: {
+              shaping: 0,
+              ready: 0,
+              active: 0,
+              review: 2,
+              blocked: 0,
+              done: 0,
+              superseded: 0,
+              composted: 0,
+            },
+            items: [driftWork, gitConflictWork].map((w) => ({
+              work: w,
+              card: makeSimpleCard(w),
+              unreadEvents: 0,
+              activeRuns: 0,
+            })),
+            readyFrontier: [],
+            decisionQueue: [],
+          },
+          bridge: {
+            ...(baseSnap.workByNode?.local?.bridge ?? {
+              ok: true as const,
+              nodes: [],
+              clusters: [],
+              feed: [],
+              pendingInteractions: [],
+              sessionBindings: {},
+              sessionRoles: {},
+            }),
+            ok: true as const,
+            nodes: [],
+            clusters: [],
+            feed: [],
+            pendingInteractions: [],
+            sessionBindings: {},
+            sessionRoles: {},
+          },
+          lastSyncedAt: now,
+          loading: false,
+          error: null,
+        },
+      },
+    };
+    const baseBridge = createMockBridge(ledgerSnap);
+    const ledgerBridge: RendererBridge = {
+      ...baseBridge,
+      getSnapshot: async () => ledgerSnap,
+      loadWorkDigest: async () => ({ ok: true, digest: ledgerSnap.workByNode!.local!.digest }),
+      loadWorkBridge: async () => ({ ok: true, bridge: ledgerSnap.workByNode!.local!.bridge }),
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: ledgerBridge, snapshot: ledgerSnap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkLedgerView, {
+              snapshot: ledgerSnap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const driftRow = container.querySelector(`[data-testid="ledger-list-row-${driftWork.id}"]`);
+    const gitConflictRow = container.querySelector(
+      `[data-testid="ledger-list-row-${gitConflictWork.id}"]`,
+    );
+    assert.ok(driftRow?.textContent?.includes("契约校验未通过"));
+    assert.ok(!driftRow?.textContent?.includes("合入冲突"));
+    assert.ok(gitConflictRow?.textContent?.includes("合入冲突待处理"));
+
+    // Switch to board tab and verify board card badges
+    const boardTab = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "看板",
+    ) as HTMLButtonElement | undefined;
+    assert.ok(boardTab, "WorkLedgerView must render 看板 tab button");
+    await act(async () => {
+      boardTab!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const driftBoardBadge = container.querySelector(
+      `[data-testid="board-card-contract-drift-${driftWork.id}"]`,
+    );
+    assert.ok(driftBoardBadge, "Board card must render warn contract drift badge");
+    assert.ok(driftBoardBadge!.className.includes("tone-warn"));
+    assert.equal(driftBoardBadge!.textContent?.trim(), "契约待重验");
+    const gitBoardCard = container.querySelector(`[data-testid="board-card-${gitConflictWork.id}"]`);
+    assert.ok(gitBoardCard?.textContent?.includes("合入冲突"));
   } finally {
     await act(async () => {
       root.unmount();

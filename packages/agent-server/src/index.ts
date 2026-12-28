@@ -2760,6 +2760,8 @@ export function apply(
     metisHome,
     hostRuntime,
     workspaceGitService,
+    envSettingsStore,
+    projectEnvResolver,
     roleRegistry,
     sessionPolicyRegistry,
     sessionEventBus,

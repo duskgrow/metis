@@ -347,6 +347,12 @@ export interface IntegrationContractVerifyResult {
   readonly summary?: string
 }
 
+export interface VerifyContractDriftContext {
+  readonly repoRoot?: string
+  readonly targetBranch?: string
+  readonly workId?: WorkId
+}
+
 export interface WorkIntegrationQueueOptions {
   readonly leaseCoordinator: WorkLeaseCoordinator
   readonly clock?: Clock
@@ -368,6 +374,7 @@ export interface WorkIntegrationQueueOptions {
   readonly verifyContractDrift?: (
     checkoutPath: string,
     driftedPaths: readonly string[],
+    context?: VerifyContractDriftContext,
   ) => Promise<IntegrationContractVerifyResult>
   readonly onLiveExecution?: (workId: WorkId, live: WorkLiveExecutionDto | null) => void
   readonly onWorkUpdated?: (
@@ -1570,81 +1577,92 @@ export class WorkIntegrationQueue {
       })
     }
 
-    // 0-Token Shared Contract Anchor Drift Radar: anchor strictly to the last VERIFIED
-    // target commit SHA (`traits.verifiedContractTargetSha`, persisted ONLY after
-    // `verifyContractDrift` succeeds) or the lease's initial `baseCommitSha`. Never let
-    // an unverified rebase advance the drift baseline and bypass `verifyContractDrift`!
-    const verifiedTargetSha =
-      typeof currentWork.traits.verifiedContractTargetSha === 'string' &&
-      currentWork.traits.verifiedContractTargetSha.trim().length > 0
-        ? currentWork.traits.verifiedContractTargetSha.trim()
-        : null
-    const leaseBaseSha =
-      typeof lease.metadata.baseCommitSha === 'string' &&
-      lease.metadata.baseCommitSha.trim().length > 0
-        ? lease.metadata.baseCommitSha.trim()
-        : null
-    const driftBaseRef = verifiedTargetSha ?? leaseBaseSha ?? prep.mergeBaseSha ?? baseRef
-    // Pin the exact target commit SHA that `squashAndRebase` anchored onto BEFORE running
-    // drift detection / async `verifyContractDrift`. Never re-read floating `refs/heads/<targetBranch>`
-    // after `verifyContractDrift` finishes (avoids TOCTOU advancing `verifiedContractTargetSha`
-    // to an unverified concurrent commit on `targetBranch`).
-    const pinnedTargetSha =
-      prep.targetHeadSha ??
-      (await resolveGitRefSha(repoRoot, `refs/heads/${targetBranch}`).catch(() => null)) ??
-      (await resolveGitRefSha(repoRoot, targetBranch).catch(() => null))
-    const driftTargetRef = pinnedTargetSha ?? targetBranch
-    const driftFn = this.options.detectContractDrift ?? detectSharedContractDrift
-    const drift = await driftFn(repoRoot, driftBaseRef, driftTargetRef).catch(() => ({
-      drifted: false,
-      driftedPaths: [] as readonly string[],
-      allChangedPaths: [] as readonly string[],
-    }))
-    if (drift.drifted) {
-      kernel.appendEvent({
-        workId,
-        runId: lease.runId,
-        actor,
-        type: 'work.integration_contract_drift',
-        payload: {
-          baseRef: driftBaseRef,
-          targetBranch,
-          ...(pinnedTargetSha ? { targetHeadSha: pinnedTargetSha } : {}),
-          driftedPaths: drift.driftedPaths,
-        },
-      })
-      const verified =
-        typeof this.options.verifyContractDrift === 'function'
-          ? await this.options
-              .verifyContractDrift(lease.checkoutPath, drift.driftedPaths)
-              .catch((err) => ({
+    // When `prep.empty === true`, the isolated branch has zero net changes relative to
+    // `targetBranch` (e.g. already fast-forward merged or cherry-picked onto main). Short-circuit
+    // past the shared contract drift radar & typecheck since zero bytes will land on `targetBranch`.
+    let driftedPaths: readonly string[] = []
+    if (!prep.empty) {
+      // 0-Token Shared Contract Anchor Drift Radar: anchor strictly to the last VERIFIED
+      // target commit SHA (`traits.verifiedContractTargetSha`, persisted ONLY after
+      // `verifyContractDrift` succeeds) or the lease's initial `baseCommitSha`. Never let
+      // an unverified rebase advance the drift baseline and bypass `verifyContractDrift`!
+      const verifiedTargetSha =
+        typeof currentWork.traits.verifiedContractTargetSha === 'string' &&
+        currentWork.traits.verifiedContractTargetSha.trim().length > 0
+          ? currentWork.traits.verifiedContractTargetSha.trim()
+          : null
+      const leaseBaseSha =
+        typeof lease.metadata.baseCommitSha === 'string' &&
+        lease.metadata.baseCommitSha.trim().length > 0
+          ? lease.metadata.baseCommitSha.trim()
+          : null
+      const driftBaseRef = verifiedTargetSha ?? leaseBaseSha ?? prep.mergeBaseSha ?? baseRef
+      // Pin the exact target commit SHA that `squashAndRebase` anchored onto BEFORE running
+      // drift detection / async `verifyContractDrift`. Never re-read floating `refs/heads/<targetBranch>`
+      // after `verifyContractDrift` finishes (avoids TOCTOU advancing `verifiedContractTargetSha`
+      // to an unverified concurrent commit on `targetBranch`).
+      const pinnedTargetSha =
+        prep.targetHeadSha ??
+        (await resolveGitRefSha(repoRoot, `refs/heads/${targetBranch}`).catch(() => null)) ??
+        (await resolveGitRefSha(repoRoot, targetBranch).catch(() => null))
+      const driftTargetRef = pinnedTargetSha ?? targetBranch
+      const driftFn = this.options.detectContractDrift ?? detectSharedContractDrift
+      const drift = await driftFn(repoRoot, driftBaseRef, driftTargetRef).catch(() => ({
+        drifted: false,
+        driftedPaths: [] as readonly string[],
+        allChangedPaths: [] as readonly string[],
+      }))
+      driftedPaths = drift.driftedPaths
+      if (drift.drifted) {
+        kernel.appendEvent({
+          workId,
+          runId: lease.runId,
+          actor,
+          type: 'work.integration_contract_drift',
+          payload: {
+            baseRef: driftBaseRef,
+            targetBranch,
+            ...(pinnedTargetSha ? { targetHeadSha: pinnedTargetSha } : {}),
+            driftedPaths: drift.driftedPaths,
+          },
+        })
+        const verified =
+          typeof this.options.verifyContractDrift === 'function'
+            ? await this.options
+                .verifyContractDrift(lease.checkoutPath, drift.driftedPaths, {
+                  repoRoot,
+                  targetBranch,
+                  workId,
+                })
+                .catch((err) => ({
+                  ok: false,
+                  summary: err instanceof Error ? err.message : String(err),
+                }))
+            : {
                 ok: false,
-                summary: err instanceof Error ? err.message : String(err),
-              }))
-          : {
-              ok: false,
-              summary: `Shared contract anchors changed on ${targetBranch} (${drift.driftedPaths.slice(0, 3).join(', ')}); incremental re-verification required before landing`,
-            }
-      if (!verified.ok) {
-        return this.handleConflictOrDriftFailure({
-          kernel,
-          work: currentWork,
-          lease,
-          mountId,
-          targetBranch,
-          conflictPaths: [],
-          driftPaths: drift.driftedPaths,
-          reason: 'contract_drift_failed',
-          stderr: verified.summary,
-          actor,
-          skipAutoRebase: opts.skipAutoRebase === true,
-        })
-      }
-      if (pinnedTargetSha) {
-        kernel.updateWork(workId, {
-          mergeTraits: { verifiedContractTargetSha: pinnedTargetSha },
-          actor,
-        })
+                summary: `Shared contract anchors changed on ${targetBranch} (${drift.driftedPaths.slice(0, 3).join(', ')}); incremental re-verification required before landing`,
+              }
+        if (!verified.ok) {
+          return this.handleConflictOrDriftFailure({
+            kernel,
+            work: currentWork,
+            lease,
+            mountId,
+            targetBranch,
+            conflictPaths: [],
+            driftPaths: drift.driftedPaths,
+            reason: 'contract_drift_failed',
+            stderr: verified.summary,
+            actor,
+            skipAutoRebase: opts.skipAutoRebase === true,
+          })
+        }
+        if (pinnedTargetSha) {
+          kernel.updateWork(workId, {
+            mergeTraits: { verifiedContractTargetSha: pinnedTargetSha },
+            actor,
+          })
+        }
       }
     }
 
@@ -1702,7 +1720,7 @@ export class WorkIntegrationQueue {
               outcome: 'awaiting_landing',
               targetBranch,
               overlappingPaths,
-              driftPaths: drift.driftedPaths,
+              driftPaths: driftedPaths,
               message: summary,
             },
             work: updated,
@@ -1718,7 +1736,7 @@ export class WorkIntegrationQueue {
           mountId,
           targetBranch,
           conflictPaths: [],
-          driftPaths: drift.driftedPaths,
+          driftPaths: driftedPaths,
           reason: 'merge_conflict',
           stderr: land.stderr ?? 'Target branch could not fast-forward',
           actor,
@@ -1761,7 +1779,7 @@ export class WorkIntegrationQueue {
           method: landMethod,
           changedPaths: prep.changedPaths,
           rebased: prep.rebased,
-          driftedPaths: drift.driftedPaths,
+          driftedPaths,
         },
       })
       return {
@@ -1771,10 +1789,12 @@ export class WorkIntegrationQueue {
       }
     })
 
-    this.recentLandedByMount.set(
-      mountId,
-      `${tx.work.id} (${tx.work.title.slice(0, 48)}) landed on ${targetBranch} [${(mergeCommitSha ?? '').slice(0, 8)}]: ${prep.changedPaths.slice(0, 6).join(', ')}`,
-    )
+    if (!prep.empty && prep.changedPaths.length > 0) {
+      this.recentLandedByMount.set(
+        mountId,
+        `${tx.work.id} (${tx.work.title.slice(0, 48)}) landed on ${targetBranch} [${(mergeCommitSha ?? '').slice(0, 8)}]: ${prep.changedPaths.slice(0, 6).join(', ')}`,
+      )
+    }
 
     this.options.onLiveExecution?.(workId, null)
 
@@ -1796,8 +1816,10 @@ export class WorkIntegrationQueue {
         outcome: 'landed',
         mergeCommitSha,
         targetBranch,
-        ...(drift.driftedPaths.length > 0 ? { driftPaths: drift.driftedPaths } : {}),
-        message: `已合入 ${targetBranch}${mergeCommitSha ? ` (${mergeCommitSha.slice(0, 8)})` : ''}`,
+        ...(driftedPaths.length > 0 ? { driftPaths: driftedPaths } : {}),
+        message: prep.empty
+          ? `分支改动已全部合入 ${targetBranch}${mergeCommitSha ? ` (${mergeCommitSha.slice(0, 8)})` : ''}，已归档并清理隔离环境`
+          : `已合入 ${targetBranch}${mergeCommitSha ? ` (${mergeCommitSha.slice(0, 8)})` : ''}`,
       },
       work: tx.work,
       unlockedWorks: tx.unlockedWorks,
@@ -1932,7 +1954,10 @@ export class WorkIntegrationQueue {
             roleId: 'orchestrator',
             stage: 'active',
             stopReason: null,
-            summary: `合入 ${targetBranch} 存在冲突，已唤醒执行代理在隔离环境变基重测 (${nextAttempt}/${this.maxAutoAttempts})`,
+            summary:
+              reason === 'contract_drift_failed'
+                ? `主干 ${targetBranch} 共享契约有更新，已唤醒执行代理在隔离环境重验适配 (${nextAttempt}/${this.maxAutoAttempts})`
+                : `合入 ${targetBranch} 存在冲突，已唤醒执行代理在隔离环境变基重测 (${nextAttempt}/${this.maxAutoAttempts})`,
             updatedAt: this.clock.nowIso(),
           })
         }
@@ -1984,6 +2009,7 @@ export class WorkIntegrationQueue {
           driftPaths,
           attempts,
           reason,
+          summary,
           stderr: stderr ? stderr.slice(0, 400) : null,
           updatedAt: this.clock.nowIso(),
         },

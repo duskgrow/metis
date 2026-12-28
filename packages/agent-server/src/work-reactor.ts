@@ -1128,11 +1128,14 @@ export class WorkLifecycleReactor {
         }
       }
       if (isRecord(work.traits.integrationConflict)) {
+        const conflictReason = work.traits.integrationConflict.reason
         const conflictSummary =
           typeof work.traits.integrationConflict.summary === 'string' &&
           work.traits.integrationConflict.summary.trim().length > 0
             ? work.traits.integrationConflict.summary.trim()
-            : '自动合入存在冲突，请处理后重试'
+            : conflictReason === 'contract_drift_failed'
+              ? '主干契约漂移导致增量校验未通过，请排查或重试合入'
+              : '自动合入存在冲突，请处理后重试'
         return {
           state: 'merge_conflict',
           runId: latestRun?.id ?? null,

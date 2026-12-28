@@ -96,6 +96,7 @@ import {
 import {
   WORK_LIVE_EXECUTION_LABEL,
   resolveWorkInPlaceAwaitingState,
+  resolveWorkIntegrationConflictInfo,
   WORK_MAINLINE_STAGES,
   WORK_STATUS_LABEL,
   formatRelativeIso,
@@ -3185,6 +3186,7 @@ export function WorkLedgerView({
     const pendingCount = pendingByWorkId.get(work.id)?.length ?? 0;
     const liveState = work.liveExecution?.state;
     const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(work);
+    const conflictInfo = resolveWorkIntegrationConflictInfo(work);
     const signalText =
       card.kind === "conflict"
         ? "方案分歧"
@@ -3192,9 +3194,15 @@ export function WorkLedgerView({
           ? "审查已过 · 待提交"
           : pendingCount > 0
             ? `${pendingCount} 项待拍板`
-            : liveState && liveState !== "idle" && liveState !== "awaiting_human"
-              ? WORK_LIVE_EXECUTION_LABEL[liveState]
-              : formatRelativeIso(work.updatedAt);
+            : liveState === "merge_conflict" &&
+                conflictInfo?.kind === "contract_drift_failed"
+              ? "契约校验未通过"
+              : liveState === "merge_conflict" &&
+                  conflictInfo?.kind === "fast_forward_failed"
+                ? "快进合入受阻"
+                : liveState && liveState !== "idle" && liveState !== "awaiting_human"
+                  ? WORK_LIVE_EXECUTION_LABEL[liveState]
+                  : formatRelativeIso(work.updatedAt);
 
     const subtaskTotal = bn?.subtaskProgress.total ?? 0;
     const subtaskDone = bn?.subtaskProgress.done ?? 0;
@@ -3822,6 +3830,7 @@ export function WorkLedgerView({
                       const isInspected = inspectedWorkId === w.id;
                       const liveState = w.liveExecution?.state;
                       const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(w);
+                      const conflictInfo = resolveWorkIntegrationConflictInfo(w);
                       const isLivePulse =
                         liveState === "running" ||
                         liveState === "auditing" ||
@@ -3880,9 +3889,22 @@ export function WorkLedgerView({
                                   待落盘合入
                                 </span>
                               ) : liveState === "merge_conflict" ? (
-                                <span className="ledger-board-awaiting-badge tone-danger">
-                                  合入冲突
-                                </span>
+                                conflictInfo?.kind === "contract_drift_failed" ? (
+                                  <span
+                                    className="ledger-board-awaiting-badge tone-warn"
+                                    data-testid={`board-card-contract-drift-${w.id}`}
+                                  >
+                                    契约待重验
+                                  </span>
+                                ) : conflictInfo?.kind === "fast_forward_failed" ? (
+                                  <span className="ledger-board-awaiting-badge tone-danger">
+                                    快进受阻
+                                  </span>
+                                ) : (
+                                  <span className="ledger-board-awaiting-badge tone-danger">
+                                    合入冲突
+                                  </span>
+                                )
                               ) : isLivePulse ? (
                                 <span className="ledger-board-pulse-badge">
                                   <span

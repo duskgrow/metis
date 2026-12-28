@@ -76,6 +76,7 @@ import {
   isWriteCapableWorkSession,
   resolveMainlineStageIndex,
   resolveWorkInPlaceAwaitingState,
+  resolveWorkIntegrationConflictInfo,
   type WorkMainlineStage,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
@@ -810,6 +811,7 @@ export function resolveWorkStagePrimaryAction(
         };
       }
       const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(work);
+      const conflictInfo = resolveWorkIntegrationConflictInfo(work);
       return {
         kind: "approve",
         label: "确认通过",
@@ -817,8 +819,18 @@ export function resolveWorkStagePrimaryAction(
           ? { statusBadge: { label: "审查已过 · 待确认提交", tone: "warn" as const } }
           : liveState === "awaiting_landing"
             ? { statusBadge: { label: "待主工作区落盘", tone: "warn" as const } }
-            : liveState === "merge_conflict"
-              ? { statusBadge: { label: "合入冲突待处理", tone: "warn" as const } }
+            : liveState === "merge_conflict" || conflictInfo
+              ? {
+                  statusBadge: {
+                    label:
+                      conflictInfo?.kind === "contract_drift_failed"
+                        ? "契约校验未通过"
+                        : conflictInfo?.kind === "fast_forward_failed"
+                          ? "快进合入受阻"
+                          : "合入冲突待处理",
+                    tone: "warn" as const,
+                  },
+                }
               : {}),
         ...(surface === "surface" && primaryAnySession
           ? {
@@ -4009,16 +4021,10 @@ export function WorkIntegrationStatusBanner({
   const worktreeAwaiting =
     parsedAwaiting?.mode === "worktree_overlap" ? parsedAwaiting : null;
 
-  const conflict =
-    work.traits?.integrationConflict &&
-    typeof work.traits.integrationConflict === "object"
-      ? (work.traits.integrationConflict as {
-          readonly targetBranch?: string;
-          readonly conflictPaths?: readonly string[];
-          readonly driftPaths?: readonly string[];
-          readonly attempts?: number;
-        })
-      : null;
+  const conflictInfo = useMemo(
+    () => resolveWorkIntegrationConflictInfo(work),
+    [work],
+  );
 
   const disputedByPath = useMemo(() => {
     const map = new Map<string, WorkInPlaceDisputedFileDto>();
@@ -4128,7 +4134,7 @@ export function WorkIntegrationStatusBanner({
     !showIntegrating &&
     liveState !== "auditing" &&
     !showInPlaceAwaiting &&
-    (liveState === "merge_conflict" || Boolean(conflict));
+    (liveState === "merge_conflict" || Boolean(conflictInfo));
   const showInPlaceCommitBar =
     work.status === "review" &&
     isInPlaceGit &&
@@ -4445,19 +4451,67 @@ export function WorkIntegrationStatusBanner({
 
       {showMergeConflict && (
         <div
-          className="wk-integration-banner tone-danger"
+          className={`wk-integration-banner ${
+            conflictInfo?.kind === "contract_drift_failed"
+              ? "tone-warn"
+              : "tone-danger"
+          }`}
           role="alert"
           data-testid="work-integration-banner-conflict"
+          data-conflict-reason={conflictInfo?.kind ?? "merge_conflict"}
         >
           <AlertTriangle size={13} aria-hidden="true" />
           <div className="wk-integration-body">
-            <div className="wk-integration-text">
-              自动合入{conflict?.targetBranch ? ` ${conflict.targetBranch}` : ""}存在冲突，已保留隔离环境现场待处理。
-            </div>
-            {conflict?.conflictPaths && conflict.conflictPaths.length > 0 && (
-              <div className="wk-integration-paths mono">
-                冲突文件：{conflict.conflictPaths.slice(0, 6).join(", ")}
-              </div>
+            {conflictInfo?.kind === "contract_drift_failed" ? (
+              <>
+                <div className="wk-integration-text">
+                  主分支{conflictInfo.targetBranch ? ` ${conflictInfo.targetBranch} ` : ""}共享契约有更新，自动增量校验未通过（无代码合并冲突），已保留隔离环境现场。
+                </div>
+                {conflictInfo.driftPaths.length > 0 && (
+                  <div
+                    className="wk-integration-paths mono"
+                    data-testid="work-integration-drift-paths"
+                  >
+                    漂移契约：{conflictInfo.driftPaths.slice(0, 6).join(", ")}
+                  </div>
+                )}
+                {conflictInfo.stderr && (
+                  <div
+                    className="wk-integration-paths mono"
+                    data-testid="work-integration-conflict-stderr"
+                  >
+                    校验输出：{conflictInfo.stderr}
+                  </div>
+                )}
+              </>
+            ) : conflictInfo?.kind === "fast_forward_failed" ? (
+              <>
+                <div className="wk-integration-text">
+                  自动快进合入{conflictInfo.targetBranch ? ` ${conflictInfo.targetBranch}` : ""}未完成，已保留隔离环境现场待处理。
+                </div>
+                {conflictInfo.stderr && (
+                  <div
+                    className="wk-integration-paths mono"
+                    data-testid="work-integration-conflict-stderr"
+                  >
+                    原因：{conflictInfo.stderr}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="wk-integration-text">
+                  自动合入{conflictInfo?.targetBranch ? ` ${conflictInfo.targetBranch}` : ""}存在代码合并冲突，已保留隔离环境现场待处理。
+                </div>
+                {conflictInfo && conflictInfo.conflictPaths.length > 0 && (
+                  <div
+                    className="wk-integration-paths mono"
+                    data-testid="work-integration-conflict-paths"
+                  >
+                    冲突文件：{conflictInfo.conflictPaths.slice(0, 6).join(", ")}
+                  </div>
+                )}
+              </>
             )}
           </div>
           <div className="wk-integration-actions">
