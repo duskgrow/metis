@@ -87,6 +87,7 @@ import {
 import {
   WORK_ISOLATION_LABEL,
   WORK_STATUS_LABEL,
+  buildDefaultInPlaceCommitMessage,
   formatWorkAccessibleLabel,
   formatWorkEdgeSourceLabel,
   formatWorkExecutorLabel,
@@ -97,6 +98,7 @@ import {
   isWorkTerminal,
   listSelectableWorkRoles,
   resolveRecommendedRoleIdForWork,
+  resolveWorkInPlaceAwaitingState,
   resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
@@ -141,6 +143,7 @@ export interface WorkItemHomeViewProps {
       readonly explicitChecklist?: readonly string[];
       readonly toStatus?: WorkStatus;
       readonly commitInPlace?: boolean;
+      readonly commitPaths?: readonly string[];
       readonly commitMessage?: string;
     },
   ) => void;
@@ -313,6 +316,7 @@ export function WorkItemHomeView({
   // Explicit human opt-in for committing attributed paths on in_place review approval
   const [commitInPlace, setCommitInPlace] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
+  const commitMsgWorkIdRef = useRef<string | null>(null);
 
   const mountedRef = useRef(true);
   const nodeIdRef = useRef(nodeId);
@@ -446,6 +450,15 @@ export function WorkItemHomeView({
 
   const work = detail?.work ?? bridgeNode?.work ?? fallbackWork;
   const card = detail?.card ?? null;
+
+  useEffect(() => {
+    if (!work) return;
+    if (commitMsgWorkIdRef.current !== work.id) {
+      commitMsgWorkIdRef.current = work.id;
+      setCommitInPlace(false);
+      setCommitMessage(buildDefaultInPlaceCommitMessage(work));
+    }
+  }, [work]);
 
   const worksById = useMemo(() => {
     const map = new Map<WorkId, WorkRecordDto>();
@@ -959,7 +972,12 @@ export function WorkItemHomeView({
               ? { explicitChecklist: res.requiredChecklist }
               : {}),
             ...(req.toStatus ? { toStatus: req.toStatus } : {}),
-            ...(req.commitInPlace ? { commitInPlace: true } : {}),
+            ...(typeof req.commitInPlace === "boolean"
+              ? { commitInPlace: req.commitInPlace }
+              : {}),
+            ...(req.commitPaths !== undefined
+              ? { commitPaths: req.commitPaths }
+              : {}),
             ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
           });
           return null;
@@ -979,7 +997,11 @@ export function WorkItemHomeView({
             break;
           case "awaiting_landing":
             resolvedNotice =
-              integrationRes.message ?? "主工作区存在重叠改动，请保存或提交后重试合入";
+              integrationRes.message ?? "工作区存在待确认改动，请核对后再提交";
+            break;
+          case "attribution_triggered":
+            resolvedNotice =
+              integrationRes.message ?? "已触发工作区文件级归因与清脏回合";
             break;
           case "merge_conflict":
             resolvedNotice =
@@ -995,8 +1017,6 @@ export function WorkItemHomeView({
           default:
             break;
         }
-      } else if (req.action === "approve" && req.commitInPlace) {
-        resolvedNotice = "已确认通过（未检测到可提交的归属改动）";
       }
       if (resolvedNotice) setNotice(resolvedNotice);
       await loadDetail({ silent: true });
@@ -1901,16 +1921,18 @@ export function WorkItemHomeView({
               if (headerAction.kind === "approve") {
                 return (
                   <>
-                    <button
-                      type="button"
-                      className="work-btn work-btn-sm work-btn-primary"
-                      disabled={isBusy}
-                      onClick={handleApproveWork}
-                      data-testid="work-home-approve-btn"
-                    >
-                      <Check size={12} aria-hidden="true" />
-                      <span>确认通过</span>
-                    </button>
+                    {!resolveWorkInPlaceAwaitingState(work) && (
+                      <button
+                        type="button"
+                        className="work-btn work-btn-sm work-btn-primary"
+                        disabled={isBusy}
+                        onClick={handleApproveWork}
+                        data-testid="work-home-approve-btn"
+                      >
+                        <Check size={12} aria-hidden="true" />
+                        <span>确认通过</span>
+                      </button>
+                    )}
                     {headerAction.secondaryKind === "enter_session" &&
                       headerAction.secondarySessionId && (
                         <button
@@ -2102,7 +2124,9 @@ export function WorkItemHomeView({
           rolesCatalog={effectiveRolesCatalog}
           supportsIsolatedCheckout={supportsIsolatedCheckout}
           hasConcurrentInPlaceWritePeer={hasConcurrentInPlaceWritePeer}
-          onApprove={handleApproveWork}
+          onApprove={
+            resolveWorkInPlaceAwaitingState(work) ? undefined : handleApproveWork
+          }
           onOpenSendBack={(mode) =>
             setSendBackModal({ open: true, mode, criterion: null })
           }
@@ -2149,10 +2173,7 @@ export function WorkItemHomeView({
           )}
           busy={isBusy}
           commitInPlace={commitInPlace}
-          commitMessage={
-            commitMessage ||
-            `feat(work): ${work.title.replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, 56) || work.id}`
-          }
+          commitMessage={commitMessage}
           onToggleCommitInPlace={setCommitInPlace}
           onChangeCommitMessage={setCommitMessage}
           onRetryLanding={() => {
@@ -2165,6 +2186,62 @@ export function WorkItemHomeView({
               "已尝试合入主分支",
             );
           }}
+          onConfirmInPlaceCommit={({ commitPaths, commitMessage: nextMsg }) => {
+            if (commitPaths.length === 0) return;
+            const trimmedMsg = nextMsg.trim();
+            const opts = {
+              commitInPlace: true as const,
+              commitPaths,
+              ...(trimmedMsg ? { commitMessage: trimmedMsg } : {}),
+            };
+            if (requiresApproveFriction(work, card) && onRequestFriction) {
+              onRequestFriction("approve", work, card ?? undefined, opts);
+              return;
+            }
+            void performHomeWorkAction(
+              {
+                workId: work.id,
+                action: "approve",
+                ...opts,
+              },
+              "已提交所选改动并归档完成",
+            );
+          }}
+          onSkipInPlaceCommit={() => {
+            if (requiresApproveFriction(work, card) && onRequestFriction) {
+              onRequestFriction("approve", work, card ?? undefined, {
+                commitInPlace: false,
+              });
+              return;
+            }
+            void performHomeWorkAction(
+              {
+                workId: work.id,
+                action: "approve",
+                commitInPlace: false,
+              },
+              "已仅标记完成（保留工作区改动）",
+            );
+          }}
+          onOpenFileDiff={
+            onOpenFile || (onOpenWorkInspector && effectiveWorkCwd)
+              ? (relPath) => {
+                  if (onOpenFile) {
+                    onOpenFile(
+                      { rawPath: relPath },
+                      effectiveWorkCwd ? { baseCwd: effectiveWorkCwd } : undefined,
+                    );
+                  } else if (onOpenWorkInspector && effectiveWorkCwd) {
+                    onOpenWorkInspector({
+                      hostId: nodeId,
+                      cwd: effectiveWorkCwd,
+                      project: work.projectKey ?? undefined,
+                      tab: "diff",
+                    });
+                  }
+                }
+              : undefined
+          }
           onEnterSession={
             primaryTopLevelSession
               ? () => openSession(primaryTopLevelSession.id)

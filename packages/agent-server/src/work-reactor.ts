@@ -1,8 +1,10 @@
-import { existsSync } from 'node:fs'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
+  extractAttributedPathsFromArtifactL2,
   normalizeWorkL1Summary,
   parseWorkArtifactL2Envelope,
+  parseWorkAwaitingLandingTrait,
   resolveMetisRoleArchetype,
   type HostSessionSummary,
   type MetisRoleArchetype,
@@ -43,13 +45,22 @@ import type { WorkHostEventBus } from './work-event-bus.ts'
 import type { MetisHostRuntimeLike } from './work-executor-driver.ts'
 import {
   captureInPlaceGitBaseline,
+  readInPlaceLeaseInitialBaseline,
+  readInPlaceLeaseRanShellExec,
+  readInPlaceLeaseRunEndFingerprints,
+  readInPlaceLeaseTouchedPaths,
+  updateInPlaceLeaseAttributionState,
   type InPlaceGitBaselineSnapshot,
   type WorkLeaseCoordinator,
 } from './work-leases.ts'
-import type {
-  TriggerIntegrationRebaseInput,
-  TriggerIntegrationRebaseResult,
-  WorkIntegrationQueue,
+import {
+  analyzeInPlaceAttribution,
+  MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS,
+  type TriggerInPlaceAttributionInput,
+  type TriggerInPlaceAttributionResult,
+  type TriggerIntegrationRebaseInput,
+  type TriggerIntegrationRebaseResult,
+  type WorkIntegrationQueue,
 } from './work-integration-queue.ts'
 import { commitScopedChanges, resolveDefaultTargetBranch } from './workspace-git.ts'
 
@@ -158,13 +169,28 @@ export function hasUnresolvedConflictMarkersInDiff(unifiedDiffText: string): boo
 function isFailingProofArtifact(art: Artifact): boolean {
   if (art.kind !== 'proof') return false
   const l2 = art.l2Detail
+  const parsedEnvelope = parseWorkArtifactL2Envelope(l2)
+  if (parsedEnvelope?.envelopeKind === 'delivery_brief_v1' && parsedEnvelope.verifications.length > 0) {
+    if (parsedEnvelope.verifications.some((v) => v.passed === false)) {
+      return true
+    }
+  }
   if (typeof l2.failedCount === 'number' && l2.failedCount > 0) return true
   if (l2.passed === false) return true
   const verdict = typeof l2.verdict === 'string' ? l2.verdict.trim().toLowerCase() : ''
   if (verdict === 'failed' || verdict === 'error' || verdict === 'fail') return true
   if (Array.isArray(l2.verifications)) {
     for (const v of l2.verifications) {
-      if (v && typeof v === 'object' && (v as { passed?: unknown }).passed === false) {
+      if (!v || typeof v !== 'object') continue
+      const rec = v as { passed?: unknown; outcome?: unknown; status?: unknown }
+      if (rec.passed === false) return true
+      const rawStatus =
+        typeof rec.outcome === 'string'
+          ? rec.outcome.trim().toLowerCase()
+          : typeof rec.status === 'string'
+            ? rec.status.trim().toLowerCase()
+            : ''
+      if (rawStatus === 'fail' || rawStatus === 'failed' || rawStatus === 'error') {
         return true
       }
     }
@@ -175,14 +201,29 @@ function isFailingProofArtifact(art: Artifact): boolean {
 function isExplicitPassingProofArtifact(art: Artifact): boolean {
   if (art.kind !== 'proof' || isFailingProofArtifact(art)) return false
   const l2 = art.l2Detail
+  const parsedEnvelope = parseWorkArtifactL2Envelope(l2)
+  if (parsedEnvelope?.envelopeKind === 'delivery_brief_v1' && parsedEnvelope.verifications.length > 0) {
+    if (parsedEnvelope.verifications.every((v) => v.passed === true)) {
+      return true
+    }
+  }
   if (typeof l2.passedCount === 'number') return l2.passedCount > 0
   if (l2.passed === true) return true
   const verdict = typeof l2.verdict === 'string' ? l2.verdict.trim().toLowerCase() : ''
   if (verdict === 'passed' || verdict === 'pass' || verdict === 'ok') return true
   if (Array.isArray(l2.verifications) && l2.verifications.length > 0) {
-    return l2.verifications.every(
-      (v) => v && typeof v === 'object' && (v as { passed?: unknown }).passed === true,
-    )
+    return l2.verifications.every((v) => {
+      if (!v || typeof v !== 'object') return false
+      const rec = v as { passed?: unknown; outcome?: unknown; status?: unknown }
+      if (rec.passed === true) return true
+      const rawStatus =
+        typeof rec.outcome === 'string'
+          ? rec.outcome.trim().toLowerCase()
+          : typeof rec.status === 'string'
+            ? rec.status.trim().toLowerCase()
+            : ''
+      return rawStatus === 'pass' || rawStatus === 'passed' || rawStatus === 'ok'
+    })
   }
   return false
 }
@@ -470,8 +511,24 @@ function sliceNewSessionEvents(
   return events
 }
 
-function buildSessionEventCursor(events: readonly unknown[]): SessionEventCursor {
-  let maxSeq: number | null = null
+function isInitializedGitCheckout(dirPath: string): boolean {
+  const dotGit = join(dirPath, '.git')
+  if (!existsSync(dotGit)) return false
+  try {
+    const st = statSync(dotGit)
+    if (st.isFile()) return true
+    if (st.isDirectory()) return existsSync(join(dotGit, 'HEAD'))
+    return false
+  } catch {
+    return false
+  }
+}
+
+function buildSessionEventCursor(
+  events: readonly unknown[],
+  prev?: SessionEventCursor,
+): SessionEventCursor {
+  let maxSeq: number | null = prev?.lastSeq ?? null
   for (const ev of events) {
     const s = getNumericEventSeq(ev)
     if (s !== null && (maxSeq === null || s > maxSeq)) {
@@ -480,8 +537,11 @@ function buildSessionEventCursor(events: readonly unknown[]): SessionEventCursor
   }
   return {
     lastSeq: maxSeq,
-    count: events.length,
-    lastFingerprint: events.length > 0 ? safeEventFingerprint(events[events.length - 1]) : null,
+    count: events.length > 0 ? events.length : (prev?.count ?? 0),
+    lastFingerprint:
+      events.length > 0
+        ? safeEventFingerprint(events[events.length - 1])
+        : (prev?.lastFingerprint ?? null),
   }
 }
 
@@ -1049,6 +1109,45 @@ export class WorkLifecycleReactor {
     }
 
     if (work.status === 'review') {
+      const persistedAwaiting = parseWorkAwaitingLandingTrait(work.traits.awaitingLanding)
+      if (persistedAwaiting) {
+        const summary =
+          persistedAwaiting.mode === 'in_place_commit'
+            ? persistedAwaiting.blockDetail ||
+              `独立审查已通过，待确认原地提交（已预选 ${persistedAwaiting.preselectedPaths.length} 个文件）`
+            : `分支待合入主干（${persistedAwaiting.targetBranch ?? 'main'}）`
+        return {
+          state: 'awaiting_landing',
+          runId: latestRun?.id ?? null,
+          sessionId: primarySessionId,
+          roleId,
+          stage: 'review',
+          stopReason: 'awaiting_landing',
+          summary,
+          updatedAt: persistedAwaiting.updatedAt ?? latestRun?.endedAt ?? work.updatedAt,
+        }
+      }
+      if (isRecord(work.traits.integrationConflict)) {
+        const conflictSummary =
+          typeof work.traits.integrationConflict.summary === 'string' &&
+          work.traits.integrationConflict.summary.trim().length > 0
+            ? work.traits.integrationConflict.summary.trim()
+            : '自动合入存在冲突，请处理后重试'
+        return {
+          state: 'merge_conflict',
+          runId: latestRun?.id ?? null,
+          sessionId: primarySessionId,
+          roleId,
+          stage: 'review',
+          stopReason: 'merge_conflict',
+          summary: conflictSummary,
+          updatedAt:
+            (typeof work.traits.integrationConflict.updatedAt === 'string' &&
+              work.traits.integrationConflict.updatedAt) ||
+            latestRun?.endedAt ||
+            work.updatedAt,
+        }
+      }
       return {
         state: 'awaiting_human',
         runId: latestRun?.id ?? null,
@@ -1216,6 +1315,78 @@ export class WorkLifecycleReactor {
           stopReason: 'error',
           stage: input.work.status,
           summary: 'integration_rebase_dispatch_failed',
+        })
+      } catch {
+        // Best-effort run rollback.
+      }
+      return { ok: false }
+    }
+  }
+
+  /**
+   * Wake the original `orchestrator` session in `in_place` mode for a bounded
+   * Tier 1 attribution & temporary-file cleanup turn (post-review fallback).
+   */
+  async triggerInPlaceAttributionTurn(
+    input: TriggerInPlaceAttributionInput,
+  ): Promise<TriggerInPlaceAttributionResult> {
+    if (!this.options.hostRuntime?.sendSystemExecutionTurn) {
+      return { ok: false }
+    }
+    const targetSessionId = await this.selectExecutionSessionForRework(input.kernel, input.work)
+    if (!targetSessionId) {
+      return { ok: false }
+    }
+    const attrRun = input.kernel.startRun({
+      workId: input.work.id,
+      kind: 'execute',
+      executorId: `session:${targetSessionId}`,
+      status: 'running',
+      leaseId: input.lease?.id ?? null,
+      stage: 'active',
+      summary: `in_place_attribution:${input.attempt}/${input.maxAttempts}`,
+    })
+    input.kernel.bindSessionToWork(targetSessionId, input.work.id, {
+      runId: attrRun.id,
+      mode: 'direct',
+      actor: 'system:auto_pass',
+    })
+    this.setLiveExecution(input.work.id, {
+      state: 'running',
+      runId: attrRun.id,
+      sessionId: targetSessionId,
+      roleId: 'orchestrator',
+      stage: 'active',
+      stopReason: null,
+      summary: `检测到未归因工作区改动，已唤醒执行代理清理临时文件并确认交付清单 (${input.attempt}/${input.maxAttempts})`,
+      updatedAt: this.clock.nowIso(),
+    })
+    try {
+      await this.options.hostRuntime.sendSystemExecutionTurn(targetSessionId, {
+        kind: 'in_place_attribution',
+        workId: input.work.id,
+        inPlaceAttribution: {
+          attempt: input.attempt,
+          maxAttempts: input.maxAttempts,
+          reason: input.reason,
+          undeclaredPaths: input.undeclaredPaths,
+          explicitPaths: input.explicitPaths,
+          peerWorks: input.peerWorks,
+        },
+        noticeLabel: `归因清理 (${input.attempt}/${input.maxAttempts})`,
+        noticeDetail:
+          input.undeclaredPaths.length > 0
+            ? `请甄别并清理临时文件后声明交付路径：${input.undeclaredPaths.slice(0, 4).join(', ')}`
+            : '请通过 delivery_brief_v1 明确声明本事项交付路径',
+      })
+      return { ok: true, runId: attrRun.id, sessionId: targetSessionId }
+    } catch {
+      try {
+        input.kernel.updateRun(attrRun.id, {
+          status: 'failed',
+          stopReason: 'error',
+          stage: input.work.status,
+          summary: 'in_place_attribution_dispatch_failed',
         })
       } catch {
         // Best-effort run rollback.
@@ -1405,6 +1576,39 @@ export class WorkLifecycleReactor {
     const isNonExecutionReadOnly = isReadOnlyRole && work.status !== 'shaping'
 
     if (!run || run.status !== 'running') {
+      let activeLease =
+        isAudit || isAsk || isReadOnlyRole ? null : kernel.findActiveWriteLeaseForWork(work.id)
+      // Lazily acquire an `in_place` read_write lease when an execute session starts running
+      // on a mounted Git Work without going through `/work/dispatch` (e.g. `/work/bind` or
+      // `/sessions(workId)`), so Hard Lock C (`initialBaselineSnapshot`) and `touchedPaths`
+      // are durably tracked from turn 1.
+      if (
+        !activeLease &&
+        (work.status === 'ready' || work.status === 'active') &&
+        !isAudit &&
+        !isAsk &&
+        !isNonExecutionReadOnly &&
+        !isReadOnlyRole &&
+        work.traits.researchOnly !== true &&
+        work.workspaceMountId
+      ) {
+        const mount = kernel.repo.getMount(work.workspaceMountId)
+        if (mount && mount.driver === 'git' && isInitializedGitCheckout(mount.rootPath)) {
+          const acquired = await this.options.leaseCoordinator
+            .acquireLeaseForRun({
+              kernel,
+              workId: work.id,
+              mount,
+              access: 'read_write',
+              isolation: 'in_place',
+              actor: 'system:reactor',
+            })
+            .catch(() => null)
+          if (acquired) {
+            activeLease = acquired.lease
+          }
+        }
+      }
       if (run && run.status === 'paused') {
         run = kernel.updateRun(run.id, {
           status: 'running',
@@ -1413,8 +1617,6 @@ export class WorkLifecycleReactor {
           endedAt: null,
         })
       } else {
-        const activeLease =
-          isAudit || isAsk || isReadOnlyRole ? null : kernel.findActiveWriteLeaseForWork(work.id)
         run = kernel.startRun({
           workId: work.id,
           kind: isAudit ? 'audit' : isAsk || isNonExecutionReadOnly ? 'ask' : 'execute',
@@ -1446,14 +1648,43 @@ export class WorkLifecycleReactor {
       !this.inPlaceBaselineByRunId.has(run.id) &&
       prevState !== 'running'
     ) {
-      const lease =
+      let lease =
         (run.leaseId ? kernel.getLease(run.leaseId) : null) ??
         kernel.findActiveWriteLeaseForWork(work.id)
-      const checkoutPath = lease?.checkoutPath ?? this.resolveCheckoutPathForRun(kernel, updatedWork, run)
-      if (checkoutPath && (!lease || lease.isolationKind === 'none')) {
-        const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
-        if (baseline) {
-          this.recordInPlaceBaseline(run.id, baseline)
+      if (
+        !lease &&
+        (updatedWork.status === 'ready' || updatedWork.status === 'active') &&
+        updatedWork.traits.researchOnly !== true &&
+        updatedWork.workspaceMountId
+      ) {
+        const mount = kernel.repo.getMount(updatedWork.workspaceMountId)
+        if (mount && mount.driver === 'git' && isInitializedGitCheckout(mount.rootPath)) {
+          const acquired = await this.options.leaseCoordinator
+            .acquireLeaseForRun({
+              kernel,
+              workId: updatedWork.id,
+              mount,
+              runId: run.id,
+              access: 'read_write',
+              isolation: 'in_place',
+              actor: 'system:reactor',
+            })
+            .catch(() => null)
+          if (acquired) {
+            lease = acquired.lease
+          }
+        }
+      }
+      const existingInitial = readInPlaceLeaseInitialBaseline(lease)
+      if (existingInitial) {
+        this.recordInPlaceBaseline(run.id, existingInitial)
+      } else {
+        const checkoutPath = lease?.checkoutPath ?? this.resolveCheckoutPathForRun(kernel, updatedWork, run)
+        if (checkoutPath && (!lease || lease.isolationKind === 'none')) {
+          const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
+          if (baseline) {
+            this.recordInPlaceBaseline(run.id, baseline)
+          }
         }
       }
     }
@@ -1557,14 +1788,36 @@ export class WorkLifecycleReactor {
       return
     }
 
-    const recentEvents = await this.fetchRecentSessionEvents(sessionId)
-    const turnErrorEvents = sliceNewSessionEvents(
-      recentEvents,
-      this.sessionEventCursorBySessionId.get(sessionId),
-    )
-    this.sessionEventCursorBySessionId.set(sessionId, buildSessionEventCursor(recentEvents))
-    pruneMapCapacity(this.sessionEventCursorBySessionId)
+    const prevErrCursor = this.sessionEventCursorBySessionId.get(sessionId)
+    const recentEvents = await this.fetchRecentSessionEvents(sessionId, {
+      sinceSeq: prevErrCursor?.lastSeq ?? undefined,
+    })
+    const turnErrorEvents = sliceNewSessionEvents(recentEvents, prevErrCursor)
     const effectiveEvents = turnErrorEvents.length > 0 ? turnErrorEvents : recentEvents
+    if (
+      (!activeRun || activeRun.kind === 'execute') &&
+      !this.isReadOnlyRoleId(roleId) &&
+      work.traits.researchOnly !== true &&
+      effectiveEvents.length > 0
+    ) {
+      const errCheckoutPath = activeRun
+        ? this.resolveCheckoutPathForRun(kernel, work, activeRun)
+        : (kernel.findActiveWriteLeaseForWork(work.id)?.checkoutPath ??
+            (work.workspaceMountId ? (kernel.repo.getMount(work.workspaceMountId)?.rootPath ?? null) : null))
+      await this.persistTurnInPlaceAttribution(
+        kernel,
+        work,
+        sessionId,
+        activeRun,
+        effectiveEvents,
+        errCheckoutPath,
+      ).catch(() => {})
+    }
+    this.sessionEventCursorBySessionId.set(
+      sessionId,
+      buildSessionEventCursor(recentEvents, prevErrCursor),
+    )
+    pruneMapCapacity(this.sessionEventCursorBySessionId)
     const combinedText = effectiveEvents.map(extractTextFromSessionEvent).join('\n')
     const stopReason: WorkStopReason = QUOTA_ERROR_RE.test(combinedText)
       ? 'quota_exceeded'
@@ -1770,20 +2023,50 @@ export class WorkLifecycleReactor {
       return ev.ts >= activeRun.startedAt
     })
     const maxObservedWorkSeq = rawWorkEvents.reduce((max, ev) => Math.max(max, ev.seq), minSeqWatermark)
+    const prevSessionCursor = this.sessionEventCursorBySessionId.get(sessionId)
     const advanceTurnWatermarks = (allSessionEvents: readonly unknown[]): void => {
       this.lastHandledWorkEventSeqByRunId.set(activeRun.id, maxObservedWorkSeq)
       this.lastHandledWorkEventSeqByWorkId.set(work.id, maxObservedWorkSeq)
-      this.sessionEventCursorBySessionId.set(sessionId, buildSessionEventCursor(allSessionEvents))
+      this.sessionEventCursorBySessionId.set(
+        sessionId,
+        buildSessionEventCursor(allSessionEvents, prevSessionCursor),
+      )
       pruneMapCapacity(this.lastHandledWorkEventSeqByRunId)
       pruneMapCapacity(this.lastHandledWorkEventSeqByWorkId)
       pruneMapCapacity(this.sessionEventCursorBySessionId)
     }
 
-    const allSessionEvents = await this.fetchRecentSessionEvents(sessionId)
-    const sessionEvents = sliceNewSessionEvents(
-      allSessionEvents,
-      this.sessionEventCursorBySessionId.get(sessionId),
-    )
+    const allSessionEvents = await this.fetchRecentSessionEvents(sessionId, {
+      sinceSeq: prevSessionCursor?.lastSeq ?? undefined,
+    })
+    const sessionEvents = sliceNewSessionEvents(allSessionEvents, prevSessionCursor)
+
+    // Persist touchedPaths & ranShellExec onto the active `in_place` write lease BEFORE any
+    // branch advances `sessionEventCursorBySessionId` (covers observe intermediate turns,
+    // needs_input, pause, blocker, implicit question, missing_outputs_nudge, and non-deliverable
+    // turns). `runEndDirtyFingerprints` remains strictly locked only when entering `review`.
+    let preExtractedTurnAttribution: {
+      readonly combinedTurnEvents: readonly unknown[]
+      readonly touchedSummary: {
+        readonly touchedPaths: ReadonlySet<string>
+        readonly ranShellExec: boolean
+      }
+    } | null = null
+    if (
+      activeRun.kind === 'execute' &&
+      !this.isReadOnlyRoleId(roleId) &&
+      work.traits.researchOnly !== true
+    ) {
+      const turnCheckoutPath = this.resolveCheckoutPathForRun(kernel, work, activeRun)
+      preExtractedTurnAttribution = await this.persistTurnInPlaceAttribution(
+        kernel,
+        work,
+        sessionId,
+        activeRun,
+        sessionEvents,
+        turnCheckoutPath,
+      ).catch(() => null)
+    }
 
     const blockerSignal = recentWorkEvents.find(
       (ev) =>
@@ -2281,17 +2564,19 @@ export class WorkLifecycleReactor {
           return
         }
 
-        // Gather touched file paths across primary session + delegated child sessions on this Work
-        const childSessions = this.options.sessionPolicyRegistry?.listChildSessions(sessionId) ?? []
-        const childEventsList: unknown[] = []
-        for (const childMeta of childSessions) {
-          if (childMeta.workId && childMeta.workId !== work.id) continue
-          const childEvs = await this.fetchRecentSessionEvents(childMeta.sessionId)
-          childEventsList.push(...childEvs)
-        }
-        const combinedTurnEvents =
-          childEventsList.length > 0 ? [...sessionEvents, ...childEventsList] : sessionEvents
-        const touchedSummary = extractRunTouchedRelativePaths(combinedTurnEvents, checkoutPath)
+        // Reuse turn attribution gathered before watermark advancement (or extract fresh if absent)
+        const resolvedTurnAttribution =
+          preExtractedTurnAttribution ??
+          (await this.persistTurnInPlaceAttribution(
+            kernel,
+            work,
+            sessionId,
+            activeRun,
+            sessionEvents,
+            checkoutPath,
+          ))
+        const combinedTurnEvents = resolvedTurnAttribution.combinedTurnEvents
+        const touchedSummary = resolvedTurnAttribution.touchedSummary
         const hasSatisfiedDeclaredOutputs =
           work.expectedOutputs.length > 0 && missingOutputs.length === 0
         const hasReportArtifactSignal = recentWorkEvents.some(
@@ -2310,39 +2595,68 @@ export class WorkLifecycleReactor {
           : checkoutPath
             ? 'none'
             : undefined
+        const mountForWork = work.workspaceMountId
+          ? kernel.repo.getMount(work.workspaceMountId)
+          : null
+        const mountCaps = this.options.leaseCoordinator.detectCapabilities(
+          mountForWork?.rootPath ?? checkoutPath,
+          mountForWork?.driver,
+        )
+
+        // Capture current in-place working-tree snapshot (used for pre-review Tier 1 check
+        // and locked as `runEndDirtyFingerprints` ONLY when this turn actually enters `review`).
+        let effectiveLease = activeLease
+        let turnEndInPlaceSnapshot: InPlaceGitBaselineSnapshot | null = null
+        const isInPlaceGitReviewCandidate =
+          isolationKind === 'none' &&
+          checkoutPath !== null &&
+          work.traits.researchOnly !== true &&
+          mountCaps.supportsCheckpointCommit &&
+          isInitializedGitCheckout(checkoutPath)
+        if (isInPlaceGitReviewCandidate && checkoutPath) {
+          turnEndInPlaceSnapshot = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
+          if (activeLease && activeLease.isolationKind === 'none') {
+            effectiveLease =
+              updateInPlaceLeaseAttributionState(kernel, activeLease.id, {
+                addTouchedPaths: touchedSummary.touchedPaths,
+                ranShellExec: touchedSummary.ranShellExec,
+              }) ?? activeLease
+          }
+        }
+
+        const accumulatedTouchedPaths = new Set<string>([
+          ...readInPlaceLeaseTouchedPaths(effectiveLease),
+          ...touchedSummary.touchedPaths,
+        ])
+        const accumulatedRanShellExec =
+          readInPlaceLeaseRanShellExec(effectiveLease) || touchedSummary.ranShellExec
+
         const storedBaseline =
+          readInPlaceLeaseInitialBaseline(effectiveLease) ??
           this.inPlaceBaselineByRunId.get(activeRun.id) ??
-          (activeLease &&
-          isRecord(activeLease.metadata.baselineSnapshot) &&
-          isRecord(activeLease.metadata.baselineSnapshot.dirtyFingerprints)
-            ? (activeLease.metadata.baselineSnapshot as unknown as InPlaceGitBaselineSnapshot)
-            : null)
+          null
         const hasConcurrentInPlacePeer = Boolean(
-          activeLease &&
-            activeLease.isolationKind === 'none' &&
+          effectiveLease &&
+            effectiveLease.isolationKind === 'none' &&
             kernel
               .listLeases({
-                mountId: activeLease.mountId,
+                mountId: effectiveLease.mountId,
                 status: 'active',
                 access: 'read_write',
-                limit: 20,
+                limit: 100,
               })
-              .some((l) => l.workId !== work.id && l.isolationKind === 'none'),
+              .some((l) => {
+                if (l.workId === work.id || l.isolationKind !== 'none') return false
+                const peerWork = kernel.getWork(l.workId)
+                return Boolean(peerWork && !isTerminalWorkStatus(peerWork.status))
+              }),
         )
 
         const structuredProofs = extractStructuredProofs(combinedTurnEvents, recentWorkEvents)
 
-        const mountForWork = work.workspaceMountId
-          ? kernel.repo.getMount(work.workspaceMountId)
-          : null
-
         // Stage 1 checkpoint commit on isolated git_worktree ONLY (NEVER on in_place!)
         if (isolationKind === 'git_worktree' && checkoutPath) {
-          const caps = this.options.leaseCoordinator.detectCapabilities(
-            mountForWork?.rootPath ?? checkoutPath,
-            mountForWork?.driver,
-          )
-          if (caps.supportsCheckpointCommit) {
+          if (mountCaps.supportsCheckpointCommit) {
             await commitScopedChanges(checkoutPath, {
               message: `wip(work): checkpoint before review (${work.id})`,
             }).catch(() => null)
@@ -2350,25 +2664,25 @@ export class WorkLifecycleReactor {
         }
 
         const metaBaseSha =
-          typeof activeLease?.metadata.baseCommitSha === 'string' &&
-          activeLease.metadata.baseCommitSha.trim()
-            ? activeLease.metadata.baseCommitSha.trim()
+          typeof effectiveLease?.metadata.baseCommitSha === 'string' &&
+          effectiveLease.metadata.baseCommitSha.trim()
+            ? effectiveLease.metadata.baseCommitSha.trim()
             : null
         const metaTargetBranch =
-          typeof activeLease?.metadata.targetBranch === 'string' &&
-          activeLease.metadata.targetBranch.trim() &&
-          activeLease.metadata.targetBranch.trim() !== 'HEAD'
-            ? activeLease.metadata.targetBranch.trim()
+          typeof effectiveLease?.metadata.targetBranch === 'string' &&
+          effectiveLease.metadata.targetBranch.trim() &&
+          effectiveLease.metadata.targetBranch.trim() !== 'HEAD'
+            ? effectiveLease.metadata.targetBranch.trim()
             : null
         const leaseBaseRef =
-          activeLease?.baseRef?.trim() && activeLease.baseRef.trim() !== 'HEAD'
-            ? activeLease.baseRef.trim()
+          effectiveLease?.baseRef?.trim() && effectiveLease.baseRef.trim() !== 'HEAD'
+            ? effectiveLease.baseRef.trim()
             : null
         const mainRepoFallback =
           mountForWork?.rootPath?.trim() ||
-          (typeof activeLease?.metadata.repoRoot === 'string' &&
-          activeLease.metadata.repoRoot.trim()
-            ? activeLease.metadata.repoRoot.trim()
+          (typeof effectiveLease?.metadata.repoRoot === 'string' &&
+          effectiveLease.metadata.repoRoot.trim()
+            ? effectiveLease.metadata.repoRoot.trim()
             : null)
         const harvestBaseRef =
           metaTargetBranch ??
@@ -2389,8 +2703,9 @@ export class WorkLifecycleReactor {
             isolationKind,
             baseRef: harvestBaseRef,
             baselineSnapshot: storedBaseline,
-            touchedPaths: touchedSummary.touchedPaths,
-            ranShellExec: touchedSummary.ranShellExec,
+            ...(isInPlaceGitReviewCandidate ? { currentSnapshot: turnEndInPlaceSnapshot } : {}),
+            touchedPaths: accumulatedTouchedPaths,
+            ranShellExec: accumulatedRanShellExec,
             hasConcurrentInPlacePeer,
             stage: 'active',
             originRoleId: roleId,
@@ -2399,12 +2714,40 @@ export class WorkLifecycleReactor {
           })
           .catch(() => ({ diffArtifact: null, proofArtifact: null }))
 
+        // Tier 1 Pre-Review Attribution & Cleanup Gate (`active -> review`, bounded <= 1 attempt):
+        // Catch undeclared shell-generated dirty files or unattributed new working-tree deltas
+        // BEFORE spawning an independent reviewer so temp files are cleaned and deliverables declared once.
+        const inPlacePreReviewAnalysis =
+          isolationKind === 'none' &&
+          turnEndInPlaceSnapshot &&
+          mountForWork &&
+          mountCaps.supportsCheckpointCommit &&
+          work.traits.researchOnly !== true
+            ? analyzeInPlaceAttribution(
+                kernel,
+                work,
+                mountForWork.id,
+                effectiveLease,
+                turnEndInPlaceSnapshot,
+              )
+            : null
+
+        const needsPreReviewAttribution = Boolean(
+          inPlacePreReviewAnalysis &&
+            (inPlacePreReviewAnalysis.undeclaredShellDelta.length > 0 ||
+              (inPlacePreReviewAnalysis.ownPaths.length === 0 &&
+                inPlacePreReviewAnalysis.hasUnresolvedSharedDirtySkip)),
+        )
+
         const hasRealDeliverable =
           hasStageReadyForReview ||
           hasSatisfiedDeclaredOutputs ||
           hasMutatingToolOrArtifact ||
           harvested.diffArtifact !== null ||
-          harvested.proofArtifact !== null
+          harvested.proofArtifact !== null ||
+          Boolean(
+            inPlacePreReviewAnalysis && inPlacePreReviewAnalysis.undeclaredShellDelta.length > 0,
+          )
 
         if (!hasRealDeliverable) {
           advanceTurnWatermarks(allSessionEvents)
@@ -2428,6 +2771,127 @@ export class WorkLifecycleReactor {
           this.setLiveExecution(work.id, live)
           this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
           return
+        }
+
+        const priorAttrAttempts = Number(work.traits.inPlaceAttributionAttempts ?? 0)
+        const safeAttrAttempts = Number.isFinite(priorAttrAttempts)
+          ? Math.max(0, Math.floor(priorAttrAttempts))
+          : 0
+        if (
+          needsPreReviewAttribution &&
+          inPlacePreReviewAnalysis &&
+          safeAttrAttempts < MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS &&
+          work.autonomy !== 'off' &&
+          typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
+        ) {
+          const nextAttempt = safeAttrAttempts + 1
+          const tier1Reason: 'undeclared_shell_delta' | 'unattributed_shared_dirty' =
+            inPlacePreReviewAnalysis.undeclaredShellDelta.length > 0
+              ? 'undeclared_shell_delta'
+              : 'unattributed_shared_dirty'
+          const undeclaredList =
+            inPlacePreReviewAnalysis.undeclaredShellDelta.length > 0
+              ? inPlacePreReviewAnalysis.undeclaredShellDelta
+              : inPlacePreReviewAnalysis.deltaFromInitialBaseline.length > 0
+                ? inPlacePreReviewAnalysis.deltaFromInitialBaseline
+                : [...inPlacePreReviewAnalysis.currentDirtyKeys].sort().slice(0, 40)
+
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
+          kernel.updateRun(activeRun.id, {
+            status: 'completed',
+            stopReason: 'completed',
+            stage: 'active',
+            summary: '需要清理临时文件并明确声明交付路径',
+          })
+          const attrWork = kernel.updateWork(work.id, {
+            mergeTraits: { inPlaceAttributionAttempts: nextAttempt },
+            actor: 'system:reactor',
+          })
+          const attrRun = kernel.startRun({
+            workId: work.id,
+            kind: 'execute',
+            executorId: `session:${sessionId}`,
+            status: 'running',
+            leaseId: effectiveLease?.id ?? null,
+            stage: 'active',
+            summary: `in_place_attribution:${nextAttempt}/${MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS}`,
+          })
+          kernel.bindSessionToWork(sessionId, work.id, {
+            runId: attrRun.id,
+            mode: 'direct',
+            actor: 'system:reactor',
+          })
+          try {
+            await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+              kind: 'in_place_attribution',
+              workId: work.id,
+              inPlaceAttribution: {
+                attempt: nextAttempt,
+                maxAttempts: MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS,
+                reason: tier1Reason,
+                undeclaredPaths: undeclaredList,
+                explicitPaths: inPlacePreReviewAnalysis.ownPaths,
+                peerWorks: inPlacePreReviewAnalysis.activePeerWorks,
+              },
+              noticeLabel: `归因清理 (${nextAttempt}/${MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS})`,
+              noticeDetail:
+                undeclaredList.length > 0
+                  ? `检测到未声明脏文件，请清理临时文件并补报交付清单：${undeclaredList.slice(0, 4).join(', ')}`
+                  : '请通过 delivery_brief_v1 明确声明本事项交付路径',
+            })
+            kernel.appendEvent({
+              workId: work.id,
+              runId: attrRun.id,
+              actor: 'system:reactor',
+              type: 'work.in_place_attribution_triggered',
+              payload: {
+                phase: 'pre_review',
+                reason: tier1Reason,
+                undeclaredPaths: undeclaredList,
+                explicitPaths: inPlacePreReviewAnalysis.ownPaths,
+                attempt: nextAttempt,
+                maxAttempts: MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS,
+              },
+            })
+            const live: WorkLiveExecutionDto = {
+              state: 'running',
+              runId: attrRun.id,
+              sessionId,
+              roleId,
+              stage: 'active',
+              stopReason: null,
+              summary: `检测到未声明工作区改动，已触发审前清脏与路径归因 (${nextAttempt}/${MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS})`,
+              updatedAt: this.clock.nowIso(),
+            }
+            this.setLiveExecution(work.id, live)
+            this.publishRunAndWork(attrWork, attrRun.id, sessionId, 'running', 'completed', live, false)
+            return
+          } catch {
+            // Roll back speculative attribution counter/run and proceed into review normally
+            kernel.updateRun(attrRun.id, {
+              status: 'failed',
+              stopReason: 'error',
+              stage: 'active',
+              summary: 'in_place_pre_review_attribution_dispatch_failed',
+            })
+            kernel.updateWork(work.id, {
+              mergeTraits: { inPlaceAttributionAttempts: safeAttrAttempts },
+              actor: 'system:reactor',
+            })
+          }
+        }
+
+        // Lock `runEndDirtyFingerprints` strictly on deliverable review entry (and clear to
+        // `null` if snapshot capture transiently failed so Hard Lock B fails closed instead of
+        // comparing against a stale prior round).
+        if (isInPlaceGitReviewCandidate && effectiveLease && effectiveLease.isolationKind === 'none') {
+          effectiveLease =
+            updateInPlaceLeaseAttributionState(kernel, effectiveLease.id, {
+              runEndDirtyFingerprints: turnEndInPlaceSnapshot
+                ? turnEndInPlaceSnapshot.dirtyFingerprints
+                : null,
+            }) ?? effectiveLease
         }
 
         // Deliverables verified -> transition active -> review!
@@ -2518,6 +2982,46 @@ export class WorkLifecycleReactor {
     this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
   }
 
+  private async persistTurnInPlaceAttribution(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    activeRun: Run | null,
+    turnEvents: readonly unknown[],
+    checkoutPath: string | null,
+  ): Promise<{
+    readonly combinedTurnEvents: readonly unknown[]
+    readonly touchedSummary: {
+      readonly touchedPaths: ReadonlySet<string>
+      readonly ranShellExec: boolean
+    }
+  }> {
+    const childSessions = this.options.sessionPolicyRegistry?.listChildSessions(sessionId) ?? []
+    const childEventsList: unknown[] = []
+    for (const childMeta of childSessions) {
+      if (childMeta.workId && childMeta.workId !== work.id) continue
+      const childEvs = await this.fetchRecentSessionEvents(childMeta.sessionId)
+      childEventsList.push(...childEvs)
+    }
+    const combinedTurnEvents =
+      childEventsList.length > 0 ? [...turnEvents, ...childEventsList] : turnEvents
+    const touchedSummary = extractRunTouchedRelativePaths(combinedTurnEvents, checkoutPath)
+
+    if (touchedSummary.touchedPaths.size > 0 || touchedSummary.ranShellExec) {
+      const activeLease =
+        (activeRun?.leaseId ? kernel.getLease(activeRun.leaseId) : null) ??
+        kernel.findActiveWriteLeaseForWork(work.id)
+      if (activeLease && activeLease.isolationKind === 'none') {
+        updateInPlaceLeaseAttributionState(kernel, activeLease.id, {
+          addTouchedPaths: touchedSummary.touchedPaths,
+          ranShellExec: touchedSummary.ranShellExec,
+        })
+      }
+    }
+
+    return { combinedTurnEvents, touchedSummary }
+  }
+
   private resolveCheckoutPathForRun(
     kernel: WorkKernel,
     work: Work,
@@ -2587,17 +3091,92 @@ export class WorkLifecycleReactor {
     return missing
   }
 
-  private async fetchRecentSessionEvents(sessionId: string): Promise<readonly unknown[]> {
+  private async fetchRecentSessionEvents(
+    sessionId: string,
+    opts?: { readonly sinceSeq?: number; readonly maxEvents?: number },
+  ): Promise<readonly unknown[]> {
     if (!this.options.hostRuntime?.getSessionEvents) return []
+    const maxTailEvents = Math.max(1, Math.min(2_000, Math.trunc(opts?.maxEvents ?? 2_000)))
+    const maxPreservedToolEvents = 1_000
+    const pageLimit = Math.min(500, maxTailEvents)
+    const maxPages = 40
+    const tailWindow: unknown[] = []
+    const overflowToolEvents: unknown[] = []
+    let cursorSeq: number | undefined =
+      typeof opts?.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) && opts.sinceSeq >= 0
+        ? Math.floor(opts.sinceSeq)
+        : undefined
+
+    const isToolLikeEvent = (ev: unknown): boolean => {
+      if (!isRecord(ev)) return false
+      const kind = typeof ev.kind === 'string' ? ev.kind.toLowerCase() : ''
+      const type = typeof ev.type === 'string' ? ev.type.toLowerCase() : ''
+      if (
+        kind.includes('tool') ||
+        type.includes('tool') ||
+        kind.includes('file') ||
+        type.includes('file') ||
+        kind.includes('exec') ||
+        type.includes('exec')
+      ) {
+        return true
+      }
+      return (
+        typeof ev.toolCallId === 'string' ||
+        typeof ev.toolName === 'string' ||
+        typeof ev.tool === 'string' ||
+        Array.isArray(ev.locations)
+      )
+    }
+
     try {
-      const res = await this.options.hostRuntime.getSessionEvents({
-        sessionId,
-        limit: 25,
-        waitMs: 0,
-      })
-      return Array.isArray(res.events) ? res.events : []
+      for (let page = 0; page < maxPages; page += 1) {
+        const res = await this.options.hostRuntime.getSessionEvents(
+          {
+            sessionId,
+            ...(cursorSeq !== undefined ? { sinceSeq: cursorSeq } : {}),
+            limit: pageLimit,
+            waitMs: 0,
+          },
+          undefined,
+          { skipSyntheticSubagentConsume: true, skipSyntheticConsume: true },
+        )
+        const batch = Array.isArray(res.events) ? res.events : []
+        for (const ev of batch) {
+          tailWindow.push(ev)
+          if (tailWindow.length > maxTailEvents) {
+            const evicted = tailWindow.shift()
+            if (
+              evicted !== undefined &&
+              overflowToolEvents.length < maxPreservedToolEvents &&
+              isToolLikeEvent(evicted)
+            ) {
+              overflowToolEvents.push(evicted)
+            }
+          }
+        }
+        if (res.hasMore !== true || batch.length === 0) {
+          break
+        }
+        let batchMaxSeq: number | null = null
+        for (const ev of batch) {
+          const s = getNumericEventSeq(ev)
+          if (s !== null && (batchMaxSeq === null || s > batchMaxSeq)) {
+            batchMaxSeq = s
+          }
+        }
+        const nextSeq =
+          typeof res.lastSeq === 'number' && Number.isFinite(res.lastSeq)
+            ? Math.floor(res.lastSeq)
+            : batchMaxSeq
+        if (nextSeq === null || (cursorSeq !== undefined && nextSeq <= cursorSeq)) {
+          break
+        }
+        cursorSeq = nextSeq
+      }
+      return overflowToolEvents.length > 0 ? [...overflowToolEvents, ...tailWindow] : tailWindow
     } catch {
-      return []
+      return overflowToolEvents.length > 0 ? [...overflowToolEvents, ...tailWindow] : tailWindow
     }
   }
 
@@ -2656,11 +3235,104 @@ export class WorkLifecycleReactor {
   }
 
   /**
+   * Reuse an already-approved independent `reviewer` artifact after a post-review Tier 1
+   * attribution/cleanup turn ONLY when every deliverable file's SHA-256 fingerprint is
+   * byte-for-byte identical to the pre-Tier-1 reviewed state (i.e. Tier 1 only deleted
+   * temp files or declared paths in `delivery_brief_v1` without modifying code).
+   */
+  private findCarriedOverApprovedReview(
+    kernel: WorkKernel,
+    work: Work,
+    existingReviews: readonly Artifact[],
+    workerSessionId: string | null,
+  ): Artifact | null {
+    const rawCarryover = work.traits.inPlaceApprovedReviewCarryover
+    if (!isRecord(rawCarryover)) return null
+    const reviewArtifactId =
+      typeof rawCarryover.reviewArtifactId === 'string'
+        ? rawCarryover.reviewArtifactId.trim()
+        : ''
+    if (!reviewArtifactId || !isRecord(rawCarryover.preTier1DirtyFingerprints)) return null
+
+    const carried = existingReviews.find(
+      (art) => art.id === reviewArtifactId && art.kind === 'review' && art.freshness === 'fresh',
+    )
+    if (!carried) return null
+    const originArchetype = this.resolveRoleArchetype(carried.originRoleId)
+    if (carried.originRoleId !== 'reviewer' && originArchetype !== 'reviewer') return null
+    const reviewerSessionId =
+      typeof carried.l2Detail.reviewerSessionId === 'string'
+        ? carried.l2Detail.reviewerSessionId.trim()
+        : ''
+    if (!reviewerSessionId || (workerSessionId !== null && reviewerSessionId === workerSessionId)) {
+      return null
+    }
+    const rawVerdict =
+      typeof carried.l2Detail.verdict === 'string'
+        ? carried.l2Detail.verdict.trim().toLowerCase()
+        : ''
+    if (rawVerdict !== 'approved' && rawVerdict !== 'okay') return null
+
+    const activeLease = kernel.findActiveWriteLeaseForWork(work.id)
+    if (!activeLease || activeLease.isolationKind !== 'none') return null
+    const runEndFp = readInPlaceLeaseRunEndFingerprints(activeLease)
+    if (!runEndFp) return null
+
+    const preFp = rawCarryover.preTier1DirtyFingerprints
+    const ownCandidates = new Set<string>(readInPlaceLeaseTouchedPaths(activeLease))
+    if (Array.isArray(rawCarryover.preTier1OwnPaths)) {
+      for (const rawPath of rawCarryover.preTier1OwnPaths) {
+        if (typeof rawPath === 'string' && rawPath.trim().length > 0) {
+          ownCandidates.add(rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
+        }
+      }
+    }
+    const freshArts = kernel.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 100 })
+    for (const art of freshArts) {
+      if (art.kind === 'review') continue
+      for (const p of extractAttributedPathsFromArtifactL2(art.l2Detail)) {
+        ownCandidates.add(p)
+      }
+    }
+
+    // 1. Every previously dirty own/reviewed file MUST still be present with an identical hash
+    //    (Tier 1 is forbidden from silently reverting/deleting or mutating reviewed deliverables).
+    let activeOwnCount = 0
+    for (const p of ownCandidates) {
+      const hadPre = Object.prototype.hasOwnProperty.call(preFp, p)
+      const hasPost = Object.prototype.hasOwnProperty.call(runEndFp, p)
+      if (hadPre && !hasPost) {
+        return null
+      }
+      if (hasPost) {
+        activeOwnCount += 1
+        const prevHash = preFp[p]
+        if (typeof prevHash !== 'string' || prevHash !== runEndFp[p]) {
+          return null
+        }
+      }
+    }
+    if (activeOwnCount === 0) return null
+
+    // 2. Fail closed if Tier 1 created or modified ANY file in the working tree (even undeclared).
+    //    Deleting an undeclared temporary file (present in preFp, absent in ownCandidates & runEndFp)
+    //    remains allowed and preserves the approved review.
+    for (const [p, postHash] of Object.entries(runEndFp)) {
+      const prevHash = preFp[p]
+      if (typeof prevHash !== 'string' || prevHash !== postHash) {
+        return null
+      }
+    }
+    return carried
+  }
+
+  /**
    * Evaluate a Work that has entered `'review'`:
-   * 1. Reuses any existing fresh `review` artifact matching the latest execution snapshot (0 duplicate audits).
-   * 2. Launches an independent read-only `reviewer` audit run if missing and auto-review is enabled.
-   * 3. Handles bounded auto-rework (`<= maxAutoRework`, default 2) on `changes_requested`.
-   * 4. Fast-tracks eligible `plannedChild` works to `done` and rolls up parent Epics to `review`.
+   * 1. Short-circuits if already paused in `awaiting_landing` (`mode: 'in_place_commit'`).
+   * 2. Reuses any existing fresh `review` artifact matching the latest execution snapshot (0 duplicate audits).
+   * 3. Launches an independent read-only `reviewer` audit run if missing and auto-review is enabled.
+   * 4. Handles bounded auto-rework (`<= maxAutoRework`, default 3) on `changes_requested`.
+   * 5. Fast-tracks eligible works to `done` (via Refinery / `in_place` landing gate) and rolls up parent Epics.
    */
   async evaluateWorkInReview(
     kernel: WorkKernel,
@@ -2670,6 +3342,13 @@ export class WorkLifecycleReactor {
     if (this.disposed) return
     const work = kernel.getWork(workId)
     if (!work || work.status !== 'review') return
+
+    // Hard invariant: never clobber `liveExecution` or spawn a redundant reviewer while
+    // waiting on explicit human `in_place_commit` confirmation.
+    const activeAwaiting = parseWorkAwaitingLandingTrait(work.traits.awaitingLanding)
+    if (activeAwaiting?.mode === 'in_place_commit') {
+      return
+    }
 
     const resolvedExecRun =
       (latestExecuteRunId ? kernel.getRun(latestExecuteRunId) : null) ??
@@ -2694,14 +3373,15 @@ export class WorkLifecycleReactor {
       freshness: 'fresh',
       limit: 20,
     })
-    const matchingReview = existingReviews.find((art) =>
-      isValidIndependentMachineReview(art, {
-        resolvedExecRunId,
-        workerSessionId,
-        snapshotKey,
-        resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
-      }),
-    )
+    const matchingReview =
+      existingReviews.find((art) =>
+        isValidIndependentMachineReview(art, {
+          resolvedExecRunId,
+          workerSessionId,
+          snapshotKey,
+          resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
+        }),
+      ) ?? this.findCarriedOverApprovedReview(kernel, work, existingReviews, workerSessionId)
 
     if (matchingReview) {
       const rawStoredVerdict =
@@ -3529,8 +4209,23 @@ export class WorkLifecycleReactor {
           activeWriteLease?.checkoutPath ??
           this.resolveCheckoutPathForRun(kernel, updatedWork, reworkRun)
         if (checkoutPath && (!activeWriteLease || activeWriteLease.isolationKind === 'none')) {
-          const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
-          if (baseline) this.recordInPlaceBaseline(reworkRun.id, baseline)
+          const existingInitial = readInPlaceLeaseInitialBaseline(activeWriteLease)
+          if (existingInitial) {
+            // Preserve immutable pre-work baseline across rework rounds so round-1 edits
+            // are NEVER mistaken for pre-existing dirty files!
+            this.recordInPlaceBaseline(reworkRun.id, existingInitial)
+          } else {
+            const baseline = await captureInPlaceGitBaseline(checkoutPath).catch(() => null)
+            if (baseline) {
+              this.recordInPlaceBaseline(reworkRun.id, baseline)
+              if (activeWriteLease) {
+                kernel.updateLeaseMetadata(activeWriteLease.id, {
+                  initialBaselineSnapshot: baseline,
+                  baselineSnapshot: baseline,
+                })
+              }
+            }
+          }
         }
       }
 
@@ -3759,31 +4454,40 @@ export class WorkLifecycleReactor {
     if (missingOutputs.length > 0) return false
 
     const artifacts = kernel.listArtifacts({ workId: work.id, freshness: 'fresh', limit: 100 })
-    const hasPassingReview = artifacts.some((art) => {
-      if (
-        !isValidIndependentMachineReview(art, {
-          resolvedExecRunId,
-          workerSessionId,
-          snapshotKey,
-          resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
-        })
-      ) {
-        return false
-      }
-      const rawVerdict =
-        typeof art.l2Detail.verdict === 'string'
-          ? art.l2Detail.verdict.trim().toLowerCase()
-          : ''
-      const verdict: ParsedReviewVerdict =
-        rawVerdict === 'approved' || rawVerdict === 'okay'
-          ? 'approved'
-          : rawVerdict === 'changes_requested' || rawVerdict === 'rejected'
-            ? 'changes_requested'
-            : rawVerdict === 'ambiguous'
-              ? 'ambiguous'
-              : parseReviewVerdict(art.l1Summary)
-      return verdict === 'approved'
-    })
+    const reviewArtifacts = artifacts.filter((art) => art.kind === 'review')
+    const carriedOverReview = this.findCarriedOverApprovedReview(
+      kernel,
+      work,
+      reviewArtifacts,
+      workerSessionId,
+    )
+    const hasPassingReview =
+      carriedOverReview !== null ||
+      reviewArtifacts.some((art) => {
+        if (
+          !isValidIndependentMachineReview(art, {
+            resolvedExecRunId,
+            workerSessionId,
+            snapshotKey,
+            resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
+          })
+        ) {
+          return false
+        }
+        const rawVerdict =
+          typeof art.l2Detail.verdict === 'string'
+            ? art.l2Detail.verdict.trim().toLowerCase()
+            : ''
+        const verdict: ParsedReviewVerdict =
+          rawVerdict === 'approved' || rawVerdict === 'okay'
+            ? 'approved'
+            : rawVerdict === 'changes_requested' || rawVerdict === 'rejected'
+              ? 'changes_requested'
+              : rawVerdict === 'ambiguous'
+                ? 'ambiguous'
+                : parseReviewVerdict(art.l1Summary)
+        return verdict === 'approved'
+      })
     const hasPassingProof = artifacts.some((art) => {
       if (!isExplicitPassingProofArtifact(art)) return false
       if (!resolvedExecRun) return true
@@ -3822,25 +4526,39 @@ export class WorkLifecycleReactor {
       const landed = await integrationQueue.enqueueLanding(kernel, work.id, {
         actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
         reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
+        inPlaceMode: 'auto',
       })
       if (landed.integration.outcome !== 'passthrough') {
-        if (landed.integration.outcome === 'landed' || landed.integration.outcome === 'kept_branch') {
+        if (
+          landed.integration.outcome === 'landed' ||
+          landed.integration.outcome === 'kept_branch' ||
+          landed.integration.outcome === 'committed_in_place'
+        ) {
           if (landed.unlockedWorks.length > 0) {
             this.scheduleFrontierTick()
           }
           await this.checkParentRollup(kernel, work.id)
         }
-        // Any non-passthrough Refinery outcome (`landed`, `kept_branch`, `awaiting_landing`,
-        // `merge_conflict`, `rebase_triggered`) has ALREADY persisted traits/status, updated
-        // `liveExecution`, and published `work_upserted`. Return `true` so callers stop without
-        // clobbering `liveExecution` or spawning a concurrent reviewer audit!
+        // Any non-passthrough Refinery / in_place landing outcome (`landed`, `kept_branch`,
+        // `committed_in_place`, `awaiting_landing`, `merge_conflict`, `rebase_triggered`,
+        // `attribution_triggered`) has ALREADY persisted traits/status, updated `liveExecution`,
+        // and published `work_upserted`. Return `true` so callers stop without clobbering
+        // `liveExecution` or spawning a concurrent reviewer audit!
         return true
       }
     }
 
-    const transitioned = kernel.transitionWork(work.id, 'done', {
-      reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
-      actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
+    const transitioned = kernel.store.transaction(() => {
+      if (work.traits.inPlaceApprovedReviewCarryover !== undefined) {
+        kernel.updateWork(work.id, {
+          mergeTraits: { inPlaceApprovedReviewCarryover: null },
+          actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
+        })
+      }
+      return kernel.transitionWork(work.id, 'done', {
+        reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
+        actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
+      })
     })
     this.clearWorkLiveState(work.id)
 

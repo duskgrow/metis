@@ -39,6 +39,7 @@ import {
   parseWorkArtifactKind,
   parseWorkArtifactLayer,
   parseWorkAutonomyLevel,
+  parseWorkAwaitingLandingTrait,
   parseWorkCadence,
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
@@ -262,12 +263,14 @@ import {
   type MetisHostRuntimeLike,
 } from './work-executor-driver.ts'
 import { WorkLeaseCoordinator, type WorkLeaseGitServiceLike } from './work-leases.ts'
-import { WorkIntegrationQueue } from './work-integration-queue.ts'
+import {
+  WorkInPlaceCommitError,
+  WorkIntegrationQueue,
+} from './work-integration-queue.ts'
 import {
   WorkLifecycleReactor,
   type ReactorTimerFunctions,
 } from './work-reactor.ts'
-import { commitScopedChanges } from './workspace-git.ts'
 
 /** Dedicated 2 MiB JSON request body cap for Metis Work OS HTTP routes. */
 export const MAX_WORK_HTTP_BODY_BYTES = 2 * 1024 * 1024
@@ -704,6 +707,72 @@ function parseStringArrayField(raw: unknown, label: string): readonly string[] |
     throw new WorkKernelError('ERR_INVALID_INPUT', `${label} must be an array of strings`)
   }
   return raw.map((item) => item.trim()).filter((item) => item.length > 0)
+}
+
+const MAX_COMMIT_PATHS_COUNT = 500
+const MAX_COMMIT_MESSAGE_LENGTH = 4096
+
+function parseCommitPathsField(raw: unknown): readonly string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', 'commitPaths must be an array of strings')
+  }
+  if (raw.length > MAX_COMMIT_PATHS_COUNT) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `commitPaths exceeds maximum of ${MAX_COMMIT_PATHS_COUNT} paths`,
+    )
+  }
+  const normalized: string[] = []
+  const seen = new Set<string>()
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const item = raw[idx]
+    if (typeof item !== 'string') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', `commitPaths[${idx}] must be a string`)
+    }
+    const clean = item.trim().replace(/^"+|"+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '')
+    if (
+      !clean ||
+      clean.includes('\0') ||
+      /[\x00-\x1f\x7f]/.test(clean) ||
+      clean === '.' ||
+      clean === '..' ||
+      clean.startsWith('/') ||
+      /^[A-Za-z]:\//.test(clean) ||
+      clean.split('/').some((seg) => seg === '..' || seg === '.')
+    ) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `commitPaths[${idx}] is not a safe workspace-relative path`,
+      )
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      normalized.push(clean)
+    }
+  }
+  return normalized
+}
+
+function parseCommitMessageField(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') {
+    throw new WorkKernelError('ERR_INVALID_INPUT', 'commitMessage must be a string')
+  }
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      'commitMessage contains disallowed control characters',
+    )
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length > MAX_COMMIT_MESSAGE_LENGTH) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `commitMessage exceeds maximum length of ${MAX_COMMIT_MESSAGE_LENGTH} characters`,
+    )
+  }
+  return trimmed.length > 0 ? trimmed : undefined
 }
 
 function parseExpectedOutputsField(raw: unknown): readonly WorkExpectedOutputDto[] | undefined {
@@ -1459,6 +1528,18 @@ export class MetisWorkService {
             payload: { reason: 'unlocked_by_upstream', upstreamWorkId: updatedWork.id },
           })
         }
+        if (
+          reason === 'integration_awaiting_landing' ||
+          reason === 'in_place_awaiting_landing' ||
+          reason === 'integration_conflict'
+        ) {
+          this.eventBus.publish({
+            kind: 'decision_queue_updated',
+            workId: updatedWork.id,
+            projectKey: updatedWork.projectKey,
+            payload: { reason },
+          })
+        }
         if (unlockedWorks.length > 0) {
           this.reactor.scheduleFrontierTick()
         }
@@ -1550,6 +1631,7 @@ export class MetisWorkService {
         }
       },
       triggerRebaseTurn: (input) => this.reactor.triggerIntegrationRebaseTurn(input),
+      triggerAttributionTurn: (input) => this.reactor.triggerInPlaceAttributionTurn(input),
     })
     this.reactor.setIntegrationQueue(this.integrationQueue)
   }
@@ -2597,6 +2679,7 @@ export class MetisWorkService {
           !input.handoffSummary &&
           !input.reviewFeedback &&
           !input.integrationRebase &&
+          !input.inPlaceAttribution &&
           !input.missingOutputs &&
           !input.transitionReason
             ? canonicalSnapshot
@@ -2610,6 +2693,7 @@ export class MetisWorkService {
                 ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
                 ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
                 ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
+                ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
                 ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
               })
 
@@ -2663,6 +2747,14 @@ export class MetisWorkService {
               ? `隔离变基${attemptText} · 冲突：${rb.conflictPaths.join('、').slice(0, 140)}`
               : `隔离变基${attemptText} · 请变基至目标分支并重跑验证`
           notice = { label: '合入变基', detail, kind: 'integration_rebase' }
+        } else if (effectiveKind === 'in_place_attribution') {
+          const attr = input.inPlaceAttribution
+          const attemptText = attr ? ` (${attr.attempt}/${attr.maxAttempts})` : ''
+          const detail =
+            attr && attr.undeclaredPaths.length > 0
+              ? `归因清理${attemptText} · 待甄别：${attr.undeclaredPaths.join('、').slice(0, 140)}`
+              : `归因清理${attemptText} · 请清理临时文件并补报交付清单`
+          notice = { label: '归因清理', detail, kind: 'in_place_attribution' }
         } else if (input.forceKind === 'work_snapshot') {
           notice = {
             label: '事项上下文',
@@ -3563,9 +3655,31 @@ export class MetisWorkService {
       }
     }
 
-    const mergeTraits =
-      req.workspaces !== undefined
-        ? { workspaces: [...new Set(req.workspaces)] }
+    const leavingReviewLanding =
+      req.status !== undefined &&
+      req.status !== 'review' &&
+      (current.traits.awaitingLanding != null ||
+        current.traits.integrationConflict != null ||
+        current.traits.inPlaceApprovedReviewCarryover != null)
+    const reenteringReviewWithStaleAwaiting =
+      req.status === 'review' &&
+      current.status !== 'review' &&
+      current.traits.awaitingLanding != null
+    const mergeTraits: Record<string, unknown> | undefined =
+      req.workspaces !== undefined || leavingReviewLanding || reenteringReviewWithStaleAwaiting
+        ? {
+            ...(leavingReviewLanding
+              ? {
+                  awaitingLanding: null,
+                  integrationConflict: null,
+                  inPlaceApprovedReviewCarryover: null,
+                }
+              : {}),
+            ...(reenteringReviewWithStaleAwaiting ? { awaitingLanding: null } : {}),
+            ...(req.workspaces !== undefined
+              ? { workspaces: [...new Set(req.workspaces)] }
+              : {}),
+          }
         : undefined
 
     const prevDownstreamBlockedIds = new Set<WorkId>(
@@ -3635,6 +3749,8 @@ export class MetisWorkService {
         eventBus: this.eventBus,
         enrichWork: (w) => this.enrichWorkRecord(kernel, w),
       })
+    } else if (current.status === 'review' && work.status !== 'review') {
+      this.reactor.clearWorkLiveState(work.id)
     }
 
     if (
@@ -3710,6 +3826,19 @@ export class MetisWorkService {
     const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
     if (!workId) {
       throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
+    }
+    const validatedCommitPaths =
+      req.commitPaths !== undefined ? parseCommitPathsField(req.commitPaths) : undefined
+    const validatedCommitMessage =
+      req.commitMessage !== undefined ? parseCommitMessageField(req.commitMessage) : undefined
+    if (validatedCommitPaths !== undefined || validatedCommitMessage !== undefined) {
+      req = {
+        ...req,
+        ...(validatedCommitPaths !== undefined ? { commitPaths: validatedCommitPaths } : {}),
+        ...(validatedCommitMessage !== undefined
+          ? { commitMessage: validatedCommitMessage }
+          : {}),
+      }
     }
     if (
       req.priorityScore !== undefined &&
@@ -3825,17 +3954,72 @@ export class MetisWorkService {
           )
         }
 
-        // When approving a reviewed isolated git_worktree work into `done`, route through
-        // the host single-flight integration queue (Refinery) so landing, session detach,
-        // and safe worktree/branch cleanup happen atomically without ever leaving orphans.
+        // Route reviewed `done` approvals through the host single-flight integration queue:
+        // - Isolated `git_worktree`: squash/rebase/fast-forward landing + safe worktree/branch cleanup
+        // - `in_place` Git: explicit `human_commit` (strictly non-empty or 409) or `human_skip_commit`
+        //   (bare `approve` omitting both `commitInPlace` and `commitPaths` on an awaiting
+        //   `in_place_commit` item MUST fail closed with HTTP 409 so callers cannot silently
+        //   skip commit and strand uncommitted edits).
         if (current.status === 'review' && nextStatus === 'done') {
-          const landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
-            actor,
-            reason: effectiveReason ?? 'Approved via Work OS',
-            commitMessage: optStr(req.commitMessage),
-            keepBranchOnly: req.keepBranchOnly === true,
-          })
-          if (landing.integration.outcome !== 'passthrough') {
+          const awaiting = parseWorkAwaitingLandingTrait(current.traits.awaitingLanding)
+          if (
+            awaiting?.mode === 'in_place_commit' &&
+            req.commitInPlace === undefined &&
+            req.commitPaths === undefined
+          ) {
+            throw new WorkHttpError(
+              409,
+              'IN_PLACE_COMMIT_CONFIRMATION_REQUIRED',
+              '该原地工作区事项存在待确认的未提交改动，请显式提交所选文件（commitInPlace: true + commitPaths）或明确选择“仅标记完成（不提交）”（commitInPlace: false）',
+              {
+                workId,
+                mode: 'in_place_commit',
+                preselectedPaths: awaiting.preselectedPaths,
+                candidatePaths: awaiting.candidatePaths,
+              },
+            )
+          }
+          const inPlaceMode: 'human_commit' | 'human_skip_commit' =
+            req.commitInPlace === false
+              ? 'human_skip_commit'
+              : req.commitInPlace === true || req.commitPaths !== undefined
+                ? 'human_commit'
+                : 'human_skip_commit'
+          let landing
+          try {
+            landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
+              actor,
+              reason: effectiveReason ?? 'Approved via Work OS',
+              commitMessage: parseCommitMessageField(req.commitMessage),
+              keepBranchOnly: req.keepBranchOnly === true,
+              inPlaceMode,
+              ...(req.commitPaths !== undefined ? { commitPaths: req.commitPaths } : {}),
+            })
+          } catch (err) {
+            if (err instanceof WorkInPlaceCommitError) {
+              throw new WorkHttpError(409, err.code, err.message, err.details)
+            }
+            throw err
+          }
+
+          if (
+            inPlaceMode === 'human_commit' &&
+            landing.integration.outcome !== 'committed_in_place' &&
+            landing.integration.outcome !== 'landed' &&
+            landing.integration.outcome !== 'kept_branch' &&
+            landing.integration.outcome !== 'awaiting_landing' &&
+            landing.integration.outcome !== 'merge_conflict' &&
+            landing.integration.outcome !== 'rebase_triggered'
+          ) {
+            throw new WorkHttpError(
+              409,
+              'IN_PLACE_COMMIT_EMPTY',
+              '当前工作区没有可提交的归属改动，请勾选已修改文件或选择“仅标记完成（不提交）”',
+              { workId },
+            )
+          }
+
+          if (landing.integration.outcome !== 'passthrough' || landing.work.status === 'done') {
             const finalized = kernel.store.transaction(() => {
               const latest = kernel.requireWork(landing.work.id)
               const settledWork =
@@ -3856,11 +4040,22 @@ export class MetisWorkService {
                   reason: effectiveReason ?? '',
                   frictionEnforced: frictionAudit.enforced,
                   checkedItems: frictionAudit.checkedItems,
+                  commitInPlaceRequested: inPlaceMode === 'human_commit',
+                  commitInPlaceCommitted: landing.integration.outcome === 'committed_in_place',
                   integrationOutcome: landing.integration.outcome,
                 },
               })
               return { work: settledWork, eventSeq: Math.max(landing.eventSeq, humanEv.seq) }
             })
+            if (finalized.work.status === 'done') {
+              await this.reactor.checkParentRollup(kernel, finalized.work.id).catch(() => {})
+            }
+            if (
+              landing.unlockedWorks.length > 0 ||
+              (finalized.work.status === 'ready' && finalized.work.autonomy === 'auto')
+            ) {
+              this.reactor.scheduleFrontierTick()
+            }
             return {
               ok: true,
               action: 'approve',
@@ -3868,81 +4063,9 @@ export class MetisWorkService {
               card: localizeCardChecklists(kernel.buildWorkCard(finalized.work.id)),
               unlockedWorks: landing.unlockedWorks.map((w) => this.enrichWorkRecord(kernel, w)),
               eventSeq: finalized.eventSeq,
-              integrationResult: landing.integration,
-            }
-          }
-        }
-
-        // In `in_place` mode: NEVER auto-commit silently! Only commit strictly attributed paths
-        // when the human explicitly opts in via `commitInPlace: true`.
-        let inPlaceIntegrationResult:
-          | {
-              readonly outcome: 'committed_in_place'
-              readonly mergeCommitSha: string | null
-              readonly message: string
-            }
-          | undefined
-        if (current.status === 'review' && nextStatus === 'done' && req.commitInPlace === true) {
-          const mount = current.workspaceMountId
-            ? kernel.repo.getMount(current.workspaceMountId)
-            : null
-          const activeLeases = kernel.listLeases({ workId, status: 'active', limit: 10 })
-          const writeLease = activeLeases.find((l) => l.access === 'read_write') ?? activeLeases[0]
-          const checkoutPath = writeLease?.checkoutPath?.trim() || mount?.rootPath?.trim()
-          const capabilities = this.leaseCoordinator.detectCapabilities(
-            checkoutPath ?? null,
-            mount?.driver,
-          )
-          if (checkoutPath && capabilities.supportsCheckpointCommit) {
-            const diffArt = kernel
-              .listArtifacts({ workId, kinds: ['diff'], freshness: 'fresh', limit: 5 })[0]
-            const attributedPaths = new Set<string>()
-            if (Array.isArray(diffArt?.l2Detail?.attributedPaths)) {
-              for (const p of diffArt.l2Detail.attributedPaths) {
-                if (typeof p === 'string' && p.trim()) attributedPaths.add(p.trim())
-              }
-            }
-            if (attributedPaths.size === 0 && Array.isArray(diffArt?.l2Detail?.cohorts)) {
-              for (const cohort of diffArt.l2Detail.cohorts) {
-                if (cohort && typeof cohort === 'object' && Array.isArray((cohort as { paths?: unknown }).paths)) {
-                  for (const p of (cohort as { paths: unknown[] }).paths) {
-                    if (typeof p === 'string' && p.trim()) attributedPaths.add(p.trim())
-                  }
-                }
-              }
-            }
-            if (attributedPaths.size > 0) {
-              const commitMsg =
-                optStr(req.commitMessage) ??
-                `feat(work): ${current.title.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 64) || workId}`
-              const commitRes = await commitScopedChanges(checkoutPath, {
-                message: commitMsg,
-                paths: [...attributedPaths],
-              })
-              if (commitRes.committed) {
-                kernel.appendEvent({
-                  workId,
-                  actor,
-                  type: 'work.in_place_committed',
-                  payload: {
-                    commitSha: commitRes.commitSha,
-                    filesCommitted: commitRes.filesCommitted,
-                    message: commitMsg,
-                  },
-                })
-                inPlaceIntegrationResult = {
-                  outcome: 'committed_in_place',
-                  mergeCommitSha: commitRes.commitSha,
-                  message: `已按归属路径提交 ${commitRes.filesCommitted.length} 个文件`,
-                }
-              } else if (commitRes.reason === 'git_error') {
-                throw new WorkHttpError(
-                  409,
-                  'IN_PLACE_COMMIT_FAILED',
-                  `Failed to commit attributed in-place changes: ${commitRes.stderr ?? 'git error'}`,
-                  { workId, attributedPaths: [...attributedPaths] },
-                )
-              }
+              ...(landing.integration.outcome !== 'passthrough'
+                ? { integrationResult: landing.integration }
+                : {}),
             }
           }
         }
@@ -3978,7 +4101,7 @@ export class MetisWorkService {
               frictionEnforced: frictionAudit.enforced,
               checkedItems: frictionAudit.checkedItems,
               commitInPlaceRequested: req.commitInPlace === true,
-              commitInPlaceCommitted: Boolean(inPlaceIntegrationResult),
+              commitInPlaceCommitted: false,
             },
           })
 
@@ -4011,7 +4134,6 @@ export class MetisWorkService {
           card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks: unlockedWorks.map((w) => this.enrichWorkRecord(kernel, w)),
           eventSeq,
-          ...(inPlaceIntegrationResult ? { integrationResult: inPlaceIntegrationResult } : {}),
         }
       }
 
@@ -4066,6 +4188,9 @@ export class MetisWorkService {
           const redirectTraits: Record<string, unknown> = {
             redirectNote: note,
             redirectAt: kernel.clock.nowIso(),
+            awaitingLanding: null,
+            integrationConflict: null,
+            inPlaceApprovedReviewCarryover: null,
             ...(criterion !== undefined
               ? { redirectCriterion: criterion }
               : { redirectCriterion: null }),
@@ -4298,6 +4423,21 @@ export class MetisWorkService {
             expectedRevision: req.expectedRevision,
             override: req.override,
           })
+          const hasStaleLanding =
+            transitioned.work.traits.awaitingLanding != null ||
+            transitioned.work.traits.integrationConflict != null ||
+            transitioned.work.traits.inPlaceApprovedReviewCarryover != null
+          const clearedWork =
+            nextStatus !== 'review' && hasStaleLanding
+              ? kernel.updateWork(workId, {
+                  mergeTraits: {
+                    awaitingLanding: null,
+                    integrationConflict: null,
+                    inPlaceApprovedReviewCarryover: null,
+                  },
+                  actor,
+                })
+              : transitioned.work
           const actionEvent = kernel.appendEvent({
             workId,
             actor,
@@ -4305,12 +4445,12 @@ export class MetisWorkService {
             payload: {
               action: 'reopen',
               fromStatus: current.status,
-              toStatus: transitioned.work.status,
+              toStatus: clearedWork.status,
               reason: effectiveReason ?? '',
             },
           })
           return {
-            work: transitioned.work,
+            work: clearedWork,
             unlockedWorks: transitioned.unlockedWorks,
             eventSeq: actionEvent.seq,
           }
@@ -4326,6 +4466,8 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        } else if (current.status === 'review' && work.status !== 'review') {
+          this.reactor.clearWorkLiveState(work.id)
         }
         if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
           this.reactor.scheduleFrontierTick()
@@ -4352,6 +4494,28 @@ export class MetisWorkService {
             expectedRevision: req.expectedRevision,
             override: req.override,
           })
+          const hasStaleLanding =
+            transitioned.work.traits.awaitingLanding != null ||
+            transitioned.work.traits.integrationConflict != null ||
+            transitioned.work.traits.inPlaceApprovedReviewCarryover != null
+          const clearLandingPatch =
+            req.toStatus !== 'review' && hasStaleLanding
+              ? {
+                  awaitingLanding: null,
+                  integrationConflict: null,
+                  inPlaceApprovedReviewCarryover: null,
+                }
+              : current.status !== 'review' &&
+                  req.toStatus === 'review' &&
+                  transitioned.work.traits.awaitingLanding != null
+                ? { awaitingLanding: null }
+                : null
+          const clearedWork = clearLandingPatch
+            ? kernel.updateWork(workId, {
+                mergeTraits: clearLandingPatch,
+                actor,
+              })
+            : transitioned.work
           const actionEvent = kernel.appendEvent({
             workId,
             actor,
@@ -4359,12 +4523,12 @@ export class MetisWorkService {
             payload: {
               action: 'transition',
               fromStatus: current.status,
-              toStatus: transitioned.work.status,
+              toStatus: clearedWork.status,
               reason: effectiveReason ?? '',
             },
           })
           return {
-            work: transitioned.work,
+            work: clearedWork,
             unlockedWorks: transitioned.unlockedWorks,
             eventSeq: actionEvent.seq,
           }
@@ -4380,6 +4544,8 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        } else if (current.status === 'review' && work.status !== 'review') {
+          this.reactor.clearWorkLiveState(work.id)
         }
         if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
           this.reactor.scheduleFrontierTick()
@@ -4939,13 +5105,43 @@ export class MetisWorkService {
             { workId, expectedRevision: req.expectedRevision, actualRevision: current.revision },
           )
         }
-        const landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
-          actor,
-          reason: effectiveReason ?? 'human_land_integration',
-          commitMessage: optStr(req.commitMessage),
-          keepBranchOnly: req.keepBranchOnly === true,
-          skipAutoRebase: true,
-        })
+        const awaiting = parseWorkAwaitingLandingTrait(current.traits.awaitingLanding)
+        const inPlaceMode: 'human_commit' | 'human_skip_commit' | undefined =
+          req.commitInPlace === false
+            ? 'human_skip_commit'
+            : req.commitInPlace === true ||
+                awaiting?.mode === 'in_place_commit' ||
+                req.commitPaths !== undefined
+              ? 'human_commit'
+              : undefined
+        let landing
+        try {
+          landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
+            actor,
+            reason: effectiveReason ?? 'human_land_integration',
+            commitMessage: parseCommitMessageField(req.commitMessage),
+            keepBranchOnly: req.keepBranchOnly === true,
+            skipAutoRebase: true,
+            ...(inPlaceMode ? { inPlaceMode } : {}),
+            ...(req.commitPaths !== undefined ? { commitPaths: req.commitPaths } : {}),
+          })
+        } catch (err) {
+          if (err instanceof WorkInPlaceCommitError) {
+            throw new WorkHttpError(409, err.code, err.message, err.details)
+          }
+          throw err
+        }
+        if (
+          inPlaceMode === 'human_commit' &&
+          landing.integration.outcome === 'passthrough'
+        ) {
+          throw new WorkHttpError(
+            409,
+            'IN_PLACE_COMMIT_EMPTY',
+            '当前工作区没有可提交的归属改动，请勾选已修改文件或选择“仅标记完成（不提交）”',
+            { workId },
+          )
+        }
         const finalized = kernel.store.transaction(() => {
           const latest = kernel.requireWork(landing.work.id)
           const settledWork =
@@ -4971,6 +5167,12 @@ export class MetisWorkService {
           })
           return { work: settledWork, eventSeq: Math.max(landing.eventSeq, humanEv.seq) }
         })
+        if (finalized.work.status === 'done') {
+          await this.reactor.checkParentRollup(kernel, finalized.work.id).catch(() => {})
+        }
+        if (landing.unlockedWorks.length > 0) {
+          this.reactor.scheduleFrontierTick()
+        }
         return {
           ok: true,
           action: 'land_integration',
@@ -9400,7 +9602,8 @@ export function createWorkFetchHandler(
           dispatchFollowup:
             typeof body.dispatchFollowup === 'boolean' ? body.dispatchFollowup : undefined,
           commitInPlace: typeof body.commitInPlace === 'boolean' ? body.commitInPlace : undefined,
-          commitMessage: optStr(body.commitMessage),
+          commitPaths: parseCommitPathsField(body.commitPaths),
+          commitMessage: parseCommitMessageField(body.commitMessage),
           keepBranchOnly:
             typeof body.keepBranchOnly === 'boolean' ? body.keepBranchOnly : undefined,
         }

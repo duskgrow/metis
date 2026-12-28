@@ -176,6 +176,13 @@ function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelo
     case 'skills_catalog': {
       return { label: '技能目录', detail: '已同步可用技能目录' }
     }
+    case 'in_place_attribution': {
+      const undeclared = extractExecutionContextBodyLine(parsed.body, 'undeclaredDirtyPaths:')
+      const detail = undeclared
+        ? `清理临时文件并确认交付清单 · 待甄别：${undeclared.slice(0, 140)}`
+        : '清理临时文件并明确声明本事项交付路径'
+      return { label: '归因清理', detail }
+    }
     case 'work_delta':
     case 'work_snapshot': {
       const parts = [

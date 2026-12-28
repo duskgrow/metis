@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  extractAttributedPathsFromArtifactL2,
   METIS_WORK_ROUTES,
   normalizeWorkL1Summary,
   parseWorkAcceptanceCheckVerdict,
   parseWorkActionType,
   parseWorkArtifactKind,
   parseWorkArtifactL2Envelope,
+  parseWorkAwaitingLandingTrait,
   parseWorkDecompositionBoundaryReason,
   parseWorkDispatchIsolationMode,
   parseWorkEdgeSource,
@@ -24,6 +26,7 @@ import {
   type WorkActionResponse,
   type WorkDetailResponse,
   type WorkGlassBoxCardDto,
+  type WorkIntegrationOutcomeDto,
 } from '../src/work.ts'
 
 describe('Work OS v2 M1 Protocol Contracts', () => {
@@ -174,5 +177,98 @@ describe('Work OS v2 M1 Protocol Contracts', () => {
     const clipped = normalizeWorkL1Summary(longLine, 100)
     assert.equal(Array.from(clipped).length, 100)
     assert.ok(clipped.endsWith('…'))
+  })
+
+  it('parses delivery_brief_v1 aliases, extracts attributed paths SSOT, and parses discriminated awaitingLanding traits', () => {
+    const manyFiles = Array.from({ length: 50 }, (_, idx) => `src/mod-${idx}.ts`)
+    const aliased = parseWorkArtifactL2Envelope({
+      schema: 'delivery_brief_v1',
+      cohorts: [
+        {
+          name: 'Core Refactor',
+          summary: 'Split landing gate',
+          files: manyFiles,
+        },
+        {
+          paths: ['./docs\\work-system.md'],
+        },
+      ],
+      verifications: [
+        { command: 'pnpm run test', outcome: 'pass', detail: '42 passed' },
+        { command: 'pnpm run lint', status: 'failed', summary: '1 error' },
+      ],
+    })
+    assert.equal(aliased?.envelopeKind, 'delivery_brief_v1')
+    assert.equal(aliased?.filesChanged, 51)
+    assert.equal(aliased?.cohorts.length, 2)
+    assert.equal(aliased?.cohorts[0]?.title, 'Core Refactor')
+    assert.equal(aliased?.cohorts[0]?.intent, 'Split landing gate')
+    assert.equal(aliased?.cohorts[0]?.paths.length, 50)
+    assert.equal(aliased?.cohorts[1]?.title, '代码变更')
+    assert.equal(aliased?.cohorts[1]?.intent, '代码变更')
+    assert.equal(aliased?.verifications.length, 2)
+    assert.equal(aliased?.verifications[0]?.passed, true)
+    assert.equal(aliased?.verifications[0]?.summary, '42 passed')
+    assert.equal(aliased?.verifications[1]?.passed, false)
+
+    const extracted = extractAttributedPathsFromArtifactL2({
+      schema: 'delivery_brief_v1',
+      attributedPaths: ['./packages/a.ts', 'packages\\b.ts', '../escape.ts', '/abs/bad.ts'],
+      cohorts: [
+        { name: 'c1', files: ['packages/b.ts', 'packages/c.ts'] },
+      ],
+      files: [{ path: 'packages/d.ts' }, 'packages/a.ts'],
+    })
+    assert.deepEqual(extracted, ['packages/a.ts', 'packages/b.ts', 'packages/c.ts', 'packages/d.ts'])
+
+    // Legacy worktree_overlap without mode
+    const legacyOverlap = parseWorkAwaitingLandingTrait({
+      targetBranch: 'main',
+      overlappingPaths: ['./src/a.ts', 'src\\b.ts'],
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    })
+    assert.equal(legacyOverlap?.mode, 'worktree_overlap')
+    assert.equal(legacyOverlap?.targetBranch, 'main')
+    assert.deepEqual(legacyOverlap?.overlappingPaths, ['src/a.ts', 'src/b.ts'])
+
+    // New discriminated in_place_commit with preselectedPaths and disputedFiles
+    const inPlaceTrait = parseWorkAwaitingLandingTrait({
+      mode: 'in_place_commit',
+      reason: 'post_run_drift',
+      candidatePaths: manyFiles,
+      preselectedPaths: manyFiles.slice(0, 48),
+      disputedFiles: [
+        { path: 'src/mod-48.ts', reason: 'post_run_drift', detail: '审阅期间发生改动' },
+        { path: 'src/mod-49.ts', reason: 'peer_work_overlap' },
+        { path: '../bad.ts', reason: 'pre_existing_dirty' },
+      ],
+      overlappingPaths: ['src/mod-49.ts'],
+      attributionSource: 'verified_execution',
+      dirtyCount: 50,
+      autoPassedByReview: true,
+      blockDetail: '检测到 1 个文件在审阅期间发生改动',
+    })
+    assert.equal(inPlaceTrait?.mode, 'in_place_commit')
+    assert.equal(inPlaceTrait?.reason, 'post_run_drift')
+    assert.equal(inPlaceTrait?.candidatePaths.length, 50)
+    assert.equal(inPlaceTrait?.preselectedPaths.length, 48)
+    assert.equal(inPlaceTrait?.disputedFiles.length, 2)
+    assert.equal(inPlaceTrait?.disputedFiles[0]?.reason, 'post_run_drift')
+    assert.equal(inPlaceTrait?.autoPassedByReview, true)
+    assert.equal(parseWorkAwaitingLandingTrait({}), null)
+    assert.equal(parseWorkAwaitingLandingTrait(null), null)
+
+    const actionReq: WorkActionRequest = {
+      workId: 'wrk_1',
+      action: 'approve',
+      commitInPlace: true,
+      commitPaths: ['src/mod-0.ts'],
+    }
+    const outcome: WorkIntegrationOutcomeDto = {
+      outcome: 'attribution_triggered',
+      attempts: 1,
+    }
+    assert.deepEqual(actionReq.commitPaths, ['src/mod-0.ts'])
+    assert.equal(outcome.outcome, 'attribution_triggered')
   })
 })

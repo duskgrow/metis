@@ -759,6 +759,26 @@ export class WorkRepo {
     return row ? mapExecutionLeaseRow(row) : null
   }
 
+  updateLeaseMetadata(
+    id: LeaseId,
+    metadataPatch: Readonly<Record<string, unknown>>,
+  ): ExecutionLease {
+    return this.store.transaction(() => {
+      const current = this.requireLease(id)
+      const nextMetadata: Record<string, unknown> = {
+        ...current.metadata,
+        ...metadataPatch,
+      }
+      this.store.run(
+        `UPDATE execution_leases
+         SET metadata_json = ?
+         WHERE id = ?`,
+        [JSON.stringify(nextMetadata), id],
+      )
+      return this.requireLease(id)
+    })
+  }
+
   releaseLease(
     id: LeaseId,
     opts?: { readonly metadata?: Readonly<Record<string, unknown>> },

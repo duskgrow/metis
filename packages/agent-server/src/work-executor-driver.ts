@@ -46,6 +46,10 @@ export interface MetisHostRuntimeLike {
   getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
+    internalOpts?: {
+      readonly skipSyntheticSubagentConsume?: boolean
+      readonly skipSyntheticConsume?: boolean
+    },
   ): Promise<HostSessionEventsResponse>
   getEventBus?(): SessionEventBus | undefined
 }
@@ -695,6 +699,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
               ...(run.metaVersion !== undefined ? { metaVersion: run.metaVersion } : {}),
             },
             run.abortController.signal,
+            { skipSyntheticSubagentConsume: true, skipSyntheticConsume: true },
           )
           consecutiveErrors = 0
         } catch (error) {

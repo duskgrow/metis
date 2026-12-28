@@ -2,8 +2,25 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
+  classifyMcpSemanticKind,
+  DELETE_TOOL_NAMES,
+  EDIT_TOOL_NAMES,
+  EXECUTE_TOOL_NAMES,
+  extractAttributedPathsFromArtifactL2,
+  isBareMetisWorkToolName,
+  isMetisAgentsMcpServer,
+  isMetisConfigMcpServer,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
+  isMetisWorkMcpServer,
+  MOVE_TOOL_NAMES,
   normalizeWorkL1Summary,
+  parseMcpToolCall,
+  parseMetisMcpSemanticKind,
+  stripToolNamespace,
   type DeliveryBriefL2Cohort,
   type DeliveryBriefL2Verification,
   type MetisRoleArchetype,
@@ -166,6 +183,9 @@ export interface WorkArtifactBridgeOptions {
   readonly getKernel: () => WorkKernel
   readonly hasLedgerOnDisk: () => boolean
   readonly resolveRoleArchetype?: (roleId: string | null | undefined) => MetisRoleArchetype | null
+  readonly captureInPlaceBaseline?: (
+    checkoutPath: string,
+  ) => Promise<InPlaceGitBaselineSnapshot | null>
   readonly runGitDiff?: (
     checkoutPath: string,
     attributedPaths?: readonly string[],
@@ -195,6 +215,8 @@ export interface HarvestRunCompletionArtifactsInput {
   readonly isolationKind?: 'none' | 'git_worktree'
   readonly baseRef?: string | null
   readonly baselineSnapshot?: InPlaceGitBaselineSnapshot | null
+  /** Optional already-captured current snapshot to avoid redundant git spawns and keep fail-closed semantics. */
+  readonly currentSnapshot?: InPlaceGitBaselineSnapshot | null
   readonly touchedPaths?: ReadonlySet<string>
   readonly ranShellExec?: boolean
   readonly hasConcurrentInPlacePeer?: boolean
@@ -242,14 +264,28 @@ const SHELL_TOOL_NAME_SET: ReadonlySet<string> = new Set([
   'mcp__metis-terminal__run_command',
 ])
 
+/** Read-only `metis-terminal` MCP tools that only inspect task output/listing and never execute shell commands. */
+const METIS_TERMINAL_READONLY_TOOLS: ReadonlySet<string> = new Set([
+  'task_output',
+  'task_list',
+])
+
 const APPLY_PATCH_PATH_RE = /^\*{3}\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/gm
+const UNIFIED_DIFF_PATH_RE = /^(?:\+{3}|-{3})\s+[ab]\/(.+?)\s*$/gm
 
 function normalizeRelativeWorkspacePath(
   rawPath: string,
   checkoutPath: string | null | undefined,
 ): string | null {
-  const trimmed = rawPath.trim()
-  if (!trimmed || trimmed.includes('\0')) return null
+  let trimmed = rawPath.trim().replace(/^"+|"+$/g, '')
+  if (!trimmed || trimmed.includes('\0') || trimmed === '/dev/null') return null
+  if (trimmed.startsWith('file://')) {
+    try {
+      trimmed = fileURLToPath(trimmed)
+    } catch {
+      return null
+    }
+  }
   if (checkoutPath && checkoutPath.trim().length > 0) {
     const absRoot = resolve(checkoutPath)
     const absTarget = isAbsolute(trimmed) ? resolve(trimmed) : resolve(absRoot, trimmed)
@@ -261,65 +297,193 @@ function normalizeRelativeWorkspacePath(
   }
   if (isAbsolute(trimmed)) return null
   const posix = trimmed.replace(/\\/g, '/').replace(/^\.\//, '')
-  if (!posix || posix === '..' || posix.startsWith('../')) return null
+  if (!posix || posix === '.' || posix === '..' || posix.startsWith('../')) return null
   return posix
 }
+
+function collectPathsFromPatchText(
+  patchText: string,
+  checkoutPath: string | null | undefined,
+  out: Set<string>,
+): void {
+  APPLY_PATCH_PATH_RE.lastIndex = 0
+  let match: RegExpExecArray | null = APPLY_PATCH_PATH_RE.exec(patchText)
+  while (match !== null) {
+    const candidate = match[1]?.trim()
+    if (candidate) {
+      const rel = normalizeRelativeWorkspacePath(candidate, checkoutPath)
+      if (rel) out.add(rel)
+    }
+    match = APPLY_PATCH_PATH_RE.exec(patchText)
+  }
+  UNIFIED_DIFF_PATH_RE.lastIndex = 0
+  let uMatch: RegExpExecArray | null = UNIFIED_DIFF_PATH_RE.exec(patchText)
+  while (uMatch !== null) {
+    const candidate = uMatch[1]?.trim()
+    if (candidate) {
+      const rel = normalizeRelativeWorkspacePath(candidate, checkoutPath)
+      if (rel) out.add(rel)
+    }
+    uMatch = UNIFIED_DIFF_PATH_RE.exec(patchText)
+  }
+}
+
+const SINGLE_TOOL_PATH_KEYS = [
+  'path',
+  'Path',
+  'file_path',
+  'filePath',
+  'FilePath',
+  'TargetFile',
+  'AbsolutePath',
+  'target_file',
+  'targetFile',
+  'target_path',
+  'targetPath',
+  'TargetPath',
+  'file',
+  'filename',
+  'old_path',
+  'oldPath',
+  'OldPath',
+  'new_path',
+  'newPath',
+  'NewPath',
+  'source',
+  'Source',
+  'source_path',
+  'sourcePath',
+  'SourcePath',
+  'destination',
+  'Destination',
+  'destination_path',
+  'destinationPath',
+  'DestinationPath',
+  'dest',
+  'Dest',
+  'from',
+  'From',
+  'to',
+  'To',
+  'target',
+  'Target',
+  'uri',
+] as const
+
+const ARRAY_TOOL_PATH_KEYS = [
+  'paths',
+  'Paths',
+  'files',
+  'Files',
+  'file_paths',
+  'filePaths',
+  'FilePaths',
+  'targets',
+  'Targets',
+  'edits',
+  'Edits',
+  'entries',
+  'Entries',
+] as const
+
+const PATCH_TOOL_TEXT_KEYS = [
+  'patch',
+  'Patch',
+  'diff',
+  'Diff',
+  'input',
+  'Input',
+  'unified',
+  'args',
+  'arguments',
+  'Arguments',
+] as const
 
 function collectPathsFromToolInput(
   input: unknown,
   checkoutPath: string | null | undefined,
   out: Set<string>,
+  depth = 0,
 ): void {
-  if (!input || typeof input !== 'object') return
+  if (input == null || depth > 3) return
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (!trimmed) return
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object') {
+          collectPathsFromToolInput(parsed, checkoutPath, out, depth + 1)
+          return
+        }
+      } catch {
+        // Not valid JSON; fall through to patch-text extraction.
+      }
+    }
+    collectPathsFromPatchText(input, checkoutPath, out)
+    return
+  }
+  if (typeof input !== 'object') return
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === 'string') {
+        const rel = normalizeRelativeWorkspacePath(item, checkoutPath)
+        if (rel) out.add(rel)
+      } else if (item && typeof item === 'object') {
+        collectPathsFromToolInput(item, checkoutPath, out, depth + 1)
+      }
+    }
+    return
+  }
   const rec = input as Record<string, unknown>
-  const pathKeys = [
-    'path',
-    'file_path',
-    'filePath',
-    'TargetFile',
-    'AbsolutePath',
-    'target_path',
-    'targetPath',
-    'old_path',
-    'new_path',
-    'source',
-    'destination',
-  ]
-  for (const key of pathKeys) {
+  for (const key of SINGLE_TOOL_PATH_KEYS) {
     const val = rec[key]
     if (typeof val === 'string') {
       const rel = normalizeRelativeWorkspacePath(val, checkoutPath)
       if (rel) out.add(rel)
     }
   }
-  if (Array.isArray(rec.paths)) {
-    for (const item of rec.paths) {
+  for (const arrayKey of ARRAY_TOOL_PATH_KEYS) {
+    const arr = rec[arrayKey]
+    if (!Array.isArray(arr)) continue
+    for (const item of arr) {
       if (typeof item === 'string') {
         const rel = normalizeRelativeWorkspacePath(item, checkoutPath)
         if (rel) out.add(rel)
+      } else if (item && typeof item === 'object') {
+        collectPathsFromToolInput(item, checkoutPath, out, depth + 1)
       }
     }
   }
-  const patchText =
-    typeof rec.patch === 'string'
-      ? rec.patch
-      : typeof rec.diff === 'string'
-        ? rec.diff
-        : typeof rec.input === 'string'
-          ? rec.input
-          : undefined
-  if (patchText) {
-    APPLY_PATCH_PATH_RE.lastIndex = 0
-    let match: RegExpExecArray | null = APPLY_PATCH_PATH_RE.exec(patchText)
-    while (match !== null) {
-      const candidate = match[1]?.trim()
-      if (candidate) {
-        const rel = normalizeRelativeWorkspacePath(candidate, checkoutPath)
-        if (rel) out.add(rel)
-      }
-      match = APPLY_PATCH_PATH_RE.exec(patchText)
+  for (const patchKey of PATCH_TOOL_TEXT_KEYS) {
+    const val = rec[patchKey]
+    if (typeof val === 'string' && val.length > 0) {
+      collectPathsFromToolInput(val, checkoutPath, out, depth + 1)
+    } else if (val && typeof val === 'object') {
+      collectPathsFromToolInput(val, checkoutPath, out, depth + 1)
     }
   }
+}
+
+function isWriteSemanticKind(kind: string | undefined): boolean {
+  return kind === 'edit' || kind === 'delete' || kind === 'move'
+}
+
+function isWriteToolNameCandidate(candidate: string): boolean {
+  return (
+    candidate.length > 0 &&
+    (WRITE_TOOL_NAME_SET.has(candidate) ||
+      EDIT_TOOL_NAMES.has(candidate) ||
+      DELETE_TOOL_NAMES.has(candidate) ||
+      MOVE_TOOL_NAMES.has(candidate))
+  )
+}
+
+function isExecuteToolNameCandidate(candidate: string): boolean {
+  return (
+    candidate.length > 0 &&
+    (EXECUTE_TOOL_NAMES.has(candidate) || SHELL_TOOL_NAME_SET.has(candidate))
+  )
 }
 
 /**
@@ -345,40 +509,113 @@ export function extractRunTouchedRelativePaths(
           ? ev.name
           : ''
     const normName = rawName.trim().toLowerCase()
-    const baseName = normName.includes('__') ? normName.slice(normName.lastIndexOf('__') + 2) : normName
+    const strippedName = stripToolNamespace(rawName).trim().toLowerCase()
+    const baseName = normName.includes('__')
+      ? normName.slice(normName.lastIndexOf('__') + 2)
+      : strippedName
     const toolKind = typeof ev.toolKind === 'string' ? ev.toolKind.trim().toLowerCase() : ''
 
-    if (
-      toolKind === 'execute' ||
-      SHELL_TOOL_NAME_SET.has(normName) ||
-      SHELL_TOOL_NAME_SET.has(baseName)
+    const explicitMcpServer =
+      typeof ev.mcpServer === 'string' && ev.mcpServer.trim().length > 0
+        ? ev.mcpServer.trim()
+        : undefined
+    const explicitMcpTool =
+      typeof ev.mcpTool === 'string' && ev.mcpTool.trim().length > 0
+        ? ev.mcpTool.trim()
+        : undefined
+    const parsedMcp = parseMcpToolCall({
+      ...(rawName ? { name: rawName } : {}),
+      ...(explicitMcpServer ? { explicitServer: explicitMcpServer } : {}),
+      ...(explicitMcpTool ? { explicitTool: explicitMcpTool } : {}),
+      rawInput: ev.rawInput ?? ev.input ?? ev.args ?? ev.arguments,
+      knownMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+      hashedBuiltinMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+    })
+    const mcpServer = parsedMcp.mcpServer ?? explicitMcpServer
+    const mcpTool = parsedMcp.mcpTool ?? explicitMcpTool
+    const mcpToolLower = mcpTool ? stripToolNamespace(mcpTool).trim().toLowerCase() : ''
+    const mcpSemanticKind =
+      parseMetisMcpSemanticKind(ev.mcpSemanticKind) ??
+      parsedMcp.explicitSemanticKind ??
+      (parsedMcp.isMcp
+        ? classifyMcpSemanticKind({
+            mcpServer,
+            mcpTool,
+            rawKind: toolKind,
+            isLazyCall: parsedMcp.isLazyCall,
+            annotations: parsedMcp.annotations,
+            explicitSemanticKind: parsedMcp.explicitSemanticKind,
+          })
+        : undefined)
+
+    const isNonWorkspaceMetisTool =
+      isMetisWorkMcpServer(mcpServer) ||
+      isMetisConfigMcpServer(mcpServer) ||
+      isMetisTerminalMcpServer(mcpServer) ||
+      isMetisAgentsMcpServer(mcpServer) ||
+      isMetisSearchMcpServer(mcpServer) ||
+      isBareMetisWorkToolName(rawName)
+
+    if (isMetisTerminalMcpServer(mcpServer)) {
+      // `metis-terminal` classifies all 4 tools as `mcpSemanticKind: 'execute'`; only
+      // mutating/execution tools (`run_command`, `task_control`, or unknown) mark shell exec,
+      // while read-only polling (`task_output`, `task_list`) does not trigger false Tier 1 runs.
+      if (!mcpToolLower || !METIS_TERMINAL_READONLY_TOOLS.has(mcpToolLower)) {
+        ranShellExec = true
+      }
+    } else if (
+      !isNonWorkspaceMetisTool &&
+      (toolKind === 'execute' ||
+        mcpSemanticKind === 'execute' ||
+        isExecuteToolNameCandidate(normName) ||
+        isExecuteToolNameCandidate(strippedName) ||
+        isExecuteToolNameCandidate(baseName) ||
+        isExecuteToolNameCandidate(mcpToolLower))
     ) {
       ranShellExec = true
     }
 
     const isWriteTool =
-      toolKind === 'edit' ||
-      toolKind === 'delete' ||
-      toolKind === 'move' ||
-      WRITE_TOOL_NAME_SET.has(normName) ||
-      WRITE_TOOL_NAME_SET.has(baseName)
+      !isNonWorkspaceMetisTool &&
+      (isWriteSemanticKind(toolKind) ||
+        isWriteSemanticKind(mcpSemanticKind) ||
+        isWriteToolNameCandidate(normName) ||
+        isWriteToolNameCandidate(strippedName) ||
+        isWriteToolNameCandidate(baseName) ||
+        isWriteToolNameCandidate(mcpToolLower))
 
     if (!isWriteTool) continue
 
     collectPathsFromToolInput(ev, checkoutPath, touchedPaths)
     collectPathsFromToolInput(ev.viewPayload, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(ev.diff, checkoutPath, touchedPaths)
+    collectPathsFromToolInput(parsedMcp.unwrappedInput, checkoutPath, touchedPaths)
     collectPathsFromToolInput(ev.input, checkoutPath, touchedPaths)
     collectPathsFromToolInput(ev.rawInput, checkoutPath, touchedPaths)
     collectPathsFromToolInput(ev.args, checkoutPath, touchedPaths)
     collectPathsFromToolInput(ev.arguments, checkoutPath, touchedPaths)
     if (Array.isArray(ev.locations)) {
       for (const loc of ev.locations) {
-        if (loc && typeof loc === 'object' && typeof (loc as Record<string, unknown>).path === 'string') {
-          const rel = normalizeRelativeWorkspacePath(
-            (loc as Record<string, unknown>).path as string,
-            checkoutPath,
-          )
+        if (typeof loc === 'string') {
+          const rel = normalizeRelativeWorkspacePath(loc, checkoutPath)
           if (rel) touchedPaths.add(rel)
+        } else if (loc && typeof loc === 'object') {
+          const lRec = loc as Record<string, unknown>
+          for (const key of ['path', 'Path', 'uri'] as const) {
+            if (typeof lRec[key] === 'string') {
+              const rel = normalizeRelativeWorkspacePath(lRec[key] as string, checkoutPath)
+              if (rel) touchedPaths.add(rel)
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(ev.content)) {
+      for (const block of ev.content) {
+        if (!block || typeof block !== 'object') continue
+        const bRec = block as Record<string, unknown>
+        if (bRec.type === 'diff') {
+          collectPathsFromToolInput(bRec, checkoutPath, touchedPaths)
         }
       }
     }
@@ -530,7 +767,9 @@ async function defaultCollectGitDiff(
   if (attributedPaths !== undefined && attributedPaths.length === 0) {
     return null
   }
-  const pathspecArgs = attributedPaths ? ['--', ...attributedPaths] : []
+  const pathspecArgs = attributedPaths
+    ? ['--', ...attributedPaths.map((p) => `:(literal)${p}`)]
+    : []
   const [statusShortRaw, shortStatRaw, diffStatRaw, unifiedRaw, nameOnlyRaw] = await Promise.all([
     execGitText(checkoutPath, ['-c', 'core.quotePath=false', 'status', '--short', ...pathspecArgs]),
     execGitText(checkoutPath, ['diff', '--shortstat', 'HEAD', ...pathspecArgs]),
@@ -802,27 +1041,79 @@ export class WorkArtifactBridge {
     let diffArtifact: Artifact | null = null
     if (input.checkoutPath && input.checkoutPath.trim().length > 0) {
       let attributedPaths: readonly string[] | undefined
+      let verifiedPaths: readonly string[] | undefined
+      let attributionSource: 'verified_execution' | 'declared_brief_fallback' | undefined
       let skipDiffHarvest = false
 
       if (input.isolationKind === 'none' && !this.options.runGitDiff) {
-        const currentSnapshot = await captureInPlaceGitBaseline(input.checkoutPath).catch(
-          () => null,
-        )
-        if (currentSnapshot) {
+        const captureFn = this.options.captureInPlaceBaseline ?? captureInPlaceGitBaseline
+        const currentSnapshot =
+          input.currentSnapshot !== undefined
+            ? input.currentSnapshot
+            : await captureFn(input.checkoutPath).catch(() => null)
+        if (!currentSnapshot) {
+          // Fail closed on `in_place` checkouts: NEVER fall through to an unfiltered
+          // repo-wide `git diff HEAD` when `git status` fails/times out, otherwise unrelated
+          // human edits would be laundered into `diff.l2Detail.cohorts` -> Tier 0 `ownPaths`.
+          skipDiffHarvest = true
+        } else {
           const currentDirtyKeys = new Set(Object.keys(currentSnapshot.dirtyFingerprints))
-          const touchedInDirty: string[] = []
+          const touchedInDirty = new Set<string>()
           if (input.touchedPaths) {
             for (const p of input.touchedPaths) {
-              if (currentDirtyKeys.has(p)) {
-                touchedInDirty.push(p)
+              const norm = p.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+              if (currentDirtyKeys.has(norm)) {
+                touchedInDirty.add(norm)
               }
             }
           }
 
-          if (input.hasConcurrentInPlacePeer === true) {
-            attributedPaths = [...new Set(touchedInDirty)].sort()
-            if (attributedPaths.length === 0) {
-              skipDiffHarvest = true
+          // Collect explicitly declared paths from fresh non-review work artifacts
+          // (e.g. `delivery_brief_v1` reported via `work_signal(report_artifact)`).
+          const declaredInDirty = new Set<string>()
+          for (const art of existing) {
+            if (art.freshness !== 'fresh' || art.kind === 'review') continue
+            if (typeof art.sourceRef === 'string' && art.sourceRef.startsWith('git-diff:')) {
+              continue
+            }
+            for (const p of extractAttributedPathsFromArtifactL2(art.l2Detail)) {
+              if (currentDirtyKeys.has(p)) {
+                declaredInDirty.add(p)
+              }
+            }
+          }
+
+          // Tier 0 Hard Lock A: STRICT explicit provenance whitelist ONLY!
+          // Never sweep undeclared working-tree delta paths into the harvested review diff.
+          // Persist tool-verified paths separately from brief-declared paths so Hard Lock D2
+          // cannot be bypassed by mixing verified + unverified paths under a blind peer.
+          verifiedPaths = [...touchedInDirty].sort()
+          const whitelist = new Set<string>([...touchedInDirty, ...declaredInDirty])
+          attributedPaths = [...whitelist].sort()
+
+          if (touchedInDirty.size > 0) {
+            attributionSource = 'verified_execution'
+          } else if (declaredInDirty.size > 0) {
+            attributionSource = 'declared_brief_fallback'
+          }
+
+          if (attributedPaths.length === 0) {
+            skipDiffHarvest = true
+            let hasNewDeltaSinceBaseline = !input.baselineSnapshot
+            if (input.baselineSnapshot) {
+              const baselineFp = input.baselineSnapshot.dirtyFingerprints
+              for (const [relPath, fp] of Object.entries(currentSnapshot.dirtyFingerprints)) {
+                if (baselineFp[relPath] !== fp) {
+                  hasNewDeltaSinceBaseline = true
+                  break
+                }
+              }
+            }
+            if (
+              input.hasConcurrentInPlacePeer === true &&
+              currentDirtyKeys.size > 0 &&
+              hasNewDeltaSinceBaseline
+            ) {
               kernel.appendEvent({
                 workId,
                 runId,
@@ -833,27 +1124,6 @@ export class WorkArtifactBridge {
                   dirtyCount: currentDirtyKeys.size,
                 },
               })
-            }
-          } else if (input.baselineSnapshot) {
-            const baselineFp = input.baselineSnapshot.dirtyFingerprints
-            const deltaPaths: string[] = []
-            for (const [relPath, fp] of Object.entries(currentSnapshot.dirtyFingerprints)) {
-              if (baselineFp[relPath] !== fp) {
-                deltaPaths.push(relPath)
-              }
-            }
-            const union = new Set<string>(touchedInDirty)
-            if (input.ranShellExec === true) {
-              for (const p of deltaPaths) union.add(p)
-            }
-            attributedPaths = [...union].sort()
-            if (attributedPaths.length === 0) {
-              skipDiffHarvest = true
-            }
-          } else {
-            attributedPaths = [...new Set(touchedInDirty)].sort()
-            if (attributedPaths.length === 0) {
-              skipDiffHarvest = true
             }
           }
         }
@@ -925,6 +1195,8 @@ export class WorkArtifactBridge {
                 stat: diffData.stat,
                 statusShort: diffData.statusShort,
                 ...(attributedPaths ? { attributedPaths } : {}),
+                ...(verifiedPaths !== undefined ? { verifiedPaths } : {}),
+                ...(attributionSource ? { attributionSource } : {}),
               },
               stage,
               originRoleId: input.originRoleId ?? null,

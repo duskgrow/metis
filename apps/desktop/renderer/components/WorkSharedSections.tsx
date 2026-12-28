@@ -22,7 +22,11 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import { parseWorkArtifactL2Envelope } from "@metis/protocol/work";
+import {
+  parseWorkArtifactL2Envelope,
+  parseWorkAwaitingLandingTrait,
+  type WorkInPlaceDisputedFileDto,
+} from "@metis/protocol/work";
 import type {
   HostSessionWorkContextMeta,
   WorkContextPreviewDto,
@@ -62,13 +66,16 @@ import {
   WORK_MAINLINE_STAGES,
   WORK_STAGE_SHORT_LABEL,
   WORK_STATUS_LABEL,
+  buildDefaultInPlaceCommitMessage,
   buildDeliverablesFromSemanticDiff,
   formatRelativeIso,
   formatWorkEdgeSourceLabel,
+  formatWorkInPlaceDisputeReason,
   formatWorkRoleLabel,
   isReadOnlyWorkSession,
   isWriteCapableWorkSession,
   resolveMainlineStageIndex,
+  resolveWorkInPlaceAwaitingState,
   type WorkMainlineStage,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
@@ -802,14 +809,17 @@ export function resolveWorkStagePrimaryAction(
           statusBadge: { label: "独立审查验收中…", tone: "accent" },
         };
       }
+      const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(work);
       return {
         kind: "approve",
         label: "确认通过",
-        ...(liveState === "awaiting_landing"
-          ? { statusBadge: { label: "待主工作区落盘", tone: "warn" as const } }
-          : liveState === "merge_conflict"
-            ? { statusBadge: { label: "合入冲突待处理", tone: "warn" as const } }
-            : {}),
+        ...(inPlaceAwaiting
+          ? { statusBadge: { label: "审查已过 · 待确认提交", tone: "warn" as const } }
+          : liveState === "awaiting_landing"
+            ? { statusBadge: { label: "待主工作区落盘", tone: "warn" as const } }
+            : liveState === "merge_conflict"
+              ? { statusBadge: { label: "合入冲突待处理", tone: "warn" as const } }
+              : {}),
         ...(surface === "surface" && primaryAnySession
           ? {
               secondaryKind: "enter_session" as const,
@@ -1363,6 +1373,12 @@ export function WorkStageBar({
   const stageReadyHint = useMemo(() => readWorkStageReadyHint(work), [work]);
   const reworkProgress = useMemo(() => readWorkAutoReworkProgress(work), [work]);
   const autoPassed = useMemo(() => isWorkAutoPassed(work), [work]);
+  const isInPlaceCommitAwaiting = useMemo(
+    () =>
+      parseWorkAwaitingLandingTrait(work.traits?.awaitingLanding)?.mode ===
+      "in_place_commit",
+    [work.traits?.awaitingLanding],
+  );
 
   const resolvedAction = useMemo(
     () =>
@@ -1547,14 +1563,16 @@ export function WorkStageBar({
 
       {showActions && (
         <div className="wk-stage-actions">
-          {resolvedAction.statusBadge && work.status !== "review" && (
-            <span
-              className={`wk-tag tone-${resolvedAction.statusBadge.tone}`}
-              data-testid={`work-stage-bar-badge-${variant}`}
-            >
-              {resolvedAction.statusBadge.label}
-            </span>
-          )}
+          {resolvedAction.statusBadge &&
+            (work.status !== "review" ||
+              work.liveExecution?.state !== "auditing") && (
+              <span
+                className={`wk-tag tone-${resolvedAction.statusBadge.tone}`}
+                data-testid={`work-stage-bar-badge-${variant}`}
+              >
+                {resolvedAction.statusBadge.label}
+              </span>
+            )}
 
           {work.status === "review" &&
             (work.liveExecution?.state === "auditing" ? (
@@ -1643,17 +1661,33 @@ export function WorkStageBar({
               </>
             ) : (
               <>
-                {onApprove && (
-                  <button
-                    type="button"
-                    className="work-btn work-btn-xs work-btn-primary"
-                    disabled={busy}
-                    onClick={onApprove}
-                    data-testid={`work-stage-bar-approve-${variant}`}
-                  >
-                    <Check size={11} aria-hidden="true" />
-                    <span>确认通过</span>
-                  </button>
+                {isInPlaceCommitAwaiting ? (
+                  variant === "thread" &&
+                  onOpenWorkDock && (
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-primary"
+                      disabled={busy}
+                      onClick={onOpenWorkDock}
+                      data-testid="work-stage-bar-open-inplace-dock"
+                    >
+                      <Check size={11} aria-hidden="true" />
+                      <span>去确认提交</span>
+                    </button>
+                  )
+                ) : (
+                  onApprove && (
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-primary"
+                      disabled={busy}
+                      onClick={onApprove}
+                      data-testid={`work-stage-bar-approve-${variant}`}
+                    >
+                      <Check size={11} aria-hidden="true" />
+                      <span>确认通过</span>
+                    </button>
+                  )
                 )}
                 {onOpenSendBack && (
                   <div className="wk-split-menu-wrap" ref={menuWrapRef}>
@@ -3935,11 +3969,18 @@ export interface WorkIntegrationStatusBannerProps {
   readonly work: WorkRecordDto;
   readonly isInPlaceGit: boolean;
   readonly busy?: boolean;
+  readonly compact?: boolean;
   readonly commitInPlace: boolean;
   readonly commitMessage: string;
   readonly onToggleCommitInPlace: (next: boolean) => void;
   readonly onChangeCommitMessage: (msg: string) => void;
   readonly onRetryLanding?: () => void;
+  readonly onConfirmInPlaceCommit?: (opts: {
+    readonly commitPaths: readonly string[];
+    readonly commitMessage: string;
+  }) => void;
+  readonly onSkipInPlaceCommit?: () => void;
+  readonly onOpenFileDiff?: (relPath: string) => void;
   readonly onEnterSession?: () => void;
 }
 
@@ -3947,21 +3988,27 @@ export function WorkIntegrationStatusBanner({
   work,
   isInPlaceGit,
   busy = false,
+  compact = false,
   commitInPlace,
   commitMessage,
   onToggleCommitInPlace,
   onChangeCommitMessage,
   onRetryLanding,
+  onConfirmInPlaceCommit,
+  onSkipInPlaceCommit,
+  onOpenFileDiff,
   onEnterSession,
 }: WorkIntegrationStatusBannerProps) {
   const liveState = work.liveExecution?.state;
-  const awaiting =
-    work.traits?.awaitingLanding && typeof work.traits.awaitingLanding === "object"
-      ? (work.traits.awaitingLanding as {
-          readonly targetBranch?: string;
-          readonly overlappingPaths?: readonly string[];
-        })
-      : null;
+  const parsedAwaiting = useMemo(
+    () => parseWorkAwaitingLandingTrait(work.traits?.awaitingLanding),
+    [work.traits?.awaitingLanding],
+  );
+  const inPlaceAwaiting =
+    parsedAwaiting?.mode === "in_place_commit" ? parsedAwaiting : null;
+  const worktreeAwaiting =
+    parsedAwaiting?.mode === "worktree_overlap" ? parsedAwaiting : null;
+
   const conflict =
     work.traits?.integrationConflict &&
     typeof work.traits.integrationConflict === "object"
@@ -3973,35 +4020,141 @@ export function WorkIntegrationStatusBanner({
         })
       : null;
 
+  const disputedByPath = useMemo(() => {
+    const map = new Map<string, WorkInPlaceDisputedFileDto>();
+    for (const item of inPlaceAwaiting?.disputedFiles ?? []) {
+      if (!map.has(item.path)) {
+        map.set(item.path, item);
+      }
+    }
+    return map;
+  }, [inPlaceAwaiting]);
+
+  const cleanCandidatePaths = useMemo(() => {
+    if (!inPlaceAwaiting) return [] as readonly string[];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of inPlaceAwaiting.candidatePaths) {
+      if (!disputedByPath.has(p) && !seen.has(p)) {
+        seen.add(p);
+        out.push(p);
+      }
+    }
+    for (const p of inPlaceAwaiting.preselectedPaths) {
+      if (!disputedByPath.has(p) && !seen.has(p)) {
+        seen.add(p);
+        out.push(p);
+      }
+    }
+    return out;
+  }, [disputedByPath, inPlaceAwaiting]);
+
+  const allCandidatePaths = useMemo(() => {
+    if (!inPlaceAwaiting) return [] as readonly string[];
+    const set = new Set<string>([
+      ...inPlaceAwaiting.disputedFiles.map((d) => d.path),
+      ...cleanCandidatePaths,
+    ]);
+    return [...set];
+  }, [cleanCandidatePaths, inPlaceAwaiting]);
+
+  const allCandidateSet = useMemo(
+    () => new Set(allCandidatePaths),
+    [allCandidatePaths],
+  );
+  const allCandidateKey = allCandidatePaths.join("\0");
+
+  const preselectedKey = inPlaceAwaiting
+    ? `${work.id}:${inPlaceAwaiting.updatedAt ?? ""}:${inPlaceAwaiting.preselectedPaths.join("\0")}`
+    : "";
+
+  const [selectedPaths, setSelectedPaths] = useState<readonly string[]>(() =>
+    inPlaceAwaiting ? [...inPlaceAwaiting.preselectedPaths] : [],
+  );
+  const [filesExpanded, setFilesExpanded] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (inPlaceAwaiting) {
+      setSelectedPaths([...inPlaceAwaiting.preselectedPaths]);
+      setFilesExpanded(true);
+    } else {
+      setSelectedPaths([]);
+    }
+  }, [preselectedKey]);
+
+  useEffect(() => {
+    if (!inPlaceAwaiting) return;
+    setSelectedPaths((prev) => {
+      const filtered = prev.filter((p) => allCandidateSet.has(p));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [allCandidateKey]);
+
+  const effectiveSelectedPaths = useMemo(
+    () => selectedPaths.filter((p) => allCandidateSet.has(p)),
+    [allCandidateSet, selectedPaths],
+  );
+  const selectedSet = useMemo(
+    () => new Set(effectiveSelectedPaths),
+    [effectiveSelectedPaths],
+  );
+
+  const toggleCandidatePath = useCallback((relPath: string, checked: boolean) => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        next.add(relPath);
+      } else {
+        next.delete(relPath);
+      }
+      return [...next].sort();
+    });
+  }, []);
+
   const showIntegrating = work.status === "review" && liveState === "integrating";
-  const showAwaitingLanding =
+  const showInPlaceAwaiting =
     work.status === "review" &&
     !showIntegrating &&
     liveState !== "auditing" &&
-    (liveState === "awaiting_landing" || Boolean(awaiting));
+    Boolean(inPlaceAwaiting);
+  const showWorktreeAwaiting =
+    work.status === "review" &&
+    !showIntegrating &&
+    liveState !== "auditing" &&
+    !showInPlaceAwaiting &&
+    (liveState === "awaiting_landing" || Boolean(worktreeAwaiting));
   const showMergeConflict =
     work.status === "review" &&
     !showIntegrating &&
     liveState !== "auditing" &&
+    !showInPlaceAwaiting &&
     (liveState === "merge_conflict" || Boolean(conflict));
   const showInPlaceCommitBar =
     work.status === "review" &&
     isInPlaceGit &&
     !showIntegrating &&
-    !showAwaitingLanding &&
+    !showInPlaceAwaiting &&
+    !showWorktreeAwaiting &&
     !showMergeConflict;
 
   if (
     !showIntegrating &&
-    !showAwaitingLanding &&
+    !showInPlaceAwaiting &&
+    !showWorktreeAwaiting &&
     !showMergeConflict &&
     !showInPlaceCommitBar
   ) {
     return null;
   }
 
+  const selectedCount = effectiveSelectedPaths.length;
+  const defaultCommitMsg = buildDefaultInPlaceCommitMessage(work);
+
   return (
-    <div className="wk-integration-stack">
+    <div
+      className={`wk-integration-stack${compact ? " is-compact" : ""}`}
+      data-testid="work-integration-stack"
+    >
       {showIntegrating && (
         <div
           className="wk-integration-banner tone-accent"
@@ -4015,23 +4168,265 @@ export function WorkIntegrationStatusBanner({
         </div>
       )}
 
-      {showAwaitingLanding && (
+      {showInPlaceAwaiting && inPlaceAwaiting && (
+        <div
+          className={`wk-integration-banner wk-inplace-awaiting-card ${
+            inPlaceAwaiting.reason === "hygiene_or_commit_blocked"
+              ? "tone-danger"
+              : "tone-warn"
+          }`}
+          role="status"
+          data-testid="work-integration-banner-awaiting"
+          data-awaiting-mode="in_place_commit"
+        >
+          <div className="wk-inplace-awaiting-head">
+            <AlertTriangle size={13} aria-hidden="true" />
+            <div className="wk-integration-body">
+              <div className="wk-integration-text">
+                <strong>
+                  {inPlaceAwaiting.autoPassedByReview === true
+                    ? "独立审查已通过 · 仍有未提交改动待确认"
+                    : "原地工作区仍有未提交改动待确认"}
+                </strong>
+              </div>
+              {inPlaceAwaiting.blockDetail && (
+                <div className="wk-integration-paths">
+                  {inPlaceAwaiting.blockDetail}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="work-btn work-btn-xs work-btn-ghost"
+              aria-expanded={filesExpanded}
+              onClick={() => setFilesExpanded((v) => !v)}
+              data-testid="work-inplace-files-toggle"
+            >
+              {filesExpanded ? (
+                <ChevronDown size={11} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={11} aria-hidden="true" />
+              )}
+              <span>
+                已选 {selectedCount}/{allCandidatePaths.length}
+              </span>
+            </button>
+          </div>
+
+          {filesExpanded && (
+            <div
+              className="wk-inplace-file-section"
+              data-testid="work-inplace-file-list"
+            >
+              {allCandidatePaths.length > 0 && (
+                <div className="wk-inplace-quick-select">
+                  {inPlaceAwaiting.preselectedPaths.length > 0 && (
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-ghost"
+                      disabled={busy}
+                      onClick={() =>
+                        setSelectedPaths([...inPlaceAwaiting.preselectedPaths])
+                      }
+                      data-testid="work-inplace-select-clean-btn"
+                    >
+                      仅选纯净文件 ({inPlaceAwaiting.preselectedPaths.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-ghost"
+                    disabled={busy}
+                    onClick={() => setSelectedPaths([...allCandidatePaths])}
+                    data-testid="work-inplace-select-all-btn"
+                  >
+                    全选 ({allCandidatePaths.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-ghost"
+                    disabled={busy}
+                    onClick={() => setSelectedPaths([])}
+                    data-testid="work-inplace-select-none-btn"
+                  >
+                    清空
+                  </button>
+                </div>
+              )}
+
+              {inPlaceAwaiting.disputedFiles.length > 0 && (
+                <div
+                  className="wk-inplace-file-group"
+                  data-testid="work-inplace-disputed-group"
+                >
+                  <div className="wk-inplace-file-group-label">
+                    需核对争议文件（{inPlaceAwaiting.disputedFiles.length}）
+                  </div>
+                  {inPlaceAwaiting.disputedFiles.map((item) => {
+                    const meta = formatWorkInPlaceDisputeReason(item.reason);
+                    const checked = selectedSet.has(item.path);
+                    return (
+                      <div
+                        key={`disputed:${item.path}`}
+                        className="wk-inplace-file-row is-disputed"
+                        data-testid={`work-inplace-disputed-row-${item.path}`}
+                      >
+                        <MetisCheckbox
+                          checked={checked}
+                          disabled={busy}
+                          ariaLabel={`选择争议文件 ${item.path}`}
+                          onChange={(next) =>
+                            toggleCandidatePath(item.path, next)
+                          }
+                          testId={`work-inplace-file-check-${item.path}`}
+                        />
+                        <span
+                          className="wk-inplace-file-path mono"
+                          title={item.detail ?? item.path}
+                        >
+                          {item.path}
+                        </span>
+                        <span
+                          className={`wk-tag tone-${meta.tone} wk-inplace-dispute-chip`}
+                          title={item.detail ?? meta.label}
+                          data-testid={`work-inplace-dispute-chip-${item.path}`}
+                        >
+                          {meta.label}
+                        </span>
+                        {onOpenFileDiff && (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-ghost"
+                            onClick={() => onOpenFileDiff(item.path)}
+                            data-testid={`work-inplace-view-diff-${item.path}`}
+                          >
+                            <FileDiff size={11} aria-hidden="true" />
+                            <span>查看变更</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {cleanCandidatePaths.length > 0 && (
+                <div
+                  className="wk-inplace-file-group"
+                  data-testid="work-inplace-clean-group"
+                >
+                  <div className="wk-inplace-file-group-label">
+                    已自动预选的纯净归属文件（{cleanCandidatePaths.length}）
+                  </div>
+                  {cleanCandidatePaths.map((relPath) => {
+                    const checked = selectedSet.has(relPath);
+                    return (
+                      <div
+                        key={`clean:${relPath}`}
+                        className="wk-inplace-file-row"
+                        data-testid={`work-inplace-clean-row-${relPath}`}
+                      >
+                        <MetisCheckbox
+                          checked={checked}
+                          disabled={busy}
+                          ariaLabel={`选择归属文件 ${relPath}`}
+                          onChange={(next) =>
+                            toggleCandidatePath(relPath, next)
+                          }
+                          testId={`work-inplace-file-check-${relPath}`}
+                        />
+                        <span
+                          className="wk-inplace-file-path mono"
+                          title={relPath}
+                        >
+                          {relPath}
+                        </span>
+                        {onOpenFileDiff && (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-ghost"
+                            onClick={() => onOpenFileDiff(relPath)}
+                            data-testid={`work-inplace-view-diff-${relPath}`}
+                          >
+                            <FileDiff size={11} aria-hidden="true" />
+                            <span>查看变更</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="wk-inplace-awaiting-footer">
+            <input
+              type="text"
+              className="st-input wk-inplace-commit-input mono"
+              value={commitMessage}
+              disabled={busy}
+              onChange={(e) => onChangeCommitMessage(e.target.value)}
+              placeholder={defaultCommitMsg}
+              aria-label="提交说明"
+              data-testid="work-inplace-commit-input"
+            />
+            <div className="wk-integration-actions">
+              {onConfirmInPlaceCommit && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-primary"
+                  disabled={busy || selectedCount === 0}
+                  onClick={() =>
+                    onConfirmInPlaceCommit({
+                      commitPaths: effectiveSelectedPaths,
+                      commitMessage: commitMessage.trim() || defaultCommitMsg,
+                    })
+                  }
+                  data-testid="work-inplace-confirm-commit-btn"
+                >
+                  <Check size={11} aria-hidden="true" />
+                  <span>确认提交已选 ({selectedCount}) 并完成</span>
+                </button>
+              )}
+              {onSkipInPlaceCommit && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  disabled={busy}
+                  onClick={onSkipInPlaceCommit}
+                  data-testid="work-inplace-skip-commit-btn"
+                >
+                  <span>仅标记完成（不提交）</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showWorktreeAwaiting && (
         <div
           className="wk-integration-banner tone-warn"
           role="status"
           data-testid="work-integration-banner-awaiting"
+          data-awaiting-mode="worktree_overlap"
         >
           <AlertTriangle size={13} aria-hidden="true" />
           <div className="wk-integration-body">
             <div className="wk-integration-text">
               主工作区存在未提交的重叠改动，为保护你的未保存内容已暂缓合入
-              {awaiting?.targetBranch ? `（目标：${awaiting.targetBranch}）` : ""}。
+              {worktreeAwaiting?.targetBranch
+                ? `（目标：${worktreeAwaiting.targetBranch}）`
+                : ""}
+              。
             </div>
-            {awaiting?.overlappingPaths && awaiting.overlappingPaths.length > 0 && (
-              <div className="wk-integration-paths mono">
-                重叠文件：{awaiting.overlappingPaths.slice(0, 6).join(", ")}
-              </div>
-            )}
+            {worktreeAwaiting?.overlappingPaths &&
+              worktreeAwaiting.overlappingPaths.length > 0 && (
+                <div className="wk-integration-paths mono">
+                  重叠文件：{worktreeAwaiting.overlappingPaths.slice(0, 6).join(", ")}
+                </div>
+              )}
           </div>
           {onRetryLanding && (
             <button

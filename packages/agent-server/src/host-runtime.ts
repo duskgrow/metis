@@ -166,6 +166,7 @@ import {
   type WorkExecutionContextKind,
 } from '@metis/protocol'
 import type {
+  SessionWorkInPlaceAttributionInput,
   SessionWorkIntegrationRebaseInput,
   SessionWorkReviewFeedbackInput,
 } from '@metis/work-core'
@@ -340,6 +341,7 @@ export interface HostSystemExecutionTurnInput {
   readonly handoffSummary?: string
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
+  readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
   readonly missingOutputs?: readonly string[]
   readonly noticeLabel?: string
   readonly noticeDetail?: string
@@ -377,6 +379,7 @@ export interface WorkSessionExecutionBridge {
     readonly handoffSummary?: string
     readonly reviewFeedback?: SessionWorkReviewFeedbackInput
     readonly integrationRebase?: SessionWorkIntegrationRebaseInput
+    readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
     readonly missingOutputs?: readonly string[]
   }): PreparedTurnExecutionContext | null
 }
@@ -441,7 +444,10 @@ export interface HostEngineRuntime {
   getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
-    internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
+    internalOpts?: {
+      readonly skipSyntheticSubagentConsume?: boolean
+      readonly skipSyntheticConsume?: boolean
+    },
   ): Promise<HostSessionEventsResponse>
   getEventBus?(): SessionEventBus | undefined
   getPermissionMode?(sessionId: string): Promise<HostPermissionMode | undefined>
@@ -5049,7 +5055,10 @@ export function createDshEngineRuntime(
     async getSessionEvents(
       query: HostSessionEventsQuery,
       _signal?: AbortSignal,
-      internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
+      internalOpts?: {
+        readonly skipSyntheticSubagentConsume?: boolean
+        readonly skipSyntheticConsume?: boolean
+      },
     ): Promise<HostSessionEventsResponse> {
       if (isDshSessionDeleted(query.sessionId)) {
         throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `会话 ${query.sessionId} 已被删除`)
@@ -5147,8 +5156,13 @@ export function createDshEngineRuntime(
           ? pageHasOlder
           : pageHasOlder && firstRecordSeq !== undefined && firstRecordSeq > sinceSeq
 
+      const skipSyntheticConsume = internalOpts?.skipSyntheticConsume === true
+      const skipSyntheticSubagentConsume =
+        skipSyntheticConsume || internalOpts?.skipSyntheticSubagentConsume === true
+
       const syntheticArt = syntheticArtifactUpdates.get(query.sessionId)
       const shouldEmitSyntheticArtifact =
+        !skipSyntheticConsume &&
         syntheticArt !== undefined &&
         !hasMoreByLimit &&
         (sinceSeq === 0 ||
@@ -5158,7 +5172,7 @@ export function createDshEngineRuntime(
       }
       const syntheticNoticeState = syntheticSystemNotices.get(query.sessionId)
       const noticesToEmit =
-        syntheticNoticeState !== undefined && !hasMoreByLimit
+        !skipSyntheticConsume && syntheticNoticeState !== undefined && !hasMoreByLimit
           ? sinceSeq === 0
             ? syntheticNoticeState.entries
             : syntheticNoticeState.entries.filter(
@@ -5166,8 +5180,13 @@ export function createDshEngineRuntime(
               )
           : []
       // Only advance incremental watermark on incremental polls (sinceSeq > 0) so full-snapshot
-      // readers (e.g. delegation inspection or secondary clients) never swallow notices for live pollers.
-      if (syntheticNoticeState && noticesToEmit.length > 0 && sinceSeq > 0) {
+      // readers and internal Reactor/delegation readers never swallow notices for live UI pollers.
+      if (
+        !skipSyntheticConsume &&
+        syntheticNoticeState &&
+        noticesToEmit.length > 0 &&
+        sinceSeq > 0
+      ) {
         syntheticNoticeState.lastEmittedVersion = syntheticNoticeState.nextVersion
       }
       const syntheticSubagentState = syntheticSubagentUpdates.get(query.sessionId)
@@ -5181,7 +5200,7 @@ export function createDshEngineRuntime(
                 [...syntheticSubagentState.byChild.values()].filter(
                   (entry) => entry.version > clientSubagentVer,
                 )
-              : internalOpts?.skipSyntheticSubagentConsume
+              : skipSyntheticSubagentConsume
                 ? []
                 : [...syntheticSubagentState.byChild.values()].filter(
                     (entry) => entry.version > syntheticSubagentState.lastFallbackEmittedVersion,
@@ -5192,7 +5211,7 @@ export function createDshEngineRuntime(
         subagentUpdatesToEmit.length > 0 &&
         sinceSeq > 0 &&
         clientSubagentVer === undefined &&
-        !internalOpts?.skipSyntheticSubagentConsume
+        !skipSyntheticSubagentConsume
       ) {
         syntheticSubagentState.lastFallbackEmittedVersion = syntheticSubagentState.nextVersion
       }
@@ -9498,6 +9517,7 @@ export class MetisHostRuntime {
         ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
         ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
         ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
+        ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
         ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
       })
     }
@@ -9760,7 +9780,10 @@ export class MetisHostRuntime {
   async getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
-    internalOpts?: { readonly skipSyntheticSubagentConsume?: boolean },
+    internalOpts?: {
+      readonly skipSyntheticSubagentConsume?: boolean
+      readonly skipSyntheticConsume?: boolean
+    },
   ): Promise<HostSessionEventsResponse> {
     const runtime = this.resolveRuntimeForSession(query.sessionId)
     const sinceSeq =
@@ -12394,7 +12417,10 @@ export function createDelegationHostRuntimeAdapter(
     },
     getSessionSummary: (sessionId) => hostRuntime.getSessionSummary(sessionId),
     getSessionEvents: (input) =>
-      hostRuntime.getSessionEvents(input, undefined, { skipSyntheticSubagentConsume: true }),
+      hostRuntime.getSessionEvents(input, undefined, {
+        skipSyntheticSubagentConsume: true,
+        skipSyntheticConsume: true,
+      }),
     listSessionArtifacts: (sessionId) => hostRuntime.listSessionArtifacts(sessionId),
     readSessionArtifact: (sessionId, target) => hostRuntime.readSessionArtifact(sessionId, target),
     emitArtifactUpdate: (sessionId, artifacts) =>

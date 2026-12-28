@@ -95,6 +95,7 @@ import {
 } from "./bridge-view-utils";
 import {
   WORK_LIVE_EXECUTION_LABEL,
+  resolveWorkInPlaceAwaitingState,
   WORK_MAINLINE_STAGES,
   WORK_STATUS_LABEL,
   formatRelativeIso,
@@ -1787,6 +1788,7 @@ export function WorkLedgerView({
         readonly candidateWorks?: readonly WorkRecordDto[];
         readonly toStatus?: WorkStatus;
         readonly commitInPlace?: boolean;
+        readonly commitPaths?: readonly string[];
         readonly commitMessage?: string;
       },
     ) => {
@@ -1803,7 +1805,12 @@ export function WorkLedgerView({
           ? { explicitChecklist: opts.explicitChecklist }
           : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
-        ...(opts?.commitInPlace ? { commitInPlace: true } : {}),
+        ...(typeof opts?.commitInPlace === "boolean"
+          ? { commitInPlace: opts.commitInPlace }
+          : {}),
+        ...(opts?.commitPaths !== undefined
+          ? { commitPaths: opts.commitPaths }
+          : {}),
         ...(opts?.commitMessage ? { commitMessage: opts.commitMessage } : {}),
         candidateTargets: pool.filter(
           (w) =>
@@ -1899,7 +1906,12 @@ export function WorkLedgerView({
       ...(frictionRequest.toStatus
         ? { toStatus: frictionRequest.toStatus }
         : {}),
-      ...(frictionRequest.commitInPlace ? { commitInPlace: true } : {}),
+      ...(typeof frictionRequest.commitInPlace === "boolean"
+        ? { commitInPlace: frictionRequest.commitInPlace }
+        : {}),
+      ...(frictionRequest.commitPaths !== undefined
+        ? { commitPaths: frictionRequest.commitPaths }
+        : {}),
       ...(frictionRequest.commitMessage
         ? { commitMessage: frictionRequest.commitMessage }
         : {}),
@@ -1926,15 +1938,10 @@ export function WorkLedgerView({
       return;
     }
     const confirmedWorkId = frictionRequest.work.id;
-    const confirmedCommitInPlace = frictionRequest.commitInPlace === true;
     setFrictionRequest(null);
     setSelectedBulkIds((prev) => prev.filter((id) => id !== confirmedWorkId));
     const intRes = res.result?.integrationResult;
-    const bannerText =
-      intRes?.message ??
-      (confirmedCommitInPlace && !intRes
-        ? "已确认通过（未检测到可提交的归属改动）"
-        : "已完成确认操作");
+    const bannerText = intRes?.message ?? "已完成确认操作";
     setBanner({
       tone:
         intRes?.outcome === "awaiting_landing" || intRes?.outcome === "merge_conflict"
@@ -1974,7 +1981,12 @@ export function WorkLedgerView({
             handleRequestFriction(req.action, targetWork, cardsByWorkId[workId], {
               ...(req.resolution ? { resolution: req.resolution } : {}),
               ...(req.toStatus ? { toStatus: req.toStatus } : {}),
-              ...(req.commitInPlace ? { commitInPlace: true } : {}),
+              ...(typeof req.commitInPlace === "boolean"
+                ? { commitInPlace: req.commitInPlace }
+                : {}),
+              ...(req.commitPaths !== undefined
+                ? { commitPaths: req.commitPaths }
+                : {}),
               ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
               explicitChecklist: res.requiredChecklist,
               reason: req.reason,
@@ -1996,11 +2008,6 @@ export function WorkLedgerView({
                 ? "warn"
                 : "info",
             text: intRes.message,
-          });
-        } else if (req.action === "approve" && req.commitInPlace) {
-          setBanner({
-            tone: "info",
-            text: "已确认通过（未检测到可提交的归属改动）",
           });
         }
         await loadHostWorkData(hostId);
@@ -2489,23 +2496,34 @@ export function WorkLedgerView({
     }
     const eligibleWorks: WorkRecordDto[] = [];
     const skippedHighRiskIds = new Set<WorkId>();
+    const skippedInPlaceAwaitingIds = new Set<WorkId>();
     for (const w of reviewWorks) {
-      if (isFrictionGatedReviewCard(getCardForWork(w))) {
+      if (resolveWorkInPlaceAwaitingState(w)) {
+        skippedInPlaceAwaitingIds.add(w.id);
+      } else if (isFrictionGatedReviewCard(getCardForWork(w), w)) {
         skippedHighRiskIds.add(w.id);
       } else {
         eligibleWorks.push(w);
       }
     }
     if (eligibleWorks.length === 0) {
+      const skipReasons: string[] = [];
+      if (skippedInPlaceAwaitingIds.size > 0) {
+        skipReasons.push(`${skippedInPlaceAwaitingIds.size} 项待确认原地提交事项`);
+      }
+      if (skippedHighRiskIds.size > 0) {
+        skipReasons.push(`${skippedHighRiskIds.size} 项高风险或不可逆事项`);
+      }
       setBanner({
         tone: "warn",
-        text: `已跳过 ${skippedHighRiskIds.size} 项高风险或不可逆事项，请逐项打开抽屉完成二次确认`,
+        text: `已跳过 ${skipReasons.join("、")}，请逐项打开抽屉完成确认`,
       });
       return;
     }
     setBulkBusy(true);
     const approvedIds = new Set<WorkId>();
     let runtimeFrictionSkipped = 0;
+    let runtimeInPlaceSkipped = 0;
     try {
       for (const w of eligibleWorks) {
         if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
@@ -2518,16 +2536,27 @@ export function WorkLedgerView({
           approvedIds.add(w.id);
         } else if (res.code === "INTENTIONAL_FRICTION_REQUIRED") {
           runtimeFrictionSkipped += 1;
+        } else if (res.code === "IN_PLACE_COMMIT_CONFIRMATION_REQUIRED") {
+          runtimeInPlaceSkipped += 1;
         }
       }
       if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
-      const totalSkipped = skippedHighRiskIds.size + runtimeFrictionSkipped;
+      const totalHighRiskSkipped = skippedHighRiskIds.size + runtimeFrictionSkipped;
+      const totalInPlaceSkipped = skippedInPlaceAwaitingIds.size + runtimeInPlaceSkipped;
+      const totalSkipped = totalHighRiskSkipped + totalInPlaceSkipped;
       setSelectedBulkIds((prev) => prev.filter((id) => !approvedIds.has(id)));
+      const skipParts: string[] = [];
+      if (totalInPlaceSkipped > 0) {
+        skipParts.push(`${totalInPlaceSkipped} 项待确认原地提交事项`);
+      }
+      if (totalHighRiskSkipped > 0) {
+        skipParts.push(`${totalHighRiskSkipped} 项高风险/不可逆事项`);
+      }
       setBanner(
         totalSkipped > 0
           ? {
               tone: "warn",
-              text: `已批量批准 ${approvedIds.size}/${eligibleWorks.length} 项；已跳过 ${totalSkipped} 项高风险/不可逆事项，需逐项二次确认`,
+              text: `已批量批准 ${approvedIds.size}/${eligibleWorks.length} 项；已跳过 ${skipParts.join("、")}，需逐项打开抽屉确认`,
             }
           : {
               tone: "info",
@@ -2710,6 +2739,14 @@ export function WorkLedgerView({
         const curWork = flatVisibleListWorks[curIdx];
         if (curWork && curWork.status === "review") {
           e.preventDefault();
+          if (resolveWorkInPlaceAwaitingState(curWork)) {
+            selectInspectedWork(curWork.id);
+            setBanner({
+              tone: "warn",
+              text: "该原地工作区事项存在待确认的未提交改动，请在抽屉中勾选提交清单或选择不提交",
+            });
+            return;
+          }
           const card = getCardForWork(curWork);
           if (isFrictionGatedReviewCard(card, curWork)) {
             const isConflict = card.kind === "conflict";
@@ -3147,14 +3184,17 @@ export function WorkLedgerView({
     const card = getCardForWork(work);
     const pendingCount = pendingByWorkId.get(work.id)?.length ?? 0;
     const liveState = work.liveExecution?.state;
+    const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(work);
     const signalText =
       card.kind === "conflict"
         ? "方案分歧"
-        : pendingCount > 0
-          ? `${pendingCount} 项待拍板`
-          : liveState && liveState !== "idle" && liveState !== "awaiting_human"
-            ? WORK_LIVE_EXECUTION_LABEL[liveState]
-            : formatRelativeIso(work.updatedAt);
+        : inPlaceAwaiting
+          ? "审查已过 · 待提交"
+          : pendingCount > 0
+            ? `${pendingCount} 项待拍板`
+            : liveState && liveState !== "idle" && liveState !== "awaiting_human"
+              ? WORK_LIVE_EXECUTION_LABEL[liveState]
+              : formatRelativeIso(work.updatedAt);
 
     const subtaskTotal = bn?.subtaskProgress.total ?? 0;
     const subtaskDone = bn?.subtaskProgress.done ?? 0;
@@ -3222,44 +3262,62 @@ export function WorkLedgerView({
             className={`ledger-row-signal mono tnum${
               card.kind === "conflict" || work.status === "blocked"
                 ? " is-danger"
-                : pendingCount > 0 || work.status === "review"
+                : inPlaceAwaiting || pendingCount > 0 || work.status === "review"
                   ? " is-review"
                   : ""
             }`}
+            data-testid={
+              inPlaceAwaiting ? `ledger-row-inplace-awaiting-${work.id}` : undefined
+            }
           >
             {signalText}
           </span>
         </div>
 
         <div className="ledger-row-hover-actions">
-          {work.status === "review" && (
-            <button
-              type="button"
-              className="work-btn work-btn-xs work-btn-primary"
-              disabled={busyWorkId === work.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (isFrictionGatedReviewCard(card, work)) {
-                  const isConflict = card.kind === "conflict";
-                  handleRequestFriction(
-                    isConflict ? "resolve_conflict" : "approve",
-                    work,
-                    card,
-                    isConflict ? { resolution: "supersede_peer" } : undefined,
-                  );
-                } else {
-                  void handleQuickWorkAction({
-                    workId: work.id,
-                    action: "approve",
-                  });
-                }
-              }}
-              data-testid={`ledger-quick-approve-${work.id}`}
-            >
-              <Check size={11} aria-hidden="true" />
-              <span>批准</span>
-            </button>
-          )}
+          {work.status === "review" &&
+            (inPlaceAwaiting ? (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-primary"
+                disabled={busyWorkId === work.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectInspectedWork(work.id);
+                }}
+                data-testid={`ledger-quick-inplace-confirm-${work.id}`}
+              >
+                <Check size={11} aria-hidden="true" />
+                <span>去确认提交</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-primary"
+                disabled={busyWorkId === work.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isFrictionGatedReviewCard(card, work)) {
+                    const isConflict = card.kind === "conflict";
+                    handleRequestFriction(
+                      isConflict ? "resolve_conflict" : "approve",
+                      work,
+                      card,
+                      isConflict ? { resolution: "supersede_peer" } : undefined,
+                    );
+                  } else {
+                    void handleQuickWorkAction({
+                      workId: work.id,
+                      action: "approve",
+                    });
+                  }
+                }}
+                data-testid={`ledger-quick-approve-${work.id}`}
+              >
+                <Check size={11} aria-hidden="true" />
+                <span>批准</span>
+              </button>
+            ))}
           {work.status === "ready" && bridge.dispatchWork && (
             <button
               type="button"
@@ -3763,6 +3821,7 @@ export function WorkLedgerView({
                     items.map((w) => {
                       const isInspected = inspectedWorkId === w.id;
                       const liveState = w.liveExecution?.state;
+                      const inPlaceAwaiting = resolveWorkInPlaceAwaitingState(w);
                       const isLivePulse =
                         liveState === "running" ||
                         liveState === "auditing" ||
@@ -3809,7 +3868,22 @@ export function WorkLedgerView({
                               {w.projectKey || "未绑定"}
                             </span>
                             <span className="ledger-board-card-signals">
-                              {isLivePulse ? (
+                              {inPlaceAwaiting ? (
+                                <span
+                                  className="ledger-board-awaiting-badge tone-warn"
+                                  data-testid={`board-card-inplace-awaiting-${w.id}`}
+                                >
+                                  审查已过 · 待提交
+                                </span>
+                              ) : liveState === "awaiting_landing" ? (
+                                <span className="ledger-board-awaiting-badge tone-warn">
+                                  待落盘合入
+                                </span>
+                              ) : liveState === "merge_conflict" ? (
+                                <span className="ledger-board-awaiting-badge tone-danger">
+                                  合入冲突
+                                </span>
+                              ) : isLivePulse ? (
                                 <span className="ledger-board-pulse-badge">
                                   <span
                                     className="ledger-board-pulse-dot"

@@ -1197,6 +1197,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'review_feedback',
   'missing_outputs_nudge',
   'integration_rebase',
+  'in_place_attribution',
 ] as const
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
@@ -1219,6 +1220,15 @@ export interface SessionWorkIntegrationRebaseInput {
   readonly recentLandedSummary?: string | null
 }
 
+export interface SessionWorkInPlaceAttributionInput {
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly reason: 'undeclared_shell_delta' | 'unattributed_shared_dirty'
+  readonly undeclaredPaths: readonly string[]
+  readonly explicitPaths?: readonly string[]
+  readonly peerWorks?: ReadonlyArray<{ readonly id: string; readonly title: string }>
+}
+
 export interface CompileSessionWorkContextOptions {
   readonly roleId?: string | null
   readonly archetype?: string | null
@@ -1229,6 +1239,7 @@ export interface CompileSessionWorkContextOptions {
   readonly handoffSummary?: string | null
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
+  readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
   readonly missingOutputs?: readonly string[]
   readonly maxBytes?: number
   readonly workspacePathOverride?: string | null
@@ -1310,6 +1321,12 @@ function buildStageDirective(
     const attemptLabel = rb ? `${rb.attempt}/${rb.maxAttempts}` : '1/2'
     const target = rb?.targetBranch || 'main'
     return `Integration rebase attempt ${attemptLabel}: rebase your isolated branch onto \`${target}\` inside this worktree, resolve conflicts cleanly, re-run verification tests, and call work_signal(op="stage_ready", targetStage="review"). NEVER touch the main worktree or delete this worktree.`
+  }
+
+  if (kind === 'in_place_attribution') {
+    const attr = opts.inPlaceAttribution
+    const attemptLabel = attr ? `${attr.attempt}/${attr.maxAttempts}` : '1/1'
+    return `In-place attribution & cleanup round ${attemptLabel}: inspect git status/diff for the listed dirty files, delete any temporary debug/scratch files YOU created (NEVER delete or revert files belonging to the human or concurrent peer works), report ALL real deliverable file paths for this work via work_signal(op="report_artifact", artifactKind="proof", title="Delivery Brief", l2={envelopeKind:"delivery_brief_v1", cohorts:[{title,intent,paths:[...]}], verifications:[...]}), then call work_signal(op="stage_ready", targetStage="review").`
   }
 
   let baseDirective: string
@@ -1509,6 +1526,31 @@ export function compileSessionWorkContext(
     }
   }
 
+  const inPlaceAttributionLines: string[] = []
+  if (opts.inPlaceAttribution) {
+    const attr = opts.inPlaceAttribution
+    inPlaceAttributionLines.push(
+      `inPlaceAttribution(attempt ${attr.attempt}/${attr.maxAttempts}, reason=${attr.reason})`,
+    )
+    if (attr.undeclaredPaths.length > 0) {
+      inPlaceAttributionLines.push(
+        `undeclaredDirtyPaths: ${attr.undeclaredPaths.slice(0, 20).join(', ')}`,
+      )
+    }
+    if (attr.explicitPaths && attr.explicitPaths.length > 0) {
+      inPlaceAttributionLines.push(
+        `knownOwnPaths: ${attr.explicitPaths.slice(0, 20).join(', ')}`,
+      )
+    }
+    if (attr.peerWorks && attr.peerWorks.length > 0) {
+      for (const peer of attr.peerWorks.slice(0, 5)) {
+        inPlaceAttributionLines.push(
+          `concurrentPeerWork: ${peer.id} (${truncateUtf8(collapseWhitespace(peer.title), 64)})`,
+        )
+      }
+    }
+  }
+
   // 4. ARTIFACTS_L1 (blind reviewer receives ONLY objective evidence kinds: spec/diff/proof/review)
   const visibleArtifacts = blindReviewerMode
     ? freshArtifacts.filter(
@@ -1600,6 +1642,16 @@ export function compileSessionWorkContext(
             heading: 'INTEGRATION_REBASE',
             body: integrationRebaseLines.join('\n'),
             maxBytes: 560,
+            essential: true,
+          },
+        ]
+      : []),
+    ...(inPlaceAttributionLines.length > 0
+      ? [
+          {
+            heading: 'IN_PLACE_ATTRIBUTION',
+            body: inPlaceAttributionLines.join('\n'),
+            maxBytes: 680,
             essential: true,
           },
         ]

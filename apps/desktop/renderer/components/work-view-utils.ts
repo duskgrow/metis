@@ -4,6 +4,11 @@ import {
   resolveCanonicalRoleId,
   type MetisRoleLabelCatalog,
 } from "@metis/protocol/roles";
+import {
+  parseWorkAwaitingLandingTrait,
+  type WorkAwaitingInPlaceCommitTraitDto,
+  type WorkInPlaceDisputeReason,
+} from "@metis/protocol/work";
 import { workspaceGitKey } from "../bridge/path-utils";
 import type {
   DesktopSnapshot,
@@ -257,6 +262,65 @@ export const WORK_ISOLATION_LABEL: Readonly<Record<WorkIsolationKind, string>> =
   vcs_checkout: "隔离检出",
   copy_on_write: "写时复制隔离",
 };
+
+export const WORK_IN_PLACE_DISPUTE_REASON_META: Readonly<
+  Record<
+    WorkInPlaceDisputeReason,
+    { readonly label: string; readonly tone: "warn" | "danger" }
+  >
+> = {
+  pre_existing_dirty: { label: "运行前已有改动", tone: "warn" },
+  peer_work_overlap: { label: "跨事项同文件混改", tone: "warn" },
+  post_run_drift: { label: "审阅期有新改动", tone: "warn" },
+  hygiene_blocked: { label: "敏感内容拦截", tone: "danger" },
+  unverified_shared_dirty: { label: "共享工作区待核实", tone: "warn" },
+};
+
+export function formatWorkInPlaceDisputeReason(
+  reason: WorkInPlaceDisputeReason,
+): { readonly label: string; readonly tone: "warn" | "danger" } {
+  return (
+    WORK_IN_PLACE_DISPUTE_REASON_META[reason] ?? {
+      label: "待核实改动",
+      tone: "warn",
+    }
+  );
+}
+
+/**
+ * Resolve structured `in_place_commit` awaiting-landing state from `work.traits.awaitingLanding`.
+ */
+export function resolveWorkInPlaceAwaitingState(
+  work: Pick<WorkRecordDto, "status" | "traits"> | null | undefined,
+): WorkAwaitingInPlaceCommitTraitDto | null {
+  if (!work || work.status !== "review") return null;
+  const parsed = parseWorkAwaitingLandingTrait(work.traits?.awaitingLanding);
+  return parsed?.mode === "in_place_commit" ? parsed : null;
+}
+
+/**
+ * Synthesize an ASCII-safe Conventional Commit default message for `in_place` commit inputs.
+ */
+export function buildDefaultInPlaceCommitMessage(
+  work: Pick<WorkRecordDto, "id" | "title" | "traits">,
+): string {
+  const fromTraits =
+    typeof work.traits?.commitDraft === "string" &&
+    work.traits.commitDraft.trim().length > 0
+      ? work.traits.commitDraft.trim()
+      : "";
+  if (fromTraits) return fromTraits;
+  const ascii = work.title
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\.+$/g, "")
+    .trim()
+    .slice(0, 56);
+  if (ascii.length >= 4 && /[A-Za-z]{2}/.test(ascii)) {
+    return `feat(work): ${ascii} (${work.id})`;
+  }
+  return `feat(work): complete work ${work.id}`;
+}
 
 export const WORK_RUN_STATUS_LABEL: Readonly<Record<string, string>> = {
   queued: "排队中",

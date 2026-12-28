@@ -6983,3 +6983,259 @@ test("Sidebar delayed mount/unmount path-first matching, custom workspace displa
   assert.deepEqual(patchedUnmounted.standaloneWorks[0]?.workspaces, []);
 });
 
+test("m1 regression: App L3 right-dock WorkStageDrawer surfaces HTTP 409 action error toast instead of silently swallowing failure", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const initialSnap = await baseBridge.getSnapshot();
+  const localHost = initialSnap.hosts.find((h) => h.id === "local") ?? initialSnap.hosts[0]!;
+  await baseBridge.loadWorkDigest?.(localHost.id);
+  await baseBridge.loadWorkBridge?.(localHost.id);
+  const snap = await baseBridge.getSnapshot();
+  const targetSession =
+    snap.sessions.find((s) => s.hostId === localHost.id) ?? snap.sessions[0]!;
+  assert.ok(targetSession, "Fixture must include a local session");
+
+  const awaitingWorkId = "wrk_m1_dock_toast_409" as WorkId;
+  const awaitingWork: WorkRecordDto = {
+    id: awaitingWorkId,
+    title: "L3 侧边抽屉提交失败提示验证",
+    summary: "验证 409 非摩擦错误弹出 toast",
+    livingSpec: "spec",
+    status: "review",
+    autonomy: "observe",
+    prototypeMode: false,
+    projectKey: "metis",
+    revision: 3,
+    createdAt: "2026-12-28T12:00:00Z",
+    updatedAt: "2026-12-28T12:05:00Z",
+    acceptance: [],
+    anchors: [],
+    expectedOutputs: [],
+    traits: {
+      awaitingLanding: {
+        mode: "in_place_commit",
+        reason: "unattributed_shared_dirty",
+        candidatePaths: ["src/clean-a.ts"],
+        preselectedPaths: ["src/clean-a.ts"],
+        disputedFiles: [],
+        overlappingPaths: [],
+        suggestedCommitMessage: "feat(work): land clean-a",
+        updatedAt: "2026-12-28T12:05:00Z",
+      },
+    },
+    sessionIds: [targetSession.id],
+    workspaceMountId: "mnt_1",
+  } as unknown as WorkRecordDto;
+
+  const awaitingCard = {
+    workId: awaitingWorkId,
+    kind: "review",
+    title: awaitingWork.title,
+    summary: awaitingWork.summary,
+    status: "review",
+    priorityScore: 100,
+    l1: {
+      headline: awaitingWork.title,
+      whyNow: "等待确认提交本地改动",
+      risk: "medium",
+      intentionalFriction: false,
+      actions: [],
+    },
+  } as unknown as WorkCardDto;
+
+  const existingWorkState = snap.workByNode?.[localHost.id];
+  const existingDigest = existingWorkState?.digest;
+  const existingBridge = existingWorkState?.bridge;
+  const workState = {
+    ...(existingWorkState ?? {}),
+    status: "ready" as const,
+    error: null,
+    works: [awaitingWork],
+    cards: [awaitingCard],
+    graph: {
+      ...(existingWorkState?.graph ?? {}),
+      works: [awaitingWork],
+      edges: [],
+      readyFrontier: [],
+    },
+    digest: {
+      ...(existingDigest ?? {
+        hostId: localHost.id,
+        generatedAt: "2026-12-28T12:05:00Z",
+        totalActive: 1,
+        conflictCards: [],
+        blockedCards: [],
+        reviewCards: [],
+        attentionCards: [],
+        activeWorks: [],
+        readyWorks: [],
+        shapingWorks: [],
+        doneWorks: [],
+      }),
+      totalActive: 1,
+      cards: [awaitingCard],
+      reviewCards: [awaitingCard],
+      conflictCards: [],
+      blockedCards: [],
+      attentionCards: [],
+      works: [awaitingWork],
+    },
+    ...(existingBridge
+      ? {
+          bridge: {
+            ...existingBridge,
+            works: [awaitingWork],
+            sessionBindings: {
+              [targetSession.id]: awaitingWorkId,
+            },
+            sessions: (existingBridge.sessions ?? []).map((s) =>
+              s.id === targetSession.id ? { ...s, workId: awaitingWorkId } : s,
+            ),
+          },
+        }
+      : {}),
+  };
+  snap.sessions = snap.sessions.map((s) =>
+    s.id === targetSession.id ? { ...s, workId: awaitingWorkId } : s,
+  );
+  snap.activeSessionId = targetSession.id;
+  snap.activeHostId = localHost.id;
+  snap.workByNode = {
+    ...(snap.workByNode ?? {}),
+    [localHost.id]: workState as never,
+  };
+
+  let performActionCalls = 0;
+  const failingBridge: RendererBridge = {
+    ...baseBridge,
+    async getSnapshot() {
+      return snap;
+    },
+    async loadWorkBridge() {
+      return { ok: true } as never;
+    },
+    async loadWorkDigest() {
+      return { ok: true } as never;
+    },
+    async getWorkDetail(_nodeId, workId) {
+      if (workId !== awaitingWorkId) {
+        return { ok: false, error: "not found" } as never;
+      }
+      return {
+        ok: true,
+        work: awaitingWork,
+        card: awaitingCard,
+        artifacts: [],
+        runs: [],
+        edges: [],
+        leases: [
+          {
+            id: "lease_m1_dock" as never,
+            workId: awaitingWorkId,
+            mountId: "mnt_1" as never,
+            isolationKind: "none",
+            access: "read_write",
+            status: "active",
+            checkoutPath: "/tmp/repo",
+            createdAt: "2026-12-28T12:00:00Z",
+            updatedAt: "2026-12-28T12:00:00Z",
+          } as never,
+        ],
+        children: [],
+        events: [],
+      } as never;
+    },
+    async performWorkAction() {
+      performActionCalls += 1;
+      return {
+        ok: false,
+        code: "IN_PLACE_COMMIT_EMPTY",
+        error: "未选择任何待提交文件，无法原地提交",
+      };
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: failingBridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Expand collapsed workspace/work tree nodes so the bound session row is visible in Sidebar
+    for (let pass = 0; pass < 3; pass += 1) {
+      const chevrons = container.querySelectorAll("button.ws-tree-chevron");
+      let clicked = false;
+      for (const chevron of chevrons) {
+        if ((chevron.getAttribute("aria-label") ?? "").startsWith("展开 ")) {
+          clicked = true;
+          await act(async () => {
+            (chevron as HTMLElement).click();
+          });
+        }
+      }
+      if (!clicked) break;
+    }
+
+    // Switch from startup WorkLedgerView into the linked session
+    const sessionRow =
+      container.querySelector(`[data-session-id="${targetSession.id}"]`) ??
+      container.querySelector(".session-row");
+    assert.ok(sessionRow, "Expected a sidebar session row to enter L3 thread canvas");
+    await act(async () => {
+      (sessionRow as HTMLElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open the L3 right-dock WorkStageDrawer
+    const signalChip = container.querySelector('[data-testid="thread-work-signal-chip"]');
+    assert.ok(signalChip, "Expected thread-work-signal-chip to open L3 right-dock WorkStageDrawer");
+    await act(async () => {
+      (signalChip as HTMLElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Click '确认提交并完成' inside the right-dock WorkStageDrawer banner
+    const commitBtn = container.querySelector('[data-testid="work-inplace-confirm-commit-btn"]');
+    assert.ok(commitBtn, "Expected work-inplace-confirm-commit-btn inside L3 right-dock WorkStageDrawer");
+    await act(async () => {
+      (commitBtn as HTMLElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(performActionCalls, 1, "Clicking right-dock commit button must call bridge.performWorkAction");
+    const toast = win.document.body.querySelector('[data-testid="worktree-remove-notice"]');
+    assert.ok(
+      toast,
+      "App must render a visible warn toast when handleThreadDockWorkAction receives a non-friction 409 error",
+    );
+    assert.ok(
+      toast!.textContent?.includes("未选择任何待提交文件，无法原地提交"),
+      `Expected toast to surface exact 409 error message, got: ${toast?.textContent}`,
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});

@@ -1203,6 +1203,53 @@ async function dispatchWork(
       const rating = parseWorkDecayingReviewRating(p.rating);
       const resolution = parseWorkConflictResolution(p.resolution);
       const checkedItems = parseOptionalStringList(p.checkedItems);
+      let commitPaths: readonly string[] | undefined;
+      if (p.commitPaths !== undefined) {
+        if (!Array.isArray(p.commitPaths) || p.commitPaths.length > 500) {
+          return invalid("invalid_commit_paths");
+        }
+        const cleanedPaths: string[] = [];
+        const seenPaths = new Set<string>();
+        for (const item of p.commitPaths) {
+          if (typeof item !== "string") return invalid("invalid_commit_paths");
+          const norm = item
+            .trim()
+            .replace(/^"+|"+$/g, "")
+            .replace(/\\/g, "/")
+            .replace(/^\.\//, "");
+          if (
+            !norm ||
+            norm.includes("\0") ||
+            /[\x00-\x1f\x7f]/.test(norm) ||
+            norm === "." ||
+            norm === ".." ||
+            norm.startsWith("/") ||
+            /^[A-Za-z]:\//.test(norm) ||
+            norm.split("/").some((seg) => seg === ".." || seg === ".")
+          ) {
+            return invalid("invalid_commit_paths");
+          }
+          if (!seenPaths.has(norm)) {
+            seenPaths.add(norm);
+            cleanedPaths.push(norm);
+          }
+        }
+        commitPaths = cleanedPaths;
+      }
+      let commitMessage: string | undefined;
+      if (p.commitMessage !== undefined) {
+        if (
+          typeof p.commitMessage !== "string" ||
+          /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(p.commitMessage)
+        ) {
+          return invalid("invalid_commit_message");
+        }
+        const trimmedMsg = p.commitMessage.trim();
+        if (trimmedMsg.length > 4096) {
+          return invalid("invalid_commit_message");
+        }
+        commitMessage = trimmedMsg.length > 0 ? trimmedMsg : undefined;
+      }
       const req: WorkActionRequest = {
         workId,
         action,
@@ -1269,9 +1316,8 @@ async function dispatchWork(
         ...(typeof p.commitInPlace === "boolean"
           ? { commitInPlace: p.commitInPlace }
           : {}),
-        ...(strTrim(p, "commitMessage")
-          ? { commitMessage: strTrim(p, "commitMessage") }
-          : {}),
+        ...(commitPaths !== undefined ? { commitPaths } : {}),
+        ...(commitMessage !== undefined ? { commitMessage } : {}),
         ...(typeof p.keepBranchOnly === "boolean"
           ? { keepBranchOnly: p.keepBranchOnly }
           : {}),

@@ -25,6 +25,7 @@ export interface WorkFrictionPayload {
   readonly explicitChecklist?: readonly string[];
   readonly candidateTargets?: readonly WorkRecordDto[];
   readonly commitInPlace?: boolean;
+  readonly commitPaths?: readonly string[];
   readonly commitMessage?: string;
 }
 

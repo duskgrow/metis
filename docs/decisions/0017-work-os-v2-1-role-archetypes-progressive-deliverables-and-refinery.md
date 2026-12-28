@@ -19,7 +19,7 @@
 - **零数据库迁移**：复用 Schema v4 既有的 `artifacts.l2_detail_json`、`works.expected_outputs_json`、`works.sizing_tier` 与 `execution_leases`，不升级 `SCHEMA_VERSION`。
 - **内置角色持续引擎中立**：内置 5 角色严禁绑定 `engineAffinity` 或厂商专属能力（例如不将特定外部引擎的生图角色硬编码为内置角色），专员模板保持完全引擎无关。
 - **不引入第三方运行时依赖**：`@metis/work-core` 继续严守零外部依赖边界（`pnpm run verify:contract` 门禁）；`svn_rbt` 仍仅保留类型边界。
-- **`in_place` 绝不静默提交**：原地共享工作区严禁在后台自动执行 `git commit`，仅在人类显式勾选确认时严格按归属路径提交。
+- **不做同文件 Hunk 级盲拆**：当共享工作区同一文件同时存在运行前改动、跨事项混改或审阅期漂移时，不在未单独验证的情况下拆半个 Hunk 自动提交，统一降级至 Tier 2 智能预选确认（自动预选其余纯净归属文件，置顶标注争议文件）。
 
 ## 决策
 
@@ -47,8 +47,11 @@
   1. **审前检查点提交**：隔离 `git_worktree` 事项进入 `review` 前，自动将未提交改动以规范化检查点提交固化到隔离分支，确保审查快照与后续变基目标完全一致；
   2. **按逻辑挂载单飞串行合流**：`packages/agent-server/src/work-integration-queue.ts` 对同一逻辑工作区挂载（`mountId`）串行执行合流——① 检测主干相对 `baseRef` 的共享契约漂移（0-Token `detectSharedContractDrift`）；② 隔离 Worktree 内执行 `squashAndRebaseOntoTarget`；③ 合流主干前校验主仓工作树脏文件与本次改动集合是否重叠，若存在重叠立即转为 `awaiting_landing` 保护用户主仓现场，待用户清理或确认后经 `action: 'land_integration'` 一键重试；④ 干净时执行 `fastForwardTargetBranch` 快进落主干；
   3. **有限自愈与安全清理**：变基冲突时先强制执行干净的 `git rebase --abort` 避免半截态残留，在 `MAX_AUTO_INTEGRATION_ATTEMPTS = 2` 上限内通过 `<METIS_EXECUTION_CONTEXT kind="integration_rebase">` 唤醒原 `orchestrator` 在隔离分支自愈重测；超限则停留在 `merge_conflict` 交由人类处理。成功落主干后，先由宿主回调 `detachCheckoutSessions` 将绑定该 Worktree 的活跃会话安全解绑回逻辑主仓，再经 `WorkLeaseCoordinator` 调用 `removeWorktree({ force: false, deleteBranch: true })` 安全回收托管目录与分支（严禁原始 `rmSync`）。
-- **`in_place` 显式授权提交红线**：`in_place` 共享工作区永不触发后台静默提交；仅在人类经 `approve` 显式勾选 `commitInPlace: true`（可选 `commitMessage`）时，通过基于 `HEAD` 初始化的隔离临时 `GIT_INDEX_FILE` 严格按本事项归属路径集合调用 `commitScopedChanges` 提交，绝不夹带主仓工作树或 `.git/index` 中其他未归属的改动或预暂存文件。
-- **协议与桌面端状态闭环**：`WorkLiveExecution` 新增 `integrating | awaiting_landing | merge_conflict`，`WorkStopReason` 新增 `awaiting_landing | merge_conflict`，`WorkActionType` 新增 `land_integration`，桌面端通过 `WorkIntegrationStatusBanner` 与 `in_place` 显式提交选项呈现诚实结算状态与一键重试入口。
+- **`in_place` 三层防误提落库门禁（Tier 0 > Tier 1 > Tier 2）**：在支持检查点提交的 Git 工作区上，`in_place` 事项通过独立复审或快速通道后**严禁静默丢弃未提交改动直接标 `done`**，而是进入同挂载单飞 `WorkIntegrationQueue` 按三层门禁分流：
+  1. **Tier 0 五道确定性硬锁自动隔离提交（0 Token）**：零归属脏改动且无未声明 Shell 脏文件/脏树跳过时直接 `passthrough → done`；存在归属脏改动时，仅当同时满足 **① 显式溯源白名单**（`(累计写工具 touchedPaths ∪ delivery_brief_v1 显式声明路径) ∩ currentDirtyKeys`，绝不盲吞人类并行编辑的其他文件）、**② `runEndDirtyFingerprints` 审阅期防漂移锁**、**③ `initialBaselineSnapshot` 运行前干净锁**（跨多轮返工严格不可变）、**④ 跨并发事项零同文件重叠且非盲伙伴未核验声明**、**⑤ 0-Token 暂存区秘钥/敏感文件名与 Conventional Commit 卫生门禁** 时，通过基于 `HEAD` 的临时 `GIT_INDEX_FILE` 仅提交本事项文件并记录 `mergeCommitSha` 与 `work.in_place_committed` 后流转 `done`，人类 `.git/index` 预暂存文件与未归属改动零污染；
+  2. **Tier 1 有界 1 轮模型自动归因与清脏**：当执行期跑过 Shell 产生未声明新增脏文件或共享脏树缺少归因时（`inPlaceAttributionAttempts < 1`），优先在 `active → review` 审前门禁（兜底在复审结算时）通过 `<METIS_EXECUTION_CONTEXT kind="in_place_attribution">` 唤醒原 `orchestrator` 清理自身遗留临时文件并通过 `delivery_brief_v1` 补报真实交付路径；若审后触发且未修改已审归属代码文件指纹，直接复用原 `approved` 审查结论免重审；
+  3. **Tier 2 判别式 `awaiting_landing` 智能预选确认**：命中同文件混改、审阅期漂移、未归因脏树或秘钥拦截时停留在 `review`（保留写租约，反应器短路不重审），通过判别式 `traits.awaitingLanding`（`mode: 'in_place_commit' | 'worktree_overlap'`）下发 `candidatePaths`、`preselectedPaths`（默认预选全部纯净归属文件）与 `disputedFiles`（逐文件标注精确原因）；人工通过 `approve` / `land_integration` 提交 `commitInPlace: true`（可选 `commitPaths` 子集）若有效脏路径为空或失败强制抛 HTTP `409`（`IN_PLACE_COMMIT_EMPTY` / `IN_PLACE_COMMIT_FAILED`），选 `commitInPlace: false` 显式跳过提交并归档。
+- **协议与桌面端三表面闭环**：`WorkLiveExecution` 新增 `integrating | awaiting_landing | merge_conflict`，`WorkStopReason` 新增 `awaiting_landing | merge_conflict`，`WorkActionType` 新增 `land_integration`，`WorkIntegrationOutcomeDto` 增补 `'attribution_triggered'`；桌面端在 `WorkItemHomeView` 与 `WorkStageDrawer` 同步挂载升级版 `WorkIntegrationStatusBanner`（自动应用 `preselectedPaths`、争议文件置顶配原因芯片、「确认提交已选并完成」与「仅标记完成（不提交）」双主次按钮），并在 `WorkLedgerView` 列表与看板展示 `审查已过 · 待提交` 状态信号。
 
 ### 4. 去自辩盲审、L0 零 Token 审前硬门禁、异构审查提示与三档仪式感（M4）
 

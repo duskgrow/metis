@@ -2544,6 +2544,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'review_feedback',
       'missing_outputs_nudge',
       'integration_rebase',
+      'in_place_attribution',
     ])
     assert.deepEqual(HOST_WORK_CONTEXT_DELIVERY_MODES, [
       'pending_first_turn',
@@ -2552,6 +2553,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'unbound',
     ])
     assert.equal(parseWorkExecutionContextKind('REVIEW_FEEDBACK'), 'review_feedback')
+    assert.equal(parseWorkExecutionContextKind('IN_PLACE_ATTRIBUTION'), 'in_place_attribution')
     assert.equal(parseWorkExecutionContextKind('invalid'), undefined)
     assert.equal(parseHostWorkContextDeliveryMode('pending_first_turn'), 'pending_first_turn')
     assert.equal(parseHostWorkContextDeliveryMode('invalid'), undefined)

@@ -50,6 +50,7 @@ import type {
   WorkGlassBoxCardDto,
   WorkId,
   WorkRecordDto,
+  WorkStatus,
   WorkTriageRequest,
   WorkWorkspaceDriverKind,
   WorkspaceEntry,
@@ -62,6 +63,7 @@ import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 import {
   WorkAcceptanceSection,
   WorkInlineDecisionStrip,
+  WorkIntegrationStatusBanner,
   WorkSendBackModal,
   WorkSpecSection,
   WorkStageArtifactsSection,
@@ -84,8 +86,10 @@ import {
   WORK_LIVE_EXECUTION_LABEL,
   WORK_RISK_LABEL,
   WORK_STATUS_LABEL,
+  buildDefaultInPlaceCommitMessage,
   formatWorkRoleLabel,
   isWorkTerminal,
+  resolveWorkInPlaceAwaitingState,
   resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
 } from "./work-view-utils";
@@ -135,10 +139,17 @@ export interface WorkStageDrawerProps {
     readonly traits?: Readonly<Record<string, unknown>>;
   }) => Promise<void>;
   readonly onRequestFriction: (
-    action: "approve" | "compost" | "supersede" | "resolve_conflict",
+    action: "approve" | "land_integration" | "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
     card: WorkGlassBoxCardDto,
-    opts?: { readonly resolution?: WorkConflictResolution },
+    opts?: {
+      readonly resolution?: WorkConflictResolution;
+      readonly explicitChecklist?: readonly string[];
+      readonly toStatus?: WorkStatus;
+      readonly commitInPlace?: boolean;
+      readonly commitPaths?: readonly string[];
+      readonly commitMessage?: string;
+    },
   ) => void;
   readonly onMountWorkspace: (
     workId: WorkId,
@@ -362,6 +373,10 @@ export function WorkStageDrawer({
     [nodeId, rolesCatalog, snapshot?.rolesByNode],
   );
   const [footerIsolateChecked, setFooterIsolateChecked] = useState(false);
+  const [commitInPlace, setCommitInPlace] = useState(false);
+  const [commitMessage, setCommitMessage] = useState(() =>
+    buildDefaultInPlaceCommitMessage(propWork),
+  );
   const [detailState, setDetailState] = useState<{
     readonly nodeId: string;
     readonly data: WorkDetailResponse;
@@ -656,6 +671,8 @@ export function WorkStageDrawer({
 
   useEffect(() => {
     setFooterIsolateChecked(false);
+    setCommitInPlace(false);
+    setCommitMessage(buildDefaultInPlaceCommitMessage(work));
   }, [work.id, work.status]);
 
   const isConflict = card.kind === "conflict";
@@ -855,13 +872,20 @@ export function WorkStageDrawer({
 
   const handleApproveReview = () => {
     if (isBusy) return;
+    const commitOpts = commitInPlace
+      ? {
+          commitInPlace: true as const,
+          ...(commitMessage.trim() ? { commitMessage: commitMessage.trim() } : {}),
+        }
+      : {};
     if (requiresApproveFriction(work, card)) {
       onRequestFriction(isConflict ? "resolve_conflict" : "approve", work, card, {
         ...(isConflict ? { resolution: "supersede_peer" as const } : {}),
+        ...commitOpts,
       });
       return;
     }
-    void onQuickAction({ workId: work.id, action: "approve" });
+    void onQuickAction({ workId: work.id, action: "approve", ...commitOpts });
   };
 
   const handleBodyMouseUp = useCallback(() => {
@@ -1201,6 +1225,81 @@ export function WorkStageDrawer({
           </div>
         )}
 
+        {/* Shared Integration / In-Place Commit Banner (1:1 parity with WorkItemHomeView) */}
+        <WorkIntegrationStatusBanner
+          work={work}
+          compact
+          isInPlaceGit={Boolean(
+            supportsDiff &&
+              !activeLeases.some((l) => l.isolationKind === "git_worktree"),
+          )}
+          busy={isBusy}
+          commitInPlace={commitInPlace}
+          commitMessage={commitMessage}
+          onToggleCommitInPlace={setCommitInPlace}
+          onChangeCommitMessage={setCommitMessage}
+          onRetryLanding={() => {
+            if (requiresApproveFriction(work, card)) {
+              onRequestFriction("land_integration", work, card);
+              return;
+            }
+            void onQuickAction({
+              workId: work.id,
+              action: "land_integration",
+            });
+          }}
+          onConfirmInPlaceCommit={({ commitPaths, commitMessage: nextMsg }) => {
+            if (commitPaths.length === 0) return;
+            const trimmedMsg = nextMsg.trim();
+            const opts = {
+              commitInPlace: true as const,
+              commitPaths,
+              ...(trimmedMsg ? { commitMessage: trimmedMsg } : {}),
+            };
+            if (requiresApproveFriction(work, card)) {
+              onRequestFriction("approve", work, card, opts);
+              return;
+            }
+            void onQuickAction({
+              workId: work.id,
+              action: "approve",
+              ...opts,
+            });
+          }}
+          onSkipInPlaceCommit={() => {
+            if (requiresApproveFriction(work, card)) {
+              onRequestFriction("approve", work, card, { commitInPlace: false });
+              return;
+            }
+            void onQuickAction({
+              workId: work.id,
+              action: "approve",
+              commitInPlace: false,
+            });
+          }}
+          onOpenFileDiff={
+            onOpenFile || (onOpenWorkInspector && effectiveCwd)
+              ? (relPath) => {
+                  if (onOpenFile) {
+                    onOpenFile({ rawPath: relPath });
+                  } else if (onOpenWorkInspector && effectiveCwd) {
+                    onOpenWorkInspector({
+                      hostId: nodeId,
+                      cwd: effectiveCwd,
+                      project: work.projectKey ?? undefined,
+                      tab: "diff",
+                    });
+                  }
+                }
+              : undefined
+          }
+          onEnterSession={
+            primaryTakeoverSession && onSelectSession
+              ? () => onSelectSession(primaryTakeoverSession.id, nodeId)
+              : undefined
+          }
+        />
+
         {/* Flat Zero-Nesting Inline Decision Strip */}
         <WorkInlineDecisionStrip
           work={work}
@@ -1216,7 +1315,9 @@ export function WorkStageDrawer({
           hasConcurrentInPlaceWritePeer={hasConcurrentInPlaceWritePeer}
           showActions={!inThread}
           busy={isBusy}
-          onApprove={handleApproveReview}
+          onApprove={
+            resolveWorkInPlaceAwaitingState(work) ? undefined : handleApproveReview
+          }
           onOpenSendBack={(mode) =>
             setSendBackModal({ open: true, mode, criterion: null })
           }
@@ -1900,16 +2001,18 @@ export function WorkStageDrawer({
                     </button>
                   ) : drawerAction.kind === "approve" ? (
                     <>
-                      <button
-                        type="button"
-                        className="work-btn work-btn-sm work-btn-primary"
-                        disabled={isBusy}
-                        onClick={handleApproveReview}
-                        data-testid={`work-card-primary-${work.id}`}
-                      >
-                        <Check size={12} aria-hidden="true" />
-                        <span>确认通过</span>
-                      </button>
+                      {!resolveWorkInPlaceAwaitingState(work) && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-sm work-btn-primary"
+                          disabled={isBusy}
+                          onClick={handleApproveReview}
+                          data-testid={`work-card-primary-${work.id}`}
+                        >
+                          <Check size={12} aria-hidden="true" />
+                          <span>确认通过</span>
+                        </button>
+                      )}
                       {drawerAction.secondaryKind === "enter_session" &&
                         drawerAction.secondarySessionId &&
                         onSelectSession && (

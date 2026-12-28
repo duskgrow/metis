@@ -1424,6 +1424,13 @@ export class WorkKernel {
     return this.repo.findActiveWriteLeaseForWork(workId, mountId)
   }
 
+  updateLeaseMetadata(
+    id: LeaseId,
+    metadataPatch: Readonly<Record<string, unknown>>,
+  ): ExecutionLease {
+    return this.repo.updateLeaseMetadata(id, metadataPatch)
+  }
+
   releaseLease(
     id: LeaseId,
     opts: { readonly actor?: string; readonly metadata?: Readonly<Record<string, unknown>> } = {},

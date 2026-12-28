@@ -5038,7 +5038,6 @@ test("M5 & C3 UI regression: WorkItemHomeView forwards commitInPlace through fri
     restore();
   }
 });
-
 test("Delayed mount/unmount: WorkItemHomeView syncs DAG/breadcrumb, auto-registers custom paths, strips scratch cwd leakage, and sends non-null projectKey on dispatch", async () => {
   const { win, MiniEvent, restore } = installMiniDom();
   const container = win.document.createElement("div");
@@ -6369,6 +6368,729 @@ test("Review rework F1: delayed mount handoff from retained scratch/old-dir sess
       directDispatches[1]!.cwd,
       undefined,
       "App handleHandoffWorkDispatch must NEVER forward internal work/scratch cwd for unmounted works",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("in_place_commit Tier 2 three-surface UI: WorkItemHomeView, WorkStageDrawer, WorkLedgerView, and node-rpc-dispatch", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const awaitingInPlaceWork = makeWork({
+      id: "wrk_inplace_ui_t2" as WorkId,
+      title: "原地提交智能预选确认项",
+      status: "review",
+      liveExecution: {
+        state: "awaiting_landing",
+        runId: null,
+        sessionId: null,
+        roleId: null,
+        stage: "review",
+        stopReason: "awaiting_landing",
+        summary: "独立审查已通过，检测到审阅期漂移与混改，已预选纯净文件",
+        updatedAt: "2026-12-28T08:00:00.000Z",
+      },
+      traits: {
+        risk: "low",
+        reversible: true,
+        autoPassedByReview: true,
+        awaitingLanding: {
+          mode: "in_place_commit",
+          reason: "post_run_drift",
+          candidatePaths: ["src/clean-a.ts", "src/clean-b.ts", "src/drifted.ts", "src/shared.ts"],
+          preselectedPaths: ["src/clean-a.ts", "src/clean-b.ts"],
+          disputedFiles: [
+            { path: "src/drifted.ts", reason: "post_run_drift", detail: "审查期间文件发生变化" },
+            { path: "src/shared.ts", reason: "peer_work_overlap", detail: "与并发事项混改" },
+          ],
+          overlappingPaths: ["src/shared.ts"],
+          attributionSource: "verified_execution",
+          dirtyCount: 4,
+          autoPassedByReview: true,
+          updatedAt: "2026-12-28T08:00:00.000Z",
+        },
+      },
+    });
+    const highRiskInPlaceWork = makeWork({
+      ...awaitingInPlaceWork,
+      id: "wrk_inplace_ui_high" as WorkId,
+      traits: {
+        ...awaitingInPlaceWork.traits,
+        risk: "high",
+        reversible: false,
+      },
+    });
+    const highRiskCard: WorkGlassBoxCardDto = {
+      ...makeCard(highRiskInPlaceWork),
+      l1: {
+        ...makeCard(highRiskInPlaceWork).l1,
+        risk: "high",
+        reversible: false,
+        intentionalFriction: true,
+        actions: [
+          {
+            id: "approve",
+            label: "确认通过",
+            primary: true,
+            requiresChecklist: ["确认提交所选原地改动"],
+          },
+        ],
+      },
+    };
+    const makeDetail = (w: WorkRecordDto, c: WorkGlassBoxCardDto) => ({
+      work: w,
+      card: c,
+      progress: {
+        parentId: w.id,
+        total: 0,
+        done: 0,
+        active: 0,
+        review: 0,
+        ready: 0,
+        blocked: 0,
+        shaping: 0,
+        superseded: 0,
+        composted: 0,
+        completionRatio: 0,
+        allChildrenTerminal: false,
+      },
+      children: [],
+      parents: [],
+      edges: [],
+      artifacts: [],
+      runs: [],
+      leases: [],
+      events: [],
+      boundSessionIds: [],
+      heritagePreview: {
+        sourceWorkId: w.id,
+        sourceTitle: w.title,
+        sourceStatus: w.status,
+        sourceProjectKey: w.projectKey,
+        extractedAt: "2026-12-28T08:00:00.000Z",
+        livingSpec: "",
+        acceptance: [],
+        items: [],
+      },
+      mount: {
+        id: "mnt_git_inplace",
+        driver: "git" as const,
+        rootPath: "/tmp/repo",
+        capabilities: {
+          driver: "git" as const,
+          supportsIsolatedCheckout: true,
+          isolationKind: "git_worktree" as const,
+          supportsBranchRef: true,
+          supportsDiff: true,
+          supportsPublishReview: false,
+          supportsConcurrentWriteLeases: true,
+          supportsCheckpointCommit: true,
+          supportsIsolatedIntegration: true,
+          supportsMergeBaseDiff: true,
+        },
+      },
+    });
+
+    const performedActions: Array<Record<string, unknown>> = [];
+    const frictionCalls: Array<{ action: string; opts?: Record<string, unknown> }> = [];
+    const baseBridge = createMockBridge("normal");
+    const detailsById = new Map([
+      [awaitingInPlaceWork.id, makeDetail(awaitingInPlaceWork, makeCard(awaitingInPlaceWork))],
+      [highRiskInPlaceWork.id, makeDetail(highRiskInPlaceWork, highRiskCard)],
+    ]);
+    const bridge: MetisBridge = {
+      ...baseBridge,
+      getWorkDetail: async (_nodeId, wid) => ({
+        ok: true,
+        detail: detailsById.get(wid)!,
+      }),
+      performWorkAction: async (_nodeId, req) => {
+        performedActions.push(req as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            action: req.action,
+            work: { ...awaitingInPlaceWork, status: "done" },
+            card: makeCard({ ...awaitingInPlaceWork, status: "done" }),
+            unlockedWorks: [],
+            eventSeq: 1,
+            ...(req.commitInPlace === true
+              ? {
+                  integrationResult: {
+                    outcome: "committed_in_place" as const,
+                    mergeCommitSha: "abc1234",
+                    message: "已按所选路径提交 2 个文件",
+                  },
+                }
+              : {}),
+          },
+        };
+      },
+    };
+    const snap = await baseBridge.getSnapshot();
+
+    // 1. WorkItemHomeView: auto-preselects clean paths, pins disputed files with reason chips, forwards commitPaths & commitInPlace=false
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkItemHomeView, {
+            nodeId: "local",
+            workId: awaitingInPlaceWork.id,
+            bridgeData: snap.workByNode?.local?.bridge,
+            allWorks: [awaitingInPlaceWork],
+            sessions: [],
+            hostWorkspaces: [
+              { id: "ws-git", project: "metis", cwd: "/tmp/repo", isGitRepo: true },
+            ],
+            installedPacks: ["code_workspace"],
+            onBack: () => {},
+            onSelectWork: () => {},
+            onRequestFriction: (action, _w, _c, opts) => {
+              frictionCalls.push({ action, opts: opts as Record<string, unknown> | undefined });
+            },
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const banner = container.querySelector('[data-testid="work-integration-banner-awaiting"]');
+    assert.ok(banner, "HomeView must render in_place_commit awaiting banner");
+    assert.equal(banner!.getAttribute("data-awaiting-mode"), "in_place_commit");
+
+    const stageBadge = container.querySelector('[data-testid="work-stage-bar-badge-page"]');
+    assert.ok(stageBadge?.textContent?.includes("审查已过 · 待确认提交"));
+
+    // Verify disputed chips render above clean group with exact Chinese labels
+    const disputedGroup = container.querySelector('[data-testid="work-inplace-disputed-group"]');
+    const cleanGroup = container.querySelector('[data-testid="work-inplace-clean-group"]');
+    assert.ok(disputedGroup && cleanGroup);
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-inplace-dispute-chip-src/drifted.ts"]')
+        ?.textContent?.includes("审阅期有新改动"),
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-inplace-dispute-chip-src/shared.ts"]')
+        ?.textContent?.includes("跨事项同文件混改"),
+    );
+
+    // Confirm commit forwards preselected clean paths ['src/clean-a.ts', 'src/clean-b.ts']!
+    const confirmBtn = container.querySelector(
+      '[data-testid="work-inplace-confirm-commit-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn!.disabled, false);
+    assert.ok(confirmBtn!.textContent?.includes("(2)"));
+    await act(async () => {
+      confirmBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(performedActions.length, 1);
+    assert.equal(performedActions[0]!.commitInPlace, true);
+    assert.deepEqual(performedActions[0]!.commitPaths, ["src/clean-a.ts", "src/clean-b.ts"]);
+
+    // Clicking "清空" disables confirm button; clicking skip sends explicit commitInPlace: false!
+    const clearBtn = container.querySelector(
+      '[data-testid="work-inplace-select-none-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(clearBtn);
+    await act(async () => {
+      clearBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      (container.querySelector('[data-testid="work-inplace-confirm-commit-btn"]') as HTMLButtonElement)
+        .disabled,
+      true,
+    );
+    const skipBtn = container.querySelector(
+      '[data-testid="work-inplace-skip-commit-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(skipBtn);
+    await act(async () => {
+      skipBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(performedActions.length, 2);
+    assert.equal(performedActions[1]!.commitInPlace, false);
+
+    // 2. WorkStageDrawer: mounts WorkIntegrationStatusBanner and forwards commitPaths through high-risk friction gate!
+    const drawerActions: Array<Record<string, unknown>> = [];
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkStageDrawer, {
+            nodeId: "local",
+            work: highRiskInPlaceWork,
+            card: highRiskCard,
+            allWorks: [highRiskInPlaceWork],
+            edges: [],
+            hostWorkspaces: [
+              { id: "ws-git", project: "metis", cwd: "/tmp/repo", isGitRepo: true },
+            ],
+            onClose: () => {},
+            onOpenHome: () => {},
+            onSelectWork: () => {},
+            onQuickAction: (req) => {
+              drawerActions.push(req as unknown as Record<string, unknown>);
+              return true;
+            },
+            onRequestFriction: (action, _w, _c, opts) => {
+              frictionCalls.push({ action, opts: opts as Record<string, unknown> | undefined });
+            },
+            onMountWorkspace: async () => {},
+            onInheritHeritage: async () => {},
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const drawerBanner = container.querySelector('[data-testid="work-integration-banner-awaiting"]');
+    assert.ok(drawerBanner, "WorkStageDrawer must mount WorkIntegrationStatusBanner");
+    assert.equal(drawerBanner!.getAttribute("data-awaiting-mode"), "in_place_commit");
+    const drawerCommitInput = container.querySelector(
+      '[data-testid="work-inplace-commit-input"]',
+    ) as HTMLInputElement | null;
+    assert.ok(drawerCommitInput);
+    assert.ok(
+      drawerCommitInput!.value.startsWith("feat(work): "),
+      `WorkStageDrawer commit input must stay prefilled on mount instead of being clobbered to empty, got: ${JSON.stringify(drawerCommitInput!.value)}`,
+    );
+    const drawerConfirm = container.querySelector(
+      '[data-testid="work-inplace-confirm-commit-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(drawerConfirm);
+    await act(async () => {
+      drawerConfirm!.click();
+      await Promise.resolve();
+    });
+    assert.equal(frictionCalls.length, 1);
+    assert.equal(frictionCalls[0]!.action, "approve");
+    assert.equal(frictionCalls[0]!.opts?.commitInPlace, true);
+    assert.deepEqual(frictionCalls[0]!.opts?.commitPaths, ["src/clean-a.ts", "src/clean-b.ts"]);
+    assert.equal(drawerActions.length, 0, "High-risk drawer confirm must gate through friction modal");
+
+    // Drawer skip button also preserves explicit commitInPlace: false through friction!
+    const drawerSkip = container.querySelector(
+      '[data-testid="work-inplace-skip-commit-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(drawerSkip);
+    await act(async () => {
+      drawerSkip!.click();
+      await Promise.resolve();
+    });
+    assert.equal(frictionCalls.length, 2);
+    assert.equal(frictionCalls[1]!.opts?.commitInPlace, false);
+
+    // 3. WorkLedgerView: List row & Board card show "审查已过 · 待提交"
+    const ledgerSnap = {
+      ...snap,
+      workByNode: {
+        ...snap.workByNode,
+        local: {
+          ...snap.workByNode?.local,
+          works: [awaitingInPlaceWork],
+          cardsByWorkId: { [awaitingInPlaceWork.id]: makeCard(awaitingInPlaceWork) },
+          digest: {
+            ok: true as const,
+            counts: {
+              shaping: 0,
+              ready: 0,
+              active: 0,
+              review: 1,
+              blocked: 0,
+              done: 0,
+              superseded: 0,
+              composted: 0,
+            },
+            items: [
+              {
+                work: awaitingInPlaceWork,
+                card: makeCard(awaitingInPlaceWork),
+                unreadEvents: 0,
+                activeRuns: 0,
+              },
+            ],
+            readyFrontier: [],
+            decisionQueue: [],
+          },
+          bridge: {
+            ...(snap.workByNode?.local?.bridge ?? {
+              ok: true as const,
+              nodes: [],
+              edges: [],
+              pendingInteractions: [],
+              sessionBindings: {},
+              installedPacks: ["code_workspace"],
+              counts: {
+                shaping: 0,
+                ready: 0,
+                active: 0,
+                review: 1,
+                blocked: 0,
+                done: 0,
+                superseded: 0,
+                composted: 0,
+              },
+            }),
+            nodes: [
+              {
+                work: awaitingInPlaceWork,
+                card: makeCard(awaitingInPlaceWork),
+                subtaskProgress: {
+                  parentId: awaitingInPlaceWork.id,
+                  total: 0,
+                  done: 0,
+                  active: 0,
+                  review: 0,
+                  ready: 0,
+                  blocked: 0,
+                  shaping: 0,
+                  superseded: 0,
+                  composted: 0,
+                  completionRatio: 0,
+                  allChildrenTerminal: false,
+                },
+                activeRuns: 0,
+                boundSessionIds: [],
+              },
+            ],
+          },
+        },
+      },
+    };
+    const ledgerBridge: MetisBridge = {
+      ...bridge,
+      getSnapshot: async () => ledgerSnap,
+      loadWorkDigest: async () => ({ ok: true, digest: ledgerSnap.workByNode.local.digest }),
+      loadWorkBridge: async () => ({ ok: true, bridge: ledgerSnap.workByNode.local.bridge }),
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: ledgerBridge, snapshot: ledgerSnap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkLedgerView, {
+              snapshot: ledgerSnap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const listBadge = container.querySelector(
+      `[data-testid="ledger-row-inplace-awaiting-${awaitingInPlaceWork.id}"]`,
+    );
+    assert.ok(listBadge?.textContent?.includes("审查已过 · 待提交"));
+
+    // Major 2 UI guard: WorkLedgerView MUST NOT expose bare 1-click approve, 'a' hotkey approve,
+    // or bulk approve on in_place_commit awaiting rows!
+    const ledgerActionsBefore = performedActions.length;
+    assert.equal(
+      container.querySelector(`[data-testid="ledger-quick-approve-${awaitingInPlaceWork.id}"]`),
+      null,
+      "WorkLedgerView must not render bare '批准' hover button for awaiting in_place_commit row",
+    );
+    const ledgerConfirmBtn = container.querySelector(
+      `[data-testid="ledger-quick-inplace-confirm-${awaitingInPlaceWork.id}"]`,
+    ) as HTMLButtonElement | null;
+    assert.ok(ledgerConfirmBtn?.textContent?.includes("去确认提交"));
+    await act(async () => {
+      ledgerConfirmBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      ledgerActionsBefore,
+      "Clicking '去确认提交' must inspect drawer, not dispatch bare approve",
+    );
+
+    // Hotkey 'a' on an in_place_commit awaiting row must NOT dispatch bare approve
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      ledgerActionsBefore,
+      "Pressing 'a' on awaiting in_place_commit row must open drawer with warning, never bare approve",
+    );
+
+    // Bulk approve must skip awaiting in_place_commit works with a warning banner
+    const rowCheck = container.querySelector(
+      `[data-testid="ledger-row-check-${awaitingInPlaceWork.id}"]`,
+    ) as HTMLInputElement | null;
+    assert.ok(rowCheck);
+    await act(async () => {
+      rowCheck!.click();
+      await Promise.resolve();
+    });
+    const bulkApproveBtn = container.querySelector(
+      '[data-testid="ledger-bulk-approve"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(bulkApproveBtn);
+    await act(async () => {
+      bulkApproveBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(
+      performedActions.length,
+      ledgerActionsBefore,
+      "Bulk approve must skip awaiting in_place_commit items without calling approve",
+    );
+    assert.ok(
+      container.textContent?.includes("待确认原地提交事项"),
+      "Bulk approve skip banner must explain skipped awaiting in_place_commit items",
+    );
+
+    const boardTab = container.querySelector(
+      '[data-testid="ledger-tab-board"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(boardTab);
+    await act(async () => {
+      boardTab!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const boardBadge = container.querySelector(
+      `[data-testid="board-card-inplace-awaiting-${awaitingInPlaceWork.id}"]`,
+    );
+    assert.ok(boardBadge?.textContent?.includes("审查已过 · 待提交"));
+
+    // 4. node-rpc-dispatch forwards commitPaths and explicit commitInPlace=false cleanly
+    const rpcPayloads: Array<Record<string, unknown>> = [];
+    const fakeNodeHandle = {
+      nodeId: "local",
+      fetchJson: async (_path: string, init?: RequestInit) => {
+        if (typeof init?.body === "string") {
+          rpcPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+        }
+        return {
+          ok: true,
+          action: "approve",
+          work: awaitingInPlaceWork,
+          card: makeCard(awaitingInPlaceWork),
+          unlockedWorks: [],
+          eventSeq: 1,
+        };
+      },
+    };
+    const rpcCtx = {
+      handle: fakeNodeHandle as never,
+      streams: {} as never,
+      waterfalls: {} as never,
+      nextId: () => "req_inplace_1",
+    };
+    const rpcRes1 = await dispatchNodeRpc(
+      rpcCtx,
+      "work:action",
+      {
+        workId: awaitingInPlaceWork.id,
+        action: "approve",
+        commitInPlace: true,
+        commitPaths: ["src/clean-a.ts"],
+      },
+    );
+    assert.equal(rpcRes1.ok, true);
+    assert.equal(rpcPayloads[0]?.commitInPlace, true);
+    assert.deepEqual(rpcPayloads[0]?.commitPaths, ["src/clean-a.ts"]);
+
+    const rpcRes2 = await dispatchNodeRpc(
+      rpcCtx,
+      "work:action",
+      {
+        workId: awaitingInPlaceWork.id,
+        action: "approve",
+        commitInPlace: false,
+      },
+    );
+    assert.equal(rpcRes2.ok, true);
+    assert.equal(rpcPayloads[1]?.commitInPlace, false);
+
+    // 5. Hardening regressions (R4/R6):
+    //    - node-rpc-dispatch rejects traversal/absolute/dot commitPaths
+    const rpcBadPaths = await dispatchNodeRpc(rpcCtx, "work:action", {
+      workId: awaitingInPlaceWork.id,
+      action: "approve",
+      commitInPlace: true,
+      commitPaths: ["../etc/passwd"],
+    });
+    assert.equal(rpcBadPaths.ok, false);
+
+    //    - Ambiguous top "确认通过" button is suppressed on HomeView & Drawer while awaiting in_place_commit;
+    //      autoPassedByReview=undefined does NOT claim "独立审查已通过"; clearing commit input stays empty;
+    //      shrinking candidatePaths prunes stale selections so selectedCount <= allCandidatePaths.length.
+    const unverifiedAwaitingWork: WorkRecordDto = {
+      ...awaitingInPlaceWork,
+      id: "wrk_inplace_ui_hardening" as WorkId,
+      traits: {
+        awaitingLanding: {
+          mode: "in_place_commit",
+          reason: "unattributed_shared_dirty",
+          candidatePaths: ["src/only-one.ts", "src/extra.ts"],
+          preselectedPaths: ["src/only-one.ts", "src/extra.ts"],
+          disputedFiles: [],
+          overlappingPaths: [],
+          updatedAt: "2026-12-28T13:00:00Z",
+        },
+      },
+    };
+    const renderHome = async (workRec: WorkRecordDto) => {
+      const localBridge: MetisBridge = {
+        ...bridge,
+        getWorkDetail: async () => ({
+          ok: true,
+          work: workRec,
+          card: makeCard(workRec),
+          artifacts: [],
+          runs: [],
+          edges: [],
+          leases: [
+            {
+              id: "lease_inplace_hardening" as never,
+              workId: workRec.id,
+              mountId: "mnt_1" as never,
+              isolationKind: "none",
+              access: "read_write",
+              status: "active",
+              checkoutPath: "/tmp/repo",
+              createdAt: "2026-12-28T12:00:00Z",
+              updatedAt: "2026-12-28T12:00:00Z",
+            } as never,
+          ],
+          children: [],
+          events: [],
+        }),
+      };
+      await act(async () => {
+        root.render(
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: localBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: workRec.id,
+              bridgeData: null,
+              allWorks: [workRec],
+              sessions: [],
+              hostWorkspaces: [],
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await renderHome(unverifiedAwaitingWork);
+    assert.equal(
+      container.querySelector('[data-testid="work-home-approve-btn"]'),
+      null,
+      "WorkItemHomeView header must NOT render bare '确认通过' button during in_place_commit awaiting state",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="work-stage-bar-approve-page"]'),
+      null,
+      "Top stage bar must NOT render an ambiguous silent-skip approve button during in_place_commit",
+    );
+    const awaitingBannerHardening = container.querySelector(
+      '[data-testid="work-integration-banner-awaiting"]',
+    );
+    assert.ok(awaitingBannerHardening);
+    assert.ok(
+      !awaitingBannerHardening!.textContent?.includes("独立审查已通过"),
+      "autoPassedByReview=undefined must not claim independent review passed",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-inplace-files-toggle"]')
+        ?.textContent?.includes("已选 2/2"),
+    );
+
+    // Clearing commit input must remain empty instead of snapping back to default
+    const commitInput = container.querySelector(
+      '[data-testid="work-inplace-commit-input"]',
+    ) as HTMLInputElement | null;
+    assert.ok(commitInput);
+    const nativeInputSetter = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(commitInput!),
+      "value",
+    )?.set;
+    await act(async () => {
+      nativeInputSetter?.call(commitInput, "");
+      commitInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      commitInput!.dispatchEvent(new Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    assert.equal(commitInput!.value, "");
+
+    // Shrinking candidatePaths with identical updatedAt must prune stale selection -> "已选 1/1"
+    const shrunkWork: WorkRecordDto = {
+      ...unverifiedAwaitingWork,
+      traits: {
+        awaitingLanding: {
+          mode: "in_place_commit",
+          reason: "unattributed_shared_dirty",
+          candidatePaths: ["src/only-one.ts"],
+          preselectedPaths: ["src/only-one.ts", "src/extra.ts"],
+          disputedFiles: [],
+          overlappingPaths: [],
+          updatedAt: "2026-12-28T13:00:00Z",
+        },
+      },
+    };
+    // Keep only src/only-one.ts in both candidatePaths & preselectedPaths vs earlier state where both were selected
+    const shrunkWorkClean: WorkRecordDto = {
+      ...shrunkWork,
+      traits: {
+        awaitingLanding: {
+          mode: "in_place_commit",
+          reason: "unattributed_shared_dirty",
+          candidatePaths: ["src/only-one.ts"],
+          preselectedPaths: ["src/only-one.ts"],
+          disputedFiles: [],
+          overlappingPaths: [],
+          updatedAt: "2026-12-28T13:00:00Z",
+        },
+      },
+    };
+    await renderHome(shrunkWorkClean);
+    assert.ok(
+      container
+        .querySelector('[data-testid="work-inplace-files-toggle"]')
+        ?.textContent?.includes("已选 1/1"),
     );
   } finally {
     await act(async () => {

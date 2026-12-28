@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import type { WorkDispatchIsolationMode } from '@metis/protocol'
 import {
   type ExecutionLease,
+  type LeaseId,
   type RunId,
   type WorkId,
   type WorkKernel,
@@ -89,6 +90,168 @@ export interface InPlaceGitBaselineSnapshot {
 }
 
 const MAX_BASELINE_HASH_FILE_BYTES = 2 * 1024 * 1024
+const MAX_BASELINE_HASH_FILES = 250
+const MAX_BASELINE_TOTAL_HASH_BYTES = 16 * 1024 * 1024
+const MAX_BASELINE_DIRTY_ENTRIES = 2_000
+const MAX_LEASE_TOUCHED_PATHS = 500
+const MAX_LEASE_RUN_END_FINGERPRINTS = 500
+
+export interface UpdateInPlaceLeaseAttributionPatch {
+  readonly addTouchedPaths?: Iterable<string>
+  readonly ranShellExec?: boolean
+  readonly runEndDirtyFingerprints?: Readonly<Record<string, string>> | null
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeLeaseRelativePath(raw: string): string | null {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (
+    !cleaned ||
+    cleaned.includes('\0') ||
+    cleaned === '.' ||
+    cleaned === '..' ||
+    cleaned.startsWith('/') ||
+    /^[A-Za-z]:\//.test(cleaned)
+  ) {
+    return null
+  }
+  const segments = cleaned.split('/')
+  if (segments.some((seg) => seg === '..' || seg === '.')) {
+    return null
+  }
+  return cleaned
+}
+
+function parseStoredBaselineSnapshot(raw: unknown): InPlaceGitBaselineSnapshot | null {
+  if (!isPlainObjectRecord(raw)) return null
+  if (!isPlainObjectRecord(raw.dirtyFingerprints)) return null
+  const dirtyFingerprints: Record<string, string> = {}
+  for (const [key, val] of Object.entries(raw.dirtyFingerprints)) {
+    if (typeof val === 'string') {
+      const normKey = normalizeLeaseRelativePath(key)
+      if (normKey) dirtyFingerprints[normKey] = val
+    }
+  }
+  return {
+    capturedAtMs:
+      typeof raw.capturedAtMs === 'number' && Number.isFinite(raw.capturedAtMs)
+        ? raw.capturedAtMs
+        : 0,
+    headSha: typeof raw.headSha === 'string' && raw.headSha.trim().length > 0 ? raw.headSha.trim() : null,
+    dirtyFingerprints,
+  }
+}
+
+/**
+ * Read the immutable pre-work `initialBaselineSnapshot` from an `in_place` lease
+ * (falling back to legacy `baselineSnapshot` for pre-upgrade leases).
+ */
+export function readInPlaceLeaseInitialBaseline(
+  lease: ExecutionLease | null | undefined,
+): InPlaceGitBaselineSnapshot | null {
+  if (!lease) return null
+  return (
+    parseStoredBaselineSnapshot(lease.metadata.initialBaselineSnapshot) ??
+    parseStoredBaselineSnapshot(lease.metadata.baselineSnapshot)
+  )
+}
+
+/** Read accumulated workspace-relative touched paths persisted across execute/rework rounds. */
+export function readInPlaceLeaseTouchedPaths(
+  lease: ExecutionLease | null | undefined,
+): readonly string[] {
+  if (!lease || !Array.isArray(lease.metadata.touchedPaths)) return []
+  const out = new Set<string>()
+  for (const entry of lease.metadata.touchedPaths) {
+    if (typeof entry !== 'string') continue
+    const norm = normalizeLeaseRelativePath(entry)
+    if (norm) out.add(norm)
+    if (out.size >= MAX_LEASE_TOUCHED_PATHS) break
+  }
+  return [...out].sort()
+}
+
+/** Read whether any shell execution occurred during this `in_place` lease's lifecycle. */
+export function readInPlaceLeaseRanShellExec(
+  lease: ExecutionLease | null | undefined,
+): boolean {
+  return Boolean(lease?.metadata.ranShellExec === true)
+}
+
+/** Read the dirty-file fingerprint table captured at the end of the latest execute turn. */
+export function readInPlaceLeaseRunEndFingerprints(
+  lease: ExecutionLease | null | undefined,
+): Readonly<Record<string, string>> | null {
+  if (!lease || !isPlainObjectRecord(lease.metadata.runEndDirtyFingerprints)) return null
+  const out: Record<string, string> = {}
+  let count = 0
+  for (const [key, val] of Object.entries(lease.metadata.runEndDirtyFingerprints)) {
+    if (typeof val !== 'string') continue
+    const norm = normalizeLeaseRelativePath(key)
+    if (!norm) continue
+    out[norm] = val
+    count += 1
+    if (count >= MAX_LEASE_RUN_END_FINGERPRINTS) break
+  }
+  return out
+}
+
+/**
+ * Persist accumulated `touchedPaths`, `ranShellExec`, and latest `runEndDirtyFingerprints`
+ * onto an active `in_place` write lease without ever overwriting `initialBaselineSnapshot`.
+ */
+export function updateInPlaceLeaseAttributionState(
+  kernel: WorkKernel,
+  leaseId: LeaseId,
+  patch: UpdateInPlaceLeaseAttributionPatch,
+): ExecutionLease | null {
+  const lease = kernel.getLease(leaseId)
+  if (!lease || lease.isolationKind !== 'none') return null
+
+  const metaPatch: Record<string, unknown> = {}
+
+  if (patch.addTouchedPaths !== undefined) {
+    const merged = new Set<string>(readInPlaceLeaseTouchedPaths(lease))
+    for (const rawPath of patch.addTouchedPaths) {
+      if (typeof rawPath !== 'string') continue
+      const norm = normalizeLeaseRelativePath(rawPath)
+      if (norm) merged.add(norm)
+      if (merged.size >= MAX_LEASE_TOUCHED_PATHS) break
+    }
+    metaPatch.touchedPaths = [...merged].sort().slice(0, MAX_LEASE_TOUCHED_PATHS)
+  }
+
+  if (patch.ranShellExec === true || lease.metadata.ranShellExec === true) {
+    metaPatch.ranShellExec = true
+  } else if (patch.ranShellExec === false && lease.metadata.ranShellExec === undefined) {
+    metaPatch.ranShellExec = false
+  }
+
+  if (patch.runEndDirtyFingerprints !== undefined) {
+    if (patch.runEndDirtyFingerprints === null) {
+      metaPatch.runEndDirtyFingerprints = null
+    } else {
+      const bounded: Record<string, string> = {}
+      const entries = Object.entries(patch.runEndDirtyFingerprints).sort(([a], [b]) =>
+        a.localeCompare(b),
+      )
+      for (const [key, val] of entries) {
+        if (typeof val !== 'string') continue
+        const norm = normalizeLeaseRelativePath(key)
+        if (!norm) continue
+        bounded[norm] = val
+        if (Object.keys(bounded).length >= MAX_LEASE_RUN_END_FINGERPRINTS) break
+      }
+      metaPatch.runEndDirtyFingerprints = bounded
+    }
+  }
+
+  if (Object.keys(metaPatch).length === 0) return lease
+  return kernel.updateLeaseMetadata(leaseId, metaPatch)
+}
 
 function execGitTextForBaseline(cwd: string, args: readonly string[]): Promise<string | null> {
   return new Promise((resolvePromise) => {
@@ -100,6 +263,7 @@ function execGitTextForBaseline(cwd: string, args: readonly string[]): Promise<s
         timeout: 8_000,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
       },
       (err, stdout) => {
         if (err) {
@@ -132,34 +296,62 @@ export async function captureInPlaceGitBaseline(
   const headSha = headRaw && headRaw.trim().length > 0 ? headRaw.trim() : null
   const dirtyFingerprints: Record<string, string> = {}
   const tokens = porcelainRaw.split('\0')
+  let entryCount = 0
+  let hashedFileCount = 0
+  let totalHashedBytes = 0
 
-  for (let i = 0; i < tokens.length; i += 1) {
+  const recordDirtyPath = (xy: string, relPath: string, renameNote?: string): void => {
+    if (entryCount >= MAX_BASELINE_DIRTY_ENTRIES) return
+    const normRel = normalizeLeaseRelativePath(relPath)
+    if (!normRel || Object.prototype.hasOwnProperty.call(dirtyFingerprints, normRel)) return
+    entryCount += 1
+    if (renameNote) {
+      dirtyFingerprints[normRel] = `${xy}:${renameNote}`
+      return
+    }
+    const fullPath = join(checkoutPath, normRel)
+    try {
+      const st = lstatSync(fullPath)
+      if (st.isFile()) {
+        if (
+          st.size <= MAX_BASELINE_HASH_FILE_BYTES &&
+          hashedFileCount < MAX_BASELINE_HASH_FILES &&
+          totalHashedBytes + st.size <= MAX_BASELINE_TOTAL_HASH_BYTES
+        ) {
+          hashedFileCount += 1
+          totalHashedBytes += st.size
+          const digest = createHash('sha256').update(readFileSync(fullPath)).digest('hex')
+          dirtyFingerprints[normRel] = `${xy}:${digest}`
+        } else {
+          dirtyFingerprints[normRel] = `${xy}:${st.size}:${Math.trunc(st.mtimeMs)}`
+        }
+      } else if (st.isSymbolicLink()) {
+        dirtyFingerprints[normRel] = `${xy}:symlink`
+      } else {
+        dirtyFingerprints[normRel] = `${xy}:nonfile`
+      }
+    } catch {
+      dirtyFingerprints[normRel] = `${xy}:missing`
+    }
+  }
+
+  for (let i = 0; i < tokens.length && entryCount < MAX_BASELINE_DIRTY_ENTRIES; i += 1) {
     const entry = tokens[i]
     if (!entry || entry.length < 4) continue
     const xy = entry.slice(0, 2)
     const rawRel = entry.slice(3).replace(/\\/g, '/')
     // For renames/copies (`R`/`C`), porcelain -z emits an extra NUL-terminated source path next.
+    let origRel: string | null = null
     if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      const nextTok = (tokens[i + 1] ?? '').replace(/\\/g, '/')
+      if (nextTok) origRel = nextTok
       i += 1
     }
-    if (!rawRel) continue
-    const fullPath = join(checkoutPath, rawRel)
-    try {
-      const st = lstatSync(fullPath)
-      if (st.isFile()) {
-        if (st.size <= MAX_BASELINE_HASH_FILE_BYTES) {
-          const digest = createHash('sha256').update(readFileSync(fullPath)).digest('hex')
-          dirtyFingerprints[rawRel] = `${xy}:${digest}`
-        } else {
-          dirtyFingerprints[rawRel] = `${xy}:${st.size}:${Math.trunc(st.mtimeMs)}`
-        }
-      } else if (st.isSymbolicLink()) {
-        dirtyFingerprints[rawRel] = `${xy}:symlink`
-      } else {
-        dirtyFingerprints[rawRel] = `${xy}:nonfile`
-      }
-    } catch {
-      dirtyFingerprints[rawRel] = `${xy}:missing`
+    if (rawRel) {
+      recordDirtyPath(xy, rawRel)
+    }
+    if (origRel) {
+      recordDirtyPath(xy, origRel, `renamed_to:${rawRel || '?'}`)
     }
   }
 
@@ -445,17 +637,35 @@ export class WorkLeaseCoordinator {
         input.isolation === 'isolated' || input.createWorktree === true
       const existingIsIsolated = existingWrite.isolationKind !== 'none'
       if (!wantsIsolated || existingIsIsolated) {
-        const baselineSnapshot =
-          !existingIsIsolated && mount.driver === 'git'
-            ? await captureInPlaceGitBaseline(existingWrite.checkoutPath).catch(() => null)
-            : null
+        let reusedLease = existingWrite
+        let baselineSnapshot: InPlaceGitBaselineSnapshot | null = null
+        if (!existingIsIsolated && mount.driver === 'git') {
+          const existingInitial = readInPlaceLeaseInitialBaseline(existingWrite)
+          if (existingInitial) {
+            baselineSnapshot = existingInitial
+            if (!existingWrite.metadata.initialBaselineSnapshot) {
+              reusedLease = kernel.updateLeaseMetadata(existingWrite.id, {
+                initialBaselineSnapshot: existingInitial,
+              })
+            }
+          } else {
+            baselineSnapshot = await captureInPlaceGitBaseline(existingWrite.checkoutPath).catch(
+              () => null,
+            )
+            if (baselineSnapshot) {
+              reusedLease = kernel.updateLeaseMetadata(existingWrite.id, {
+                initialBaselineSnapshot: baselineSnapshot,
+              })
+            }
+          }
+        }
         return {
-          lease: existingWrite,
+          lease: reusedLease,
           reused: true,
           worktreeCreated: false,
           repoRoot:
-            typeof existingWrite.metadata.repoRoot === 'string'
-              ? existingWrite.metadata.repoRoot
+            typeof reusedLease.metadata.repoRoot === 'string'
+              ? reusedLease.metadata.repoRoot
               : mount.rootPath,
           ...(baselineSnapshot ? { baselineSnapshot } : {}),
         }
@@ -591,7 +801,10 @@ export class WorkLeaseCoordinator {
         metadata: {
           mode: 'in_place',
           isolationRequested: effectiveIsolation,
-          ...(baselineSnapshot ? { baselineSnapshot } : {}),
+          touchedPaths: [],
+          ranShellExec: false,
+          runEndDirtyFingerprints: null,
+          ...(baselineSnapshot ? { initialBaselineSnapshot: baselineSnapshot } : {}),
         },
         actor,
       })

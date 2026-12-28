@@ -826,6 +826,69 @@ function readFiniteNonNegInt(value: unknown, fallback = 0): number {
   return fallback
 }
 
+function normalizeVerificationOutcome(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  if (typeof value !== 'string') return undefined
+  const norm = value.trim().toLowerCase()
+  if (
+    norm === 'pass' ||
+    norm === 'passed' ||
+    norm === 'ok' ||
+    norm === 'success' ||
+    norm === 'succeeded'
+  ) {
+    return true
+  }
+  if (norm === 'fail' || norm === 'failed' || norm === 'error') {
+    return false
+  }
+  return undefined
+}
+
+function normalizeProtocolRelativePath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .trim()
+    .replace(/^"+|"+$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+  if (
+    cleaned.length === 0 ||
+    cleaned.includes('\0') ||
+    cleaned === '.' ||
+    cleaned === '..' ||
+    cleaned.startsWith('../') ||
+    cleaned.includes('/../') ||
+    cleaned.endsWith('/..') ||
+    cleaned.startsWith('/') ||
+    /^[A-Za-z]:\//.test(cleaned)
+  ) {
+    return undefined
+  }
+  return cleaned
+}
+
+function readNormalizedPathArray(value: unknown, maxItems = 500): readonly string[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of value) {
+    const rawStr =
+      typeof item === 'string'
+        ? item
+        : typeof item === 'object' && item !== null && !Array.isArray(item)
+          ? ((item as Record<string, unknown>).path ?? (item as Record<string, unknown>).file)
+          : undefined
+    const norm = normalizeProtocolRelativePath(rawStr)
+    if (norm && !seen.has(norm)) {
+      seen.add(norm)
+      out.push(norm)
+      if (out.length >= maxItems) break
+    }
+  }
+  return out
+}
+
 /**
  * Pure, zero-throw parser for structured Work OS v2.1 `artifacts.l2_detail_json`
  * envelopes (`spec_brief_v1`, `delivery_brief_v1`, `review_brief_v1`).
@@ -834,7 +897,7 @@ function readFiniteNonNegInt(value: unknown, fallback = 0): number {
 export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelope | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
   const rec = raw as Record<string, unknown>
-  const envelopeKind = rec.envelopeKind
+  const envelopeKind = readTrimmedString(rec.envelopeKind) ?? readTrimmedString(rec.schema)
 
   if (envelopeKind === 'spec_brief_v1') {
     const goal = readTrimmedString(rec.goal) ?? readTrimmedString(rec.summary)
@@ -875,18 +938,31 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
   }
 
   if (envelopeKind === 'delivery_brief_v1') {
-    const filesChanged = readFiniteNonNegInt(rec.filesChanged, 0)
+    const rawFilesChanged = readFiniteNonNegInt(rec.filesChanged, 0)
     const insertions = readFiniteNonNegInt(rec.insertions, 0)
     const deletions = readFiniteNonNegInt(rec.deletions, 0)
     const rawCohorts = Array.isArray(rec.cohorts) ? rec.cohorts : []
     const cohorts: DeliveryBriefL2Cohort[] = []
+    const uniquePaths = new Set<string>()
     for (const c of rawCohorts) {
       if (typeof c !== 'object' || c === null || Array.isArray(c)) continue
       const cRec = c as Record<string, unknown>
-      const title = readTrimmedString(cRec.title)
-      const intent = readTrimmedString(cRec.intent)
-      const paths = readStringArray(cRec.paths, 40)
+      const primaryPaths = readStringArray(cRec.paths, 120)
+      const paths = primaryPaths.length > 0 ? primaryPaths : readStringArray(cRec.files, 120)
+      const title =
+        readTrimmedString(cRec.title) ??
+        readTrimmedString(cRec.name) ??
+        (paths.length > 0 ? '代码变更' : undefined)
+      const intent =
+        readTrimmedString(cRec.intent) ??
+        readTrimmedString(cRec.summary) ??
+        readTrimmedString(cRec.description) ??
+        (paths.length > 0 ? '代码变更' : undefined)
       if (!title || !intent) continue
+      for (const p of paths) {
+        const norm = normalizeProtocolRelativePath(p) ?? p
+        uniquePaths.add(norm)
+      }
       const risk =
         cRec.risk === 'low' || cRec.risk === 'medium' || cRec.risk === 'high'
           ? cRec.risk
@@ -905,17 +981,24 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
       if (typeof v !== 'object' || v === null || Array.isArray(v)) continue
       const vRec = v as Record<string, unknown>
       const command = readTrimmedString(vRec.command)
-      const summary = readTrimmedString(vRec.summary) ?? ''
-      if (!command || typeof vRec.passed !== 'boolean') continue
+      const summary =
+        readTrimmedString(vRec.summary) ?? readTrimmedString(vRec.detail) ?? ''
+      const passed =
+        typeof vRec.passed === 'boolean'
+          ? vRec.passed
+          : normalizeVerificationOutcome(vRec.outcome ?? vRec.status)
+      if (!command || passed === undefined) continue
       verifications.push({
         command,
-        passed: vRec.passed,
+        passed,
         summary,
       })
       if (verifications.length >= 20) break
     }
     const deviations = readStringArray(rec.deviations, 16)
     const residualRisks = readStringArray(rec.residualRisks, 16)
+    const filesChanged =
+      rawFilesChanged > 0 ? rawFilesChanged : uniquePaths.size
     if (filesChanged === 0 && cohorts.length === 0 && verifications.length === 0) {
       return null
     }
@@ -1567,12 +1650,194 @@ export interface WorkActionRequest {
   readonly criterion?: string
   /** When `action === 'redirect'`, whether to automatically deliver structured feedback to the Work's top-level main session (defaults to `true` when `note` is non-empty). */
   readonly dispatchFollowup?: boolean
-  /** Explicit human opt-in for `in_place` mode: commit strictly attributed paths on `approve`. */
+  /** Explicit human opt-in for `in_place` mode: commit strictly attributed paths on `approve` or `land_integration`. */
   readonly commitInPlace?: boolean
+  /** Optional explicit subset of workspace-relative paths selected by the user for `in_place` commit. */
+  readonly commitPaths?: readonly string[]
   /** Optional conventional commit message used when committing on `approve` or `land_integration`. */
   readonly commitMessage?: string
   /** When `true` on isolated `git_worktree` `approve`, keep the isolated branch without landing into target branch. */
   readonly keepBranchOnly?: boolean
+}
+
+export const WORK_IN_PLACE_DISPUTE_REASONS = [
+  'pre_existing_dirty',
+  'peer_work_overlap',
+  'post_run_drift',
+  'hygiene_blocked',
+  'unverified_shared_dirty',
+] as const
+
+export type WorkInPlaceDisputeReason = (typeof WORK_IN_PLACE_DISPUTE_REASONS)[number]
+
+export interface WorkInPlaceDisputedFileDto {
+  readonly path: string
+  readonly reason: WorkInPlaceDisputeReason
+  readonly detail?: string
+}
+
+export const WORK_IN_PLACE_AWAITING_REASONS = [
+  'mixed_file_overlap',
+  'post_run_drift',
+  'unattributed_shared_dirty',
+  'ambiguous_shared_dirty_attribution',
+  'hygiene_or_commit_blocked',
+] as const
+
+export type WorkInPlaceAwaitingReason = (typeof WORK_IN_PLACE_AWAITING_REASONS)[number]
+
+export type WorkInPlaceAttributionSource =
+  | 'verified_execution'
+  | 'declared_brief_fallback'
+  | 'unattributed_dirty'
+
+export interface WorkAwaitingWorktreeOverlapTraitDto {
+  readonly mode: 'worktree_overlap'
+  readonly targetBranch?: string
+  readonly overlappingPaths: readonly string[]
+  readonly updatedAt?: string
+}
+
+export interface WorkAwaitingInPlaceCommitTraitDto {
+  readonly mode: 'in_place_commit'
+  readonly reason: WorkInPlaceAwaitingReason
+  readonly candidatePaths: readonly string[]
+  readonly preselectedPaths: readonly string[]
+  readonly disputedFiles: readonly WorkInPlaceDisputedFileDto[]
+  readonly overlappingPaths: readonly string[]
+  readonly attributionSource: WorkInPlaceAttributionSource
+  readonly dirtyCount: number
+  readonly autoPassedByReview?: boolean
+  readonly blockDetail?: string
+  readonly updatedAt?: string
+}
+
+export type WorkAwaitingLandingTraitDto =
+  | WorkAwaitingWorktreeOverlapTraitDto
+  | WorkAwaitingInPlaceCommitTraitDto
+
+/**
+ * Pure, zero-throw SSOT extractor for workspace-relative attributed paths from an
+ * artifact's `l2Detail` payload (supports `attributedPaths`, `delivery_brief_v1`
+ * cohorts, raw `cohorts[].(paths|files)`, and top-level `files`).
+ */
+export function extractAttributedPathsFromArtifactL2(raw: unknown): readonly string[] {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return []
+  const rec = raw as Record<string, unknown>
+  const paths = new Set<string>()
+
+  const addMany = (value: unknown): void => {
+    for (const p of readNormalizedPathArray(value, 500)) {
+      paths.add(p)
+    }
+  }
+
+  addMany(rec.attributedPaths)
+  addMany(rec.files)
+
+  const parsed = parseWorkArtifactL2Envelope(rec)
+  if (parsed?.envelopeKind === 'delivery_brief_v1') {
+    for (const cohort of parsed.cohorts) {
+      addMany(cohort.paths)
+    }
+  }
+
+  if (Array.isArray(rec.cohorts)) {
+    for (const item of rec.cohorts) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+      const cRec = item as Record<string, unknown>
+      addMany(cRec.paths)
+      addMany(cRec.files)
+    }
+  }
+
+  return [...paths].sort()
+}
+
+/**
+ * Pure, zero-throw parser for `work.traits.awaitingLanding` discriminated trait.
+ * Legacy payloads without `mode` default to `'worktree_overlap'` for backward compatibility.
+ */
+export function parseWorkAwaitingLandingTrait(raw: unknown): WorkAwaitingLandingTraitDto | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const rawMode = readTrimmedString(rec.mode)?.toLowerCase()
+
+  if (rawMode === 'in_place_commit') {
+    const rawReason = readTrimmedString(rec.reason)?.toLowerCase()
+    const reason: WorkInPlaceAwaitingReason =
+      WORK_IN_PLACE_AWAITING_REASONS.find((r) => r === rawReason) ?? 'mixed_file_overlap'
+    const candidatePaths = readNormalizedPathArray(rec.candidatePaths, 500)
+    const preselectedPaths = readNormalizedPathArray(rec.preselectedPaths, 500)
+    const overlappingPaths = readNormalizedPathArray(rec.overlappingPaths, 500)
+    const rawDisputed = Array.isArray(rec.disputedFiles) ? rec.disputedFiles : []
+    const disputedFiles: WorkInPlaceDisputedFileDto[] = []
+    const seenDisputed = new Set<string>()
+    for (const entry of rawDisputed) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+      const dRec = entry as Record<string, unknown>
+      const path = normalizeProtocolRelativePath(dRec.path)
+      const rawDisputeReason = readTrimmedString(dRec.reason)?.toLowerCase()
+      const disputeReason = WORK_IN_PLACE_DISPUTE_REASONS.find((r) => r === rawDisputeReason)
+      if (!path || !disputeReason || seenDisputed.has(`${path}:${disputeReason}`)) continue
+      seenDisputed.add(`${path}:${disputeReason}`)
+      const detail = readTrimmedString(dRec.detail)
+      disputedFiles.push({
+        path,
+        reason: disputeReason,
+        ...(detail ? { detail } : {}),
+      })
+      if (disputedFiles.length >= 500) break
+    }
+    const rawSource = readTrimmedString(rec.attributionSource)?.toLowerCase()
+    const attributionSource: WorkInPlaceAttributionSource =
+      rawSource === 'verified_execution' ||
+      rawSource === 'declared_brief_fallback' ||
+      rawSource === 'unattributed_dirty'
+        ? rawSource
+        : 'unattributed_dirty'
+    const dirtyCount = readFiniteNonNegInt(
+      rec.dirtyCount,
+      Math.max(candidatePaths.length, disputedFiles.length),
+    )
+    const blockDetail = readTrimmedString(rec.blockDetail)
+    const updatedAt = readTrimmedString(rec.updatedAt)
+    return {
+      mode: 'in_place_commit',
+      reason,
+      candidatePaths,
+      preselectedPaths,
+      disputedFiles,
+      overlappingPaths,
+      attributionSource,
+      dirtyCount,
+      ...(typeof rec.autoPassedByReview === 'boolean'
+        ? { autoPassedByReview: rec.autoPassedByReview }
+        : {}),
+      ...(blockDetail ? { blockDetail } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    }
+  }
+
+  if (
+    rawMode === undefined ||
+    rawMode === 'worktree_overlap'
+  ) {
+    const targetBranch = readTrimmedString(rec.targetBranch)
+    const overlappingPaths = readNormalizedPathArray(rec.overlappingPaths, 500)
+    const updatedAt = readTrimmedString(rec.updatedAt)
+    if (rawMode !== 'worktree_overlap' && !targetBranch && overlappingPaths.length === 0) {
+      return null
+    }
+    return {
+      mode: 'worktree_overlap',
+      ...(targetBranch ? { targetBranch } : {}),
+      overlappingPaths,
+      ...(updatedAt ? { updatedAt } : {}),
+    }
+  }
+
+  return null
 }
 
 export interface WorkIntegrationOutcomeDto {
@@ -1580,6 +1845,7 @@ export interface WorkIntegrationOutcomeDto {
     | 'passthrough'
     | 'landed'
     | 'rebase_triggered'
+    | 'attribution_triggered'
     | 'awaiting_landing'
     | 'merge_conflict'
     | 'kept_branch'
@@ -1587,6 +1853,9 @@ export interface WorkIntegrationOutcomeDto {
   readonly mergeCommitSha?: string | null
   readonly targetBranch?: string | null
   readonly overlappingPaths?: readonly string[]
+  readonly candidatePaths?: readonly string[]
+  readonly preselectedPaths?: readonly string[]
+  readonly disputedFiles?: readonly WorkInPlaceDisputedFileDto[]
   readonly conflictPaths?: readonly string[]
   readonly driftPaths?: readonly string[]
   readonly attempts?: number

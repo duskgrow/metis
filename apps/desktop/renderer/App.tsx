@@ -2934,6 +2934,7 @@ function DesktopWorkspace({
         readonly hostId?: string;
         readonly toStatus?: WorkStatus;
         readonly commitInPlace?: boolean;
+        readonly commitPaths?: readonly string[];
         readonly commitMessage?: string;
       },
     ) => {
@@ -2953,7 +2954,12 @@ function DesktopWorkspace({
             ? { explicitChecklist: opts.explicitChecklist }
             : {}),
           ...(opts?.reason ? { reason: opts.reason } : {}),
-          ...(opts?.commitInPlace ? { commitInPlace: true } : {}),
+          ...(typeof opts?.commitInPlace === "boolean"
+            ? { commitInPlace: opts.commitInPlace }
+            : {}),
+          ...(opts?.commitPaths !== undefined
+            ? { commitPaths: opts.commitPaths }
+            : {}),
           ...(opts?.commitMessage ? { commitMessage: opts.commitMessage } : {}),
           candidateTargets: hostWorks.filter(
             (w) =>
@@ -2978,7 +2984,12 @@ function DesktopWorkspace({
           workId: payload.work.id,
           action: payload.action,
           ...(payload.toStatus ? { toStatus: payload.toStatus } : {}),
-          ...(payload.commitInPlace ? { commitInPlace: true } : {}),
+          ...(typeof payload.commitInPlace === "boolean"
+            ? { commitInPlace: payload.commitInPlace }
+            : {}),
+          ...(payload.commitPaths !== undefined
+            ? { commitPaths: payload.commitPaths }
+            : {}),
           ...(payload.commitMessage ? { commitMessage: payload.commitMessage } : {}),
           checkedItems: result.checkedItems,
           frictionAck: {
@@ -3034,11 +3045,22 @@ function DesktopWorkspace({
                 ? { explicitChecklist: res.requiredChecklist }
                 : {}),
               ...(req.reason ? { reason: req.reason } : {}),
-              ...(req.commitInPlace ? { commitInPlace: true } : {}),
+              ...(typeof req.commitInPlace === "boolean"
+                ? { commitInPlace: req.commitInPlace }
+                : {}),
+              ...(req.commitPaths !== undefined
+                ? { commitPaths: req.commitPaths }
+                : {}),
               ...(req.commitMessage ? { commitMessage: req.commitMessage } : {}),
               hostId: threadLinkedWorkHostId,
             },
           );
+        } else {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "warn",
+            message: res.error ?? "执行操作失败，请稍后重试",
+          });
         }
         return false;
       }
