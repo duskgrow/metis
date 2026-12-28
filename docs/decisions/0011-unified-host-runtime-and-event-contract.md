@@ -95,13 +95,27 @@
 3. **`ask_strict` 与 `metis.config` 统一 Diff 审批预览**：
    - `MetisPermissionRequestEvent` 与 `HostPendingPermissionSummary` 扩展 `strict`、`capability` 与 `diffPreview` 字段，用于向各端透传 `ask_strict` 严格单次确认要求及 `metis.config`（`config_propose` 对应 `write_role` / `write_permissions` / `write_env`）经预校验生成的统一 Diff 预览，确保用户审查变更内容后经一次性精确参数审批票据落盘。
 
+## 修订：统一游标挂起长轮询三层订阅面与低频会话目录流（2026-12）
+
+在保持既有 **31 条 `METIS_RUNTIME_ROUTES`** 与 **32 条 `METIS_WORK_ROUTES`** 路由集合零新增的前提下，将跨端实时推送统一收口为「**聚焦会话事件流 + 多节点常驻 Work 事件流 + 宿主级低频会话目录流**」三层游标挂起长轮询订阅面（方案 A），彻底消除子代理唤醒空窗断流、会话页 Work 断订与后台 ACP 会话目录盲区：
+
+1. **低频会话目录游标契约（向后兼容扩展 `GET /api/metis/sessions`）**：
+   - `packages/protocol/src/runtime.ts` 新增 `HostSessionsListQuery`（可选 `includeSidecar`、`afterCatalogSeq`、`waitMs`）并在 `HostSessionsListResponse` 上扩展可选 `catalogSeq?: number` 与 `changed?: boolean`；`MetisRuntimeClient.listSessions(query?, options?)` 支持查询参数校验编码与 `AbortSignal` 透传。
+   - 服务端 `SessionEventBus` 将高频单会话流唤醒（`notify(sessionId)`，`40 ms` 微批，含流式 Token delta）与低频宿主目录游标 `catalogSeq`（`notifyCatalog` / `notifySessionStateIfChanged` / `forgetSessionCatalogState`，`150 ms` 微批，容量 `2048` FIFO 去重）严格物理隔离——**严禁**流式文本/思考/工具增量或用量更新推进 `catalogSeq`，仅会话增删归档恢复、跨态跃迁（`idle ↔ running ↔ approval ↔ question ↔ error`）、标题/配置/角色/Work 绑定与子代理谱系变化递增 `catalogSeq`。
+   - `GET /api/metis/sessions?afterCatalogSeq=<n>&waitMs=<ms>` 将 `waitMs` 钳制于 `[0, 25_000]`，采用 `catalogSeq !== afterCatalogSeq` 双向不等判定以在服务端重启游标归零回退时立即重锚返回，在枚举开始前锚定 `seqBefore` 杜绝枚举窗口期漏事件竞态，附带 `Cache-Control: no-store`，并继续保持 DSH 冷会话 100% 被动只读保护与 `DshEngineRuntime.sendWakeupNotification` 显式事件总线唤醒。
+2. **跨端无 UI 流状态机下沉（`packages/client-core`）**：
+   - 与 `createSessionEventFeed` 同构沉淀 `createWorkEventFeed`（`packages/client-core/src/work-event-feed.ts`）与 `createSessionCatalogFeed`（`packages/client-core/src/session-catalog-feed.ts`），统一提供 `AbortSignal` + 单调代际取消、`pause()`/`resume({ immediate })`、防热自旋节流（`.unref()` 定时器）、服务端重启序号回退自动重锚，以及面向旧节点（`{ supported: false }` / 缺失 `catalogSeq`）的 **0 重试**优雅停机，供 Desktop、TUI 与 Mobile 复用。
+3. **全链路超时阶梯与客户端常驻监督边界**：
+   - 全链路严格遵守超时阶梯：`客户端 waitMs (20s 会话 / 25s Work 与目录) < 服务端钳制 (25s / 30s) < node-http 请求超时 (waitMs + 15s = 35s / 40s) < Hub 隧道首包超时 (45s)`。
+   - Desktop 渲染层通过 `ElectronBridge` 内建 `HostSubscriptionSupervisor` 常驻接管所有在线可见节点的 Work 事件流与会话目录流（无视当前处于会话画布还是 Work 画布），聚焦非归档 ACP 会话前台常驻 `waitMs=20s` 挂起长轮询并叠加 `5s` 子代理唤醒护航窗（覆盖服务端 `1.5s` 通知合并期），DSH `NodeStreamManager.pumpSessionFollow` 补齐被动流无错 EOF 自动重连，并在窗口 `visibilityState === 'hidden'` 时暂停纯空闲长轮询、切回 `'visible'` 时 `0ms` 增量补拉。
+
 ## 后续功能展开规范
 
 所有后续跨引擎与多端功能须遵循以下三条单一扩展路径：
 
 1. **新增跨引擎平台命令**：只需在 `packages/agent-server/src/host-runtime.ts` 的 `METIS_PLATFORM_COMMANDS` 与 `MetisHostRuntime` 平台分发器中注册，即可自动覆盖全部已接入引擎并遮蔽底层同名命令；各端通过 `GET /api/metis/commands` 动态拉取展示，无需逐端硬编码引擎特判。
 2. **接入新智能体引擎（如 `pi --mode rpc`、`codex app-server`）**：只需在服务端实现 `HostEngineRuntime` SPI（包含引擎事件到 `MetisSessionEvent` 的归一化）并注册到 `MetisHostRuntime`，即可自动复用统一审批策略、平台斜杠命令、会话生命周期管理与跨端事件流。
-3. **TUI / Mobile 客户端消费**：直接依赖 `@metis/client-core` 导出的 `createMetisRuntimeClient`、`createSessionEventFeed` 与 `reduceMetisSessionEvents` 完成控制面调用与实时会话渲染，不再在端侧重复实现协议解析或事件拼装。
+3. **TUI / Mobile 客户端消费**：直接依赖 `@metis/client-core` 导出的 `createMetisRuntimeClient`、`createSessionEventFeed`、`createWorkEventFeed`、`createSessionCatalogFeed` 与 `reduceMetisSessionEvents` 完成控制面调用与实时会话/事项/目录流渲染，不再在端侧重复实现协议解析或事件拼装。
 
 ## 影响
 

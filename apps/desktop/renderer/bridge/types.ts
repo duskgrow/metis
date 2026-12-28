@@ -661,6 +661,10 @@ export interface WorkHostSnapshotState {
   readonly autopilot?: WorkAutopilotStatusDto | null;
   readonly error?: string | null;
   readonly updatedAtMs?: number;
+  readonly streamRevision?: number;
+  readonly lastStreamSeq?: number;
+  readonly lastTouchedWorkIds?: readonly string[];
+  readonly lastStreamResync?: boolean;
 }
 
 export type {
@@ -2035,6 +2039,12 @@ export interface RendererBridge {
   refreshWorkbench(): Promise<void>;
   copyPublicKey(): Promise<boolean>;
   subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void;
+  /**
+   * Returns true when the Bridge-level HostSubscriptionSupervisor owns `/work/stream`
+   * for `nodeId` so view components do not launch a competing local `useWorkStream`
+   * poller before the first Work snapshot write.
+   */
+  isWorkStreamSupervised?(nodeId: string): boolean;
   /** Clean up background keepalive timers, listeners, and flush pending deletes. */
   dispose?(): void;
 }

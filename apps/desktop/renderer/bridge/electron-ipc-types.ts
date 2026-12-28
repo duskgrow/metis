@@ -544,7 +544,12 @@ export interface ElectronDesktopApi {
       nodeId: string;
       loginSessionId: string;
     }): RpcRes<HostAuthTerminalResponse>;
-    sessions?(req: { nodeId: string }): RpcRes<HostSessionsListResponse>;
+    sessions?(req: {
+      nodeId: string;
+      includeSidecar?: boolean;
+      afterCatalogSeq?: number;
+      waitMs?: number;
+    }): RpcRes<HostSessionsListResponse>;
     sessionEvents(req: {
       nodeId: string;
       sessionId: string;

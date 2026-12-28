@@ -16,7 +16,7 @@ import {
   subscribeNodeEvents,
   type NodeCookieExchanger,
 } from './node-rpc-auth.js'
-import { abortWorkStreamPoll, dispatchNodeRpc } from './node-rpc-dispatch.js'
+import { abortSessionCatalogPoll, abortWorkStreamPoll, dispatchNodeRpc } from './node-rpc-dispatch.js'
 import { NodeStreamManager } from './node-rpc-streams.js'
 import { NodeWaterfallRegistry } from './node-rpc-waterfall.js'
 
@@ -152,6 +152,7 @@ export function createNodeRpcAdapter(deps: CreateNodeRpcAdapterDeps): NodeRpcAda
 
   const detachEntry = (nodeId: string): void => {
     abortWorkStreamPoll(nodeId)
+    abortSessionCatalogPoll(nodeId)
     const entry = entries.get(nodeId)
     if (!entry) return
     entries.delete(nodeId)

@@ -536,7 +536,7 @@ test("createAcpSessionPoller handles live subagent upserts, session_message stre
   }
 });
 
-test("createAcpSessionPoller keeps polling parent session while child subagent is active and stops once settled", async () => {
+test("createAcpSessionPoller keeps polling parent session while child subagent is active, holds 5s wakeup grace window after child settles, and stops once grace expires", async () => {
   const parentId = "acp-agy-parent-keepalive";
   const childDriverId = "child-bg-1";
   const childId = `acp-agy-sub-${childDriverId}`;
@@ -549,6 +549,7 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
     ],
   });
 
+  let clockNow = 20_000;
   let step = 0;
   const api = {
     runtime: {
@@ -589,28 +590,81 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
             },
           };
         }
-        // Subsequent poll: child finishes
+        if (step === 2) {
+          // Child finishes -> enters 5s wakeup grace window (server coalesces 1.5s before waking parent)
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 3,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 3,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 21_000,
+                  kind: "subagent",
+                  childSessionId: childDriverId,
+                  title: "Background Worker",
+                  state: "idle",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        if (step === 3) {
+          // At +1,500ms (inside grace window), server delivers parent wakeup turn + reply!
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 6,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 4,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 22_500,
+                  kind: "user_message",
+                  text: "<METIS_CHILD_NOTIFICATION>worker done</METIS_CHILD_NOTIFICATION>",
+                },
+                {
+                  seq: 5,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 22_600,
+                  kind: "assistant_delta",
+                  text: "Child completed — here is the synthesized final reply.",
+                },
+                {
+                  seq: 6,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 22_700,
+                  kind: "turn_complete",
+                  stopReason: "end_turn",
+                },
+              ],
+            },
+          };
+        }
+        // Subsequent poll after grace expires with no more activity
         return {
           ok: true,
           data: {
             sessionId: parentId,
             protocol: "acp",
-            lastSeq: 3,
+            lastSeq: 6,
             hasMore: false,
             state: "idle",
-            events: [
-              {
-                seq: 3,
-                sessionId: parentId,
-                protocol: "acp",
-                timestampMs: 21_000,
-                kind: "subagent",
-                childSessionId: childDriverId,
-                title: "Background Worker",
-                state: "idle",
-                payload: {},
-              },
-            ],
+            events: [],
           },
         };
       },
@@ -621,6 +675,8 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
     api,
     state,
     emit: () => {},
+    now: () => clockNow,
+    childWakeupGraceMs: 5_000,
     activePollIntervalMs: 60_000,
     childWaitPollIntervalMs: 60_000,
   });
@@ -638,16 +694,582 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
       "polling must stay alive while child subagent is running",
     );
 
-    // Next poll settles child -> poller must stop automatically
+    // Poll 2 settles child at t = 21_000 -> MUST stay alive inside 5_000ms wakeup grace window!
+    clockNow = 21_000;
     await poller.pollOnce("local", parentId);
     assert.equal(state.sessions.find((s) => s.id === childId)?.status, "idle");
     assert.equal(
       poller.isPolling?.(parentId),
+      true,
+      "non-focused parent must stay polling inside 5s child wakeup grace window",
+    );
+
+    // At t = 22_500 (+1,500ms, inside grace window): parent receives <METIS_CHILD_NOTIFICATION> reply!
+    clockNow = 22_500;
+    await poller.pollOnce("local", parentId);
+    const parentMsgs = state.messagesBySession[parentId] ?? [];
+    assert.ok(
+      parentMsgs.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.content.includes("Child completed — here is the synthesized final reply."),
+      ),
+      "parent must receive and render synthesized reply triggered after 1.5s server coalescing window",
+    );
+
+    // Advance past 5,000ms grace window with no further active children -> non-focused poller converges to false
+    clockNow = 28_000;
+    await poller.pollOnce("local", parentId);
+    assert.equal(
+      poller.isPolling?.(parentId),
       false,
-      "polling must stop once both parent and all child subagents are settled",
+      "non-focused parent polling must stop cleanly once wakeup grace expires without activity",
     );
   } finally {
     poller.dispose();
+  }
+});
+
+test("createAcpSessionPoller keeps focused parent ACP session continuously subscribed across long async subagent wait (>60s) and streams wakeup reply without switching sessions", async () => {
+  const parentId = "acp-agy-focused-parent";
+  const childDriverId = "long-worker";
+  const childId = `acp-agy-sub-${childDriverId}`;
+  const state = makeSnapshot({
+    activeSessionId: parentId,
+    sessions: [
+      makeSession(parentId, {
+        provider: "acp:agy",
+        status: "idle",
+        subagentChildren: [{ id: childId, mode: "one-shot", label: "Long Worker" }],
+      }),
+      makeSession(childId, {
+        provider: "acp:agy",
+        parentSessionId: parentId,
+        origin: "subagent",
+        status: "running",
+      }),
+    ],
+  });
+
+  let clockNow = 100_000;
+  let phase: "waiting_child" | "child_done_idle" | "parent_wakeup" | "settled" = "waiting_child";
+  const observedWaitMs: Array<number | undefined> = [];
+  let resolveHangingPoll: (() => void) | null = null;
+
+  const api = {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
+      sessionEvents: async (req: { waitMs?: number; sinceSeq?: number }) => {
+        observedWaitMs.push(req.waitMs);
+        if (phase === "waiting_child") {
+          phase = "child_done_idle";
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 1,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 1,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "state_change",
+                  state: "idle",
+                },
+              ],
+            },
+          };
+        }
+        if (phase === "child_done_idle") {
+          // Simulate >60s elapsed before subagent finishes and enters 1.5s coalescing window
+          clockNow += 65_000;
+          phase = "parent_wakeup";
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 2,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "subagent",
+                  childSessionId: childDriverId,
+                  title: "Long Worker",
+                  state: "idle",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        if (phase === "parent_wakeup") {
+          // Hang long-poll until server wakes parent 1.5s later
+          await new Promise<void>((resolve) => {
+            resolveHangingPoll = resolve;
+          });
+          clockNow += 1_500;
+          phase = "settled";
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 5,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 3,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "state_change",
+                  state: "running",
+                },
+                {
+                  seq: 4,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow + 20,
+                  kind: "assistant_delta",
+                  text: "All background tasks finished after 65s.",
+                },
+                {
+                  seq: 5,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow + 40,
+                  kind: "turn_complete",
+                  stopReason: "end_turn",
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            sessionId: parentId,
+            protocol: "acp",
+            lastSeq: 5,
+            hasMore: false,
+            state: "idle",
+            events: [],
+          },
+        };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const poller = createAcpSessionPoller({
+    api,
+    state,
+    emit: () => {},
+    now: () => clockNow,
+    longPollWaitMs: 20_000,
+    childWaitPollIntervalMs: 10,
+    idleWatchFollowupDelayMs: 5,
+    idleWatchMinIntervalMs: 10,
+    isDocumentHidden: () => false,
+  });
+
+  try {
+    poller.startPolling("local", parentId);
+    // Wait for poll 1 (waitMs=0), poll 2 (child finishes after 65s), and poll 3 (long-poll hanging at waitMs=20_000)
+    const deadline = Date.now() + 500;
+    while (!resolveHangingPoll && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(resolveHangingPoll, "focused parent must keep hanging on waitMs=20_000 long-poll");
+    assert.equal(poller.isPolling?.(parentId), true);
+    assert.equal(observedWaitMs[0], 0);
+    assert.equal(observedWaitMs[1], 20_000);
+    assert.equal(observedWaitMs[2], 20_000);
+
+    // Server wakes parent 1.5s after subagent settled — NO session switch needed!
+    resolveHangingPoll();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const msgs = state.messagesBySession[parentId] ?? [];
+    assert.ok(
+      msgs.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.content.includes("All background tasks finished after 65s."),
+      ),
+      "focused parent must render post-wakeup reply in-place without switching sessions",
+    );
+    // Focused session stays continuously subscribed even after returning to idle
+    assert.equal(poller.isPolling?.(parentId), true);
+
+    // Switching focus away releases pure-idle resident subscription immediately
+    state.activeSessionId = "other-session";
+    poller.releaseFocus?.(parentId);
+    assert.equal(poller.isPolling?.(parentId), false);
+  } finally {
+    poller.dispose();
+  }
+});
+
+test("createAcpSessionPoller arms 5s grace when subagent settles during parent Turn 1 (catching 2s busy-retry wakeup) and stops on true 5s clock expiry without wakeup", async () => {
+  // Part A: Child completes while unfocused parent is still running Turn 1 -> Turn 1 settles ->
+  // MUST arm 5s wakeup grace window -> receives 2,000ms busy-retry wakeup turn -> stops cleanly.
+  const parentId = "acp-agy-parent-busy-retry";
+  const childDriverId = "worker-turn1";
+  const childId = `acp-agy-sub-${childDriverId}`;
+  const state = makeSnapshot({
+    activeSessionId: "other-session",
+    sessions: [
+      makeSession(parentId, {
+        provider: "acp:agy",
+        status: "running",
+        subagentChildren: [{ id: childId, mode: "one-shot", label: "Worker" }],
+      }),
+      makeSession(childId, {
+        provider: "acp:agy",
+        origin: "subagent",
+        parentSessionId: parentId,
+        status: "running",
+      }),
+    ],
+  });
+
+  let clockNow = 50_000;
+  let pollIndex = 0;
+  const api = {
+    runtime: {
+      sessionEvents: async () => {
+        pollIndex += 1;
+        if (pollIndex === 1) {
+          // Poll 1: parent running Turn 1 with active child
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 1,
+              hasMore: false,
+              state: "running",
+              events: [
+                {
+                  seq: 1,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "subagent",
+                  childSessionId: childDriverId,
+                  title: "Worker",
+                  state: "running",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        if (pollIndex === 2) {
+          // Poll 2: child completes WHILE parent Turn 1 is still selfActive=true
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: "running",
+              events: [
+                {
+                  seq: 2,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "subagent",
+                  childSessionId: childDriverId,
+                  title: "Worker",
+                  state: "idle",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        if (pollIndex === 3) {
+          // Poll 3: Turn 1 completes -> parent becomes idle (server 2,000ms busy-retry not fired yet!)
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 4,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 3,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "assistant_delta",
+                  text: "Turn 1 finished; waiting for worker notification.",
+                },
+                {
+                  seq: 4,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow + 5,
+                  kind: "turn_complete",
+                  stopReason: "end_turn",
+                },
+              ],
+            },
+          };
+        }
+        if (pollIndex === 4) {
+          // Poll 4 (+2,000ms, inside 5s grace window): server busy-retry delivers child wakeup turn!
+          return {
+            ok: true,
+            data: {
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 7,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 5,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow,
+                  kind: "user_message",
+                  text: "<METIS_CHILD_NOTIFICATION>worker-turn1 completed</METIS_CHILD_NOTIFICATION>",
+                },
+                {
+                  seq: 6,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow + 10,
+                  kind: "assistant_delta",
+                  text: "Busy-retry wakeup reply received!",
+                },
+                {
+                  seq: 7,
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: clockNow + 20,
+                  kind: "turn_complete",
+                  stopReason: "end_turn",
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            sessionId: parentId,
+            protocol: "acp",
+            lastSeq: 7,
+            hasMore: false,
+            state: "idle",
+            events: [],
+          },
+        };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const poller = createAcpSessionPoller({
+    api,
+    state,
+    emit: () => {},
+    now: () => clockNow,
+    childWakeupGraceMs: 5_000,
+    activePollIntervalMs: 60_000,
+    childWaitPollIntervalMs: 60_000,
+  });
+
+  try {
+    poller.startPolling("local", parentId);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(poller.isPolling?.(parentId), true);
+
+    // Poll 2: child finishes while parent Turn 1 is still running
+    clockNow = 51_000;
+    await poller.pollOnce("local", parentId);
+    assert.equal(state.sessions.find((s) => s.id === parentId)?.status, "running");
+    assert.equal(state.sessions.find((s) => s.id === childId)?.status, "idle");
+    assert.equal(poller.isPolling?.(parentId), true);
+
+    // Poll 3: Turn 1 settles -> MUST enter 5s wakeup grace window (not stopPolling!)
+    clockNow = 52_000;
+    await poller.pollOnce("local", parentId);
+    assert.equal(state.sessions.find((s) => s.id === parentId)?.status, "idle");
+    assert.equal(
+      poller.isPolling?.(parentId),
+      true,
+      "unfocused parent must arm 5s grace after Turn 1 finishes when child settled during Turn 1",
+    );
+
+    // Poll 4 (+2,000ms): server busy-retry wakeup reply arrives & settles -> unfocused poller stops cleanly
+    clockNow = 54_000;
+    await poller.pollOnce("local", parentId);
+    const msgs = state.messagesBySession[parentId] ?? [];
+    assert.ok(
+      msgs.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.content.includes("Busy-retry wakeup reply received!"),
+      ),
+    );
+    assert.equal(
+      poller.isPolling?.(parentId),
+      false,
+      "unfocused parent stops cleanly once wakeup turn settles",
+    );
+  } finally {
+    poller.dispose();
+  }
+
+  // Part B: True clock-based 5s grace expiry when NO wakeup arrives (e.g. notify_on_complete=false)
+  const quietParentId = "acp-agy-parent-no-wakeup";
+  const quietChildDriverId = "silent-worker";
+  const quietChildId = `acp-agy-sub-${quietChildDriverId}`;
+  const quietState = makeSnapshot({
+    activeSessionId: "other-session",
+    sessions: [
+      makeSession(quietParentId, {
+        provider: "acp:agy",
+        status: "idle",
+        subagentChildren: [{ id: quietChildId, mode: "one-shot", label: "Silent" }],
+      }),
+      makeSession(quietChildId, {
+        provider: "acp:agy",
+        origin: "subagent",
+        parentSessionId: quietParentId,
+        status: "running",
+      }),
+    ],
+  });
+
+  let quietClock = 100_000;
+  let quietPoll = 0;
+  const quietApi = {
+    runtime: {
+      sessionEvents: async () => {
+        quietPoll += 1;
+        if (quietPoll === 1) {
+          return {
+            ok: true,
+            data: {
+              sessionId: quietParentId,
+              protocol: "acp",
+              lastSeq: 1,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 1,
+                  sessionId: quietParentId,
+                  protocol: "acp",
+                  timestampMs: quietClock,
+                  kind: "subagent",
+                  childSessionId: quietChildDriverId,
+                  title: "Silent",
+                  state: "running",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        if (quietPoll === 2) {
+          return {
+            ok: true,
+            data: {
+              sessionId: quietParentId,
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: "idle",
+              events: [
+                {
+                  seq: 2,
+                  sessionId: quietParentId,
+                  protocol: "acp",
+                  timestampMs: quietClock,
+                  kind: "subagent",
+                  childSessionId: quietChildDriverId,
+                  title: "Silent",
+                  state: "idle",
+                  payload: {},
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            sessionId: quietParentId,
+            protocol: "acp",
+            lastSeq: 2,
+            hasMore: false,
+            state: "idle",
+            events: [],
+          },
+        };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const quietPoller = createAcpSessionPoller({
+    api: quietApi,
+    state: quietState,
+    emit: () => {},
+    now: () => quietClock,
+    childWakeupGraceMs: 5_000,
+    activePollIntervalMs: 60_000,
+    childWaitPollIntervalMs: 60_000,
+  });
+
+  try {
+    quietPoller.startPolling("local", quietParentId);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(quietPoller.isPolling?.(quietParentId), true);
+
+    // t = 101_000: child settles -> grace armed until 106_000
+    quietClock = 101_000;
+    await quietPoller.pollOnce("local", quietParentId);
+    assert.equal(quietPoller.isPolling?.(quietParentId), true);
+
+    // t = 104_500 (< 106_000, 0 events): MUST still be polling inside grace window
+    quietClock = 104_500;
+    await quietPoller.pollOnce("local", quietParentId);
+    assert.equal(
+      quietPoller.isPolling?.(quietParentId),
+      true,
+      "must stay polling before 5s grace deadline expires",
+    );
+
+    // t = 106_001 (> 106_000, 0 events): grace expires -> MUST stop polling cleanly
+    quietClock = 106_001;
+    await quietPoller.pollOnce("local", quietParentId);
+    assert.equal(
+      quietPoller.isPolling?.(quietParentId),
+      false,
+      "must stop polling once 5s grace deadline expires without any wakeup",
+    );
+  } finally {
+    quietPoller.dispose();
   }
 });
 

@@ -29,7 +29,12 @@ import {
   hydrateNodeTier1,
   hydrateNodeTier2,
   normalizeHostSessionSummaries,
+  type HydrateNodeOptions,
 } from "./electron-hydrate";
+import {
+  createHostSubscriptionSupervisor,
+  type HostSubscriptionSupervisor,
+} from "./host-subscription-supervisor";
 import {
   mapApprovalDecision,
   safeInvoke,
@@ -112,6 +117,15 @@ export interface ElectronBridgeOptions {
   readonly followSnapshotGraceMs?: number;
   readonly longPollWaitMs?: number;
   readonly activePollIntervalMs?: number;
+  readonly childWakeupGraceMs?: number;
+  readonly idleWatchMinIntervalMs?: number;
+  readonly idleWatchFollowupDelayMs?: number;
+  readonly workStreamWaitMs?: number;
+  readonly workStreamCoalesceMs?: number;
+  readonly workStreamMinEmptyPollMs?: number;
+  readonly catalogStreamWaitMs?: number;
+  readonly catalogStreamMinEmptyPollMs?: number;
+  readonly isDocumentHidden?: () => boolean;
   readonly errorBackoffScheduleMs?: readonly number[];
   readonly sessionHistoryCache?: SessionHistoryCacheAdapter;
   readonly prefetch?: {
@@ -570,6 +584,7 @@ export function createElectronBridge(
     void refreshCommandsForSession(active);
   };
 
+  const idleWatchFollowupDelayMs = opts?.idleWatchFollowupDelayMs ?? 50;
   const acpPoller = createAcpSessionPoller({
     api,
     state,
@@ -588,6 +603,18 @@ export function createElectronBridge(
       : {}),
     ...(opts?.activePollIntervalMs !== undefined
       ? { activePollIntervalMs: opts.activePollIntervalMs }
+      : {}),
+    ...(opts?.childWakeupGraceMs !== undefined
+      ? { childWakeupGraceMs: opts.childWakeupGraceMs }
+      : {}),
+    ...(opts?.idleWatchMinIntervalMs !== undefined
+      ? { idleWatchMinIntervalMs: opts.idleWatchMinIntervalMs }
+      : {}),
+    ...(opts?.idleWatchFollowupDelayMs !== undefined
+      ? { idleWatchFollowupDelayMs: opts.idleWatchFollowupDelayMs }
+      : {}),
+    ...(opts?.isDocumentHidden !== undefined
+      ? { isDocumentHidden: opts.isDocumentHidden }
       : {}),
     ...(opts?.errorBackoffScheduleMs !== undefined
       ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
@@ -824,6 +851,8 @@ export function createElectronBridge(
     acpPoller,
   });
 
+  let hostSubscriptions: HostSubscriptionSupervisor | undefined;
+
   const unfollowSession = (
     nodeId: string | undefined,
     sessionId: string,
@@ -834,6 +863,10 @@ export function createElectronBridge(
       sessionId,
       state.sessions.find((s) => s.id === sessionId),
     );
+    if (adapter.id === "acp" && acpPoller.releaseFocus) {
+      acpPoller.releaseFocus(sessionId);
+      return;
+    }
     if (adapter.stopTracking) {
       adapter.stopTracking([sessionId]);
       return;
@@ -1087,14 +1120,26 @@ export function createElectronBridge(
       const promoteToPollingIfActive = (): void => {
         if (followSeq !== mySeq || state.activeSessionId !== sessionId) return;
         const latestTarget = state.sessions.find((s) => s.id === sessionId);
+        if (latestTarget?.archived) return;
         if (
-          !latestTarget?.archived &&
-          (latestTarget?.status === "running" ||
-            latestTarget?.status === "approval" ||
-            latestTarget?.status === "question") &&
-          !acpPoller.isPolling?.(sessionId)
+          !latestTarget &&
+          state.historyStatusBySession?.[sessionId] === "error"
         ) {
+          return;
+        }
+        if (acpPoller.isPolling?.(sessionId)) return;
+        const isBusyNow = Boolean(
+          latestTarget &&
+            (latestTarget.status === "running" ||
+              latestTarget.status === "approval" ||
+              latestTarget.status === "question"),
+        );
+        if (isBusyNow) {
           acpPoller.startPolling(nodeId, sessionId);
+        } else {
+          acpPoller.startPolling(nodeId, sessionId, {
+            deferMs: idleWatchFollowupDelayMs,
+          });
         }
       };
       if (isBusyTarget) {
@@ -1262,6 +1307,37 @@ export function createElectronBridge(
     }
   };
 
+  const buildSessionHydrateOptions = (): HydrateNodeOptions => ({
+    abortingSessions,
+    optimisticRunningUntil,
+    now,
+    onAuthoritativeSessionIds: (ids) => {
+      for (const id of ids) {
+        knownSessionHostById.delete(id);
+        eventUpsertedSessionById.delete(id);
+      }
+    },
+    shouldPreserveSession: (session, fetchStartedAtMs) => {
+      const rec = eventUpsertedSessionById.get(session.id);
+      if (!rec) return false;
+      return (
+        rec.atMs >= fetchStartedAtMs || state.activeSessionId === session.id
+      );
+    },
+    onSessionsRemoved: (removedHostId, removedIds) => {
+      for (const id of removedIds) {
+        knownSessionHostById.delete(id);
+        deleteOptimisticWorkBinding(id, removedHostId);
+        eventUpsertedSessionById.delete(id);
+        acpPoller.stopPolling(id);
+        autoPolledSubagentIds.delete(id);
+        cachedHydratedBySession.delete(id);
+        markMessagesDirty(id);
+        void sessionHistoryCache.delete(removedHostId, id);
+      }
+    },
+  });
+
   const hydrateAndSync = async (
     nodeId: string,
     hydrateOpts?: { readonly awaitTier2?: boolean },
@@ -1294,38 +1370,23 @@ export function createElectronBridge(
       }
 
       const prevSessions = [...state.sessions];
+      const catalogRequestToken = hostSubscriptions?.beginCatalogRequest(nodeId);
       const tier1 = await hydrateNodeTier1(api, state, nodeId, {
-        abortingSessions,
-        optimisticRunningUntil,
-        now,
-        onAuthoritativeSessionIds: (ids) => {
-          for (const id of ids) {
-            knownSessionHostById.delete(id);
-            eventUpsertedSessionById.delete(id);
-          }
-        },
-        shouldPreserveSession: (session, fetchStartedAtMs) => {
-          const rec = eventUpsertedSessionById.get(session.id);
-          if (!rec) return false;
-          return (
-            rec.atMs >= fetchStartedAtMs || state.activeSessionId === session.id
+        ...buildSessionHydrateOptions(),
+        shouldApplyCatalogSeq: (seq) => {
+          if (!hostSubscriptions) return true;
+          return hostSubscriptions.claimCatalogSeq(
+            nodeId,
+            seq,
+            catalogRequestToken,
           );
-        },
-        onSessionsRemoved: (removedHostId, removedIds) => {
-          for (const id of removedIds) {
-            knownSessionHostById.delete(id);
-            deleteOptimisticWorkBinding(id, removedHostId);
-            eventUpsertedSessionById.delete(id);
-            acpPoller.stopPolling(id);
-            autoPolledSubagentIds.delete(id);
-            cachedHydratedBySession.delete(id);
-            markMessagesDirty(id);
-            void sessionHistoryCache.delete(removedHostId, id);
-          }
         },
       });
       if (!tier1) return;
       workspacesByNode.set(nodeId, tier1.wsData);
+      if (tier1.catalogSeq !== undefined) {
+        hostSubscriptions?.ensureCatalogFeedStarted(nodeId);
+      }
 
       for (const [sid, rec] of [...eventUpsertedSessionById.entries()]) {
         if (
@@ -1560,6 +1621,7 @@ export function createElectronBridge(
         clearDelegationDiscoveryTimer(h.id);
       }
     }
+    hostSubscriptions?.syncHosts();
     emit();
     if (hydrateNew) {
       for (const h of state.hosts) {
@@ -1691,6 +1753,74 @@ export function createElectronBridge(
         deleteOptimisticWorkBinding(sessionId, nodeId);
       }
     },
+    isWorkStreamSupervised: (nodeId) =>
+      hostSubscriptions?.isWorkStreamActive(nodeId) ?? false,
+  });
+  hostSubscriptions = createHostSubscriptionSupervisor({
+    api,
+    state,
+    emit,
+    now,
+    ...(opts?.isDocumentHidden !== undefined
+      ? { isDocumentHidden: opts.isDocumentHidden }
+      : {}),
+    ...(opts?.workStreamWaitMs !== undefined
+      ? { workWaitMs: opts.workStreamWaitMs }
+      : {}),
+    ...(opts?.workStreamCoalesceMs !== undefined
+      ? { workCoalesceMs: opts.workStreamCoalesceMs }
+      : {}),
+    ...(opts?.workStreamMinEmptyPollMs !== undefined
+      ? { workMinEmptyPollMs: opts.workStreamMinEmptyPollMs }
+      : {}),
+    ...(opts?.catalogStreamWaitMs !== undefined
+      ? { catalogWaitMs: opts.catalogStreamWaitMs }
+      : {}),
+    ...(opts?.catalogStreamMinEmptyPollMs !== undefined
+      ? { catalogMinEmptyPollMs: opts.catalogStreamMinEmptyPollMs }
+      : {}),
+    loadWorkDigest: (nodeId) =>
+      workActions.loadWorkDigest
+        ? workActions.loadWorkDigest(nodeId)
+        : Promise.resolve(),
+    loadWorkBridge: (nodeId) =>
+      workActions.loadWorkBridge
+        ? workActions.loadWorkBridge(nodeId)
+        : Promise.resolve(),
+    getWorkAutopilot: (nodeId) =>
+      workActions.getWorkAutopilot
+        ? workActions.getWorkAutopilot(nodeId)
+        : Promise.resolve(),
+    getWorkspaceData: (nodeId) => workspacesByNode.get(nodeId),
+    getSessionHydrateOptions: () => buildSessionHydrateOptions(),
+    onSessionsReconciled: (nodeId, prevSessions) => {
+      for (const [sid, rec] of [...eventUpsertedSessionById.entries()]) {
+        if (
+          rec.item.hostId === nodeId &&
+          state.activeSessionId !== sid &&
+          !state.sessions.some((s) => s.id === sid)
+        ) {
+          eventUpsertedSessionById.delete(sid);
+        }
+      }
+      const preservePendingMissingActive = Boolean(
+        state.activeSessionId &&
+          state.activeSessionId === pendingMissingSelectId &&
+          !state.sessions.some((s) => s.id === state.activeSessionId),
+      );
+      if (!preservePendingMissingActive) {
+        const transition = reconcileActiveSession(state, { prevSessions });
+        if (transition.changed) {
+          transitionActiveSession(transition);
+        }
+      }
+      syncActiveSubagentPolling();
+    },
+    onSessionCatalogHint: (nodeId) => {
+      if (!hostSubscriptions?.isCatalogStreamActive(nodeId)) {
+        schedulePostMutationHydrate(nodeId);
+      }
+    },
   });
   const scheduleWorkBridgeRefresh = (nodeId: string): void => {
     if (!nodeId || !isHostOnlineAndVisible(nodeId)) return;
@@ -1746,6 +1876,7 @@ export function createElectronBridge(
     },
     onActiveSessionTransition: transitionActiveSession,
     onHostRemoved: (hostId) => {
+      hostSubscriptions?.removeHost(hostId);
       clearDelegationDiscoveryTimer(hostId);
       lastMissingChildHydrateAtByNode.delete(hostId);
       const removedPendingId =
@@ -1952,6 +2083,7 @@ export function createElectronBridge(
           prefetchScheduler.preempt("host_offline");
           prefetchScheduler.clearHost(nodeId);
         }
+        hostSubscriptions?.syncHosts();
       },
       onActiveSessionTransition: transitionActiveSession,
       onMessagesMutated: markMessagesDirty,
@@ -2008,6 +2140,13 @@ export function createElectronBridge(
         state.draftSession = null;
       }
       state.activeSessionId = sessionId;
+      if (
+        prevSessionId &&
+        prevSessionId !== sessionId &&
+        isAcpSessionId(prevSessionId)
+      ) {
+        acpPoller.releaseFocus?.(prevSessionId);
+      }
       followSeq += 1;
       clearSnapshotGraceTimers();
       syncActiveSubagentPolling();
@@ -3178,6 +3317,9 @@ export function createElectronBridge(
         listeners.delete(listener);
       };
     },
+    isWorkStreamSupervised(nodeId: string): boolean {
+      return Boolean(hostSubscriptions?.isWorkStreamActive(nodeId));
+    },
     dispose() {
       disposeBridgeLifecycle();
     },
@@ -3225,9 +3367,13 @@ export function createElectronBridge(
     if (bridgeDisposed || typeof document === "undefined") return;
     if (document.visibilityState === "hidden") {
       stopQuotaKeepaliveTimer();
+      acpPoller.onVisibilityChanged?.(true);
+      hostSubscriptions?.onVisibilityChanged(true);
       return;
     }
     startQuotaKeepaliveTimer();
+    acpPoller.onVisibilityChanged?.(false);
+    hostSubscriptions?.onVisibilityChanged(false);
     if (Date.now() - lastQuotaKeepaliveAtMs > QUOTA_REFOCUS_STALE_MS) {
       triggerSilentOnlineHostQuotaRefresh();
     }
@@ -3260,6 +3406,11 @@ export function createElectronBridge(
     if (bridgeDisposed) return;
     bridgeDisposed = true;
     stopQuotaKeepaliveTimer();
+    acpPoller.dispose();
+    hostSubscriptions?.dispose();
+    prefetchScheduler.dispose();
+    clearDelegationDiscoveryTimer();
+    clearSnapshotGraceTimers();
     if (
       typeof document !== "undefined" &&
       typeof document.removeEventListener === "function"

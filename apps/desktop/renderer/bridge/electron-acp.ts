@@ -94,6 +94,26 @@ export const isAcpSessionId = (sessionId?: string | null): boolean =>
 const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 16;
 const DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_LONG_POLL_WAIT_MS = 20_000;
+const DEFAULT_CHILD_WAKEUP_GRACE_MS = 5_000;
+const DEFAULT_IDLE_WATCH_MIN_INTERVAL_MS = 1_000;
+const DEFAULT_IDLE_WATCH_FOLLOWUP_DELAY_MS = 50;
+const ACTIVE_SUBAGENT_CHILD_STATES = new Set([
+  "running",
+  "approval",
+  "question",
+  "in_progress",
+  "waiting_permission",
+  "waiting_elicitation",
+]);
+const TERMINAL_SUBAGENT_CHILD_STATES = new Set([
+  "idle",
+  "completed",
+  "done",
+  "error",
+  "failed",
+  "cancelled",
+  "canceled",
+]);
 const DEFAULT_ERROR_BACKOFF_SCHEDULE_MS: readonly number[] = [
   500, 1_000, 2_000, 4_000, 8_000, 15_000,
 ];
@@ -946,6 +966,10 @@ export interface AcpPollerDeps {
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
   readonly longPollWaitMs?: number;
+  readonly childWakeupGraceMs?: number;
+  readonly idleWatchMinIntervalMs?: number;
+  readonly idleWatchFollowupDelayMs?: number;
+  readonly isDocumentHidden?: () => boolean;
   readonly errorBackoffScheduleMs?: readonly number[];
   readonly now?: () => number;
   /** Sessions currently being cancelled: suppress stale `running` snapshots until settled. */
@@ -953,8 +977,14 @@ export interface AcpPollerDeps {
 }
 
 export interface AcpSessionPoller {
-  startPolling(nodeId: string, sessionId: string): void;
+  startPolling(
+    nodeId: string,
+    sessionId: string,
+    options?: { readonly deferMs?: number },
+  ): void;
   stopPolling(sessionId: string): void;
+  releaseFocus?(sessionId: string): void;
+  onVisibilityChanged?(hidden: boolean): void;
   pollOnce(nodeId: string, sessionId: string): Promise<void>;
   seedFromCache?(sessionId: string, entry: SessionHistoryCacheEntry): void;
   resetSession?(sessionId: string): void;
@@ -1005,6 +1035,24 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const childWaitPollMs =
     deps.childWaitPollIntervalMs ?? DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS;
   const longPollWaitMs = deps.longPollWaitMs ?? DEFAULT_LONG_POLL_WAIT_MS;
+  const childWakeupGraceMs = Math.max(
+    0,
+    deps.childWakeupGraceMs ?? DEFAULT_CHILD_WAKEUP_GRACE_MS,
+  );
+  const idleWatchMinIntervalMs = Math.max(
+    0,
+    deps.idleWatchMinIntervalMs ?? DEFAULT_IDLE_WATCH_MIN_INTERVAL_MS,
+  );
+  const idleWatchFollowupDelayMs = Math.max(
+    0,
+    deps.idleWatchFollowupDelayMs ?? DEFAULT_IDLE_WATCH_FOLLOWUP_DELAY_MS,
+  );
+  const isDocumentHidden = (): boolean => {
+    if (deps.isDocumentHidden) return deps.isDocumentHidden();
+    return (
+      typeof document !== "undefined" && document.visibilityState === "hidden"
+    );
+  };
   const errorBackoffScheduleMs =
     deps.errorBackoffScheduleMs && deps.errorBackoffScheduleMs.length > 0
       ? deps.errorBackoffScheduleMs
@@ -1017,6 +1065,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const cacheWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pollingSessions = new Map<string, string>();
   const pausedSessions = new Map<string, string>();
+  const hiddenPausedResidentSessions = new Map<string, string>();
+  const hadActiveChildrenBySession = new Set<string>();
+  const pendingChildWakeupBySession = new Set<string>();
+  const childWakeupGraceUntilBySession = new Map<string, number>();
+  const settledIdleResidentNotified = new Set<string>();
   const consecutiveErrorsBySession = new Map<string, number>();
   const inFlightPolls = new Map<string, Promise<void>>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1188,15 +1241,80 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     );
   };
 
-  const hasActiveSubagentChildren = (parentId: string): boolean =>
-    state.sessions.some(
-      (child) =>
-        child.parentSessionId === parentId &&
-        !child.archived &&
-        (child.status === "running" ||
-          child.status === "approval" ||
-          child.status === "question"),
+  const hasActiveSubagentChildren = (parentId: string): boolean => {
+    if (
+      state.sessions.some(
+        (child) =>
+          child.parentSessionId === parentId &&
+          !child.archived &&
+          (child.status === "running" ||
+            child.status === "approval" ||
+            child.status === "question"),
+      )
+    ) {
+      return true;
+    }
+    const currentSess = state.sessions.find((s) => s.id === parentId);
+    if (!currentSess?.subagentChildren?.length) return false;
+    for (const child of currentSess.subagentChildren) {
+      const childSession = state.sessions.find((s) => s.id === child.id);
+      if (
+        childSession &&
+        !childSession.archived &&
+        (childSession.status === "running" ||
+          childSession.status === "approval" ||
+          childSession.status === "question")
+      ) {
+        return true;
+      }
+      const childRec = child as {
+        readonly state?: unknown;
+        readonly status?: unknown;
+      };
+      const rawState =
+        typeof childRec.state === "string"
+          ? childRec.state.trim().toLowerCase()
+          : typeof childRec.status === "string"
+            ? childRec.status.trim().toLowerCase()
+            : undefined;
+      if (rawState && ACTIVE_SUBAGENT_CHILD_STATES.has(rawState)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isInChildWakeupGrace = (sessionId: string): boolean => {
+    const until = childWakeupGraceUntilBySession.get(sessionId);
+    if (until === undefined) return false;
+    if (now() >= until) {
+      childWakeupGraceUntilBySession.delete(sessionId);
+      return false;
+    }
+    return true;
+  };
+
+  const isSelfActiveNow = (sessionId: string): boolean => {
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    if (!sess || sess.archived) return false;
+    const hasQueued =
+      (state.queuedMessagesBySession?.[sessionId]?.length ?? 0) > 0;
+    return (
+      hasQueued ||
+      sess.status === "running" ||
+      sess.status === "approval" ||
+      sess.status === "question"
     );
+  };
+
+  const isFocusedResident = (sessionId: string): boolean => {
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    return (
+      !sess?.archived &&
+      state.activeSessionId === sessionId &&
+      !isDocumentHidden()
+    );
+  };
 
   const clearTimer = (sessionId: string): void => {
     const existing = timers.get(sessionId);
@@ -1214,11 +1332,21 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   ): void => {
     clearTimer(sessionId);
     if ((pollGeneration.get(sessionId) ?? 0) !== expectedGen) return;
-    if (!pollingSessions.has(sessionId) || pausedSessions.has(sessionId)) return;
+    if (
+      !pollingSessions.has(sessionId) ||
+      pausedSessions.has(sessionId) ||
+      hiddenPausedResidentSessions.has(sessionId)
+    ) {
+      return;
+    }
     const timer = setTimeout(() => {
       timers.delete(sessionId);
       if ((pollGeneration.get(sessionId) ?? 0) !== expectedGen) return;
-      if (!pollingSessions.has(sessionId) || pausedSessions.has(sessionId)) {
+      if (
+        !pollingSessions.has(sessionId) ||
+        pausedSessions.has(sessionId) ||
+        hiddenPausedResidentSessions.has(sessionId)
+      ) {
         return;
       }
       void pollOnceWithMode(nodeId, sessionId, true);
@@ -1232,6 +1360,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const pauseSession = (nodeId: string, sessionId: string): void => {
     clearTimer(sessionId);
     pausedSessions.set(sessionId, nodeId);
+  };
+
+  const pauseHiddenResidentSession = (nodeId: string, sessionId: string): void => {
+    clearTimer(sessionId);
+    hiddenPausedResidentSessions.set(sessionId, nodeId);
   };
 
   const pollOnceInternal = async (
@@ -1248,6 +1381,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
 
     const gen = pollGeneration.get(sessionId) ?? 0;
+    const pollStartedAtMs = now();
     const sinceSeq = forceFullReplay ? 0 : (lastSeqBySession.get(sessionId) ?? 0);
     const hasSessionSummary = state.sessions.some((s) => s.id === sessionId);
     const isIncremental =
@@ -1513,6 +1647,100 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       response.events.length > 0 &&
       nextSeq > sinceSeq;
 
+    let sawActiveSubagentEvent = false;
+    let sawLiveTerminalSubagent = false;
+    let sawNewTurnStartAfterTerminalSubagent = false;
+    let sawWakeupTurnCompleteAfterTerminalSubagent = false;
+    let sawParentTurnActivity = false;
+    for (const ev of response.events) {
+      if (
+        ev.kind === "user_message" ||
+        (ev.kind === "state_change" &&
+          (ev.state === "running" ||
+            ev.state === "approval" ||
+            ev.state === "question"))
+      ) {
+        sawParentTurnActivity = true;
+        if (sawLiveTerminalSubagent) {
+          sawNewTurnStartAfterTerminalSubagent = true;
+        }
+      } else if (
+        ev.kind === "turn_complete" ||
+        ev.kind === "assistant_delta" ||
+        ev.kind === "assistant_message"
+      ) {
+        sawParentTurnActivity = true;
+        if (ev.kind === "turn_complete" && sawNewTurnStartAfterTerminalSubagent) {
+          sawWakeupTurnCompleteAfterTerminalSubagent = true;
+        }
+      }
+      if (ev.kind !== "subagent") continue;
+      const evState =
+        typeof ev.state === "string" ? ev.state.trim().toLowerCase() : "";
+      if (ACTIVE_SUBAGENT_CHILD_STATES.has(evState)) {
+        sawActiveSubagentEvent = true;
+      } else if (sinceSeq > 0 && TERMINAL_SUBAGENT_CHILD_STATES.has(evState)) {
+        sawLiveTerminalSubagent = true;
+        sawNewTurnStartAfterTerminalSubagent = false;
+        sawWakeupTurnCompleteAfterTerminalSubagent = false;
+      }
+    }
+    const sawUnconsumedTerminalSubagent =
+      sawLiveTerminalSubagent && !sawWakeupTurnCompleteAfterTerminalSubagent;
+    const activeChildrenDropped =
+      sinceSeq > 0 && hadActiveChildrenBySession.has(sessionId) && !activeChildren;
+
+    if (isArchivedNow) {
+      hadActiveChildrenBySession.delete(sessionId);
+      pendingChildWakeupBySession.delete(sessionId);
+      childWakeupGraceUntilBySession.delete(sessionId);
+      settledIdleResidentNotified.delete(sessionId);
+    } else if (selfActive) {
+      childWakeupGraceUntilBySession.delete(sessionId);
+      settledIdleResidentNotified.delete(sessionId);
+      if (activeChildren || sawActiveSubagentEvent) {
+        hadActiveChildrenBySession.add(sessionId);
+      }
+      if (sawUnconsumedTerminalSubagent || activeChildrenDropped) {
+        // A child settled while the parent's current turn is still running;
+        // server queues a busy-retry wakeup (~2s) until this turn finishes.
+        if (!activeChildren) {
+          hadActiveChildrenBySession.delete(sessionId);
+        }
+        if (childWakeupGraceMs > 0) {
+          pendingChildWakeupBySession.add(sessionId);
+        }
+      } else if (sawNewTurnStartAfterTerminalSubagent) {
+        pendingChildWakeupBySession.delete(sessionId);
+      }
+    } else if (activeChildren) {
+      hadActiveChildrenBySession.add(sessionId);
+      pendingChildWakeupBySession.delete(sessionId);
+      childWakeupGraceUntilBySession.delete(sessionId);
+      settledIdleResidentNotified.delete(sessionId);
+    } else {
+      const hadPendingWakeup = pendingChildWakeupBySession.delete(sessionId);
+      const shouldArmGrace =
+        childWakeupGraceMs > 0 &&
+        (sawUnconsumedTerminalSubagent ||
+          hadPendingWakeup ||
+          (hadActiveChildrenBySession.has(sessionId) &&
+            !sawParentTurnActivity));
+      hadActiveChildrenBySession.delete(sessionId);
+      if (shouldArmGrace) {
+        childWakeupGraceUntilBySession.set(
+          sessionId,
+          now() + childWakeupGraceMs,
+        );
+      } else if (sawParentTurnActivity) {
+        // The expected parent wakeup turn arrived and settled within the same batch.
+        childWakeupGraceUntilBySession.delete(sessionId);
+      }
+    }
+
+    const inChildWakeupGrace =
+      !isArchivedNow && !selfActive && !activeChildren && isInChildWakeupGrace(sessionId);
+
     if (isArchivedNow) {
       if (needsPaginationDrain) {
         if (!isHostUnavailableForPolling(nodeId)) {
@@ -1535,6 +1763,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         scheduleDebouncedCacheWrite(nodeId, sessionId, nextSeq);
       }
       if (pollingSessions.has(sessionId)) {
+        hiddenPausedResidentSessions.delete(sessionId);
         if (isHostUnavailableForPolling(nodeId)) {
           pauseSession(nodeId, sessionId);
         } else {
@@ -1546,28 +1775,93 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           );
         }
       }
-    } else if (activeChildren) {
+    } else if (activeChildren || inChildWakeupGrace) {
       if (applied.appliedEvents > 0 || cacheInvalidated) {
         persistSessionCacheNow(nodeId, sessionId, nextSeq);
       }
+      hiddenPausedResidentSessions.delete(sessionId);
       if (!pollingSessions.has(sessionId)) {
         pollingSessions.set(sessionId, nodeId);
       }
       if (isHostUnavailableForPolling(nodeId)) {
         pauseSession(nodeId, sessionId);
       } else {
-        scheduleNextPoll(
-          nodeId,
-          sessionId,
-          needsPaginationDrain ? 0 : childWaitPollMs,
-          gen,
-        );
+        const nextDelay = needsPaginationDrain
+          ? 0
+          : activeChildren
+            ? childWaitPollMs
+            : (() => {
+                const pollElapsedMs = Math.max(0, now() - pollStartedAtMs);
+                if (
+                  applied.appliedEvents === 0 &&
+                  pollElapsedMs < idleWatchMinIntervalMs
+                ) {
+                  const remainingMs = Math.max(
+                    0,
+                    (childWakeupGraceUntilBySession.get(sessionId) ?? now()) -
+                      now(),
+                  );
+                  return Math.min(
+                    childWaitPollMs,
+                    Math.max(idleWatchFollowupDelayMs, remainingMs),
+                  );
+                }
+                return idleWatchFollowupDelayMs;
+              })();
+        scheduleNextPoll(nodeId, sessionId, nextDelay, gen);
       }
     } else {
       if (needsPaginationDrain) {
         if (!isHostUnavailableForPolling(nodeId)) {
           scheduleNextPoll(nodeId, sessionId, 0, gen);
         }
+      } else if (pollingSessions.has(sessionId) && isFocusedResident(sessionId)) {
+        const alreadyFreshInCache =
+          applied.appliedEvents === 0 &&
+          !cacheInvalidated &&
+          cachedEntry !== null &&
+          cachedEntry.watermark.lastSeq === nextSeq;
+        if (!settledIdleResidentNotified.has(sessionId)) {
+          settledIdleResidentNotified.add(sessionId);
+          if (!alreadyFreshInCache) {
+            persistSessionCacheNow(nodeId, sessionId, nextSeq);
+          }
+          onSessionSettled?.(nodeId, sessionId);
+        } else if (
+          !alreadyFreshInCache &&
+          (applied.appliedEvents > 0 || cacheInvalidated)
+        ) {
+          persistSessionCacheNow(nodeId, sessionId, nextSeq);
+        }
+        if (isHostUnavailableForPolling(nodeId)) {
+          pauseSession(nodeId, sessionId);
+        } else {
+          const pollElapsedMs = Math.max(0, now() - pollStartedAtMs);
+          const nextDelay =
+            applied.appliedEvents === 0 &&
+            pollElapsedMs < idleWatchMinIntervalMs
+              ? idleWatchMinIntervalMs - pollElapsedMs
+              : idleWatchFollowupDelayMs;
+          scheduleNextPoll(nodeId, sessionId, nextDelay, gen);
+        }
+      } else if (
+        pollingSessions.has(sessionId) &&
+        state.activeSessionId === sessionId &&
+        isDocumentHidden()
+      ) {
+        const alreadyFreshInCache =
+          applied.appliedEvents === 0 &&
+          !cacheInvalidated &&
+          cachedEntry !== null &&
+          cachedEntry.watermark.lastSeq === nextSeq;
+        if (!settledIdleResidentNotified.has(sessionId)) {
+          settledIdleResidentNotified.add(sessionId);
+          if (!alreadyFreshInCache) {
+            persistSessionCacheNow(nodeId, sessionId, nextSeq);
+          }
+          onSessionSettled?.(nodeId, sessionId);
+        }
+        pauseHiddenResidentSession(nodeId, sessionId);
       } else {
         if (pollingSessions.has(sessionId)) {
           stopPolling(sessionId);
@@ -1642,20 +1936,121 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     inFlightPolls.delete(sessionId);
     pollingSessions.delete(sessionId);
     pausedSessions.delete(sessionId);
+    hiddenPausedResidentSessions.delete(sessionId);
     consecutiveErrorsBySession.delete(sessionId);
+    hadActiveChildrenBySession.delete(sessionId);
+    pendingChildWakeupBySession.delete(sessionId);
+    childWakeupGraceUntilBySession.delete(sessionId);
+    settledIdleResidentNotified.delete(sessionId);
     clearTimer(sessionId);
   };
 
-  const startPolling = (nodeId: string, sessionId: string): void => {
+  const releaseFocus = (sessionId: string): void => {
+    hiddenPausedResidentSessions.delete(sessionId);
+    if (!pollingSessions.has(sessionId)) return;
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    if (
+      !sess ||
+      sess.archived ||
+      (!isSelfActiveNow(sessionId) &&
+        !hasActiveSubagentChildren(sessionId) &&
+        !pendingChildWakeupBySession.has(sessionId) &&
+        !isInChildWakeupGrace(sessionId))
+    ) {
+      stopPolling(sessionId);
+    }
+  };
+
+  const startPolling = (
+    nodeId: string,
+    sessionId: string,
+    options?: { readonly deferMs?: number },
+  ): void => {
     pollingSessions.set(sessionId, nodeId);
     if (isHostUnavailableForPolling(nodeId)) {
+      hiddenPausedResidentSessions.delete(sessionId);
       pauseSession(nodeId, sessionId);
       return;
     }
+    const pureIdleHidden =
+      isDocumentHidden() &&
+      !isSelfActiveNow(sessionId) &&
+      !hasActiveSubagentChildren(sessionId) &&
+      !pendingChildWakeupBySession.has(sessionId) &&
+      !isInChildWakeupGrace(sessionId);
+    if (pureIdleHidden) {
+      pausedSessions.delete(sessionId);
+      pauseHiddenResidentSession(nodeId, sessionId);
+      return;
+    }
     pausedSessions.delete(sessionId);
+    hiddenPausedResidentSessions.delete(sessionId);
     clearTimer(sessionId);
     if (!inFlightPolls.has(sessionId)) {
-      void pollOnceWithMode(nodeId, sessionId, true);
+      const deferMs = options?.deferMs;
+      if (typeof deferMs === "number" && Number.isFinite(deferMs) && deferMs > 0) {
+        const gen = pollGeneration.get(sessionId) ?? 0;
+        scheduleNextPoll(nodeId, sessionId, deferMs, gen);
+      } else {
+        void pollOnceWithMode(nodeId, sessionId, true);
+      }
+    }
+  };
+
+  const onVisibilityChanged = (hidden: boolean): void => {
+    if (hidden) {
+      for (const [sid, pollNodeId] of pollingSessions.entries()) {
+        if (pausedSessions.has(sid)) continue;
+        if (
+          isSelfActiveNow(sid) ||
+          hasActiveSubagentChildren(sid) ||
+          pendingChildWakeupBySession.has(sid) ||
+          isInChildWakeupGrace(sid)
+        ) {
+          continue;
+        }
+        pollGeneration.set(sid, (pollGeneration.get(sid) ?? 0) + 1);
+        inFlightPolls.delete(sid);
+        pauseHiddenResidentSession(pollNodeId, sid);
+      }
+      return;
+    }
+
+    const toResume: Array<{ readonly sid: string; readonly nodeId: string }> = [];
+    for (const [sid, pausedNodeId] of [...hiddenPausedResidentSessions.entries()]) {
+      hiddenPausedResidentSessions.delete(sid);
+      const sess = state.sessions.find((s) => s.id === sid);
+      if (
+        !sess ||
+        sess.archived ||
+        (state.activeSessionId !== sid &&
+          !isSelfActiveNow(sid) &&
+          !hasActiveSubagentChildren(sid) &&
+          !pendingChildWakeupBySession.has(sid) &&
+          !isInChildWakeupGrace(sid))
+      ) {
+        stopPolling(sid);
+        continue;
+      }
+      toResume.push({ sid, nodeId: pausedNodeId });
+    }
+    for (const entry of toResume) {
+      if (pollingSessions.has(entry.sid)) {
+        startPolling(entry.nodeId, entry.sid);
+      }
+    }
+
+    const activeId = state.activeSessionId;
+    if (activeId && isAcpSessionId(activeId) && !isPolling(activeId)) {
+      const activeSess = state.sessions.find((s) => s.id === activeId);
+      if (
+        activeSess &&
+        !activeSess.archived &&
+        activeSess.hostId &&
+        !isHostUnavailableForPolling(activeSess.hostId)
+      ) {
+        startPolling(activeSess.hostId, activeId);
+      }
     }
   };
 
@@ -1697,7 +2092,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   };
 
   const isPolling = (sessionId: string): boolean =>
-    pollingSessions.has(sessionId) && !pausedSessions.has(sessionId);
+    pollingSessions.has(sessionId) &&
+    !pausedSessions.has(sessionId) &&
+    !hiddenPausedResidentSessions.has(sessionId);
 
   const resetSession = (sessionId: string): void => {
     stopPolling(sessionId);
@@ -1738,6 +2135,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   return {
     startPolling,
     stopPolling,
+    releaseFocus,
+    onVisibilityChanged,
     pollOnce,
     seedFromCache,
     resetSession,
@@ -1758,6 +2157,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       seededCacheBySession.clear();
       pollingSessions.clear();
       pausedSessions.clear();
+      hiddenPausedResidentSessions.clear();
+      hadActiveChildrenBySession.clear();
+      pendingChildWakeupBySession.clear();
+      childWakeupGraceUntilBySession.clear();
+      settledIdleResidentNotified.clear();
       consecutiveErrorsBySession.clear();
       inFlightPolls.clear();
       hydratedSessions.clear();

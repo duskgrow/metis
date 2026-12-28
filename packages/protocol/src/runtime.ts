@@ -561,8 +561,16 @@ export interface HostSessionSummary {
   readonly capabilities: HostRuntimeCapabilities
 }
 
+export interface HostSessionsListQuery {
+  readonly includeSidecar?: boolean
+  readonly afterCatalogSeq?: number
+  readonly waitMs?: number
+}
+
 export interface HostSessionsListResponse {
   readonly sessions: readonly HostSessionSummary[]
+  readonly catalogSeq?: number
+  readonly changed?: boolean
 }
 
 export interface HostCreateSessionRequest {

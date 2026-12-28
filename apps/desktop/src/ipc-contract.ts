@@ -636,6 +636,11 @@ export interface SessionDeleteRequest {
   readonly sessionId: string;
   readonly force?: boolean;
 }
+export interface RuntimeSessionsRequest extends NodeScopedRequest {
+  readonly includeSidecar?: boolean;
+  readonly afterCatalogSeq?: number;
+  readonly waitMs?: number;
+}
 export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
   readonly sinceSeq?: number;
   readonly limit?: number;
@@ -1439,7 +1444,7 @@ export interface MetisDesktopBridge {
       req: RuntimeAuthTerminalCancelRequest,
     ): Promise<IpcResult<HostAuthTerminalResponse>>;
     sessions(
-      req: NodeScopedRequest,
+      req: RuntimeSessionsRequest,
     ): Promise<IpcResult<HostSessionsListResponse>>;
     sessionEvents(
       req: RuntimeSessionEventsRequest,

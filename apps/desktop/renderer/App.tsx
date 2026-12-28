@@ -2774,6 +2774,53 @@ function DesktopWorkspace({
   const threadLinkedWorkHostState = threadLinkedWorkHostId
     ? snapshot.workByNode?.[threadLinkedWorkHostId]
     : undefined;
+  const threadLinkedWorkId = activeSessionLinkedWork?.id;
+  const threadLinkedWorkRevision = activeSessionLinkedWork?.revision;
+  const threadLinkedWorkStreamRev = threadLinkedWorkHostState?.streamRevision;
+  const prevThreadWorkSignalRef = useRef<{
+    readonly workKey: string;
+    readonly streamRev: number | undefined;
+    readonly workRev: number | undefined;
+  } | null>(null);
+  useEffect(() => {
+    if (canvasMode !== "session" || !threadLinkedWorkId) {
+      prevThreadWorkSignalRef.current = null;
+      return;
+    }
+    const workKey = `${threadLinkedWorkHostId ?? ""}:${threadLinkedWorkId}`;
+    const prev = prevThreadWorkSignalRef.current;
+    prevThreadWorkSignalRef.current = {
+      workKey,
+      streamRev: threadLinkedWorkStreamRev,
+      workRev: threadLinkedWorkRevision,
+    };
+    if (!prev || prev.workKey !== workKey) return;
+    const streamAdvanced =
+      threadLinkedWorkStreamRev !== undefined &&
+      threadLinkedWorkStreamRev !== prev.streamRev;
+    const workRevAdvanced =
+      threadLinkedWorkRevision !== undefined &&
+      threadLinkedWorkRevision !== prev.workRev;
+    if (!streamAdvanced && !workRevAdvanced) return;
+    const touched = threadLinkedWorkHostState?.lastTouchedWorkIds;
+    const touchesLinked =
+      workRevAdvanced ||
+      threadLinkedWorkHostState?.lastStreamResync === true ||
+      !touched ||
+      touched.length === 0 ||
+      touched.includes(threadLinkedWorkId);
+    if (touchesLinked) {
+      setThreadWorkDockRefreshSeq((n) => n + 1);
+    }
+  }, [
+    canvasMode,
+    threadLinkedWorkHostId,
+    threadLinkedWorkHostState?.lastStreamResync,
+    threadLinkedWorkHostState?.lastTouchedWorkIds,
+    threadLinkedWorkId,
+    threadLinkedWorkRevision,
+    threadLinkedWorkStreamRev,
+  ]);
   const threadLinkedWorkCard = useMemo<WorkGlassBoxCardDto | null>(() => {
     if (!activeSessionLinkedWork) return null;
     const existing =

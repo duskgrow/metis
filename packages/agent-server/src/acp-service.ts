@@ -113,7 +113,10 @@ import {
   MAX_HOST_RUNTIME_BODY_BYTES,
   toAcpHostSessionSummary,
 } from './host-runtime.ts'
-import { toHostSessionConfigOptions } from './host-runtime-events.ts'
+import {
+  mapAcpTrackedStateToHostState,
+  toHostSessionConfigOptions,
+} from './host-runtime-events.ts'
 import {
   sanitizeQuotaErrorMessage,
   toProviderQuotaSnapshot,
@@ -3293,6 +3296,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly lastQuotaProbeAt = new Map<string, number>()
   private quotaRevision = 0
   private readonly trackedSessions = new Map<string, TrackedSession>()
+  private readonly lastEmittedSubagentCatalogByKey = new Map<string, string>()
   private readonly hotSessionLru = new Set<string>()
   private readonly eventsLoadInFlight = new Map<string, Promise<TrackedSession | undefined>>()
   private readonly agyParentNeedsCorrelation = new Set<string>()
@@ -5576,6 +5580,29 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     })
   }
 
+  private notifyCatalogSessionState(tracked: TrackedSession): boolean {
+    return this.eventBus.notifySessionStateIfChanged(
+      tracked.sessionId,
+      mapAcpTrackedStateToHostState(tracked.state, tracked.archived),
+    )
+  }
+
+  private notifyCatalogSessionMutated(tracked: TrackedSession): void {
+    if (!this.notifyCatalogSessionState(tracked)) {
+      this.eventBus.notifyCatalog(tracked.sessionId)
+    }
+  }
+
+  private clearSubagentCatalogKeysForSession(sessionId: string): void {
+    const prefix = `${sessionId}\u0000`
+    const suffix = `\u0000${sessionId}`
+    for (const key of this.lastEmittedSubagentCatalogByKey.keys()) {
+      if (key.startsWith(prefix) || key.endsWith(suffix)) {
+        this.lastEmittedSubagentCatalogByKey.delete(key)
+      }
+    }
+  }
+
   async reapIdleSessions(): Promise<string[]> {
     const reaped = await this.supervisor.reapIdleSessions()
     for (const key of reaped) {
@@ -5585,6 +5612,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_reaped' })
       if (tracked.activePrompts === 0) {
         tracked.state = 'idle'
+        this.notifyCatalogSessionState(tracked)
       }
       this.flushSessionNow(tracked)
       this.eventBus.notify(key)
@@ -5978,6 +6006,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
       this.eventBus.notify(sessionKey)
+      this.notifyCatalogSessionMutated(tracked)
       return this.toSessionSummary(tracked)
     } catch (err) {
       if (compiledAgyRole) {
@@ -6152,6 +6181,33 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!childId) return
     const ts = this.now()
     const trackedChild = this.trackedSessions.get(childId)
+    const existingChildren = parent.subagentChildren ?? []
+    const prevChildEntry = existingChildren.find((c) => c.id === childId)
+    const subagentCatalogKey = `${parent.sessionId}\u0000${childId}`
+    const prevCatalogSig = this.lastEmittedSubagentCatalogByKey.get(subagentCatalogKey)
+    const nextStateSig =
+      typeof input.state === 'string' ? input.state.trim().toLowerCase() : ''
+    const nextTitleSig =
+      optStr(input.title) ??
+      trackedChild?.subagentLabel ??
+      trackedChild?.title ??
+      prevChildEntry?.label ??
+      ''
+    const nextCatalogSig = `${nextStateSig}\u0000${nextTitleSig}`
+    const subagentCatalogChanged =
+      (prevChildEntry === undefined && prevCatalogSig === undefined) ||
+      prevCatalogSig !== nextCatalogSig
+    if (
+      prevCatalogSig === undefined &&
+      this.lastEmittedSubagentCatalogByKey.size >= 2048
+    ) {
+      const oldestKey = this.lastEmittedSubagentCatalogByKey.keys().next().value
+      if (oldestKey !== undefined) {
+        this.lastEmittedSubagentCatalogByKey.delete(oldestKey)
+      }
+    }
+    this.lastEmittedSubagentCatalogByKey.set(subagentCatalogKey, nextCatalogSig)
+
     if (trackedChild) {
       this.upsertParentSubagentChild(parent, trackedChild)
     } else {
@@ -6214,6 +6270,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       false,
     )
     this.flushSessionNow(parent)
+    if (subagentCatalogChanged) {
+      this.eventBus.notifyCatalog(parent.sessionId)
+    }
   }
 
   async readSessionArtifact(
@@ -6494,6 +6553,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, 'running', promptStartTs)
     }
     this.eventBus.notify(params.sessionId)
+    this.notifyCatalogSessionState(tracked)
     const forwardInternalOpts =
       allowInitialDelegatedPrompt || internalOpts
         ? {
@@ -6548,6 +6608,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             current.subagentTiming = updateSubagentTiming(current.subagentTiming, 'idle', this.now())
           }
           this.eventBus.notify(params.sessionId)
+          this.notifyCatalogSessionState(current)
         }
         this.flushSessionNow(current)
       })
@@ -6918,6 +6979,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       const turnStartSeq = tracked.nextSeq
       tracked.state = 'running'
+      this.notifyCatalogSessionState(tracked)
       this.appendTrackedEvent(
         tracked,
         {
@@ -7068,6 +7130,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               e.seq >= turnStartSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
           )
           tracked.state = 'idle'
+          this.notifyCatalogSessionState(tracked)
           if (!alreadyEmittedIdle) {
             this.appendTrackedEvent(
               tracked,
@@ -7257,6 +7320,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.ensureEnginePermissionBaseline(tracked)
     this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(sessionId)
+    this.eventBus.notifyCatalog(sessionId)
     return this.toSessionSummary(tracked)
   }
 
@@ -7325,6 +7389,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.lastActivityMs = this.now()
     this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(params.sessionId)
+    this.eventBus.notifyCatalog(params.sessionId)
     return tracked.configOptions
   }
 
@@ -7571,6 +7636,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (toParent && movedChildIds.size > 0) {
       this.flushSessionMetadataOnly(toParent)
       this.eventBus.notify(toParentId)
+      this.eventBus.notifyCatalog(toParentId)
     }
 
     return movedChildIds.size
@@ -7629,6 +7695,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       this.flushSessionMetadataOnly(entry)
       this.eventBus.notify(id)
+      this.notifyCatalogSessionMutated(entry)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
@@ -7659,6 +7726,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.state = tracked.origin === 'subagent' && tracked.state === 'error' ? 'error' : 'idle'
     this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(sessionId)
+    this.notifyCatalogSessionMutated(tracked)
 
     for (const descId of descendantIds) {
       const desc = this.trackedSessions.get(descId)
@@ -7668,6 +7736,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       desc.state = desc.state === 'error' ? 'error' : 'idle'
       this.flushSessionMetadataOnly(desc)
       this.eventBus.notify(descId)
+      this.notifyCatalogSessionMutated(desc)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
@@ -7734,7 +7803,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.agyChildHydration.delete(id)
       this.agyChildHydrateInFlight.delete(id)
       this.trackedSessions.delete(id)
+      this.clearSubagentCatalogKeysForSession(id)
       this.eventBus.notify(id)
+      this.eventBus.forgetSessionCatalogState(id)
       try {
         await this.supervisor.closeSession(id)
       } catch {
@@ -8117,6 +8188,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       this.flushSessionNow(forkedTracked)
       this.eventBus.notify(newSessionId)
+      this.notifyCatalogSessionMutated(forkedTracked)
     } catch (err) {
       if (compiledAgyRole) {
         compiledAgyRole.cleanupSessionPolicy(result.sessionId)
@@ -8249,6 +8321,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
       this.flushSessionNow(tracked)
       this.eventBus.notify(sessionId)
+      this.notifyCatalogSessionState(tracked)
 
       const rewindsFiles =
         result.rewindsFiles !== undefined
@@ -8279,6 +8352,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     // Phase 1 (P0-7): 100% synchronous BEFORE first await so even non-awaited callers
     // immediately stop timers, flush dirty sessions, and release SQLite file handles.
     this.disposed = true
+    this.lastEmittedSubagentCatalogByKey.clear()
     this.eventBus.dispose()
     if (this.idleTimer) clearInterval(this.idleTimer)
     if (this.startupQuotaWarmupTimer) {
@@ -8824,6 +8898,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     let child: TrackedSession
     const isNew = !existing
     const prevState = existing?.state
+    const prevTitle = existing?.title
+    const prevLabel = existing?.subagentLabel
+    const prevName = existing?.subagentName
     if (!existing) {
       const initialModel = payloadModel ?? parent.model
       const initialThoughtLevel =
@@ -8941,6 +9018,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     this.upsertParentSubagentChild(parent, child)
     this.eventBus.notify(child.sessionId)
+    const stateNotified = this.notifyCatalogSessionState(child)
+    if (
+      !stateNotified &&
+      (isNew ||
+        prevTitle !== child.title ||
+        prevLabel !== child.subagentLabel ||
+        prevName !== child.subagentName)
+    ) {
+      this.eventBus.notifyCatalog(parent.sessionId)
+    }
     const settled = nextState === 'idle' || nextState === 'error'
     if (isNew || (prevState !== nextState && settled)) {
       this.flushSessionNow(child)
@@ -9202,6 +9289,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         } else if (snap.state === 'running') {
           this.scheduleSessionFlush(child.sessionId)
         }
+        if (isNew || stateChanged || labelChanged) {
+          if (!this.notifyCatalogSessionState(child)) {
+            this.eventBus.notifyCatalog(currentParent.sessionId)
+          }
+        } else if (catalogChanged) {
+          this.eventBus.notifyCatalog(currentParent.sessionId)
+        }
       }
 
       if (!currentParent.eventsLoaded) {
@@ -9435,6 +9529,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
                 ? 'error'
                 : event.state
           tracked.state = nextState
+          this.notifyCatalogSessionState(tracked)
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, nextState, ts, {
             stopReason: event.stopReason,
           })
@@ -9478,6 +9573,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             tracked.pendingPermissions.size > 0 || tracked.pendingElicitations.size > 0
           if (event.state !== 'running' || !hasPendingInteraction) {
             tracked.state = event.state
+            this.notifyCatalogSessionState(tracked)
           }
           if (event.state === 'idle') {
             flushImmediately = true
@@ -9529,11 +9625,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
         break
       case 'config_options': {
+        const prevModel = tracked.model
+        const prevThoughtLevel = tracked.thoughtLevel
+        const prevMode = tracked.mode
+        const prevConfigJson = JSON.stringify(tracked.configOptions)
         tracked.configOptions = event.options
         this.syncDerivedConfigMeta(tracked)
         const driver = this.getDriver(tracked.driverId)
         if (driver) {
           this.backfillEngineCatalogFromConfigOptions(driver, event.options)
+        }
+        if (
+          prevModel !== tracked.model ||
+          prevThoughtLevel !== tracked.thoughtLevel ||
+          prevMode !== tracked.mode ||
+          prevConfigJson !== JSON.stringify(tracked.configOptions)
+        ) {
+          this.eventBus.notifyCatalog(tracked.sessionId)
         }
         flushImmediately = true
         break
@@ -9780,6 +9888,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       case 'session_info':
         if (event.title) {
+          const titleChanged = tracked.title !== event.title
           tracked.title = event.title
           if (tracked.origin === 'subagent' && tracked.parentSessionId) {
             const parent = this.trackedSessions.get(tracked.parentSessionId)
@@ -9787,6 +9896,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               this.eventBus.notify(parent.sessionId)
               this.scheduleSessionFlush(parent.sessionId)
             }
+          }
+          if (titleChanged) {
+            this.eventBus.notifyCatalog(tracked.sessionId)
           }
           flushImmediately = true
         }
@@ -10674,6 +10786,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     } else {
       tracked.state = 'requires_action'
     }
+    this.notifyCatalogSessionState(tracked)
     return new Promise<AcpPermissionResponse>((resolve) => {
       tracked.pendingPermissions.set(requestId, {
         view,
@@ -10746,6 +10859,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (tracked.origin === 'subagent') {
       tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
     }
+    this.notifyCatalogSessionState(tracked)
 
     this.appendTrackedEvent(
       tracked,
@@ -10794,6 +10908,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (tracked.origin === 'subagent') {
       tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
     }
+    this.notifyCatalogSessionState(tracked)
     if (tracked.state === 'idle') {
       this.drainPromptQueueIfIdle(tracked)
     }

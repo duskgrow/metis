@@ -10,6 +10,7 @@ import type { ManagedChildProcess } from '@metis/acp-runtime'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_ROUTES,
+  DEFAULT_SESSION_CATALOG_COALESCE_MS,
   MAX_SESSION_EVENTS_WAIT_MS,
   MetisAcpService,
   MetisHostRuntime,
@@ -309,6 +310,168 @@ describe('SessionEventBus', () => {
         ...base,
         subagentChildren: [{ id: 'sub-1', mode: 'one-shot', state: 'idle' }],
       }),
+    )
+  })
+
+  it('isolates high-frequency notify(sid) from catalogSeq and waitForCatalogChange', async () => {
+    const fake = createFakeTimerHarness()
+    const bus = new SessionEventBus({
+      defaultCoalesceMs: 0,
+      setTimeout: (fn, ms) => fake.setTimeout(fn, ms),
+      clearTimeout: (h) => fake.clearTimeout(h),
+    })
+
+    const initialSeq = bus.getCatalogSeq()
+    assert.equal(initialSeq, 1)
+
+    let catalogResolved = false
+    const catalogWait = bus
+      .waitForCatalogChange({ afterCatalogSeq: initialSeq, waitMs: 10_000 })
+      .then((res) => {
+        catalogResolved = true
+        return res
+      })
+    assert.equal(bus.pendingCatalogWaiterCount(), 1)
+
+    for (let i = 0; i < 100; i += 1) {
+      bus.notify('sess-stream')
+    }
+    await Promise.resolve()
+    assert.equal(bus.getCatalogSeq(), initialSeq)
+    assert.equal(catalogResolved, false)
+    assert.equal(bus.pendingCatalogWaiterCount(), 1)
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 0)
+
+    const waitTimer = fake.activeTimers().find((t) => t.delayMs === 10_000)
+    assert.ok(waitTimer)
+    fake.fire(waitTimer)
+    assert.deepEqual(await catalogWait, { result: 'timeout', catalogSeq: initialSeq })
+    assert.equal(fake.activeTimers().length, 0)
+  })
+
+  it('dedupes notifySessionStateIfChanged, forgets on delete, and FIFO-evicts at 2048 entries', () => {
+    const bus = new SessionEventBus()
+    const seq0 = bus.getCatalogSeq()
+
+    assert.equal(bus.notifySessionStateIfChanged('s1', 'running'), true)
+    assert.equal(bus.getCatalogSeq(), seq0 + 1)
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(bus.notifySessionStateIfChanged('s1', 'running'), false)
+    }
+    assert.equal(bus.getCatalogSeq(), seq0 + 1)
+
+    assert.equal(bus.notifySessionStateIfChanged('s1', 'idle'), true)
+    assert.equal(bus.getCatalogSeq(), seq0 + 2)
+    assert.equal(bus.notifySessionStateIfChanged('s1', 'IDLE'), false)
+    assert.equal(bus.getCatalogSeq(), seq0 + 2)
+
+    bus.forgetSessionCatalogState('s1')
+    assert.equal(bus.getCatalogSeq(), seq0 + 3)
+    assert.equal(bus.notifySessionStateIfChanged('s1', 'idle'), true)
+    assert.equal(bus.getCatalogSeq(), seq0 + 4)
+
+    // Bounded cap 2048 FIFO eviction: inserting 2048 more distinct sessions evicts 's1'
+    for (let i = 0; i < 2048; i += 1) {
+      assert.equal(bus.notifySessionStateIfChanged(`cap-${i}`, 'idle'), true)
+    }
+    // 's1' was evicted -> reporting 'idle' again treats it as a new state entry
+    assert.equal(bus.notifySessionStateIfChanged('s1', 'idle'), true)
+    // 'cap-0' was evicted when 's1' was re-inserted -> 'cap-1' is still cached
+    assert.equal(bus.notifySessionStateIfChanged('cap-1', 'idle'), false)
+    assert.equal(bus.notifySessionStateIfChanged('cap-0', 'idle'), true)
+  })
+
+  it('micro-batches concurrent notifyCatalog bursts over DEFAULT_SESSION_CATALOG_COALESCE_MS (150ms)', async () => {
+    assert.equal(DEFAULT_SESSION_CATALOG_COALESCE_MS, 150)
+    const fake = createFakeTimerHarness()
+    const bus = new SessionEventBus({
+      setTimeout: (fn, ms) => fake.setTimeout(fn, ms),
+      clearTimeout: (h) => fake.clearTimeout(h),
+    })
+
+    const startSeq = bus.getCatalogSeq()
+    const w1 = bus.waitForCatalogChange({ afterCatalogSeq: startSeq, waitMs: 25_000 })
+    const w2 = bus.waitForCatalogChange({ afterCatalogSeq: startSeq, waitMs: 25_000 })
+    assert.equal(bus.pendingCatalogWaiterCount(), 2)
+
+    // Simulate spawning 4 subagents concurrently within the 150ms micro-batch window
+    bus.notifyCatalog('sub-1')
+    bus.notifyCatalog('sub-2')
+    bus.notifyCatalog('sub-3')
+    bus.notifyCatalog('sub-4')
+    assert.equal(bus.getCatalogSeq(), startSeq + 4)
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 1)
+
+    const coalesceTimer = fake.activeTimers().find((t) => t.delayMs === 150)
+    assert.ok(coalesceTimer, 'expected a single 150ms catalog coalesce timer')
+
+    fake.fire(coalesceTimer)
+    const results = await Promise.all([w1, w2])
+    assert.deepEqual(results, [
+      { result: 'notified', catalogSeq: startSeq + 4 },
+      { result: 'notified', catalogSeq: startSeq + 4 },
+    ])
+    assert.equal(bus.pendingCatalogWaiterCount(), 0)
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 0)
+    assert.equal(fake.activeTimers().length, 0)
+  })
+
+  it('wakes waitForCatalogChange immediately when afterCatalogSeq > currentCatalogSeq (server restart regression)', async () => {
+    const fake = createFakeTimerHarness()
+    const bus = new SessionEventBus({
+      setTimeout: (fn, ms) => fake.setTimeout(fn, ms),
+      clearTimeout: (h) => fake.clearTimeout(h),
+    })
+
+    assert.equal(bus.getCatalogSeq(), 1)
+    const res = await bus.waitForCatalogChange({ afterCatalogSeq: 42, waitMs: 25_000 })
+    assert.deepEqual(res, { result: 'notified', catalogSeq: 1 })
+    assert.equal(bus.pendingCatalogWaiterCount(), 0)
+    assert.equal(fake.activeTimers().length, 0)
+  })
+
+  it('cleans up catalog waiters and timers with zero leaks on AbortSignal and dispose()', async () => {
+    const fake = createFakeTimerHarness()
+    const bus = new SessionEventBus({
+      setTimeout: (fn, ms) => fake.setTimeout(fn, ms),
+      clearTimeout: (h) => fake.clearTimeout(h),
+    })
+
+    // 1. Abort mid-wait cancels both wait timer and pending 150ms catalog coalesce timer
+    const ac = new AbortController()
+    const seq1 = bus.getCatalogSeq()
+    const abortedWait = bus.waitForCatalogChange({
+      afterCatalogSeq: seq1,
+      waitMs: 15_000,
+      signal: ac.signal,
+    })
+    bus.notifyCatalog('sess-a')
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 1)
+    ac.abort()
+    const abortOutcome = await abortedWait
+    assert.equal(abortOutcome.result, 'aborted')
+    assert.equal(bus.pendingCatalogWaiterCount(), 0)
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 0)
+    assert.equal(fake.activeTimers().length, 0)
+
+    // 2. dispose() settles all catalog waiters with 'aborted', clears timers and state cache
+    const seq2 = bus.getCatalogSeq()
+    const d1 = bus.waitForCatalogChange({ afterCatalogSeq: seq2, waitMs: 20_000 })
+    const d2 = bus.waitForCatalogChange({ afterCatalogSeq: seq2, waitMs: 20_000 })
+    bus.notifySessionStateIfChanged('sess-b', 'running')
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 1)
+    bus.dispose()
+    const disposedResults = await Promise.all([d1, d2])
+    assert.deepEqual(
+      disposedResults.map((r) => r.result),
+      ['aborted', 'aborted'],
+    )
+    assert.equal(bus.pendingCatalogWaiterCount(), 0)
+    assert.equal(bus.pendingCatalogCoalesceTimerCount(), 0)
+    assert.equal(fake.activeTimers().length, 0)
+    assert.equal(
+      (await bus.waitForCatalogChange({ afterCatalogSeq: 0, waitMs: 5_000 })).result,
+      'aborted',
     )
   })
 })

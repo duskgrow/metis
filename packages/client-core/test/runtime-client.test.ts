@@ -4475,4 +4475,75 @@ describe('FastModel runtime client methods and sidecar origin support', () => {
       /workId must be a non-empty string/,
     )
   })
+
+  it('encodes listSessions catalog cursor query params, forwards AbortSignal, parses catalogSeq/changed, and rejects invalid negative numbers', async () => {
+    const calls: Array<{ path: string; init?: RequestInit }> = []
+    let nextResponse: Record<string, unknown> = {
+      sessions: [
+        {
+          sessionId: 'sess-cat-1',
+          engineId: 'acp:agy',
+          protocol: 'acp',
+          cwd: '/repo/metis',
+          state: 'idle',
+          archived: false,
+          capabilities: {},
+        },
+      ],
+      catalogSeq: 17,
+      changed: true,
+    }
+    const transport: RuntimeJsonTransport = {
+      async fetchJson(path: string, init?: RequestInit) {
+        calls.push({ path, init })
+        return nextResponse
+      },
+    }
+
+    const client = createMetisRuntimeClient(transport)
+    const ac = new AbortController()
+    const withCatalog = await client.listSessions(
+      { includeSidecar: true, afterCatalogSeq: 12, waitMs: 25_000 },
+      { signal: ac.signal },
+    )
+    assert.equal(
+      calls[0]?.path,
+      '/api/metis/sessions?includeSidecar=1&afterCatalogSeq=12&waitMs=25000',
+    )
+    assert.equal(calls[0]?.init?.signal, ac.signal)
+    assert.equal(withCatalog.catalogSeq, 17)
+    assert.equal(withCatalog.changed, true)
+    assert.equal(withCatalog.sessions.length, 1)
+
+    // waitMs: 0 omits waitMs while preserving afterCatalogSeq: 0
+    await client.listSessions({ afterCatalogSeq: 0, waitMs: 0 })
+    assert.equal(calls[1]?.path, '/api/metis/sessions?afterCatalogSeq=0')
+
+    // Legacy response without catalogSeq or changed preserves undefined fields
+    nextResponse = { sessions: [] }
+    const legacy = await client.listSessions()
+    assert.equal(calls[2]?.path, '/api/metis/sessions')
+    assert.equal(calls[2]?.init, undefined)
+    assert.equal(legacy.catalogSeq, undefined)
+    assert.equal(legacy.changed, undefined)
+
+    // Invalid negative / non-integer values are rejected before hitting transport
+    await assert.rejects(
+      () => client.listSessions({ afterCatalogSeq: -1 }),
+      /afterCatalogSeq must be a non-negative integer/,
+    )
+    await assert.rejects(
+      () => client.listSessions({ afterCatalogSeq: 1.5 }),
+      /afterCatalogSeq must be a non-negative integer/,
+    )
+    await assert.rejects(
+      () => client.listSessions({ waitMs: -500 }),
+      /waitMs must be a non-negative integer/,
+    )
+    await assert.rejects(
+      () => client.listSessions({ waitMs: 12.34 }),
+      /waitMs must be a non-negative integer/,
+    )
+    assert.equal(calls.length, 3)
+  })
 })

@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto'
 
 export const MAX_SESSION_EVENTS_WAIT_MS = 25_000
 export const DEFAULT_SESSION_EVENT_COALESCE_MS = 40
+export const DEFAULT_SESSION_CATALOG_COALESCE_MS = 150
+
+const MAX_CATALOG_STATE_CACHE_ENTRIES = 2048
 
 export interface SessionMetaVersionInput {
   readonly state?: string
@@ -190,6 +193,8 @@ export interface SessionEventBusTimerHandle {
 export interface SessionEventBusOptions {
   /** Default micro-batch coalesce window in ms before waking waiters (default: `40`). */
   readonly defaultCoalesceMs?: number
+  /** Default micro-batch coalesce window in ms before waking catalog waiters (default: `150`). */
+  readonly defaultCatalogCoalesceMs?: number
   /** Injectable timer scheduler for deterministic unit testing. */
   readonly setTimeout?: (fn: () => void, ms: number) => unknown
   /** Injectable timer canceller paired with `setTimeout`. */
@@ -205,7 +210,29 @@ export interface WaitForSessionChangeOptions {
   readonly signal?: AbortSignal
 }
 
+export interface WaitForCatalogChangeOptions {
+  /** Client's last observed catalog sequence number. */
+  readonly afterCatalogSeq: number
+  /** Maximum wait window in ms (values `<= 0` resolve `'timeout'` immediately if unchanged). */
+  readonly waitMs: number
+  /** Optional per-waiter coalesce window in ms (defaults to bus `defaultCatalogCoalesceMs`). */
+  readonly coalesceMs?: number
+  /** Optional abort signal to wake immediately with `'aborted'` on disconnect/cancellation. */
+  readonly signal?: AbortSignal
+}
+
+export interface WaitForCatalogChangeResult {
+  readonly result: SessionEventWaitResult
+  readonly catalogSeq: number
+}
+
 interface WaiterEntry {
+  readonly coalesceMs: number
+  readonly settle: (result: SessionEventWaitResult) => void
+}
+
+interface CatalogWaiterEntry {
+  readonly afterCatalogSeq: number
   readonly coalesceMs: number
   readonly settle: (result: SessionEventWaitResult) => void
 }
@@ -242,17 +269,26 @@ function unrefTimer(handle: unknown): void {
  */
 export class SessionEventBus {
   private readonly defaultCoalesceMs: number
+  private readonly defaultCatalogCoalesceMs: number
   private readonly scheduleTimeout: (fn: () => void, ms: number) => unknown
   private readonly cancelTimeout: (handle: unknown) => void
   private readonly waiters = new Map<string, Set<WaiterEntry>>()
   private readonly coalesceTimers = new Map<string, unknown>()
   private readonly listeners = new Set<(sessionId: string) => void>()
+  private catalogSeq = 1
+  private readonly catalogWaiters = new Set<CatalogWaiterEntry>()
+  private catalogCoalesceTimer: unknown | null = null
+  private readonly lastCatalogStateBySession = new Map<string, string>()
   private disposed = false
 
   constructor(options: SessionEventBusOptions = {}) {
     this.defaultCoalesceMs = normalizeCoalesceMs(
       options.defaultCoalesceMs,
       DEFAULT_SESSION_EVENT_COALESCE_MS,
+    )
+    this.defaultCatalogCoalesceMs = normalizeCoalesceMs(
+      options.defaultCatalogCoalesceMs,
+      DEFAULT_SESSION_CATALOG_COALESCE_MS,
     )
     this.scheduleTimeout =
       options.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms))
@@ -399,7 +435,155 @@ export class SessionEventBus {
     })
   }
 
-  /** Number of currently pending waiters (optionally scoped to one `sessionId`). */
+  /** Return the current monotonic in-process session catalog sequence number. */
+  getCatalogSeq(): number {
+    return this.catalogSeq
+  }
+
+  /**
+   * Advance the low-frequency session catalog sequence and schedule a micro-batched
+   * wakeup for catalog long-poll waiters. Must NEVER be called on streaming token deltas.
+   */
+  notifyCatalog(_sessionId?: string): number {
+    if (this.disposed) return this.catalogSeq
+    this.catalogSeq += 1
+    const currentSeq = this.catalogSeq
+    if (this.catalogWaiters.size === 0) return currentSeq
+
+    let effectiveCoalesceMs = Number.POSITIVE_INFINITY
+    let hasEligibleWaiter = false
+    for (const entry of this.catalogWaiters) {
+      if (currentSeq !== entry.afterCatalogSeq) {
+        hasEligibleWaiter = true
+        if (entry.coalesceMs < effectiveCoalesceMs) {
+          effectiveCoalesceMs = entry.coalesceMs
+        }
+      }
+    }
+    if (!hasEligibleWaiter) return currentSeq
+
+    if (effectiveCoalesceMs <= 0) {
+      this.flushCatalogWaiters('notified')
+      return currentSeq
+    }
+
+    if (this.catalogCoalesceTimer !== null) {
+      return currentSeq
+    }
+
+    const timer = this.scheduleTimeout(() => {
+      this.catalogCoalesceTimer = null
+      this.flushCatalogWaiters('notified')
+    }, effectiveCoalesceMs)
+    unrefTimer(timer)
+    this.catalogCoalesceTimer = timer
+    return currentSeq
+  }
+
+  /**
+   * Advance `catalogSeq` only when `sessionId`'s normalized host state actually
+   * transitions from its last recorded catalog state (dedupes repeated same-state events).
+   */
+  notifySessionStateIfChanged(sessionId: string, state: string | undefined): boolean {
+    if (this.disposed) return false
+    const key = sessionId.trim()
+    if (!key) return false
+    const normalized = typeof state === 'string' ? state.trim().toLowerCase() : ''
+    if (!normalized) return false
+    const prev = this.lastCatalogStateBySession.get(key)
+    if (prev === normalized) return false
+    if (prev === undefined && this.lastCatalogStateBySession.size >= MAX_CATALOG_STATE_CACHE_ENTRIES) {
+      const oldestKey = this.lastCatalogStateBySession.keys().next().value
+      if (oldestKey !== undefined) {
+        this.lastCatalogStateBySession.delete(oldestKey)
+      }
+    }
+    this.lastCatalogStateBySession.set(key, normalized)
+    this.notifyCatalog(key)
+    return true
+  }
+
+  /** Remove cached catalog state for a deleted session and advance `catalogSeq`. */
+  forgetSessionCatalogState(sessionId: string): void {
+    if (this.disposed) return
+    const key = sessionId.trim()
+    if (!key) return
+    this.lastCatalogStateBySession.delete(key)
+    this.notifyCatalog(key)
+  }
+
+  /**
+   * Wait for the low-frequency session catalog cursor to differ from `afterCatalogSeq`.
+   * Uses `!==` (not `>`) so clients reconnecting after a server restart with a higher stale
+   * cursor wake immediately instead of hanging for the full `waitMs` window.
+   */
+  waitForCatalogChange(opts: WaitForCatalogChangeOptions): Promise<WaitForCatalogChangeResult> {
+    if (this.disposed || opts.signal?.aborted) {
+      return Promise.resolve({ result: 'aborted', catalogSeq: this.catalogSeq })
+    }
+    if (this.catalogSeq !== opts.afterCatalogSeq) {
+      return Promise.resolve({ result: 'notified', catalogSeq: this.catalogSeq })
+    }
+    const waitMs =
+      typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs)
+        ? Math.floor(opts.waitMs)
+        : 0
+    if (waitMs <= 0) {
+      return Promise.resolve({ result: 'timeout', catalogSeq: this.catalogSeq })
+    }
+    const coalesceMs = normalizeCoalesceMs(opts.coalesceMs, this.defaultCatalogCoalesceMs)
+
+    return new Promise<WaitForCatalogChangeResult>((resolve) => {
+      let settled = false
+      let waitTimer: unknown = null
+      let entry!: CatalogWaiterEntry
+
+      const cleanup = (): void => {
+        if (waitTimer !== null) {
+          const t = waitTimer
+          waitTimer = null
+          this.cancelTimeout(t)
+        }
+        if (opts.signal && onAbort) {
+          opts.signal.removeEventListener('abort', onAbort)
+        }
+        this.catalogWaiters.delete(entry)
+        if (this.catalogWaiters.size === 0) {
+          this.clearCatalogCoalesceTimer()
+        }
+      }
+
+      const settle = (result: SessionEventWaitResult): void => {
+        if (settled) return
+        settled = true
+        try {
+          cleanup()
+        } finally {
+          resolve({ result, catalogSeq: this.catalogSeq })
+        }
+      }
+
+      const onAbort = opts.signal ? (): void => settle('aborted') : undefined
+      entry = { afterCatalogSeq: opts.afterCatalogSeq, coalesceMs, settle }
+      this.catalogWaiters.add(entry)
+
+      if (opts.signal && onAbort) {
+        opts.signal.addEventListener('abort', onAbort, { once: true })
+        if (opts.signal.aborted) {
+          settle('aborted')
+          return
+        }
+      }
+
+      waitTimer = this.scheduleTimeout(() => {
+        waitTimer = null
+        settle('timeout')
+      }, waitMs)
+      unrefTimer(waitTimer)
+    })
+  }
+
+  /** Number of currently pending per-session waiters (optionally scoped to one `sessionId`). */
   pendingWaiterCount(sessionId?: string): number {
     if (sessionId !== undefined) {
       return this.waiters.get(sessionId.trim())?.size ?? 0
@@ -411,9 +595,19 @@ export class SessionEventBus {
     return total
   }
 
-  /** Number of active micro-batch coalesce timers. */
+  /** Number of currently pending catalog waiters. */
+  pendingCatalogWaiterCount(): number {
+    return this.catalogWaiters.size
+  }
+
+  /** Number of active per-session micro-batch coalesce timers. */
   pendingCoalesceTimerCount(): number {
     return this.coalesceTimers.size
+  }
+
+  /** Number of active catalog micro-batch coalesce timers (0 or 1). */
+  pendingCatalogCoalesceTimerCount(): number {
+    return this.catalogCoalesceTimer !== null ? 1 : 0
   }
 
   /** Abort all active waiters and clear all internal timers, listeners, and maps. */
@@ -426,6 +620,8 @@ export class SessionEventBus {
       this.cancelTimeout(timer)
     }
     this.coalesceTimers.clear()
+    this.clearCatalogCoalesceTimer()
+    this.lastCatalogStateBySession.clear()
 
     const allWaiters: WaiterEntry[] = []
     for (const set of this.waiters.values()) {
@@ -435,7 +631,13 @@ export class SessionEventBus {
     }
     this.waiters.clear()
 
+    const allCatalogWaiters = [...this.catalogWaiters]
+    this.catalogWaiters.clear()
+
     for (const entry of allWaiters) {
+      entry.settle('aborted')
+    }
+    for (const entry of allCatalogWaiters) {
       entry.settle('aborted')
     }
   }
@@ -448,6 +650,14 @@ export class SessionEventBus {
     }
   }
 
+  private clearCatalogCoalesceTimer(): void {
+    if (this.catalogCoalesceTimer !== null) {
+      const timer = this.catalogCoalesceTimer
+      this.catalogCoalesceTimer = null
+      this.cancelTimeout(timer)
+    }
+  }
+
   private flushSession(key: string, result: SessionEventWaitResult): void {
     this.clearCoalesceTimer(key)
     const set = this.waiters.get(key)
@@ -455,6 +665,23 @@ export class SessionEventBus {
     const entries = [...set]
     this.waiters.delete(key)
     for (const entry of entries) {
+      entry.settle(result)
+    }
+  }
+
+  private flushCatalogWaiters(result: SessionEventWaitResult): void {
+    this.clearCatalogCoalesceTimer()
+    if (this.catalogWaiters.size === 0) return
+    const entriesToWake: CatalogWaiterEntry[] = []
+    for (const entry of this.catalogWaiters) {
+      if (result !== 'notified' || this.catalogSeq !== entry.afterCatalogSeq) {
+        entriesToWake.push(entry)
+      }
+    }
+    for (const entry of entriesToWake) {
+      this.catalogWaiters.delete(entry)
+    }
+    for (const entry of entriesToWake) {
       entry.settle(result)
     }
   }

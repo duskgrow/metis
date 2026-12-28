@@ -157,12 +157,22 @@ import type { NodeWaterfallRegistry } from "./node-rpc-waterfall.js";
 export { toNodeRpcError } from "./node-rpc-helpers.js";
 
 const activeWorkStreamPolls = new Map<string, AbortController>();
+const activeSessionCatalogPolls = new Map<string, AbortController>();
 
 /** Aborts any in-flight `work:stream` long-poll for the given nodeId (used on disconnect/dispose). */
 export function abortWorkStreamPoll(nodeId: string): void {
   const active = activeWorkStreamPolls.get(nodeId);
   if (active) {
     activeWorkStreamPolls.delete(nodeId);
+    active.abort();
+  }
+}
+
+/** Aborts any in-flight `runtime:sessions` catalog long-poll for the given nodeId (used on disconnect/dispose). */
+export function abortSessionCatalogPoll(nodeId: string): void {
+  const active = activeSessionCatalogPolls.get(nodeId);
+  if (active) {
+    activeSessionCatalogPolls.delete(nodeId);
     active.abort();
   }
 }
@@ -3561,14 +3571,58 @@ export async function dispatchNodeRpc(
         }
       }
       case "runtime:sessions": {
+        const includeSidecar = p.includeSidecar === true;
+        const afterCatalogSeq = parseIntOpt(p.afterCatalogSeq);
+        const waitMs = parseIntOpt(p.waitMs);
+        const isLongPoll = waitMs !== undefined && waitMs > 0;
+        const hasQuery =
+          includeSidecar || afterCatalogSeq !== undefined || isLongPoll;
+        const query = hasQuery
+          ? {
+              ...(includeSidecar ? { includeSidecar: true } : {}),
+              ...(afterCatalogSeq !== undefined ? { afterCatalogSeq } : {}),
+              ...(isLongPoll ? { waitMs } : {}),
+            }
+          : undefined;
+        const nodeId = handle.nodeId;
+        let controller: AbortController | undefined;
+        if (isLongPoll) {
+          const prevController = activeSessionCatalogPolls.get(nodeId);
+          if (prevController) {
+            prevController.abort();
+          }
+          controller = new AbortController();
+          activeSessionCatalogPolls.set(nodeId, controller);
+        }
         try {
           const runtimeClient = createHandleRuntimeClient(handle);
-          return ok(await runtimeClient.listSessions());
+          return ok(
+            await runtimeClient.listSessions(
+              query,
+              controller ? { signal: controller.signal } : undefined,
+            ),
+          );
         } catch (error) {
+          if (controller?.signal.aborted) {
+            return ok({
+              sessions: [],
+              ...(afterCatalogSeq !== undefined
+                ? { catalogSeq: afterCatalogSeq }
+                : {}),
+              changed: false,
+            });
+          }
           if (isRuntimeRouteNotFound(error)) {
             return await listSessionsLegacyFallback(handle);
           }
           return toAcpHttpError(error);
+        } finally {
+          if (
+            controller &&
+            activeSessionCatalogPolls.get(nodeId) === controller
+          ) {
+            activeSessionCatalogPolls.delete(nodeId);
+          }
         }
       }
       case "runtime:sessionEvents": {

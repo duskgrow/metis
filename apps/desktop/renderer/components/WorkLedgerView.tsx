@@ -532,6 +532,8 @@ export function WorkLedgerView({
 
   // Lens state
   const [lensKind, setLensKind] = useState<WorkLensKind>("learning");
+  const lensKindRef = useRef<WorkLensKind>(lensKind);
+  lensKindRef.current = lensKind;
   const [lensLoading, setLensLoading] = useState(false);
   const [lensUnsupported, setLensUnsupported] = useState(false);
   const [lensError, setLensError] = useState<string | null>(null);
@@ -1134,16 +1136,72 @@ export function WorkLedgerView({
     [bridge, loadAutopilot, loadGraph, loadHostWorkData],
   );
 
+  const bridgeSupervisedStream =
+    streamHostWorkState?.streamRevision !== undefined ||
+    (Boolean(streamHostId) &&
+      bridge.isWorkStreamSupervised?.(streamHostId) === true);
+
   useWorkStream({
     hostId: streamHostId,
     hostStatus: streamHost?.status ?? null,
     bridge,
     enabled:
+      !bridgeSupervisedStream &&
       Boolean(streamHostId) &&
       streamHost?.status === "online" &&
       streamHostWorkState?.status !== "unsupported",
     onEvents: handleWorkStreamEvents,
   });
+
+  const prevSupervisedStreamRef = useRef<{
+    readonly hostId: string;
+    readonly rev: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!streamHostId || !bridgeSupervisedStream) {
+      prevSupervisedStreamRef.current = null;
+      return;
+    }
+    const rev = streamHostWorkState?.streamRevision;
+    if (rev === undefined) {
+      prevSupervisedStreamRef.current = { hostId: streamHostId, rev: 0 };
+      return;
+    }
+    const prev = prevSupervisedStreamRef.current;
+    prevSupervisedStreamRef.current = { hostId: streamHostId, rev };
+    if (!prev || prev.hostId !== streamHostId || prev.rev === rev) {
+      return;
+    }
+    const curSelectedWorkId = selectedWorkIdRef.current;
+    const touched = streamHostWorkState?.lastTouchedWorkIds;
+    const resync = streamHostWorkState?.lastStreamResync === true;
+    if (curSelectedWorkId) {
+      const touchesSelected =
+        resync ||
+        !touched ||
+        touched.length === 0 ||
+        touched.includes(curSelectedWorkId);
+      if (touchesSelected) {
+        setHomeRefreshSeq((n) => n + 1);
+      }
+    }
+    if (effectiveHostIdRef.current === streamHostId) {
+      if (ledgerTabRef.current === "graph") {
+        void loadGraph(streamHostId);
+      } else if (ledgerTabRef.current === "lenses") {
+        void loadLens(streamHostId, lensKindRef.current);
+      }
+      setDrawerRefreshSeq((n) => n + 1);
+    }
+  }, [
+    bridgeSupervisedStream,
+    loadGraph,
+    loadLens,
+    streamHostId,
+    streamHostWorkState?.lastStreamResync,
+    streamHostWorkState?.lastTouchedWorkIds,
+    streamHostWorkState?.streamRevision,
+  ]);
 
   const allMergedPending = useMemo(
     () =>

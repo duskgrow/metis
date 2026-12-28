@@ -526,6 +526,7 @@ export {
   type HostSessionSummary,
   type HostSessionTelemetrySummary,
   type HostSessionUsageSummary,
+  type HostSessionsListQuery,
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
@@ -906,8 +907,10 @@ export * from './presentation.js'
 export * from './quota-selectors.js'
 export * from './runtime-client.js'
 export * from './runtime-event-feed.js'
+export * from './session-catalog-feed.js'
 export * from './work-client.js'
 export * from './work-dag-layout.js'
+export * from './work-event-feed.js'
 export * from './workbench-types.js'
 export * from './workbench-selectors.js'
 export * from './workbench-store.js'

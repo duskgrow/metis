@@ -2673,6 +2673,92 @@ function extractDshEventSessionId(args: readonly unknown[]): string | undefined 
   return undefined
 }
 
+function extractDshEventMeta(args: readonly unknown[]): {
+  readonly type?: string
+  readonly data?: Record<string, unknown>
+} {
+  const inspectCandidate = (
+    candidate: unknown,
+  ): { readonly type?: string; readonly data?: Record<string, unknown> } | undefined => {
+    if (!isRecord(candidate)) return undefined
+    if (isRecord(candidate.event)) {
+      const innerType = optStr(candidate.event.type)
+      if (innerType) {
+        return {
+          type: innerType,
+          ...(isRecord(candidate.event.data) ? { data: candidate.event.data } : {}),
+        }
+      }
+    }
+    if (isRecord(candidate.record) && isRecord(candidate.record.event)) {
+      const innerType = optStr(candidate.record.event.type)
+      if (innerType) {
+        return {
+          type: innerType,
+          ...(isRecord(candidate.record.event.data) ? { data: candidate.record.event.data } : {}),
+        }
+      }
+    }
+    const directType = optStr(candidate.type)
+    if (directType && directType !== 'event') {
+      return {
+        type: directType,
+        ...(isRecord(candidate.data) ? { data: candidate.data } : {}),
+      }
+    }
+    return undefined
+  }
+  return inspectCandidate(args[0]) ?? inspectCandidate(args[1]) ?? {}
+}
+
+function notifyDshCatalogForPassiveEvent(
+  eventBus: SessionEventBus,
+  sessionId: string,
+  args: readonly unknown[],
+): void {
+  const { type, data } = extractDshEventMeta(args)
+  if (!type) return
+  switch (type) {
+    case 'turn/start':
+      eventBus.notifySessionStateIfChanged(sessionId, 'running')
+      break
+    case 'turn/end': {
+      const reason = data?.reason
+      const isError =
+        reason === 'error' ||
+        (isRecord(reason) && reason.kind === 'error') ||
+        (typeof data?.error === 'string' && data.error.trim().length > 0)
+      eventBus.notifySessionStateIfChanged(sessionId, isError ? 'error' : 'idle')
+      break
+    }
+    case 'approval/asked':
+      eventBus.notifySessionStateIfChanged(sessionId, 'approval')
+      break
+    case 'approval/decided':
+      eventBus.notifySessionStateIfChanged(sessionId, 'running')
+      break
+    case 'user-questions/asked':
+    case 'question/asked':
+    case 'question/requested':
+      eventBus.notifySessionStateIfChanged(sessionId, 'question')
+      break
+    case 'user-questions/answered':
+    case 'user-questions/cancelled':
+    case 'question/resolved':
+      eventBus.notifySessionStateIfChanged(sessionId, 'running')
+      break
+    case 'session/title':
+    case 'permission/preset':
+    case 'plan/mode':
+    case 'model/selection':
+      eventBus.notifyCatalog(sessionId)
+      break
+    default:
+      // High-frequency streaming chunks, tool deltas, and usage updates must never bump catalogSeq.
+      break
+  }
+}
+
 function computeHostResponseMetaVersion(
   response: HostSessionEventsResponse,
   quotaRevision?: number,
@@ -2898,6 +2984,7 @@ export function createDshEngineRuntime(
         const sid = extractDshEventSessionId(args)
         if (sid) {
           eventBus.notify(sid)
+          notifyDshCatalogForPassiveEvent(eventBus, sid, args)
         }
       })
     if (typeof ctx.effect === 'function') {
@@ -3459,6 +3546,7 @@ export function createDshEngineRuntime(
       }
       if (execution.result.kind === 'success') {
         eventBus?.notify(sessionId)
+        eventBus?.notifyCatalog(sessionId)
         return
       }
       lastError = execution.result.text
@@ -3619,6 +3707,7 @@ export function createDshEngineRuntime(
           )
         : undefined
       eventBus?.notify(req.sessionId)
+      eventBus?.notifyCatalog(req.sessionId)
       return {
         ok: true,
         sessionId: req.sessionId,
@@ -4036,6 +4125,9 @@ export function createDshEngineRuntime(
             dshSidecarOverlayOpts,
           )
         : undefined
+      if (eventBus && !eventBus.notifySessionStateIfChanged(sessionId, session?.state ?? 'idle')) {
+        eventBus.notifyCatalog(sessionId)
+      }
       return {
         ok: true,
         sessionId,
@@ -4291,6 +4383,8 @@ export function createDshEngineRuntime(
             },
             signal,
           )
+          eventBus?.notify(sessionId)
+          eventBus?.notifySessionStateIfChanged(sessionId, 'running')
           const turnId = optStr(receipt?.messageId)
           return {
             ok: true,
@@ -4317,9 +4411,14 @@ export function createDshEngineRuntime(
           },
           signal,
         )
+        const accepted = res?.accepted !== false
+        if (accepted) {
+          eventBus?.notify(sessionId)
+          eventBus?.notifySessionStateIfChanged(sessionId, 'running')
+        }
         return {
           ok: true,
-          accepted: res?.accepted !== false,
+          accepted,
           sessionId,
         }
       } catch (err) {
@@ -4358,6 +4457,17 @@ export function createDshEngineRuntime(
         state = { byChild: new Map(), nextVersion: 0, lastFallbackEmittedVersion: 0 }
         syntheticSubagentUpdates.set(parentSessionId, state)
       }
+      const prevEntry = state.byChild.get(childId)
+      const prevState =
+        typeof prevEntry?.input.state === 'string'
+          ? prevEntry.input.state.trim().toLowerCase()
+          : ''
+      const nextState =
+        typeof input.state === 'string' ? input.state.trim().toLowerCase() : ''
+      const prevTitle = optStr(prevEntry?.input.title) ?? ''
+      const nextTitle = optStr(input.title) ?? prevTitle
+      const catalogChanged =
+        prevEntry === undefined || prevState !== nextState || prevTitle !== nextTitle
       state.nextVersion += 1
       // Re-insert so Map iteration order tracks most-recent updates.
       state.byChild.delete(childId)
@@ -4374,6 +4484,9 @@ export function createDshEngineRuntime(
         }
       }
       eventBus?.notify(parentSessionId)
+      if (catalogChanged) {
+        eventBus?.notifyCatalog(parentSessionId)
+      }
     },
 
     getSubagentUpdateVersion(sessionId: string): number {
@@ -4456,6 +4569,19 @@ export function createDshEngineRuntime(
               )
             : undefined
           eventBus?.notify(req.sessionId)
+          if (eventBus) {
+            let notified = false
+            if (archivedRes && Array.isArray(archivedRes.archivedSessionIds)) {
+              for (const archivedId of archivedRes.archivedSessionIds) {
+                if (eventBus.notifySessionStateIfChanged(archivedId, 'archived')) {
+                  notified = true
+                }
+              }
+            }
+            if (!eventBus.notifySessionStateIfChanged(req.sessionId, 'archived') && !notified) {
+              eventBus.notifyCatalog(req.sessionId)
+            }
+          }
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -4490,6 +4616,9 @@ export function createDshEngineRuntime(
               )
             : undefined
           eventBus?.notify(req.sessionId)
+          if (eventBus && !eventBus.notifySessionStateIfChanged(req.sessionId, 'archived')) {
+            eventBus.notifyCatalog(req.sessionId)
+          }
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -4522,6 +4651,12 @@ export function createDshEngineRuntime(
               )
             : undefined
           eventBus?.notify(req.sessionId)
+          if (
+            eventBus &&
+            !eventBus.notifySessionStateIfChanged(req.sessionId, summary?.state ?? 'idle')
+          ) {
+            eventBus.notifyCatalog(req.sessionId)
+          }
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -4547,6 +4682,12 @@ export function createDshEngineRuntime(
               )
             : undefined
           eventBus?.notify(req.sessionId)
+          if (
+            eventBus &&
+            !eventBus.notifySessionStateIfChanged(req.sessionId, summary?.state ?? 'idle')
+          ) {
+            eventBus.notifyCatalog(req.sessionId)
+          }
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -4625,6 +4766,7 @@ export function createDshEngineRuntime(
         deletedDshSessionIds.add(sid)
         options.sessionPolicyRegistry?.markSessionDeleted(sid, deletedAtMs)
         eventBus?.notify(sid)
+        eventBus?.forgetSessionCatalogState(sid)
       }
 
       const affectedList = [...affectedIds]
@@ -4701,6 +4843,12 @@ export function createDshEngineRuntime(
           }
         : undefined
       eventBus?.notify(forked.sessionId)
+      if (
+        eventBus &&
+        !eventBus.notifySessionStateIfChanged(forked.sessionId, enrichedSummary?.state ?? 'idle')
+      ) {
+        eventBus.notifyCatalog(forked.sessionId)
+      }
       return {
         ok: true,
         supported: true,
@@ -5233,6 +5381,7 @@ export function createDshEngineRuntime(
       }
       await userQuestions.answer(req.sessionId, req.requestId, structured)
       eventBus?.notify(req.sessionId)
+      eventBus?.notifySessionStateIfChanged(req.sessionId, 'running')
       return {
         ok: true,
         sessionId: req.sessionId,
@@ -10607,9 +10756,58 @@ export function createHostRuntimeFetchHandler(
       if (pathname === METIS_RUNTIME_ROUTES.sessions && method === 'GET') {
         const rawIncludeSidecar = url.searchParams.get('includeSidecar')
         const includeSidecar = rawIncludeSidecar === '1' || rawIncludeSidecar === 'true'
+        const rawAfterCatalogSeq = url.searchParams.get('afterCatalogSeq')
+        let afterCatalogSeq: number | undefined
+        if (rawAfterCatalogSeq !== null && rawAfterCatalogSeq.trim().length > 0) {
+          const parsed = parseOptionalNonNegInt(rawAfterCatalogSeq)
+          if (parsed === undefined) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Invalid query param: afterCatalogSeq must be a non-negative integer',
+              },
+              400,
+            )
+          }
+          afterCatalogSeq = parsed
+        }
+        const rawWaitMs = parseOptionalNonNegInt(url.searchParams.get('waitMs'))
+        const waitMs = rawWaitMs !== undefined ? clampSessionEventsWaitMs(rawWaitMs) : 0
+        const eventBus = hostRuntime.getEventBus()
+
+        if (
+          eventBus &&
+          afterCatalogSeq !== undefined &&
+          waitMs > 0 &&
+          eventBus.getCatalogSeq() === afterCatalogSeq
+        ) {
+          const waitOutcome = await eventBus.waitForCatalogChange({
+            afterCatalogSeq,
+            waitMs,
+            signal: request.signal,
+          })
+          if (waitOutcome.result === 'aborted' || request.signal.aborted) {
+            return jsonResponse({
+              sessions: [],
+              catalogSeq: afterCatalogSeq,
+              changed: false,
+            })
+          }
+        }
+
+        const seqBefore = eventBus?.getCatalogSeq()
         const result = await hostRuntime.listSessions(
           includeSidecar ? { includeSidecar: true } : undefined,
         )
+        if (seqBefore !== undefined) {
+          const payload: HostSessionsListResponse = {
+            ...result,
+            catalogSeq: seqBefore,
+            ...(afterCatalogSeq !== undefined ? { changed: seqBefore !== afterCatalogSeq } : {}),
+          }
+          return jsonResponse(payload)
+        }
         return jsonResponse(result)
       }
 

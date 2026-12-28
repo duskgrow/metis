@@ -486,12 +486,14 @@ export class NodeStreamManager {
     stream: MetisRemoteStream<unknown, unknown>,
   ): Promise<void> {
     const { sessionId } = target
+    let endedNormally = false
     try {
       for await (const frame of stream) {
         if (this.disposed || this.sessionFollows.get(sessionId) !== stream) break
         this.restoreRetryAttempt = 0
         this.forwardSessionFrame(handle, sessionId, generation, frame)
       }
+      endedNormally = true
     } catch (error) {
       if (this.disposed || this.sessionFollows.get(sessionId) !== stream) return
       if (isTransientRemoteStreamError(error)) {
@@ -556,9 +558,20 @@ export class NodeStreamManager {
         },
       })
     } finally {
-      if (this.sessionFollows.get(sessionId) === stream) {
+      const stillCurrentStream = this.sessionFollows.get(sessionId) === stream
+      if (stillCurrentStream) {
         this.sessionFollows.delete(sessionId)
         this.disposeJobFollows(sessionId)
+      }
+      if (
+        endedNormally
+        && stillCurrentStream
+        && !this.disposed
+        && this.followGeneration === generation
+        && this.followedSession === target
+        && handle.getState() === 'connected'
+      ) {
+        this.scheduleSessionFollowRestoreRetry(handle, target, generation)
       }
     }
   }

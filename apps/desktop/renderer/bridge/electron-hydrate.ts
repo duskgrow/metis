@@ -92,12 +92,19 @@ export interface HydrateNodeOptions {
     fetchStartedAtMs: number,
   ) => boolean;
   readonly onAuthoritativeSessionIds?: (sessionIds: ReadonlySet<string>) => void;
+  /**
+   * Optional monotonic catalog cursor gate evaluated BEFORE applying unified
+   * `runtime:sessions` results. Returning `false` skips overwriting `state.sessions`
+   * when a newer catalog push has already been applied while Tier-1 was in flight.
+   */
+  readonly shouldApplyCatalogSeq?: (catalogSeq: number) => boolean;
 }
 
 export interface HydrateTier1Result {
   readonly wsData: NormalizedWorkspaceData;
   readonly routableProviders: ReadonlySet<string>;
   readonly failuresByProvider: Readonly<Record<string, string>>;
+  readonly catalogSeq?: number;
 }
 
 export function ensureHostHydration(
@@ -1459,6 +1466,116 @@ export function normalizeHostSessionSummaries(
 }
 
 /**
+ * Apply an authoritative unified `HostSessionSummary[]` snapshot for a single host
+ * into `state`, shared identically by Tier-1 hydration and the live session catalog
+ * long-poll supervisor so unread badges, approval/question pruning, and deletion
+ * cleanup semantics remain 100% consistent.
+ */
+export function applyAuthoritativeHostSessions(
+  state: DesktopSnapshot,
+  nodeId: string,
+  rawSessions: readonly HostSessionSummary[],
+  wsData: NormalizedWorkspaceData,
+  fetchStartedAtMs: number,
+  opts?: HydrateNodeOptions,
+): boolean {
+  const liveHost = state.hosts.find((h) => h.id === nodeId);
+  if (
+    !liveHost ||
+    liveHost.status !== "online" ||
+    liveHost.lifecycle === "hidden"
+  ) {
+    return false;
+  }
+
+  const nowMs = opts?.now ? opts.now() : Date.now();
+  const prevNodeSessionIds = state.sessions
+    .filter((s) => s.hostId === nodeId)
+    .map((s) => s.id);
+  const rawIncoming = normalizeHostSessionSummaries(
+    rawSessions,
+    liveHost,
+    wsData,
+    state,
+    nowMs,
+    fetchStartedAtMs,
+  );
+  // Defense-in-depth: never admit transient Sidecar Ask sessions, internal control-dir
+  // top-level sessions, or sessions currently inside the 5-second undoable delete window.
+  const pendingDeleteSet = new Set(state.pendingDeleteSessionIds ?? []);
+  const incoming = rawIncoming.filter(
+    (s) =>
+      !pendingDeleteSet.has(s.id) &&
+      s.origin !== "sidecar" &&
+      !isInternalMetisSidecarCwd(s.cwd) &&
+      (s.origin === "subagent" || !isInternalMetisControlCwd(s.cwd)),
+  );
+  const incomingIdSet = new Set(incoming.map((s) => s.id));
+  opts?.onAuthoritativeSessionIds?.(incomingIdSet);
+  if (opts?.shouldPreserveSession) {
+    for (const prev of state.sessions) {
+      if (prev.hostId !== nodeId || incomingIdSet.has(prev.id)) continue;
+      if (opts.shouldPreserveSession(prev, fetchStartedAtMs)) {
+        incoming.push(prev);
+        incomingIdSet.add(prev.id);
+      }
+    }
+  }
+  state.sessions = mergeNodeSessions(
+    state.sessions,
+    nodeId,
+    incoming,
+    state,
+    {
+      ...opts,
+      fetchStartedAtMs,
+      allowApprovalPruning: true,
+    },
+  );
+  propagateArchivedToDescendants(state.sessions);
+  const presentNodeSessionIds = new Set(
+    state.sessions.filter((s) => s.hostId === nodeId).map((s) => s.id),
+  );
+  const activeNodeSessionIds = new Set(
+    state.sessions
+      .filter((s) => s.hostId === nodeId && !s.archived)
+      .map((s) => s.id),
+  );
+  const removedSessionIds: string[] = [];
+  for (const prevId of prevNodeSessionIds) {
+    if (!activeNodeSessionIds.has(prevId)) {
+      delete state.pendingApprovalsBySession[prevId];
+      delete state.pendingQuestionsBySession[prevId];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[prevId];
+      }
+    }
+    if (!presentNodeSessionIds.has(prevId)) {
+      removedSessionIds.push(prevId);
+      delete state.messagesBySession[prevId];
+      if (state.historyStatusBySession) {
+        delete state.historyStatusBySession[prevId];
+      }
+      if (state.commandsBySessionKey) {
+        delete state.commandsBySessionKey[prevId];
+      }
+      clearSessionErrorsOnState(state, prevId, { includeAction: true });
+    }
+  }
+  if (removedSessionIds.length > 0) {
+    opts?.onSessionsRemoved?.(nodeId, removedSessionIds);
+  }
+  const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter(
+    (m) => m.status === "connected",
+  ).length;
+  for (const s of state.sessions) {
+    if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
+  }
+  ensureHostHydration(state, nodeId).sessionsLoaded = true;
+  return true;
+}
+
+/**
  * Tier 1 (Critical First-Paint): ONLY fetches `workspaces:list`, unified
  * `runtime:sessions` (or legacy `sessions:list`), and lightweight `models:list`.
  * Never blocks on slow ACP CLI probes, `credentials:describe`, or `settings:describe`.
@@ -1517,7 +1634,6 @@ export async function hydrateNodeTier1(
     hydration.workspacesLoaded = true;
   }
 
-  const nowMs = opts?.now ? opts.now() : Date.now();
   const hasUnifiedSessions = Boolean(
     unifiedSessRes?.ok && Array.isArray(unifiedSessRes.data?.sessions),
   );
@@ -1527,21 +1643,38 @@ export async function hydrateNodeTier1(
       legacySessRes.data !== undefined,
   );
 
+  const rawCatalogSeq = hasUnifiedSessions
+    ? unifiedSessRes?.data?.catalogSeq
+    : undefined;
+  const catalogSeq =
+    typeof rawCatalogSeq === "number" &&
+    Number.isInteger(rawCatalogSeq) &&
+    rawCatalogSeq >= 0
+      ? rawCatalogSeq
+      : undefined;
+
   let surfacedTier1Error = false;
-  if (hasUnifiedSessions || hasLegacySessions) {
+  if (hasUnifiedSessions) {
+    const shouldApplySessions =
+      catalogSeq === undefined ||
+      opts?.shouldApplyCatalogSeq?.(catalogSeq) !== false;
+    if (shouldApplySessions) {
+      applyAuthoritativeHostSessions(
+        state,
+        nodeId,
+        unifiedSessRes!.data!.sessions,
+        wsData,
+        fetchStartedAtMs,
+        opts,
+      );
+    } else {
+      ensureHostHydration(state, nodeId).sessionsLoaded = true;
+    }
+  } else if (hasLegacySessions) {
     const prevNodeSessionIds = state.sessions
       .filter((s) => s.hostId === nodeId)
       .map((s) => s.id);
-    const rawIncoming = hasUnifiedSessions
-      ? normalizeHostSessionSummaries(
-          unifiedSessRes!.data!.sessions,
-          liveHost,
-          wsData,
-          state,
-          nowMs,
-          fetchStartedAtMs,
-        )
-      : normalizeSessions(legacySessRes!.data, liveHost, wsData);
+    const rawIncoming = normalizeSessions(legacySessRes!.data, liveHost, wsData);
     // Defense-in-depth: never admit transient Sidecar Ask sessions, internal control-dir
     // top-level sessions, or sessions currently inside the 5-second undoable delete window.
     const pendingDeleteSet = new Set(state.pendingDeleteSessionIds ?? []);
@@ -1571,7 +1704,7 @@ export async function hydrateNodeTier1(
       {
         ...opts,
         fetchStartedAtMs,
-        allowApprovalPruning: hasUnifiedSessions,
+        allowApprovalPruning: false,
       },
     );
     propagateArchivedToDescendants(state.sessions);
@@ -1691,7 +1824,12 @@ export async function hydrateNodeTier1(
     clearHostErrorsOnState(state, nodeId);
   }
 
-  return { wsData, routableProviders, failuresByProvider };
+  return {
+    wsData,
+    routableProviders,
+    failuresByProvider,
+    ...(catalogSeq !== undefined ? { catalogSeq } : {}),
+  };
 }
 
 /**

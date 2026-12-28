@@ -122,6 +122,11 @@ export interface ElectronWorkActionsOptions {
     sessionId: string,
     workId: string | null,
   ) => void;
+  /**
+   * Returns true when the Bridge-level HostSubscriptionSupervisor owns `/work/stream`
+   * for `nodeId`, so `streamRevision` initializes to `0` on first Work state write.
+   */
+  readonly isWorkStreamSupervised?: (nodeId: string) => boolean;
 }
 
 export function createElectronWorkActions(
@@ -164,9 +169,31 @@ export function createElectronWorkActions(
     patch: WorkHostSnapshotState,
   ): WorkHostSnapshotState => {
     if (!state.workByNode) state.workByNode = {};
-    state.workByNode[nodeId] = patch;
+    const prev = state.workByNode[nodeId];
+    const baseStreamRevision =
+      patch.streamRevision ??
+      prev?.streamRevision ??
+      (patch.status !== "unsupported" && actionOpts?.isWorkStreamSupervised?.(nodeId)
+        ? 0
+        : undefined);
+    const merged: WorkHostSnapshotState = {
+      ...(prev?.lastStreamSeq !== undefined
+        ? { lastStreamSeq: prev.lastStreamSeq }
+        : {}),
+      ...(prev?.lastTouchedWorkIds !== undefined
+        ? { lastTouchedWorkIds: prev.lastTouchedWorkIds }
+        : {}),
+      ...(prev?.lastStreamResync !== undefined
+        ? { lastStreamResync: prev.lastStreamResync }
+        : {}),
+      ...patch,
+      ...(baseStreamRevision !== undefined
+        ? { streamRevision: baseStreamRevision }
+        : {}),
+    };
+    state.workByNode[nodeId] = merged;
     emit();
-    return patch;
+    return merged;
   };
 
   const getNodeWorkState = (nodeId: string): WorkHostSnapshotState | undefined =>

@@ -459,6 +459,7 @@ import {
   type MetisHostRuntimeOptions,
 } from "./host-runtime.ts";
 import {
+  DEFAULT_SESSION_CATALOG_COALESCE_MS,
   DEFAULT_SESSION_EVENT_COALESCE_MS,
   MAX_SESSION_EVENTS_WAIT_MS,
   SessionEventBus,
@@ -467,6 +468,8 @@ import {
   type SessionEventBusOptions,
   type SessionEventWaitResult,
   type SessionMetaVersionInput,
+  type WaitForCatalogChangeOptions,
+  type WaitForCatalogChangeResult,
   type WaitForSessionChangeOptions,
 } from "./session-event-bus.ts";
 import {
@@ -1283,6 +1286,7 @@ export {
   type EvaluateRolePermissionWithBuiltinSemanticsInput,
 };
 export {
+  DEFAULT_SESSION_CATALOG_COALESCE_MS,
   DEFAULT_SESSION_EVENT_COALESCE_MS,
   MAX_SESSION_EVENTS_WAIT_MS,
   SessionEventBus,
@@ -1291,6 +1295,8 @@ export {
   type SessionEventBusOptions,
   type SessionEventWaitResult,
   type SessionMetaVersionInput,
+  type WaitForCatalogChangeOptions,
+  type WaitForCatalogChangeResult,
   type WaitForSessionChangeOptions,
 };
 export {
@@ -2536,6 +2542,7 @@ export function apply(
       if (workId !== null || sessionPolicyRegistry.getSessionBinding(sessionId)) {
         sessionPolicyRegistry.bindSessionRole(sessionId, { workId });
       }
+      sessionEventBus.notifyCatalog(sessionId);
     },
   });
   workServiceRef = workService;

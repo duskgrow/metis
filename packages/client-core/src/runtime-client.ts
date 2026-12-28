@@ -126,6 +126,7 @@ import {
   type HostSessionSummary,
   type HostSessionTelemetrySummary,
   type HostSessionUsageSummary,
+  type HostSessionsListQuery,
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
@@ -181,6 +182,10 @@ export interface RuntimeJsonTransport {
   fetchJson(path: string, init?: RequestInit): Promise<unknown>
 }
 
+export interface RuntimeRequestOptions {
+  readonly signal?: AbortSignal
+}
+
 export interface MetisRuntimeClient {
   listEngines(): Promise<HostEnginesListResponse>
   getQuotas(): Promise<HostQuotasResponse>
@@ -232,7 +237,10 @@ export interface MetisRuntimeClient {
   cancelAuthTerminal(req: HostAuthTerminalCancelRequest): Promise<HostAuthTerminalResponse>
   listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse>
   executeCommand(req: SlashCommandExecuteRequest): Promise<SlashCommandExecuteResult>
-  listSessions(): Promise<HostSessionsListResponse>
+  listSessions(
+    query?: HostSessionsListQuery,
+    options?: RuntimeRequestOptions,
+  ): Promise<HostSessionsListResponse>
   createSession(req?: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
   sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse>
   updateSessionQueue(req: HostSessionQueueUpdateRequest): Promise<HostSessionQueueUpdateResponse>
@@ -1928,7 +1936,16 @@ function normalizeSessionsListResponse(raw: unknown): HostSessionsListResponse {
     const summary = normalizeSessionSummary(item)
     if (summary) sessions.push(summary)
   }
-  return { sessions }
+  const catalogSeq =
+    typeof raw.catalogSeq === 'number' && Number.isInteger(raw.catalogSeq) && raw.catalogSeq >= 0
+      ? raw.catalogSeq
+      : undefined
+  const changed = typeof raw.changed === 'boolean' ? raw.changed : undefined
+  return {
+    sessions,
+    ...(catalogSeq !== undefined ? { catalogSeq } : {}),
+    ...(changed !== undefined ? { changed } : {}),
+  }
 }
 
 function normalizeSlashCommandDescriptor(value: unknown): SlashCommandDescriptor | undefined {
@@ -2880,6 +2897,43 @@ export function buildSlashCommandsListPath(query?: SlashCommandListQuery): strin
   return qs.length > 0 ? `${METIS_RUNTIME_ROUTES.commands}?${qs}` : METIS_RUNTIME_ROUTES.commands
 }
 
+/** Build the GET path + optional query string for `METIS_RUNTIME_ROUTES.sessions`. */
+export function buildSessionsListPath(query?: HostSessionsListQuery): string {
+  if (!query) return METIS_RUNTIME_ROUTES.sessions
+  const params = new URLSearchParams()
+  if (query.includeSidecar === true) {
+    params.set('includeSidecar', '1')
+  }
+  if (query.afterCatalogSeq !== undefined) {
+    if (
+      typeof query.afterCatalogSeq !== 'number' ||
+      !Number.isInteger(query.afterCatalogSeq) ||
+      query.afterCatalogSeq < 0
+    ) {
+      throw new Error(
+        `metis-client: listSessions afterCatalogSeq must be a non-negative integer (got ${String(query.afterCatalogSeq)})`,
+      )
+    }
+    params.set('afterCatalogSeq', String(query.afterCatalogSeq))
+  }
+  if (query.waitMs !== undefined) {
+    if (
+      typeof query.waitMs !== 'number' ||
+      !Number.isInteger(query.waitMs) ||
+      query.waitMs < 0
+    ) {
+      throw new Error(
+        `metis-client: listSessions waitMs must be a non-negative integer (got ${String(query.waitMs)})`,
+      )
+    }
+    if (query.waitMs > 0) {
+      params.set('waitMs', String(query.waitMs))
+    }
+  }
+  const qs = params.toString()
+  return qs.length > 0 ? `${METIS_RUNTIME_ROUTES.sessions}?${qs}` : METIS_RUNTIME_ROUTES.sessions
+}
+
 /** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.sessionEvents`. */
 export function buildSessionEventsPath(query: HostSessionEventsQuery): string {
   const sessionId = requireSessionId(query.sessionId, 'buildSessionEventsPath')
@@ -3388,8 +3442,15 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       return normalizeSlashCommandExecuteResult(raw)
     },
 
-    async listSessions(): Promise<HostSessionsListResponse> {
-      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions)
+    async listSessions(
+      query?: HostSessionsListQuery,
+      options?: RuntimeRequestOptions,
+    ): Promise<HostSessionsListResponse> {
+      const path = buildSessionsListPath(query)
+      const raw =
+        options?.signal !== undefined
+          ? await transport.fetchJson(path, { signal: options.signal })
+          : await transport.fetchJson(path)
       return normalizeSessionsListResponse(raw)
     },
 

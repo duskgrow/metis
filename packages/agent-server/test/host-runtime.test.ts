@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
+import type { ManagedChildProcess } from '@metis/acp-runtime'
 import {
   METIS_RUNTIME_ROUTES,
   type HostCreateSessionResponse,
@@ -20,9 +22,11 @@ import {
   type SlashCommandListResponse,
 } from '@metis/protocol'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import { MetisAcpService } from '../src/acp-service.ts'
 import { EnvSettingsStore } from '../src/env-settings.ts'
 import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
+import { SessionEventBus } from '../src/session-event-bus.ts'
 import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
 import {
   ACP_RUNTIME_CAPABILITIES,
@@ -4110,4 +4114,415 @@ test('createSession rollback and delegation/delete cleanup unbind sessions-meta.
   } finally {
     safeRemoveTree(tempRoot)
   }
+})
+
+function createControlledStreamingAcpChild() {
+  let nextDrvId = 1
+  const pendingPrompts = new Map<
+    string,
+    {
+      readonly rpcId: number
+      readonly driverSessionId: string
+      readonly emitDelta: (text: string) => void
+      readonly finish: () => void
+    }
+  >()
+  const spawnImpl = (): ManagedChildProcess => {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    let buf = ''
+    const send = (obj: unknown): void => {
+      stdout.write(`${JSON.stringify(obj)}\n`)
+    }
+    stdin.setEncoding('utf8')
+    stdin.on('data', (chunk: string) => {
+      buf += chunk
+      let idx: number
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) continue
+        const msg = JSON.parse(line) as {
+          id?: number
+          method?: string
+          params?: Record<string, unknown>
+        }
+        if (msg.method === 'initialize') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+              authMethods: [],
+            },
+          })
+        } else if (msg.method === 'session/new') {
+          const driverSessionId = `drv-cat-${nextDrvId++}`
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { sessionId: driverSessionId, configOptions: [], availableCommands: [] },
+          })
+        } else if (msg.method === 'session/prompt' && typeof msg.id === 'number') {
+          const driverSessionId = String(msg.params?.sessionId ?? '')
+          const rpcId = msg.id
+          pendingPrompts.set(driverSessionId, {
+            rpcId,
+            driverSessionId,
+            emitDelta: (text: string) => {
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: driverSessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text },
+                  },
+                },
+              })
+            },
+            finish: () => {
+              pendingPrompts.delete(driverSessionId)
+              send({
+                jsonrpc: '2.0',
+                id: rpcId,
+                result: { stopReason: 'end_turn' },
+              })
+            },
+          })
+        }
+      }
+    })
+    return {
+      stdin,
+      stdout,
+      kill: () => true,
+    }
+  }
+  return { spawnImpl, pendingPrompts }
+}
+
+test('GET /api/metis/sessions catalogSeq long-poll: immediate list, <300ms wake on ACP state/subagent change, zero wake on assistant_delta, and 400 on invalid cursor', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-catalog-lp-'))
+  const eventBus = new SessionEventBus()
+  const { spawnImpl, pendingPrompts } = createControlledStreamingAcpChild()
+  const acpService = new MetisAcpService({
+    configFile: join(dir, 'acp-engines.json'),
+    eventBus,
+    spawnImpl,
+  })
+  const hostRuntime = new MetisHostRuntime([createAcpEngineRuntime(acpService)], {
+    eventBus,
+    coalesceMs: 0,
+  })
+  const handler = createHostRuntimeFetchHandler(hostRuntime)
+
+  try {
+    const created = await acpService.createSession({ driverId: 'agy', cwd: dir, title: 'Catalog Main' })
+    const sid = created.sessionId
+
+    // 1. Omitting afterCatalogSeq returns immediately with { sessions, catalogSeq } and Cache-Control: no-store
+    const res1 = await handler(new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}`))
+    assert.equal(res1.status, 200)
+    assert.equal(res1.headers.get('cache-control'), 'no-store')
+    const body1 = (await res1.json()) as HostSessionsListResponse
+    assert.equal(body1.sessions.length, 1)
+    assert.equal(typeof body1.catalogSeq, 'number')
+    assert.ok((body1.catalogSeq ?? 0) >= 1)
+    assert.equal(body1.changed, undefined)
+
+    // 2a. Hanging on current catalogSeq wakes in <300ms when background ACP session transitions idle -> running
+    const t0 = Date.now()
+    const wakeOnRunningPromise = handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=${body1.catalogSeq}&waitMs=5000`,
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(eventBus.pendingCatalogWaiterCount(), 1)
+
+    const promptPromise = acpService.sendPrompt({ sessionId: sid, text: 'start turn' })
+    const wakeRes = await wakeOnRunningPromise
+    const elapsedRunningMs = Date.now() - t0
+    assert.equal(wakeRes.status, 200)
+    assert.equal(wakeRes.headers.get('cache-control'), 'no-store')
+    const wakeBody = (await wakeRes.json()) as HostSessionsListResponse
+    assert.ok(
+      elapsedRunningMs < 300,
+      `expected catalog long-poll to wake in <300ms on idle->running, took ${elapsedRunningMs}ms`,
+    )
+    assert.equal(wakeBody.changed, true)
+    assert.ok((wakeBody.catalogSeq ?? 0) > (body1.catalogSeq ?? 0))
+    assert.equal(wakeBody.sessions.find((s) => s.sessionId === sid)?.state, 'running')
+
+    // Wait briefly until the fake ACP child receives session/prompt
+    for (let i = 0; i < 20 && pendingPrompts.size === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    const activeTurn = [...pendingPrompts.values()][0]
+    assert.ok(activeTurn, 'expected in-flight ACP prompt')
+
+    // 3. Streaming assistant_delta chunks MUST NOT bump catalogSeq or wake waitForCatalogChange
+    const seqWhileRunning = eventBus.getCatalogSeq()
+    const deltaWaitPromise = eventBus.waitForCatalogChange({
+      afterCatalogSeq: seqWhileRunning,
+      waitMs: 120,
+      coalesceMs: 0,
+    })
+    for (let i = 0; i < 25; i += 1) {
+      activeTurn.emitDelta(`tok-${i} `)
+    }
+    const deltaOutcome = await deltaWaitPromise
+    assert.equal(deltaOutcome.result, 'timeout')
+    assert.equal(deltaOutcome.catalogSeq, seqWhileRunning)
+    assert.equal(eventBus.getCatalogSeq(), seqWhileRunning)
+
+    // Complete turn so session returns to idle cleanly
+    activeTurn.finish()
+    await promptPromise
+
+    // 2b. Hanging on current catalogSeq wakes in <300ms when a new ACP subagent session is created
+    const seqBeforeSub = eventBus.getCatalogSeq()
+    const tSub0 = Date.now()
+    const wakeOnSubPromise = handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=${seqBeforeSub}&waitMs=5000`,
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 15))
+    const subCreated = await acpService.createSession({
+      driverId: 'agy',
+      cwd: dir,
+      title: 'Catalog Subagent',
+      origin: 'subagent',
+      parentSessionId: sid,
+      subagentMode: 'one-shot',
+    })
+    const subWakeRes = await wakeOnSubPromise
+    const elapsedSubMs = Date.now() - tSub0
+    assert.equal(subWakeRes.status, 200)
+    const subWakeBody = (await subWakeRes.json()) as HostSessionsListResponse
+    assert.ok(
+      elapsedSubMs < 300,
+      `expected catalog long-poll to wake in <300ms on subagent create, took ${elapsedSubMs}ms`,
+    )
+    assert.equal(subWakeBody.changed, true)
+    assert.ok((subWakeBody.catalogSeq ?? 0) > seqBeforeSub)
+    assert.ok(subWakeBody.sessions.some((s) => s.sessionId === subCreated.sessionId))
+
+    // 5. Invalid afterCatalogSeq=-1 or non-integer returns 400 BAD_REQUEST
+    const badNegRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=-1`),
+    )
+    assert.equal(badNegRes.status, 400)
+    const badNegBody = (await badNegRes.json()) as { code?: string }
+    assert.equal(badNegBody.code, 'BAD_REQUEST')
+
+    const badTextRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=abc`),
+    )
+    assert.equal(badTextRes.status, 400)
+    const badTextBody = (await badTextRes.json()) as { code?: string }
+    assert.equal(badTextBody.code, 'BAD_REQUEST')
+
+    // Aborted long-poll returns fast with empty sessions & changed: false
+    const abortCtrl = new AbortController()
+    const curSeq = eventBus.getCatalogSeq()
+    const abortReqPromise = handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=${curSeq}&waitMs=20000`,
+        { signal: abortCtrl.signal },
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 15))
+    abortCtrl.abort()
+    const abortRes = await abortReqPromise
+    assert.equal(abortRes.status, 200)
+    assert.equal(abortRes.headers.get('cache-control'), 'no-store')
+    const abortBody = (await abortRes.json()) as HostSessionsListResponse
+    assert.deepEqual(abortBody, { sessions: [], catalogSeq: curSeq, changed: false })
+    assert.equal(eventBus.pendingCatalogWaiterCount(), 0)
+  } finally {
+    await acpService.dispose()
+    safeRemoveTree(dir)
+  }
+})
+
+test('GET /api/metis/sessions anchors seqBefore prior to enumeration so concurrent changes are never missed, keeps cold DSH read-only, and DshEngineRuntime.sendWakeupNotification notifies bus', async () => {
+  const eventBus = new SessionEventBus({ defaultCoalesceMs: 0, defaultCatalogCoalesceMs: 0 })
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+  let resolveAgentCalls = 0
+  let releaseSlowList!: () => void
+  let slowListEntered!: () => void
+  const slowListEnteredPromise = new Promise<void>((resolve) => {
+    slowListEntered = resolve
+  })
+  let slowFirstList = true
+
+  const dshSessions: Array<{ sessionId: string; cwd: string; running: boolean; title: string }> = [
+    { sessionId: 'dsh-cold-1', cwd: '/tmp', running: false, title: 'Cold DSH' },
+  ]
+  const promptCalls: Array<{ sessionId: string; text: string }> = []
+  const subagentPromptCalls: Array<{ childSessionId: string }> = []
+
+  const ctx: DshHostContextLike = {
+    sessionController: {
+      list: async () => {
+        if (slowFirstList) {
+          slowFirstList = false
+          const snapshot = dshSessions.map((item) => ({ ...item }))
+          slowListEntered()
+          await new Promise<void>((resolve) => {
+            releaseSlowList = resolve
+          })
+          return { items: snapshot }
+        }
+        return { items: dshSessions.map((item) => ({ ...item })) }
+      },
+      resolveAgent: async () => {
+        resolveAgentCalls += 1
+        throw new Error('resolveAgent must never be called for passive listSessions')
+      },
+      prompt: async (req) => {
+        promptCalls.push({ sessionId: req.sessionId, text: req.content[0]?.text ?? '' })
+        return { accepted: true }
+      },
+    },
+    subagents: {
+      prompt: async (req) => {
+        subagentPromptCalls.push({ childSessionId: req.childSessionId })
+        return { messageId: 'sub-wake-1' }
+      },
+    },
+    on(event: string, listener: (...args: unknown[]) => void) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {
+        const idx = list.indexOf(listener)
+        if (idx >= 0) list.splice(idx, 1)
+      }
+    },
+  }
+
+  const dshRuntime = createDshEngineRuntime(ctx, { eventBus })
+  const hostRuntime = new MetisHostRuntime([dshRuntime], { eventBus, coalesceMs: 0 })
+  const handler = createHostRuntimeFetchHandler(hostRuntime)
+
+  // 1. Race-safety test: mutation happens WHILE listSessions() is mid-flight
+  const seqBeforeFirst = eventBus.getCatalogSeq()
+  const firstListPromise = handler(new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}`))
+  await slowListEnteredPromise
+
+  // Concurrent session addition during enumeration bumps catalogSeq
+  dshSessions.push({ sessionId: 'dsh-new-2', cwd: '/tmp', running: false, title: 'Concurrent DSH' })
+  eventBus.notifyCatalog('dsh-new-2')
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeFirst + 1)
+
+  releaseSlowList()
+  const firstRes = await firstListPromise
+  assert.equal(firstRes.status, 200)
+  const firstBody = (await firstRes.json()) as HostSessionsListResponse
+  // Returned catalogSeq MUST be anchored to seqBefore (pre-enumeration), NOT seqBefore + 1!
+  assert.equal(firstBody.catalogSeq, seqBeforeFirst)
+  assert.equal(firstBody.sessions.length, 1)
+
+  // Next long-poll with afterCatalogSeq=firstBody.catalogSeq wakes IMMEDIATELY (0ms) and gets dsh-new-2!
+  const tNext = Date.now()
+  const nextRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=${firstBody.catalogSeq}&waitMs=5000`,
+    ),
+  )
+  assert.equal(nextRes.status, 200)
+  assert.ok(Date.now() - tNext < 200, 'next long-poll must wake immediately for concurrent mutation')
+  const nextBody = (await nextRes.json()) as HostSessionsListResponse
+  assert.equal(nextBody.changed, true)
+  assert.equal(nextBody.catalogSeq, seqBeforeFirst + 1)
+  assert.equal(nextBody.sessions.length, 2)
+  assert.equal(resolveAgentCalls, 0, 'cold DSH sessions must remain strictly read-only')
+
+  // 2. DSH passive session/event: streaming chunk does NOT bump catalogSeq, turn/start & turn/end DO
+  const seqBeforeDshPassive = eventBus.getCatalogSeq()
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ sessionId: 'dsh-cold-1', event: { type: 'assistant/message', data: { text: 'delta' } } })
+  }
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeDshPassive)
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ sessionId: 'dsh-cold-1', event: { type: 'turn/start' } })
+  }
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeDshPassive + 1)
+  for (const fn of listeners.get('session/event') ?? []) {
+    fn({ sessionId: 'dsh-cold-1', event: { type: 'turn/end', data: { reason: 'complete' } } })
+  }
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeDshPassive + 2)
+
+  // 3. DshEngineRuntime.sendWakeupNotification explicitly notifies both per-session bus & catalog state
+  const notifiedIds: string[] = []
+  const unsub = eventBus.subscribe((sid) => notifiedIds.push(sid))
+  const seqBeforeWake = eventBus.getCatalogSeq()
+  await hostRuntime.sendWakeupNotification('dsh-cold-1', { text: 'child finished' })
+  assert.equal(promptCalls.length, 1)
+  assert.ok(notifiedIds.includes('dsh-cold-1'))
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeWake + 1)
+
+  // Also test continuable subagent wakeup branch
+  dshSessions.push({
+    sessionId: 'dsh-sub-cont',
+    cwd: '/tmp',
+    running: false,
+    title: 'Continuable Sub',
+    ...({ origin: 'subagent', subagentMode: 'continuable' } as Record<string, unknown>),
+  })
+  notifiedIds.length = 0
+  const seqBeforeSubWake = eventBus.getCatalogSeq()
+  await hostRuntime.sendWakeupNotification('dsh-sub-cont', { text: 'grandchild finished' })
+  assert.equal(subagentPromptCalls.length, 1)
+  assert.ok(notifiedIds.includes('dsh-sub-cont'))
+  assert.equal(eventBus.getCatalogSeq(), seqBeforeSubWake + 1)
+  unsub()
+})
+
+test('GET /api/metis/sessions returns caller afterCatalogSeq (not bumped catalogSeq) when aborted/disposed inside 150ms coalesce window', async () => {
+  const eventBus = new SessionEventBus({ catalogCoalesceMs: 150 })
+  const dshRuntime = {
+    engineId: 'dsh',
+    protocol: 'dsh' as const,
+    supportsSessionId: () => false,
+    listSessions: async () => ({ sessions: [] }),
+    getSessionEvents: async () => {
+      throw new Error('unused')
+    },
+    sendPrompt: async () => {
+      throw new Error('unused')
+    },
+    cancelSession: async () => ({ ok: true as const }),
+    respondPermission: async () => ({ ok: true as const }),
+  }
+  const hostRuntime = new MetisHostRuntime([dshRuntime as never], { eventBus, coalesceMs: 0 })
+  const handler = createHostRuntimeFetchHandler(hostRuntime)
+
+  const initialSeq = eventBus.getCatalogSeq()
+  const hangingResPromise = handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}?afterCatalogSeq=${initialSeq}&waitMs=25000`,
+    ),
+  )
+  await new Promise((r) => setTimeout(r, 10))
+
+  // Mutation bumps catalogSeq inside the 150ms coalesce window, then server shuts down (dispose -> aborted)
+  eventBus.notifyCatalog('s-bump')
+  assert.equal(eventBus.getCatalogSeq(), initialSeq + 1)
+  eventBus.dispose()
+
+  const res = await hangingResPromise
+  assert.equal(res.status, 200)
+  const body = (await res.json()) as HostSessionsListResponse
+  assert.deepEqual(body, {
+    sessions: [],
+    catalogSeq: initialSeq,
+    changed: false,
+  })
 })
