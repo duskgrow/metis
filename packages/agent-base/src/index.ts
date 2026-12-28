@@ -1300,6 +1300,9 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
         workId: { type: 'string' },
         summary: { type: 'string' },
         targetStage: { type: 'string', enum: ['ready', 'active', 'review'] },
+        // Matches work-core `orchestrator` policy byte-for-byte; `review` / `verdict`
+        // are dynamically injected only for independent reviewer/audit roles via
+        // `workService.getToolDefinitionsForSession`.
         artifactKind: {
           type: 'string',
           enum: ['spec', 'decision', 'proof', 'note', 'lesson', 'digest'],

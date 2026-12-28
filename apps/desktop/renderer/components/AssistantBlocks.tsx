@@ -6,6 +6,7 @@ import type { ParsedFileReference } from "../bridge/path-utils";
 import {
   formatToolDisplayName,
   isRedundantToolDisplaySubtitle,
+  isWorkSyntheticBriefNoise,
 } from "../bridge/tool-display-utils";
 import type {
   AssistantBlock,
@@ -252,6 +253,8 @@ export function CompactTraceGroup({
   onSelectSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  onOpenWork,
+  boundWorkId,
   resolveImageSrc,
 }: {
   blocks: TraceBlock[];
@@ -264,6 +267,8 @@ export function CompactTraceGroup({
   onSelectSession?: (sessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenWork?: (workId: string) => void;
+  boundWorkId?: string;
   resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   let hasReasoning = false;
@@ -294,6 +299,7 @@ export function CompactTraceGroup({
     if (runningTool) {
       const runningLabel =
         (runningTool.brief?.trim() &&
+        !isWorkSyntheticBriefNoise(runningTool, runningTool.brief) &&
         !isRedundantToolDisplaySubtitle(runningTool.brief, runningTool)
           ? runningTool.brief.trim()
           : undefined) ||
@@ -459,6 +465,8 @@ export function CompactTraceGroup({
             onSelectSession={onSelectSession}
             onEnsureSubagentLoaded={onEnsureSubagentLoaded}
             onOpenFile={onOpenFile}
+            onOpenWork={onOpenWork}
+            boundWorkId={boundWorkId}
           />
         );
       })}
@@ -484,6 +492,8 @@ export function AssistantBlocks({
   onSelectSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  onOpenWork,
+  boundWorkId,
   resolveImageSrc,
 }: {
   msg: MessageItem;
@@ -493,6 +503,8 @@ export function AssistantBlocks({
   onSelectSession?: (sessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenWork?: (workId: string) => void;
+  boundWorkId?: string;
   resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   const [openTraceRuns, setOpenTraceRuns] = useState<Record<number, boolean>>(
@@ -578,6 +590,8 @@ export function AssistantBlocks({
           onSelectSession={onSelectSession}
           onEnsureSubagentLoaded={onEnsureSubagentLoaded}
           onOpenFile={onOpenFile}
+          onOpenWork={onOpenWork}
+          boundWorkId={boundWorkId}
           resolveImageSrc={resolveImageSrc}
         />,
       );
@@ -613,6 +627,8 @@ export function AssistantBlocks({
               onSelectSession={onSelectSession}
               onEnsureSubagentLoaded={onEnsureSubagentLoaded}
               onOpenFile={onOpenFile}
+              onOpenWork={onOpenWork}
+              boundWorkId={boundWorkId}
             />
           );
         }

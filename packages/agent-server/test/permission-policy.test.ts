@@ -1221,3 +1221,73 @@ test('AGY hashed built-in MCP aliases authorize only when session-attached and u
     'deny',
   )
 })
+
+test('work_signal aligns with non-write access in legacy modes while strictly obeying explicit role deny', () => {
+  // Legacy mode fallback (role-less ACP): work_signal classifies as mcp_read (allowed in plan/default/auto-edit),
+  // whereas work_mutate remains mcp_write (denied in plan, ask in default/auto-edit).
+  assert.equal(
+    classifyAcpPermissionRequest({
+      toolName: 'mcp_metis-work_work_signal',
+      toolKind: 'other',
+    }),
+    'mcp_read',
+  )
+  assert.equal(decideAcpPermission('plan', 'mcp_read'), 'allow')
+  assert.equal(decideAcpPermission('default', 'mcp_read'), 'allow')
+  assert.equal(
+    classifyAcpPermissionRequest({
+      toolName: 'mcp_metis-work_work_mutate',
+      toolKind: 'other',
+    }),
+    'mcp_write',
+  )
+  assert.equal(decideAcpPermission('plan', 'mcp_write'), 'deny')
+  assert.equal(decideAcpPermission('default', 'mcp_write'), 'ask')
+
+  // Role-bound session: custom role with explicit work.signal deny MUST remain strictly denied!
+  const noSignalRole: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'custom-read-only',
+    name: 'Strict Reader',
+    capabilities: ['work.read', 'work.signal'],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'prompt',
+      defaults: { 'work.signal': 'deny' },
+    },
+  }
+  const deniedEval = evaluateAcpRolePermission({
+    role: noSignalRole,
+    cwd: '/workspace',
+    req: {
+      toolName: 'mcp_metis-work_work_signal',
+      toolKind: 'other',
+      raw: { toolCall: { rawInput: { op: 'stage_ready', targetStage: 'review' } } },
+    },
+  })
+  assert.equal(deniedEval.request.capability, 'work.signal')
+  assert.equal(deniedEval.result.effectiveDecision, 'deny')
+
+  // Role lacking work.signal capability altogether also strictly denies work_signal
+  const readOnlyNoCapRole: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'custom-work-read-only',
+    name: 'Work Reader Only',
+    capabilities: ['work.read'],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'prompt',
+    },
+  }
+  const missingCapEval = evaluateAcpRolePermission({
+    role: readOnlyNoCapRole,
+    cwd: '/workspace',
+    req: {
+      toolName: 'mcp_metis-work_work_signal',
+      toolKind: 'other',
+      raw: { toolCall: { rawInput: { op: 'stage_ready', targetStage: 'review' } } },
+    },
+  })
+  assert.equal(missingCapEval.request.capability, 'work.signal')
+  assert.equal(missingCapEval.result.effectiveDecision, 'deny')
+})

@@ -80,7 +80,9 @@ import {
 } from "./permission-modes";
 import { upsertNodeQuotaSnapshot } from "./quota-store";
 import {
+  formatBuiltinMetisWorkStepSummary,
   formatToolDisplayName,
+  isBuiltinMetisWorkTool,
 } from "./tool-display-utils";
 import {
   slashCommandsSignature,
@@ -2353,28 +2355,39 @@ function applyToolCallEvent(
       }) ??
       prevNestedTool?.brief;
 
+    const childWorkIdentity = {
+      name: childName,
+      ...(childEnriched.mcpServer ? { mcpServer: childEnriched.mcpServer } : {}),
+      ...(childEnriched.mcpTool ? { mcpTool: childEnriched.mcpTool } : {}),
+      ...(childEnriched.viewPayload
+        ? { viewPayload: childEnriched.viewPayload }
+        : {}),
+      ...(childInputPreview ? { inputPreview: childInputPreview } : {}),
+    };
+
     const stepPreview: SubagentStepPreview = {
       id: event.callId,
       name: childName,
       toolKind: childEnriched.toolKind,
-      summary:
-        childBrief ??
-        (!isGenericToolSummary(
-          childSummary,
-          childName,
-          childEnriched.mcpServer,
-          childEnriched.mcpTool,
-        )
-          ? childSummary
-          : formatToolDisplayName({
-              name: childName,
-              ...(childEnriched.mcpServer
-                ? { mcpServer: childEnriched.mcpServer }
-                : {}),
-              ...(childEnriched.mcpTool
-                ? { mcpTool: childEnriched.mcpTool }
-                : {}),
-            })),
+      summary: isBuiltinMetisWorkTool(childWorkIdentity)
+        ? formatBuiltinMetisWorkStepSummary(childWorkIdentity)
+        : (childBrief ??
+            (!isGenericToolSummary(
+              childSummary,
+              childName,
+              childEnriched.mcpServer,
+              childEnriched.mcpTool,
+            )
+              ? childSummary
+              : formatToolDisplayName({
+                  name: childName,
+                  ...(childEnriched.mcpServer
+                    ? { mcpServer: childEnriched.mcpServer }
+                    : {}),
+                  ...(childEnriched.mcpTool
+                    ? { mcpTool: childEnriched.mcpTool }
+                    : {}),
+                }))),
       status: event.status,
       ...(childDurationMs !== undefined ? { durationMs: childDurationMs } : {}),
       ...(childEnriched.mcpServer

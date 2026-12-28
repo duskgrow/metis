@@ -127,7 +127,7 @@ $METIS_HOME/work/
 
 - `work_query`（`work.read`）：`op: ['show', 'list', 'frontier', 'graph']`（`show` 硬控 `< 4 KiB` 有界摘要，执行层向后兼容旧查询别名）；
 - `work_recall`（`work.read`）：`op: ['search', 'artifact', 'events', 'run']`（按需链式召回记忆、制品 L1/L2/L3 分层读取、`Event` 与 `Run` 回查）；
-- `work_signal`（`work.signal`，已从 DSH 写审批组移出独立为 `METIS_WORK_SIGNAL_TOOLS`）：退役 V1 5 个僵尸信号，收敛为 **6 个扁平强类型 V2 信号**——`stage_ready`、`needs_input`、`propose_split`、`report_blocker`（含 `nonBlocking` 非阻塞发现）、`report_artifact`（单事务校验路径围栏并**真落盘二进制安全 CAS**，支持可选 `l2` 结构化信封 `<= 32 KiB` 原样持久化于 `l2_detail_json` 并自动规范化单行 `l1Summary`；`artifactKind: 'review'` 机械限定仅独立审查角色可写）与 **`update_spec`**（允许规划角色在 `shaping` 阶段回写 `livingSpec` / `acceptance` / `expectedOutputs`，尊重人类 `specLocked` 锁定）；
+- `work_signal`（`work.signal`，在 DSH 规则引擎与共享协议层 `classifyMcpToolAccess` 统一归入免写审批信号类，由 `work.signal` 令牌作用域与内核角色策略机械守卫）：退役 V1 5 个僵尸信号，收敛为 **6 个扁平强类型 V2 信号**——`stage_ready`、`needs_input`、`propose_split`、`report_blocker`（含 `nonBlocking` 非阻塞发现）、`report_artifact`（单事务校验路径围栏并**真落盘二进制安全 CAS**，支持可选 `l2` 结构化信封 `<= 32 KiB` 原样持久化于 `l2_detail_json` 并自动规范化单行 `l1Summary`；`artifactKind: 'review'` 机械限定仅独立审查角色可写）与 **`update_spec`**（允许规划角色在 `shaping` 阶段回写 `livingSpec` / `acceptance` / `expectedOutputs`，尊重人类 `specLocked` 锁定）；
 - `work_mutate`（`work.mutate`，仅具备 `work.mutate` 的主控角色可见）：收敛为 `op: ['create', 'update', 'transition', 'edge']`，机械拦截非人类 `actor` 写入终态（`done | composted | superseded`）。
 
 内置 5 角色仅作为便捷预置映射到 `WorkToolPolicySpec`；宿主 `MetisWorkService` 对任意内置或用户自定义角色均依据其 `capabilities`、`permissions.sandbox` 与 `dispatch.archetype`（无损回落历史 `runtime.workRole`）动态派生策略，实现**可见集合 === 授权集合**与前置自愈校验（零脏事件落库）；`origin === 'sidecar'` 会话强制零工具硬沙箱。

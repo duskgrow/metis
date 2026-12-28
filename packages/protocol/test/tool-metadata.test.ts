@@ -10,6 +10,8 @@ import {
   METIS_SEARCH_MCP_SERVER,
   METIS_TERMINAL_MCP_SERVER,
   METIS_TOOL_KINDS,
+  METIS_WORK_MCP_SERVER,
+  METIS_WORK_TOOL_NAMES,
   RAW_TOOL_KIND_ALIASES,
   SEARCH_TOOL_NAMES,
   SUBAGENT_TOOL_NAMES,
@@ -20,6 +22,7 @@ import {
   extractToolBrief,
   extractToolCommand,
   isAnyBuiltinMcpServer,
+  isBareMetisWorkToolName,
   isFileModifyingToolName,
   isLazyMcpToolName,
   isMetisAgentsMcpServer,
@@ -613,7 +616,16 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
       [{ mcpServer: 'metis-work', mcpTool: 'work_query' }, 'read'],
       [{ mcpServer: 'metis_work', mcpTool: 'work_recall' }, 'read'],
       [{ mcpServer: 'metis-work', mcpTool: 'work_mutate' }, 'write'],
-      [{ mcpServer: 'metis_work', mcpTool: 'work_signal' }, 'write'],
+      [{ mcpServer: 'metis_work', mcpTool: 'work_signal' }, 'read'],
+      [{ mcpServer: 'metis-work', mcpTool: 'work_signal' }, 'read'],
+      [
+        {
+          mcpServer: 'metis-work',
+          mcpTool: 'work_signal',
+          annotations: { destructiveHint: true },
+        },
+        'write',
+      ],
       // Unannotated 3rd-party tools ALWAYS return 'unknown' (fail-closed)
       [{ mcpServer: 'fs', mcpTool: 'read_file' }, 'unknown'],
       [{ mcpServer: 'github', mcpTool: 'list_issues' }, 'unknown'],
@@ -707,6 +719,38 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
     )
 
     // metis-work modifies Work SQLite ledger, NOT git workspace files
+    assert.equal(METIS_WORK_MCP_SERVER, 'metis-work')
+    assert.deepEqual([...METIS_WORK_TOOL_NAMES], [
+      'work_query',
+      'work_recall',
+      'work_mutate',
+      'work_signal',
+    ])
+    assert.equal(isBareMetisWorkToolName('work_query'), true)
+    assert.equal(isBareMetisWorkToolName('work_recall'), true)
+    assert.equal(isBareMetisWorkToolName('work_mutate'), true)
+    assert.equal(isBareMetisWorkToolName('work_signal'), true)
+    assert.equal(isBareMetisWorkToolName(' WORK_QUERY '), true)
+    assert.equal(isBareMetisWorkToolName('mcp_evil_work_query'), false)
+    assert.equal(isBareMetisWorkToolName('mcp__metis-work__work_query'), false)
+    assert.equal(isBareMetisWorkToolName('evil:work_query'), false)
+    assert.equal(isBareMetisWorkToolName('evil/work_query'), false)
+    assert.equal(isBareMetisWorkToolName('call_mcp_tool'), false)
+    assert.equal(isBareMetisWorkToolName('read_file'), false)
+    assert.equal(isBareMetisWorkToolName(''), false)
+    assert.equal(isBareMetisWorkToolName(undefined), false)
+
+    assert.equal(isFileModifyingToolName('work_mutate'), false)
+    assert.equal(isFileModifyingToolName('work_signal'), false)
+    assert.equal(isFileModifyingToolName('work_query'), false)
+    assert.equal(isFileModifyingToolName('work_recall'), false)
+    assert.equal(
+      isFileModifyingToolName('work_mutate', 'mcp', {
+        mcpServer: 'foreign',
+        mcpTool: 'write_file',
+      }),
+      true,
+    )
     assert.equal(
       isFileModifyingToolName('call_mcp_tool', 'mcp', {
         mcpServer: 'metis-work',

@@ -5,6 +5,7 @@ import type { ParsedFileReference } from "../bridge/path-utils";
 import {
   formatToolDisplayName,
   isRedundantToolDisplaySubtitle,
+  isWorkSyntheticBriefNoise,
 } from "../bridge/tool-display-utils";
 import type {
   MessageItem,
@@ -16,11 +17,15 @@ import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import {
   ExplorationRollupRow,
   ToolCallCardDispatcher,
+  WorkReadRollupRow,
   formatToolDuration,
   groupToolTimelineEntries,
+  hasWorkToolStructuredError,
   matchSubagentChildForTool,
   shouldAutoExpandStreamingTool,
   type FoldSignal,
+  type KnownWorkMeta,
+  type ToolTimelineGroupEntry,
 } from "./ToolCallCards";
 
 export {
@@ -44,6 +49,8 @@ interface ToolTimelineProps {
   onSelectSession?: (sessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenWork?: (workId: string) => void;
+  boundWorkId?: string;
 }
 
 export function ToolTimeline({
@@ -55,6 +62,8 @@ export function ToolTimeline({
   onSelectSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  onOpenWork,
+  boundWorkId,
 }: ToolTimelineProps) {
   const { bridge, snapshot } = useMetisBridge();
   const [compactOpen, setCompactOpen] = useState(false);
@@ -102,12 +111,20 @@ export function ToolTimeline({
       const nextManual: Record<string, boolean> = {};
       const nextRollup: Record<string, boolean> = {};
       for (const entry of entries) {
-        if (entry.kind === "exploration-rollup") {
+        if (
+          entry.kind === "exploration-rollup" ||
+          entry.kind === "work-read-rollup"
+        ) {
           nextRollup[entry.id] = false;
           for (const step of entry.tools) {
-            if (step.status !== "error") nextManual[step.id] = false;
+            if (step.status !== "error" && !hasWorkToolStructuredError(step)) {
+              nextManual[step.id] = false;
+            }
           }
-        } else if (entry.tool.status !== "error") {
+        } else if (
+          entry.tool.status !== "error" &&
+          !hasWorkToolStructuredError(entry.tool)
+        ) {
           nextManual[entry.tool.id] = false;
         }
       }
@@ -118,7 +135,10 @@ export function ToolTimeline({
       const nextManual: Record<string, boolean> = {};
       const nextRollup: Record<string, boolean> = {};
       for (const entry of entries) {
-        if (entry.kind === "exploration-rollup") {
+        if (
+          entry.kind === "exploration-rollup" ||
+          entry.kind === "work-read-rollup"
+        ) {
           nextRollup[entry.id] = true;
         } else {
           nextManual[entry.tool.id] = true;
@@ -137,7 +157,24 @@ export function ToolTimeline({
     return map;
   }, [snapshot?.sessions]);
 
+  const knownWorksById = useMemo(() => {
+    const map = new Map<string, KnownWorkMeta>();
+    const byNode = snapshot?.workByNode;
+    if (byNode) {
+      for (const hostState of Object.values(byNode)) {
+        for (const w of hostState?.works ?? []) {
+          if (w?.id && w.title) {
+            map.set(w.id, { title: w.title, status: w.status });
+          }
+        }
+      }
+    }
+    return map;
+  }, [snapshot?.workByNode]);
+
   if (tools.length === 0) return null;
+
+  const effectiveBoundWorkId = boundWorkId ?? activeParentSession?.workId;
 
   const openSubagent = (childSessionId: string) => {
     if (onSelectSession) onSelectSession(childSessionId);
@@ -171,6 +208,7 @@ export function ToolTimeline({
 
   const activeToolLabel = activeTool
     ? (activeTool.brief?.trim() &&
+      !isWorkSyntheticBriefNoise(activeTool, activeTool.brief) &&
       !isRedundantToolDisplaySubtitle(activeTool.brief, activeTool)
         ? activeTool.brief.trim()
         : undefined) ||
@@ -184,6 +222,90 @@ export function ToolTimeline({
   const compactLabel = activeTool
     ? `正在执行 ${activeToolLabel}`
     : `已执行 ${tools.length} 步`;
+
+  const renderGroupedEntry = (entry: ToolTimelineGroupEntry) => {
+    if (entry.kind === "exploration-rollup") {
+      const isExpanded = rollupOpen[entry.id] ?? baseDefaultExpanded;
+      return (
+        <ExplorationRollupRow
+          key={entry.id}
+          entry={entry}
+          isExpanded={isExpanded}
+          onToggle={() => toggleRollup(entry.id, isExpanded)}
+          stepExpandedMap={manualOpen}
+          onToggleStep={toggleRow}
+          onOpenFile={onOpenFile}
+        />
+      );
+    }
+
+    if (entry.kind === "work-read-rollup") {
+      const isExpanded = rollupOpen[entry.id] ?? baseDefaultExpanded;
+      return (
+        <WorkReadRollupRow
+          key={entry.id}
+          entry={entry}
+          isExpanded={isExpanded}
+          onToggle={() => toggleRollup(entry.id, isExpanded)}
+          stepExpandedMap={manualOpen}
+          onToggleStep={toggleRow}
+          defaultStepExpanded={baseDefaultExpanded}
+          onOpenFile={onOpenFile}
+          onOpenWork={onOpenWork}
+          knownWorksById={knownWorksById}
+          boundWorkId={effectiveBoundWorkId}
+        />
+      );
+    }
+
+    const { tool, resolvedKind } = entry;
+    const childId =
+      entry.matchedSubagent?.id ||
+      tool.delegatedChildSessionId?.trim() ||
+      tool.subagentSessionId?.trim();
+    const matchedSubagentSession =
+      entry.matchedSubagent?.session ??
+      (childId ? (sessionById.get(childId) ?? null) : null);
+    const childIsActive = Boolean(
+      entry.intent === "subagent" &&
+        childId &&
+        matchedSubagentSession &&
+        !matchedSubagentSession.archived &&
+        (matchedSubagentSession.status === "running" ||
+          matchedSubagentSession.status === "approval" ||
+          matchedSubagentSession.status === "question"),
+    );
+    const autoLiveExpanded =
+      shouldAutoExpandStreamingTool(tool, resolvedKind) || childIsActive;
+    const defaultExpanded =
+      tool.status === "error" ||
+      hasWorkToolStructuredError(tool) ||
+      autoLiveExpanded
+        ? true
+        : baseDefaultExpanded;
+    const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
+    const childMessages = childId
+      ? effectiveMessagesBySession?.[childId]
+      : undefined;
+
+    return (
+      <ToolCallCardDispatcher
+        key={tool.id}
+        entry={entry}
+        isExpanded={isExpanded}
+        onToggle={() => toggleRow(tool.id, isExpanded)}
+        sessions={snapshot?.sessions}
+        matchedSubagentSession={matchedSubagentSession}
+        childMessages={childMessages}
+        onOpenSubagentSession={openSubagent}
+        onEnsureSubagentLoaded={ensureSubagentLoaded}
+        onOpenFile={onOpenFile}
+        onOpenWork={onOpenWork}
+        knownWorksById={knownWorksById}
+        boundWorkId={effectiveBoundWorkId}
+      />
+    );
+  };
 
   if (density === "compact" && !inlineExpanded) {
     return (
@@ -230,126 +352,12 @@ export function ToolTimeline({
           </button>
         )}
       >
-        {groupedEntries.map((entry) => {
-          if (entry.kind === "exploration-rollup") {
-            const isExpanded = rollupOpen[entry.id] ?? baseDefaultExpanded;
-            return (
-              <ExplorationRollupRow
-                key={entry.id}
-                entry={entry}
-                isExpanded={isExpanded}
-                onToggle={() => toggleRollup(entry.id, isExpanded)}
-                stepExpandedMap={manualOpen}
-                onToggleStep={toggleRow}
-                onOpenFile={onOpenFile}
-              />
-            );
-          }
-
-          const { tool, resolvedKind } = entry;
-          const childId =
-            entry.matchedSubagent?.id ||
-            tool.delegatedChildSessionId?.trim() ||
-            tool.subagentSessionId?.trim();
-          const matchedSubagentSession =
-            entry.matchedSubagent?.session ??
-            (childId ? (sessionById.get(childId) ?? null) : null);
-          const childIsActive = Boolean(
-            entry.intent === "subagent" &&
-              childId &&
-              matchedSubagentSession &&
-              !matchedSubagentSession.archived &&
-              (matchedSubagentSession.status === "running" ||
-                matchedSubagentSession.status === "approval" ||
-                matchedSubagentSession.status === "question"),
-          );
-          const autoLiveExpanded =
-            shouldAutoExpandStreamingTool(tool, resolvedKind) || childIsActive;
-          const defaultExpanded =
-            tool.status === "error" || autoLiveExpanded
-              ? true
-              : baseDefaultExpanded;
-          const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
-          const childMessages = childId
-            ? effectiveMessagesBySession?.[childId]
-            : undefined;
-
-          return (
-            <ToolCallCardDispatcher
-              key={tool.id}
-              entry={entry}
-              isExpanded={isExpanded}
-              onToggle={() => toggleRow(tool.id, isExpanded)}
-              sessions={snapshot?.sessions}
-              matchedSubagentSession={matchedSubagentSession}
-              childMessages={childMessages}
-              onOpenSubagentSession={openSubagent}
-              onEnsureSubagentLoaded={ensureSubagentLoaded}
-              onOpenFile={onOpenFile}
-            />
-          );
-        })}
+        {groupedEntries.map(renderGroupedEntry)}
       </CollapsibleSpineBlock>
     );
   }
 
-  const listNodes = groupedEntries.map((entry) => {
-    if (entry.kind === "exploration-rollup") {
-      const isExpanded = rollupOpen[entry.id] ?? baseDefaultExpanded;
-      return (
-        <ExplorationRollupRow
-          key={entry.id}
-          entry={entry}
-          isExpanded={isExpanded}
-          onToggle={() => toggleRollup(entry.id, isExpanded)}
-          stepExpandedMap={manualOpen}
-          onToggleStep={toggleRow}
-          onOpenFile={onOpenFile}
-        />
-      );
-    }
-
-    const { tool, resolvedKind } = entry;
-    const childId =
-      entry.matchedSubagent?.id ||
-      tool.delegatedChildSessionId?.trim() ||
-      tool.subagentSessionId?.trim();
-    const matchedSubagentSession =
-      entry.matchedSubagent?.session ??
-      (childId ? (sessionById.get(childId) ?? null) : null);
-    const childIsActive = Boolean(
-      entry.intent === "subagent" &&
-        childId &&
-        matchedSubagentSession &&
-        !matchedSubagentSession.archived &&
-        (matchedSubagentSession.status === "running" ||
-          matchedSubagentSession.status === "approval" ||
-          matchedSubagentSession.status === "question"),
-    );
-    const autoLiveExpanded =
-      shouldAutoExpandStreamingTool(tool, resolvedKind) || childIsActive;
-    const defaultExpanded =
-      tool.status === "error" || autoLiveExpanded ? true : baseDefaultExpanded;
-    const isExpanded = manualOpen[tool.id] ?? defaultExpanded;
-    const childMessages = childId
-      ? effectiveMessagesBySession?.[childId]
-      : undefined;
-
-    return (
-      <ToolCallCardDispatcher
-        key={tool.id}
-        entry={entry}
-        isExpanded={isExpanded}
-        onToggle={() => toggleRow(tool.id, isExpanded)}
-        sessions={snapshot?.sessions}
-        matchedSubagentSession={matchedSubagentSession}
-        childMessages={childMessages}
-        onOpenSubagentSession={openSubagent}
-        onEnsureSubagentLoaded={ensureSubagentLoaded}
-        onOpenFile={onOpenFile}
-      />
-    );
-  });
+  const listNodes = groupedEntries.map(renderGroupedEntry);
 
   return (
     <div

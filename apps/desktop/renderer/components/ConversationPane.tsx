@@ -376,6 +376,7 @@ export interface ConversationPaneProps {
     },
   ) => void;
   onOpenWorkHome?: (workId: WorkId) => void;
+  onSelectWork?: (workId: WorkId) => void;
   onOpenBridge?: () => void;
   onFocusProjectInGraph?: (projectKey: string) => void;
   availableWorks?: readonly WorkRecordDto[];
@@ -1487,6 +1488,7 @@ export function ConversationPane({
   onWorkActionCompleted,
   onRequestWorkFriction,
   onOpenWorkHome,
+  onSelectWork,
   onOpenBridge,
   onFocusProjectInGraph,
   availableWorks,
@@ -2575,6 +2577,23 @@ export function ConversationPane({
       void bridge.ensureSessionMessagesLoaded?.(childSessionId);
     },
     [bridge],
+  );
+
+  const handleOpenWorkFromStream = useCallback(
+    (workId: string) => {
+      const targetId = workId.trim();
+      if (!targetId) return;
+      if (effectiveLinkedWork && targetId === effectiveLinkedWork.id && onOpenWorkDock) {
+        onOpenWorkDock();
+        return;
+      }
+      if (onSelectWork) {
+        onSelectWork(targetId as WorkId);
+        return;
+      }
+      onOpenWorkHome?.(targetId as WorkId);
+    },
+    [effectiveLinkedWork, onOpenWorkDock, onSelectWork, onOpenWorkHome],
   );
 
   const focusComposerFromStream = useCallback(() => {
@@ -4563,6 +4582,8 @@ export function ConversationPane({
                       onSelectSession={handleOpenSubagentSession}
                       onEnsureSubagentLoaded={handleEnsureSubagentLoaded}
                       onOpenFile={handleOpenChatFile}
+                      onOpenWork={handleOpenWorkFromStream}
+                      boundWorkId={effectiveLinkedWork?.id ?? boundWorkId}
                       resolveImageSrc={chatImageResolver}
                     />
                     {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (

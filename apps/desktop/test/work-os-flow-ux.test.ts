@@ -106,9 +106,18 @@ const { resolveAutopilotPillState } = await import(
   "../renderer/components/WorkLedgerView.tsx"
 );
 const {
+  MetisWorkCard,
+  SubagentDelegationBlock,
   extractWorkCardHeaderSubject,
+  resolveWorkArtifactFilePath,
   resolveWorkOpVerb,
 } = await import("../renderer/components/ToolCallCards.tsx");
+const { ConversationPane } = await import(
+  "../renderer/components/ConversationPane.tsx"
+);
+const { projectSubagentStepsFromChildMessages } = await import(
+  "../renderer/bridge/subagent-presentation.ts"
+);
 
 // ---------------------------------------------------------------------------
 // Minimal DOM stub for React rendering tests (restored cleanly per test)
@@ -1287,4 +1296,467 @@ test("ToolCallCards maps all V2 work_signal & work_query ops cleanly with flat s
     }),
     "“阶段交接”",
   );
+});
+
+test("MetisWorkCard interactive clicks trigger onOpenWork & onOpenFile, resolveWorkArtifactFilePath filters URIs, and subagent projection strips English toolSummary", async () => {
+  // 1. resolveWorkArtifactFilePath extracts valid file paths and rejects external/non-file URIs
+  assert.equal(
+    resolveWorkArtifactFilePath({ sourceRef: "file:.metis/plans/spec.md" }),
+    ".metis/plans/spec.md",
+  );
+  assert.equal(
+    resolveWorkArtifactFilePath({ l2Detail: { path: "docs/work-system.md" } }),
+    "docs/work-system.md",
+  );
+  assert.equal(
+    resolveWorkArtifactFilePath({ sourceRef: "sidecar:thr_abc" }),
+    undefined,
+  );
+  assert.equal(
+    resolveWorkArtifactFilePath({ sourceRef: "https://example.com/spec.md" }),
+    undefined,
+  );
+  assert.equal(
+    resolveWorkArtifactFilePath({ sourceRef: "file://remote/evil.md" }),
+    undefined,
+  );
+
+  // 2. Subagent step projection ignores synthetic English toolSummary on built-in metis-work
+  const projected = projectSubagentStepsFromChildMessages([
+    {
+      id: "m-sub-1",
+      role: "assistant",
+      content: "",
+      timestamp: "10:00",
+      blocks: [
+        {
+          kind: "tools",
+          tools: [
+            {
+              id: "sub-wq-1",
+              name: "mcp_metis-work_work_query",
+              toolKind: "mcp",
+              mcpServer: "metis-work",
+              mcpTool: "work_query",
+              summary: "Inspect current work item",
+              brief: "Inspect current work item",
+              status: "running",
+              durationMs: 0,
+              inputPreview: JSON.stringify({ op: "show", workId: "wrk_sub_1" }),
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+  assert.equal(projected.activeAction, "查看事项详情 · wrk_sub_1");
+  assert.equal(projected.stepPreviews[0]?.summary, "查看事项详情 · wrk_sub_1");
+
+  // 3. Interactive click on tool-work-link and tool-file-link fires callbacks cleanly without bubbling toggle
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const openedWorks: string[] = [];
+  const openedFiles: string[] = [];
+  let toggledCount = 0;
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(MetisWorkCard, {
+          tool: {
+            id: "interactive-work-show",
+            name: "work_query",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_query",
+            summary: "work_query",
+            status: "done",
+            durationMs: 14,
+            inputPreview: JSON.stringify({ op: "show", workId: "wrk_main_1" }),
+            outputPreview: JSON.stringify({
+              work: {
+                id: "wrk_main_1",
+                title: "主事项",
+                status: "active",
+                expectedOutputs: [
+                  { title: "核心规范", path: ".metis/plans/work-os-tool-call-unification.md" },
+                ],
+              },
+              edges: [
+                { fromId: "wrk_main_1", toId: "wrk_peer_2", kind: "blocks", reason: "前置依赖" },
+              ],
+            }),
+          },
+          isExpanded: true,
+          onToggle: () => {
+            toggledCount += 1;
+          },
+          onOpenWork: (wid) => {
+            openedWorks.push(wid);
+          },
+          onOpenFile: (ref) => {
+            openedFiles.push(ref.rawPath);
+          },
+        }),
+      );
+    });
+
+    const workLinks = container.querySelectorAll('[data-testid="tool-work-link"]');
+    assert.ok(workLinks.length >= 2, "expected clickable work links in detail & edges");
+    const peerBtn = workLinks.find(
+      (n) => n.getAttribute("data-work-id") === "wrk_peer_2",
+    )!;
+    assert.ok(peerBtn, "expected peer edge wrk_peer_2 link button");
+
+    await act(async () => {
+      peerBtn.click();
+    });
+    assert.deepEqual(openedWorks, ["wrk_peer_2"]);
+    assert.equal(toggledCount, 0, "clicking work link must not toggle card collapse");
+
+    const fileBtn = container.querySelector('[data-testid="tool-file-link"]')!;
+    assert.ok(fileBtn, "expected clickable file link");
+    await act(async () => {
+      fileBtn.click();
+    });
+    assert.deepEqual(openedFiles, [".metis/plans/work-os-tool-call-unification.md"]);
+    assert.equal(toggledCount, 0, "clicking file link must not toggle card collapse");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Review regressions: ConversationPane opens WorkStageDrawer for bound wrk_* without linkedWork prop, review_brief_v1 parses file:line & rejects bad URIs, and unhydrated SubagentToolCard hides English toolSummary", async () => {
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    // 1. Major #1: ConversationPane WITHOUT linkedWork prop resolves effectiveLinkedWork via snapshot.workByNode
+    const baseSnapshot = buildFixtureSnapshot("rich");
+    const hostId = baseSnapshot.hosts[0]!.id;
+    const baseSession = baseSnapshot.sessions[0]!;
+    const boundWorkId = "wrk_bound_prod_1" as const;
+    const otherWorkId = "wrk_other_prod_2" as const;
+    const nowIso = "2026-12-28T08:00:00.000Z";
+    const boundWork = {
+      id: boundWorkId,
+      title: "当前绑定事项",
+      status: "active" as const,
+      revision: 3,
+      autonomy: "observe" as const,
+      cadence: "once" as const,
+      sizingTier: "standard" as const,
+      riskLevel: "medium" as const,
+      projectKey: "metis",
+      summary: "当前会话绑定事项摘要",
+      livingSpec: "### 目标\n原地展开右侧抽屉",
+      acceptance: ["点击当前绑定事项原地展开抽屉"],
+      expectedOutputs: [],
+      traits: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const otherWork = {
+      ...boundWork,
+      id: otherWorkId,
+      title: "外部关联事项",
+      status: "ready" as const,
+    };
+    const session = {
+      ...baseSession,
+      id: "ses-bound-prod-1",
+      hostId,
+      workId: undefined,
+    };
+    const snapshot = {
+      ...baseSnapshot,
+      defaultDensity: "detailed" as const,
+      sessions: [session],
+      activeSessionId: session.id,
+      messagesBySession: {
+        ...baseSnapshot.messagesBySession,
+        [session.id]: [
+          {
+            id: "m-work-links-1",
+            role: "assistant" as const,
+            content: "",
+            timestamp: "16:20",
+            blocks: [
+              {
+                kind: "tools" as const,
+                tools: [
+                  {
+                    id: "tc-bound-graph",
+                    name: "mcp_metis-work_work_query",
+                    toolKind: "mcp" as const,
+                    mcpServer: "metis-work",
+                    mcpTool: "work_query",
+                    summary: "work_query",
+                    status: "done" as const,
+                    durationMs: 12,
+                    inputPreview: JSON.stringify({ op: "graph" }),
+                    outputPreview: JSON.stringify({
+                      work: { id: boundWorkId, title: "当前绑定事项", status: "active" },
+                      edges: [
+                        { fromId: boundWorkId, toId: otherWorkId, kind: "blocks" },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      workByNode: {
+        [hostId]: {
+          status: "ready" as const,
+          works: [boundWork, otherWork],
+          cardsByWorkId: {},
+          graph: { edges: [] },
+          bridge: {
+            sessionBindings: {
+              [session.id]: boundWorkId,
+            },
+          },
+          digest: {
+            activeCount: 1,
+            readyCount: 1,
+            blockedCount: 0,
+            reviewCount: 0,
+            conflictCards: [],
+            pendingReviewCards: [],
+            frontierWorks: [],
+          },
+        },
+      },
+    };
+    const bridge = createMockBridge({ initialSnapshot: snapshot as never });
+    let openWorkDockCount = 0;
+    const selectedWorks: string[] = [];
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snapshot as never, mode: "mock" } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ConversationPane, {
+              snapshot: snapshot as never,
+              session: session as never,
+              activeWorkspace: snapshot.activeWorkspace,
+              sidebarOpen: true,
+              onRenameSession: () => {},
+              onToggleArchiveSession: () => {},
+              onCreateSession: () => {},
+              onSendPrompt: () => {},
+              onStopRun: () => {},
+              onResolveApproval: async () => true,
+              onAnswerQuestion: async () => true,
+              onReconnectHost: () => {},
+              onOpenWorkDock: () => {
+                openWorkDockCount += 1;
+              },
+              onSelectWork: (wid) => {
+                selectedWorks.push(wid);
+              },
+            }),
+          ),
+        ),
+      );
+    });
+
+    const paneLinks = container.querySelectorAll('[data-testid="tool-work-link"]');
+    const boundBtn = paneLinks.find(
+      (n) => n.getAttribute("data-work-id") === boundWorkId,
+    );
+    const otherBtn = paneLinks.find(
+      (n) => n.getAttribute("data-work-id") === otherWorkId,
+    );
+    assert.ok(boundBtn, "expected bound wrk_* link inside ConversationPane");
+    assert.ok(otherBtn, "expected other wrk_* link inside ConversationPane");
+
+    await act(async () => {
+      boundBtn!.click();
+    });
+    assert.equal(
+      openWorkDockCount,
+      1,
+      "clicking current bound wrk_* without linkedWork prop must open WorkStageDrawer in place",
+    );
+    assert.deepEqual(
+      selectedWorks,
+      [],
+      "clicking current bound wrk_* must NOT navigate away to WorkItemHomeView",
+    );
+
+    await act(async () => {
+      otherBtn!.click();
+    });
+    assert.equal(openWorkDockCount, 1);
+    assert.deepEqual(selectedWorks, [otherWorkId]);
+
+    // 2. Major #3: review_brief_v1 finding location splits :line/:start-end and rejects invalid URIs/prose
+    const openedRefs: Array<{
+      readonly rawPath: string;
+      readonly startLine?: number;
+      readonly endLine?: number;
+    }> = [];
+    await act(async () => {
+      root.render(
+        React.createElement(MetisWorkCard, {
+          tool: {
+            id: "tc-review-l2-locations",
+            name: "work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 9,
+            inputPreview: JSON.stringify({ op: "artifact", targetId: "art_rev_1", layer: "l2" }),
+            outputPreview: JSON.stringify({
+              artifact: {
+                id: "art_rev_1",
+                kind: "review",
+                title: "对抗审查报告",
+                l2Detail: {
+                  envelopeKind: "review_brief_v1",
+                  verdict: "changes_requested",
+                  counts: { critical: 0, major: 2, minor: 2 },
+                  criteriaMatrix: [],
+                  findings: [
+                    {
+                      severity: "major",
+                      title: "绑定检查缺陷",
+                      location: "apps/desktop/renderer/components/ConversationPane.tsx:2586",
+                      scenario: "s",
+                      fix: "f",
+                    },
+                    {
+                      severity: "major",
+                      title: "范围行号缺陷",
+                      location: "apps/desktop/renderer/components/ToolCallCards.tsx:8162-8175",
+                      scenario: "s",
+                      fix: "f",
+                    },
+                    {
+                      severity: "minor",
+                      title: "非法外链不可点击",
+                      location: "https://evil.example/a.ts:10",
+                      scenario: "s",
+                      fix: "f",
+                    },
+                    {
+                      severity: "minor",
+                      title: "纯文本描述不可点击",
+                      location: "multiple files across bridge",
+                      scenario: "s",
+                      fix: "f",
+                    },
+                  ],
+                },
+              },
+            }),
+          },
+          isExpanded: true,
+          onToggle: () => {},
+          onOpenFile: (ref) => {
+            openedRefs.push(ref);
+          },
+        }),
+      );
+    });
+
+    const locLinks = container.querySelectorAll('[data-testid="tool-file-link"]');
+    assert.equal(
+      locLinks.length,
+      2,
+      "only valid workspace file:line locations should render as clickable buttons",
+    );
+    await act(async () => {
+      locLinks[0]!.click();
+      locLinks[1]!.click();
+    });
+    assert.deepEqual(openedRefs, [
+      {
+        rawPath: "apps/desktop/renderer/components/ConversationPane.tsx",
+        startLine: 2586,
+      },
+      {
+        rawPath: "apps/desktop/renderer/components/ToolCallCards.tsx",
+        startLine: 8162,
+        endLine: 8175,
+      },
+    ]);
+    assert.ok(
+      container.textContent?.includes("https://evil.example/a.ts:10"),
+      "invalid location should still degrade cleanly to read-only text",
+    );
+    assert.ok(
+      container.textContent?.includes("multiple files across bridge"),
+      "prose location should degrade cleanly to read-only text",
+    );
+
+    // 3. Minor #5a: unhydrated SubagentDelegationBlock nestedToolCalls renders Chinese work step, hiding English brief
+    await act(async () => {
+      root.render(
+        React.createElement(SubagentDelegationBlock, {
+          tool: {
+            id: "tc-sub-unhydrated",
+            name: "mcp_metis-agents_agent_spawn",
+            toolKind: "mcp",
+            mcpServer: "metis-agents",
+            mcpTool: "agent_spawn",
+            summary: "Spawn scout",
+            status: "running",
+            durationMs: 0,
+            isSubagent: true,
+            nestedToolCalls: [
+              {
+                id: "tc-nested-work-1",
+                name: "mcp_metis-work_work_query",
+                toolKind: "mcp",
+                mcpServer: "metis-work",
+                mcpTool: "work_query",
+                summary: "Query active work items",
+                brief: "Query active work items",
+                status: "running",
+                durationMs: 0,
+                inputPreview: JSON.stringify({ op: "show", workId: "wrk_unhydrated_9" }),
+              },
+            ],
+          },
+          matchedSubagent: null,
+          isExpanded: true,
+          onToggle: () => {},
+        }),
+      );
+    });
+
+    const subText = container.textContent ?? "";
+    assert.ok(
+      subText.includes("查看事项详情 · wrk_unhydrated_9"),
+      `expected Chinese work step in unhydrated SubagentToolCard, got: ${subText}`,
+    );
+    assert.equal(
+      subText.includes("Query active work items"),
+      false,
+      "unhydrated SubagentToolCard must NOT leak synthetic English toolSummary",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
 });

@@ -4046,3 +4046,252 @@ test('built-in Metis MCP events strip redundant Run mcp_* titles and unwrap Dura
   assert.equal(cfgEv.mcpTool, 'config_propose')
   assert.equal(cfgEv.brief, '启用项目 direnv 支持')
 })
+
+test('normalizes bare DSH work_* tools identically to ACP, strips synthetic toolSummary, and blocks file view projection', () => {
+  // 1. DSH bare tool/call + tool/result for work_query and work_signal -> built-in metis-work
+  const dshEvents = normalizeDshEventsToMetis('dsh-work-unify', [
+    {
+      type: 'tool/call',
+      seq: 1,
+      time: 1_000,
+      data: {
+        callId: 'c-bare-query',
+        name: 'work_query',
+        arguments: { op: 'show', workId: 'wrk_123' },
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 2,
+      time: 1_050,
+      data: {
+        callId: 'c-bare-query',
+        content: JSON.stringify({ work: { id: 'wrk_123', title: '统一 Work OS', status: 'active' } }),
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 3,
+      time: 1_100,
+      data: {
+        callId: 'c-bare-signal',
+        name: 'work_signal',
+        arguments: {
+          op: 'report_artifact',
+          artifactKind: 'spec',
+          path: '.metis/plans/spec.md',
+          content: '# Plan\n@@ -1 +1 @@\n+hello\n',
+        },
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 4,
+      time: 1_120,
+      data: {
+        callId: 'c-bare-signal',
+        content: JSON.stringify({ event: { type: 'signal.report_artifact' }, artifact: { id: 'art_1', kind: 'spec', title: 'Plan' } }),
+      },
+    },
+    // Foreign explicit mcpServer with bare name `work_query` must NOT be hijacked
+    {
+      type: 'tool/call',
+      seq: 5,
+      time: 1_200,
+      data: {
+        callId: 'c-foreign-work',
+        name: 'work_query',
+        mcpServer: 'foreign',
+        arguments: { op: 'show' },
+      },
+    },
+  ])
+
+  assert.equal(dshEvents.length, 5)
+  const qCall = dshEvents[0]
+  assert.ok(qCall && qCall.kind === 'tool_call')
+  assert.equal(qCall.toolKind, 'mcp')
+  assert.equal(qCall.mcpServer, 'metis-work')
+  assert.equal(qCall.mcpTool, 'work_query')
+  assert.equal(qCall.mcpSemanticKind, 'read')
+  assert.ok(qCall.viewPayload && qCall.viewPayload.kind === 'mcp')
+  assert.equal(qCall.viewPayload.server, 'metis-work')
+  assert.equal(qCall.viewPayload.tool, 'work_query')
+
+  const qRes = dshEvents[1]
+  assert.ok(qRes && qRes.kind === 'tool_call')
+  assert.equal(qRes.toolKind, 'mcp')
+  assert.equal(qRes.mcpServer, 'metis-work')
+  assert.equal(qRes.mcpTool, 'work_query')
+  assert.ok(qRes.viewPayload && qRes.viewPayload.kind === 'mcp')
+  assert.match(qRes.viewPayload.resultText ?? '', /统一 Work OS/)
+
+  const sigCall = dshEvents[2]
+  assert.ok(sigCall && sigCall.kind === 'tool_call')
+  assert.equal(sigCall.toolKind, 'mcp')
+  assert.equal(sigCall.mcpServer, 'metis-work')
+  assert.equal(sigCall.mcpTool, 'work_signal')
+  assert.equal(sigCall.diff, undefined)
+  assert.ok(sigCall.viewPayload && sigCall.viewPayload.kind === 'mcp')
+
+  const foreignCall = dshEvents[4]
+  assert.ok(foreignCall && foreignCall.kind === 'tool_call')
+  assert.equal(foreignCall.mcpServer, 'foreign')
+
+  // 2. ACP AGY hashed metis-work strips synthetic toolSummary from rawInput & inputPreview,
+  //    preserves partial streaming JSON strings, and never projects work_mutate/work_recall to file cards
+  const acpEvents = normalizeAcpEventsToMetis(
+    'acp-work-unify',
+    [
+      {
+        seq: 1,
+        timestamp: 2_000,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-agy-mutate',
+            name: 'mcp_metis-work_a1b2c3d4_work_mutate',
+            kind: 'other',
+            status: 'completed',
+            rawInput: {
+              op: 'update',
+              workId: 'wrk_123',
+              path: 'src/index.ts',
+              before: 'old line',
+              after: 'new line',
+              livingSpec: '@@ -1 +1 @@\n-old\n+new',
+              toolSummary: 'Update work item spec',
+            },
+            textContent: JSON.stringify({ work: { id: 'wrk_123', title: '统一 Work OS', status: 'active' } }),
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestamp: 2_100,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-agy-recall',
+            name: 'mcp_metis-work_a1b2c3d4_work_recall',
+            kind: 'other',
+            status: 'completed',
+            rawInput: {
+              op: 'artifact',
+              targetId: 'art_1',
+              layer: 'l3',
+              path: 'docs/work-system.md',
+              toolSummary: 'Recall spec artifact',
+            },
+            textContent: 'src/a.ts:12: const x = 1\nsrc/b.ts:24: const y = 2\n',
+          },
+        },
+      },
+      {
+        seq: 3,
+        timestamp: 2_200,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-agy-partial',
+            name: 'mcp_metis-work_a1b2c3d4_work_query',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: '{"op":"show","workId":"wrk_1',
+          },
+        },
+      },
+    ],
+    () => 5_000,
+    { driverId: 'agy', knownMcpServers: ['metis-work'] },
+  )
+
+  assert.equal(acpEvents.length, 3)
+
+  const mutateEv = acpEvents[0]
+  assert.ok(mutateEv && mutateEv.kind === 'tool_call')
+  assert.equal(mutateEv.mcpServer, 'metis-work')
+  assert.equal(mutateEv.mcpTool, 'work_mutate')
+  assert.equal(mutateEv.diff, undefined)
+  assert.ok(mutateEv.viewPayload && mutateEv.viewPayload.kind === 'mcp')
+  assert.equal(mutateEv.viewPayload.server, 'metis-work')
+  assert.equal(mutateEv.viewPayload.tool, 'work_mutate')
+  assert.equal('toolSummary' in (mutateEv.viewPayload.args ?? {}), false)
+  assert.equal(mutateEv.inputPreview?.includes('toolSummary'), false)
+  assert.equal(
+    typeof mutateEv.rawInput === 'object' &&
+      mutateEv.rawInput !== null &&
+      'toolSummary' in (mutateEv.rawInput as Record<string, unknown>),
+    false,
+  )
+
+  const recallEv = acpEvents[1]
+  assert.ok(recallEv && recallEv.kind === 'tool_call')
+  assert.equal(recallEv.mcpServer, 'metis-work')
+  assert.equal(recallEv.mcpTool, 'work_recall')
+  assert.ok(recallEv.viewPayload && recallEv.viewPayload.kind === 'mcp')
+  assert.equal(recallEv.inputPreview?.includes('toolSummary'), false)
+
+  const partialEv = acpEvents[2]
+  assert.ok(partialEv && partialEv.kind === 'tool_call')
+  assert.equal(partialEv.rawInput, '{"op":"show","workId":"wrk_1')
+
+  // 3. String-form lazy call_mcp_tool rawInput strips outer & nested toolSummary while preserving partial JSON
+  const lazyStringEvents = normalizeAcpEventsToMetis(
+    'acp-lazy-string-strip',
+    [
+      {
+        seq: 1,
+        timestamp: 3_000,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-lazy-str-complete',
+            name: 'call_mcp_tool',
+            status: 'completed',
+            rawInput: JSON.stringify({
+              ServerName: 'metis-work',
+              ToolName: 'work_query',
+              toolSummary: 'Outer lazy English summary',
+              Arguments: JSON.stringify({
+                op: 'list',
+                status: ['active'],
+                toolSummary: 'Inner lazy English summary',
+              }),
+            }),
+            textContent: '{"works":[]}',
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestamp: 3_100,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-lazy-str-partial',
+            name: 'call_mcp_tool',
+            status: 'in_progress',
+            rawInput: '{"ServerName":"metis-work","ToolName":"work_query","Arguments":{"op":"list',
+          },
+        },
+      },
+    ],
+    () => 6_000,
+    { driverId: 'agy', knownMcpServers: ['metis-work'] },
+  )
+  assert.equal(lazyStringEvents.length, 2)
+  const lazyComplete = lazyStringEvents[0]
+  assert.ok(lazyComplete && lazyComplete.kind === 'tool_call')
+  assert.equal(typeof lazyComplete.rawInput, 'string')
+  assert.equal((lazyComplete.rawInput as string).includes('toolSummary'), false)
+  assert.equal((lazyComplete.rawInput as string).includes('Outer lazy'), false)
+  assert.equal((lazyComplete.rawInput as string).includes('Inner lazy'), false)
+  assert.equal(lazyComplete.inputPreview?.includes('toolSummary'), false)
+  const lazyPartial = lazyStringEvents[1]
+  assert.ok(lazyPartial && lazyPartial.kind === 'tool_call')
+  assert.equal(
+    lazyPartial.rawInput,
+    '{"ServerName":"metis-work","ToolName":"work_query","Arguments":{"op":"list',
+  )
+})

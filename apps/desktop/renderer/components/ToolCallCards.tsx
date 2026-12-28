@@ -63,6 +63,11 @@ import {
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
 import {
+  parseWorkArtifactL2Envelope,
+  parseWorkSizingTier,
+  type WorkArtifactL2Envelope,
+} from "@metis/protocol/work";
+import {
   parseInlineCodeFileRef,
   parseUserPathInput,
   pathBaseName,
@@ -81,7 +86,9 @@ import {
   classifyDesktopToolKind,
 } from "../bridge/tool-call-classifier";
 import {
+  formatBuiltinMetisWorkStepSummary,
   formatToolDisplayName,
+  isBuiltinMetisWorkTool,
   isRedundantToolDisplaySubtitle,
   resolveNormalizedMcpIdentity,
 } from "../bridge/tool-display-utils";
@@ -99,7 +106,15 @@ import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import { MarkdownBody } from "./MarkdownBody";
 import { useLiveElapsedMs } from "./useLiveElapsedMs";
 import { WorkStatusMark } from "./WorkStatusMark";
-import { WORK_STATUS_LABEL, normalizeWorkStatus } from "./work-view-utils";
+import { formatSizingTierLabel } from "./WorkArtifactBriefCards";
+import {
+  WORK_ARTIFACT_KIND_LABEL,
+  WORK_AUTONOMY_LABEL,
+  WORK_CADENCE_LABEL,
+  WORK_RUN_STATUS_LABEL,
+  WORK_STATUS_LABEL,
+  normalizeWorkStatus,
+} from "./work-view-utils";
 
 export interface MatchedSubagentTarget {
   readonly id: string;
@@ -137,6 +152,16 @@ export interface ExplorationRollupCounts {
   readonly fetch: number;
 }
 
+export interface WorkReadRollupCounts {
+  readonly query: number;
+  readonly recall: number;
+}
+
+export interface KnownWorkMeta {
+  readonly title: string;
+  readonly status?: WorkStatus;
+}
+
 export type ToolTimelineGroupEntry =
   | {
       readonly kind: "single";
@@ -150,6 +175,14 @@ export type ToolTimelineGroupEntry =
       readonly id: string;
       readonly tools: readonly ToolCallItem[];
       readonly counts: ExplorationRollupCounts;
+      readonly totalDurationMs: number;
+      readonly status: "running" | "done";
+    }
+  | {
+      readonly kind: "work-read-rollup";
+      readonly id: string;
+      readonly tools: readonly ToolCallItem[];
+      readonly counts: WorkReadRollupCounts;
       readonly totalDurationMs: number;
       readonly status: "running" | "done";
     };
@@ -1186,6 +1219,10 @@ export function resolveToolRenderIntent(
     return "subagent";
   }
 
+  if (isMetisWorkRenderable(tool)) {
+    return "mcp";
+  }
+
   const renderKind =
     kind === "mcp" || Boolean(tool.mcpServer)
       ? resolveToolDisplayKind(tool)
@@ -1315,6 +1352,50 @@ export function formatExplorationRollupLabel(
   return running ? `正在探索 ${detail}` : `已探索 ${detail}`;
 }
 
+export function formatWorkReadRollupLabel(
+  counts: WorkReadRollupCounts,
+  running: boolean,
+): string {
+  if (counts.query > 0 && counts.recall > 0) {
+    return running
+      ? `正在查阅事项 · ${counts.query} 次查询、${counts.recall} 次记忆检索`
+      : `已查阅事项 · ${counts.query} 次查询、${counts.recall} 次记忆检索`;
+  }
+  if (counts.query > 0) {
+    return running
+      ? `正在查询事项 · ${counts.query} 步`
+      : `已查询事项 · ${counts.query} 步`;
+  }
+  return running
+    ? `正在检索工作记忆 · ${counts.recall} 步`
+    : `已检索工作记忆 · ${counts.recall} 步`;
+}
+
+export function hasWorkToolStructuredError(tool: ToolCallItem): boolean {
+  if (tool.status === "error") return true;
+  if (!isMetisWorkRenderable(tool)) return false;
+  const resultText =
+    (tool.viewPayload?.kind === "mcp" ? tool.viewPayload.resultText : undefined) ??
+    tool.outputTail ??
+    tool.outputPreview;
+  if (!resultText) return false;
+  const parsed = parseMetisJsonObjectLenient(resultText).record;
+  if (!parsed) return false;
+  return Boolean(asStr(parsed.error) || asRec(parsed.error));
+}
+
+function classifyWorkReadRollupStep(
+  tool: ToolCallItem,
+): "query" | "recall" | null {
+  if (!isMetisWorkRenderable(tool)) return null;
+  if (hasWorkToolStructuredError(tool)) return null;
+  const identity = resolveNormalizedMcpIdentity(tool);
+  const lower = identity.toolName.trim().toLowerCase();
+  if (lower === "work_query") return "query";
+  if (lower === "work_recall") return "recall";
+  return null;
+}
+
 export function groupToolTimelineEntries(
   tools: readonly ToolCallItem[],
   matchSubagent?: (tool: ToolCallItem) => MatchedSubagentTarget | null,
@@ -1328,71 +1409,128 @@ export function groupToolTimelineEntries(
     const resolvedKind = resolveToolDisplayKind(tool);
     const intent = resolveToolRenderIntent(tool, matched);
 
-    const canRollup =
+    const canExplorationRollup =
       intent === "exploration" &&
       tool.status !== "error" &&
       !matched &&
       !tool.delegatedChildSessionId &&
       !tool.subagentSessionId;
 
-    if (!canRollup) {
-      entries.push({
-        kind: "single",
-        tool,
-        intent,
-        resolvedKind,
-        matchedSubagent: matched,
-      });
-      idx += 1;
+    if (canExplorationRollup) {
+      const run: ToolCallItem[] = [tool];
+      let readCount = resolvedKind === "read" ? 1 : 0;
+      let searchCount = resolvedKind === "search" ? 1 : 0;
+      let fetchCount = resolvedKind === "fetch" ? 1 : 0;
+      let cursor = idx + 1;
+
+      while (cursor < tools.length) {
+        const nextTool = tools[cursor]!;
+        const nextMatched = matchSubagent ? matchSubagent(nextTool) : null;
+        const nextKind = resolveToolDisplayKind(nextTool);
+        const nextIntent = resolveToolRenderIntent(nextTool, nextMatched);
+        const nextCanRollup =
+          nextIntent === "exploration" &&
+          nextTool.status !== "error" &&
+          !nextMatched &&
+          !nextTool.delegatedChildSessionId &&
+          !nextTool.subagentSessionId;
+        if (!nextCanRollup) break;
+        run.push(nextTool);
+        if (nextKind === "read") readCount += 1;
+        else if (nextKind === "search") searchCount += 1;
+        else if (nextKind === "fetch") fetchCount += 1;
+        cursor += 1;
+      }
+
+      if (run.length === 1) {
+        entries.push({
+          kind: "single",
+          tool,
+          intent,
+          resolvedKind,
+          matchedSubagent: null,
+        });
+      } else {
+        const totalDurationMs = run.reduce(
+          (sum, item) => sum + item.durationMs,
+          0,
+        );
+        const running = run.some((item) => item.status === "running");
+        entries.push({
+          kind: "exploration-rollup",
+          id: `rollup:${run[0]!.id}:${run[run.length - 1]!.id}`,
+          tools: run,
+          counts: { read: readCount, search: searchCount, fetch: fetchCount },
+          totalDurationMs,
+          status: running ? "running" : "done",
+        });
+      }
+      idx = cursor;
       continue;
     }
 
-    const run: ToolCallItem[] = [tool];
-    let readCount = resolvedKind === "read" ? 1 : 0;
-    let searchCount = resolvedKind === "search" ? 1 : 0;
-    let fetchCount = resolvedKind === "fetch" ? 1 : 0;
-    let cursor = idx + 1;
+    const workReadKind =
+      !matched && !tool.delegatedChildSessionId && !tool.subagentSessionId
+        ? classifyWorkReadRollupStep(tool)
+        : null;
 
-    while (cursor < tools.length) {
-      const nextTool = tools[cursor]!;
-      const nextMatched = matchSubagent ? matchSubagent(nextTool) : null;
-      const nextKind = resolveToolDisplayKind(nextTool);
-      const nextIntent = resolveToolRenderIntent(nextTool, nextMatched);
-      const nextCanRollup =
-        nextIntent === "exploration" &&
-        nextTool.status !== "error" &&
-        !nextMatched &&
-        !nextTool.delegatedChildSessionId &&
-        !nextTool.subagentSessionId;
-      if (!nextCanRollup) break;
-      run.push(nextTool);
-      if (nextKind === "read") readCount += 1;
-      else if (nextKind === "search") searchCount += 1;
-      else if (nextKind === "fetch") fetchCount += 1;
-      cursor += 1;
+    if (workReadKind !== null) {
+      const run: ToolCallItem[] = [tool];
+      let queryCount = workReadKind === "query" ? 1 : 0;
+      let recallCount = workReadKind === "recall" ? 1 : 0;
+      let cursor = idx + 1;
+
+      while (cursor < tools.length) {
+        const nextTool = tools[cursor]!;
+        const nextMatched = matchSubagent ? matchSubagent(nextTool) : null;
+        const nextWorkReadKind =
+          !nextMatched &&
+          !nextTool.delegatedChildSessionId &&
+          !nextTool.subagentSessionId
+            ? classifyWorkReadRollupStep(nextTool)
+            : null;
+        if (nextWorkReadKind === null) break;
+        run.push(nextTool);
+        if (nextWorkReadKind === "query") queryCount += 1;
+        else recallCount += 1;
+        cursor += 1;
+      }
+
+      if (run.length === 1) {
+        entries.push({
+          kind: "single",
+          tool,
+          intent,
+          resolvedKind,
+          matchedSubagent: null,
+        });
+      } else {
+        const totalDurationMs = run.reduce(
+          (sum, item) => sum + item.durationMs,
+          0,
+        );
+        const running = run.some((item) => item.status === "running");
+        entries.push({
+          kind: "work-read-rollup",
+          id: `work-rollup:${run[0]!.id}:${run[run.length - 1]!.id}`,
+          tools: run,
+          counts: { query: queryCount, recall: recallCount },
+          totalDurationMs,
+          status: running ? "running" : "done",
+        });
+      }
+      idx = cursor;
+      continue;
     }
 
-    if (run.length === 1) {
-      entries.push({
-        kind: "single",
-        tool,
-        intent,
-        resolvedKind,
-        matchedSubagent: null,
-      });
-    } else {
-      const totalDurationMs = run.reduce((sum, item) => sum + item.durationMs, 0);
-      const running = run.some((item) => item.status === "running");
-      entries.push({
-        kind: "exploration-rollup",
-        id: `rollup:${run[0]!.id}:${run[run.length - 1]!.id}`,
-        tools: run,
-        counts: { read: readCount, search: searchCount, fetch: fetchCount },
-        totalDurationMs,
-        status: running ? "running" : "done",
-      });
-    }
-    idx = cursor;
+    entries.push({
+      kind: "single",
+      tool,
+      intent,
+      resolvedKind,
+      matchedSubagent: matched,
+    });
+    idx += 1;
   }
 
   return entries;
@@ -1949,6 +2087,9 @@ export function formatSubagentProgressSubtitle(
       ? [...tool.nestedToolCalls].reverse().find((c) => c.status === "running")
       : undefined;
     if (activeNested) {
+      if (isBuiltinMetisWorkTool(activeNested)) {
+        return formatBuiltinMetisWorkStepSummary(activeNested);
+      }
       const nestedBrief =
         activeNested.brief?.trim() &&
         !isRedundantToolDisplaySubtitle(activeNested.brief, activeNested)
@@ -4844,7 +4985,9 @@ export function SubagentDelegationBlock({
         id: item.id,
         name: item.name,
         toolKind: resolveToolDisplayKind(item),
-        summary: item.brief?.trim() || item.summary,
+        summary: isBuiltinMetisWorkTool(item)
+          ? formatBuiltinMetisWorkStepSummary(item)
+          : (item.brief?.trim() || item.summary),
         status: item.status,
         durationMs: item.durationMs,
       }));
@@ -7558,26 +7701,201 @@ export function resolveWorkOpVerb(
   return "事项操作";
 }
 
+const WORK_EDGE_KIND_LABEL: Readonly<Record<string, string>> = {
+  parent_of: "子事项",
+  blocks: "阻塞",
+  supersedes: "取代",
+  contradicts: "冲突",
+  discovered_from: "发现自",
+  relates_to: "关联",
+};
+
+const WORK_BOUNDARY_REASON_LABEL: Readonly<Record<string, string>> = {
+  cross_workspace: "跨工作区",
+  independent_deliverable: "独立交付",
+  external_gate: "外部卡点",
+  multi_milestone: "跨里程碑",
+};
+
+const WORK_SPEC_FIELD_LABEL: Readonly<Record<string, string>> = {
+  livingSpec: "方案说明",
+  acceptance: "验收标准",
+  expectedOutputs: "预期产出",
+};
+
+const WORK_EVENT_TYPE_LABEL: Readonly<Record<string, string>> = {
+  "signal.stage_ready": "阶段就绪",
+  "signal.needs_input": "请求拍板",
+  "signal.propose_split": "拆解提案",
+  "signal.report_blocker": "阻塞/发现上报",
+  "signal.report_artifact": "登记产物",
+  "signal.update_spec": "更新方案",
+  "signal.human_action": "请求人工处理",
+  human_action: "请求人工处理",
+  "friction.recorded": "推进阻碍",
+  "andon.raised": "异常警报",
+  "work.status_changed": "状态流转",
+  "work.created": "创建事项",
+  "work.updated": "更新事项",
+  "work.edge_added": "新增关联",
+  "work.edge_removed": "解除关联",
+  "work.artifact_recorded": "记录产物",
+  "run.started": "开始运行",
+  "run.completed": "运行完成",
+  "run.failed": "运行失败",
+  "run.handback": "交还控制权",
+};
+
+function formatWorkEdgeKindLabel(kind: string | undefined): string {
+  if (!kind) return "关联";
+  const key = kind.trim().toLowerCase();
+  return WORK_EDGE_KIND_LABEL[key] ?? kind;
+}
+
+function formatWorkEventTypeLabel(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const key = trimmed.toLowerCase();
+  if (WORK_EVENT_TYPE_LABEL[key]) return WORK_EVENT_TYPE_LABEL[key];
+  const stripped = trimmed.replace(/^(?:signal|work|run)\./i, "").trim();
+  return stripped || trimmed;
+}
+
+function formatWorkArtifactKindLabel(kind: string | undefined): string | undefined {
+  if (!kind) return undefined;
+  const key = kind.trim().toLowerCase() as keyof typeof WORK_ARTIFACT_KIND_LABEL;
+  return WORK_ARTIFACT_KIND_LABEL[key] ?? kind;
+}
+
+function formatWorkBoundaryReasonLabel(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  const key = reason.trim().toLowerCase();
+  return WORK_BOUNDARY_REASON_LABEL[key] ?? reason;
+}
+
+function formatWorkRunStatusLabelLocal(status: string | undefined): string | undefined {
+  if (!status) return undefined;
+  const key = status.trim().toLowerCase();
+  return WORK_RUN_STATUS_LABEL[key] ?? status;
+}
+
+function sanitizeWorkArtifactPathCandidate(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return undefined;
+  if (trimmed.toLowerCase().startsWith("file:")) {
+    const stripped = trimmed.slice(5).trim();
+    if (
+      !stripped ||
+      stripped.startsWith("//") ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(stripped)
+    ) {
+      return undefined;
+    }
+    return stripped;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function resolveWorkArtifactFilePath(
+  artifactRec?: BuiltinMcpRec,
+  args?: BuiltinMcpRec,
+): string | undefined {
+  const payloadRec = asRec(args?.payload);
+  const l2Rec = asRec(artifactRec?.l2Detail);
+  const rawSourceRef = asStr(artifactRec?.sourceRef);
+  const fromSourceRef =
+    rawSourceRef && rawSourceRef.trim().toLowerCase().startsWith("file:")
+      ? sanitizeWorkArtifactPathCandidate(rawSourceRef)
+      : undefined;
+  return (
+    sanitizeWorkArtifactPathCandidate(asStr(args?.path)) ??
+    sanitizeWorkArtifactPathCandidate(asStr(payloadRec?.path)) ??
+    sanitizeWorkArtifactPathCandidate(asStr(l2Rec?.path)) ??
+    sanitizeWorkArtifactPathCandidate(asStr(l2Rec?.relativePath)) ??
+    sanitizeWorkArtifactPathCandidate(asStr(artifactRec?.path)) ??
+    fromSourceRef
+  );
+}
+
+function truncateWorkPreviewText(text: string, maxChars = 900): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars - 1)}…`;
+}
+
+function formatWorkListFilterSubject(args?: BuiltinMcpRec): string | undefined {
+  if (!args) return undefined;
+  const parts: string[] = [];
+  const project = asStr(args.project) ?? asStr(args.projectKey);
+  if (project) parts.push(project);
+  const rawStatuses = Array.isArray(args.status)
+    ? args.status
+    : typeof args.status === "string" && args.status.trim()
+      ? [args.status]
+      : undefined;
+  if (rawStatuses && rawStatuses.length > 0) {
+    const labels: string[] = [];
+    for (const s of rawStatuses) {
+      if (typeof s !== "string") continue;
+      const st = lookupWorkStatusLabel(s);
+      labels.push(st?.label ?? s.trim());
+    }
+    if (labels.length > 0) parts.push(labels.join("、"));
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 export function extractWorkCardHeaderSubject(opts: {
+  readonly toolName?: string;
+  readonly op?: string;
   readonly args?: BuiltinMcpRec;
   readonly resultObj?: BuiltinMcpRec;
   readonly singleWork?: BuiltinMcpRec;
+  readonly artifactRec?: BuiltinMcpRec;
   readonly eventRecSummary?: string;
-  readonly nonRedundantBrief?: string;
+  readonly knownWorksById?: ReadonlyMap<string, KnownWorkMeta>;
+  readonly boundWorkId?: string;
 }): string | undefined {
-  const { args, resultObj, singleWork, eventRecSummary, nonRedundantBrief } =
-    opts;
+  const {
+    toolName,
+    op,
+    args,
+    resultObj,
+    singleWork,
+    artifactRec,
+    eventRecSummary,
+    knownWorksById,
+    boundWorkId,
+  } = opts;
+  const normTool = toolName?.trim().toLowerCase();
+  const normOp = (op ?? asStr(args?.op))?.trim().toLowerCase();
   const argsDataRec = asRec(args?.data);
   const argsPayloadRec = asRec(args?.payload);
+
+  // List / frontier queries show only structured filter criteria (never synthetic English toolSummary)
+  if (
+    normTool === "work_query" &&
+    (normOp === "list" || normOp === "frontier" || normOp === "ready")
+  ) {
+    return formatWorkListFilterSubject(args);
+  }
 
   const queryText =
     asStr(resultObj?.query) ?? asStr(args?.query) ?? asStr(args?.q);
   if (queryText) return `“${queryText}”`;
 
+  const artifactL2Rec = asRec(artifactRec?.l2Detail);
   const rawVerdict = (
     asStr(args?.verdict) ??
     asStr(argsPayloadRec?.verdict) ??
     asStr(resultObj?.verdict) ??
+    asStr(artifactL2Rec?.verdict) ??
     ""
   )
     .trim()
@@ -7589,20 +7907,50 @@ export function extractWorkCardHeaderSubject(opts: {
   const rawTargetStage = (
     asStr(args?.targetStage) ??
     asStr(argsPayloadRec?.targetStage) ??
+    (normTool === "work_mutate" && normOp === "transition"
+      ? (asStr(args?.status) ?? asStr(argsDataRec?.status))
+      : undefined) ??
     ""
   )
     .trim()
     .toLowerCase();
   const targetStageLabel = rawTargetStage
-    ? WORK_TARGET_STAGE_LABEL[rawTargetStage] ?? rawTargetStage
+    ? WORK_TARGET_STAGE_LABEL[rawTargetStage] ??
+      lookupWorkStatusLabel(rawTargetStage)?.label ??
+      rawTargetStage
     : undefined;
 
+  const argWorkId =
+    asStr(args?.workId) ??
+    asStr(args?.work_id) ??
+    asStr(args?.id) ??
+    asStr(argsDataRec?.workId) ??
+    asStr(argsDataRec?.id);
+  const singleWorkId = singleWork ? asStr(singleWork.id) : undefined;
+  const implicitBoundId =
+    !argWorkId &&
+    !singleWorkId &&
+    boundWorkId &&
+    (normOp === "show" ||
+      normOp === "get" ||
+      normOp === "graph" ||
+      normOp === "update_spec")
+      ? boundWorkId
+      : undefined;
+  const effectiveWorkId = argWorkId ?? singleWorkId ?? implicitBoundId;
+  const knownWorkTitle = effectiveWorkId
+    ? knownWorksById?.get(effectiveWorkId)?.title
+    : undefined;
+
+  const singleWorkTitle = singleWork ? asStr(singleWork.title) : undefined;
   const flatTitle =
     asStr(args?.title) ??
     asStr(argsDataRec?.title) ??
     asStr(argsPayloadRec?.title) ??
-    (singleWork ? asStr(singleWork.title) : undefined);
-  const flatPath = asStr(args?.path) ?? asStr(argsPayloadRec?.path);
+    (artifactRec ? asStr(artifactRec.title) : undefined) ??
+    singleWorkTitle ??
+    knownWorkTitle;
+  const flatPath = resolveWorkArtifactFilePath(artifactRec, args);
   const flatSummary =
     asStr(args?.summary) ??
     asStr(argsPayloadRec?.summary) ??
@@ -7611,18 +7959,43 @@ export function extractWorkCardHeaderSubject(opts: {
     asStr(args?.targetId) ??
     asStr(args?.artifactId) ??
     asStr(argsPayloadRec?.targetId);
-  const argWorkId =
-    asStr(args?.workId) ??
-    asStr(args?.work_id) ??
-    asStr(args?.id);
+
+  if (normTool === "work_recall" && normOp === "artifact") {
+    const artTitle = artifactRec ? asStr(artifactRec.title) : undefined;
+    if (artTitle && flatPath && artTitle !== flatPath) {
+      return `${artTitle} (${flatPath})`;
+    }
+    return artTitle ?? flatPath ?? shortOpaqueId(flatTargetId, 16);
+  }
+
+  if (normTool === "work_recall" && normOp === "run") {
+    const runRec = asRec(resultObj?.run);
+    const runSummary = runRec ? asStr(runRec.summary) : undefined;
+    const runId = (runRec ? asStr(runRec.id) : undefined) ?? flatTargetId;
+    return runSummary ?? shortOpaqueId(runId, 16);
+  }
+
+  if (normTool === "work_signal" && normOp === "propose_split") {
+    if (flatSummary) return flatSummary;
+    const rawChildren = Array.isArray(args?.children)
+      ? args.children
+      : Array.isArray(argsPayloadRec?.children)
+        ? argsPayloadRec.children
+        : undefined;
+    if (rawChildren && rawChildren.length > 0) {
+      return `${rawChildren.length} 个子事项`;
+    }
+  }
 
   if (verdictLabel) {
     return flatSummary ? `${verdictLabel} · ${flatSummary}` : verdictLabel;
   }
   if (targetStageLabel) {
-    return flatSummary
-      ? `→ ${targetStageLabel} · ${flatSummary}`
-      : `→ ${targetStageLabel}`;
+    const detail =
+      normTool === "work_mutate" && normOp === "transition"
+        ? (singleWorkTitle ?? knownWorkTitle ?? flatSummary)
+        : flatSummary;
+    return detail ? `→ ${targetStageLabel} · ${detail}` : `→ ${targetStageLabel}`;
   }
   if (flatTitle && flatPath && flatTitle !== flatPath) {
     return `${flatTitle} (${flatPath})`;
@@ -7631,9 +8004,209 @@ export function extractWorkCardHeaderSubject(opts: {
   if (flatPath) return flatPath;
   if (flatSummary) return flatSummary;
   if (flatTargetId) return shortOpaqueId(flatTargetId, 16);
-  if (nonRedundantBrief) return nonRedundantBrief;
-  if (argWorkId) return shortOpaqueId(argWorkId, 16);
+  if (effectiveWorkId) return shortOpaqueId(effectiveWorkId, 16);
   return undefined;
+}
+
+function WorkL2EnvelopeCompactView({
+  envelope,
+  onOpenFile,
+}: {
+  envelope: WorkArtifactL2Envelope;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  if (envelope.envelopeKind === "spec_brief_v1") {
+    const tierLabel = envelope.sizingTier
+      ? formatSizingTierLabel(envelope.sizingTier)
+      : undefined;
+    return (
+      <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-inline-tag">方案摘要</span>
+          {tierLabel && (
+            <span>
+              <span className="tool-metis-kv-k">体量</span> {tierLabel}
+            </span>
+          )}
+          {envelope.keyDecisions.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">决策</span>{" "}
+              {envelope.keyDecisions.length} 项
+            </span>
+          )}
+          {envelope.affectedModules.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">模块</span>{" "}
+              {envelope.affectedModules.length} 个
+            </span>
+          )}
+        </div>
+        <div className="tool-metis-desc">{envelope.goal}</div>
+        {envelope.keyDecisions.length > 0 && (
+          <div className="tool-work-checklist">
+            {envelope.keyDecisions.slice(0, 3).map((d, i) => (
+              <div key={`${d.topic}-${i}`} className="tool-work-check-row">
+                <span className="tool-metis-kv-k">{d.topic}：</span>
+                <span>{d.decision}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (envelope.envelopeKind === "delivery_brief_v1") {
+    const passedCount = envelope.verifications.filter((v) => v.passed).length;
+    const totalVerifs = envelope.verifications.length;
+    return (
+      <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-inline-tag">交付摘要</span>
+          {envelope.filesChanged > 0 && (
+            <span>
+              {envelope.filesChanged} 个文件
+              {(envelope.insertions > 0 || envelope.deletions > 0) && (
+                <>
+                  {" "}
+                  +{envelope.insertions} -{envelope.deletions}
+                </>
+              )}
+            </span>
+          )}
+          {envelope.cohorts.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">批次</span>{" "}
+              {envelope.cohorts.length} 组
+            </span>
+          )}
+          {totalVerifs > 0 && (
+            <span
+              className={`tool-metis-status-text ${passedCount === totalVerifs ? "is-done" : "is-error"}`}
+            >
+              验证 {passedCount}/{totalVerifs} 通过
+            </span>
+          )}
+        </div>
+        {envelope.cohorts.length > 0 && (
+          <div className="tool-work-checklist">
+            {envelope.cohorts.slice(0, 4).map((c, i) => (
+              <div key={`${c.title}-${i}`} className="tool-work-check-row">
+                <span className="tool-metis-roster-key">{c.title}</span>
+                <span className="tool-metis-kv-k">·</span>
+                <span>{c.intent}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {envelope.verifications.length > 0 && (
+          <div className="tool-work-checklist mono">
+            {envelope.verifications.slice(0, 4).map((v, i) => (
+              <div key={`${v.command}-${i}`} className="tool-work-check-row">
+                <span
+                  className={`tool-metis-status-text ${v.passed ? "is-done" : "is-error"}`}
+                >
+                  {v.passed ? "✓" : "✕"}
+                </span>
+                <span>{v.command}</span>
+                {v.summary && (
+                  <span className="tool-metis-kv-k">· {v.summary}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // review_brief_v1
+  const verdictLabel =
+    WORK_VERDICT_LABEL[envelope.verdict] ?? envelope.verdict;
+  const verdictTone =
+    envelope.verdict === "approved"
+      ? "is-done"
+      : envelope.verdict === "changes_requested"
+        ? "is-error"
+        : "is-waiting";
+  return (
+    <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+      <div className="tool-metis-kv-strip mono">
+        <span className="tool-metis-inline-tag">审查结论</span>
+        <span className={`tool-metis-status-text ${verdictTone}`}>
+          {verdictLabel}
+        </span>
+        <span>
+          <span className="tool-metis-kv-k">严重</span> {envelope.counts.critical}
+          {" · "}
+          <span className="tool-metis-kv-k">重要</span> {envelope.counts.major}
+          {" · "}
+          <span className="tool-metis-kv-k">轻微</span> {envelope.counts.minor}
+        </span>
+        {envelope.criteriaMatrix.length > 0 && (
+          <span>
+            <span className="tool-metis-kv-k">验收项</span>{" "}
+            {envelope.criteriaMatrix.filter((c) => c.status === "verified").length}/
+            {envelope.criteriaMatrix.length}
+          </span>
+        )}
+      </div>
+      {envelope.findings.length > 0 && (
+        <div className="tool-work-checklist">
+          {envelope.findings.slice(0, 4).map((f, i) => (
+            <div key={`${f.title}-${i}`} className="tool-work-check-row">
+              <span
+                className={`tool-metis-inline-tag ${f.severity === "critical" || f.severity === "major" ? "is-warn" : ""}`}
+              >
+                {f.severity === "critical"
+                  ? "严重"
+                  : f.severity === "major"
+                    ? "重要"
+                    : "轻微"}
+              </span>
+              <span>{f.title}</span>
+              {f.location &&
+                (() => {
+                  const trimmedLoc = f.location.trim();
+                  const parsedLocation =
+                    !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmedLoc)
+                      ? parseInlineCodeFileRef(trimmedLoc)
+                      : null;
+                  if (parsedLocation && onOpenFile) {
+                    return (
+                      <button
+                        type="button"
+                        className="tool-inline-file-link mono"
+                        data-testid="tool-file-link"
+                        data-file-ref={f.location}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenFile(parsedLocation);
+                        }}
+                      >
+                        {f.location}
+                      </button>
+                    );
+                  }
+                  return (
+                    <span className="tool-metis-roster-meta mono">
+                      {f.location}
+                    </span>
+                  );
+                })()}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface MetisWorkCardProps
+  extends Omit<ToolCardCommonProps, "resolvedKind"> {
+  readonly onOpenWork?: (workId: string) => void;
+  readonly knownWorksById?: ReadonlyMap<string, KnownWorkMeta>;
+  readonly boundWorkId?: string;
 }
 
 export function MetisWorkCard({
@@ -7641,12 +8214,19 @@ export function MetisWorkCard({
   isExpanded,
   onToggle,
   onOpenFile,
-}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  onOpenWork,
+  knownWorksById,
+  boundWorkId,
+}: MetisWorkCardProps) {
   const data = useMemo(() => extractBuiltinMcpCardData(tool), [tool]);
-  const { toolName, args, resultObj, resultText, errorMessage, truncated, nonRedundantBrief } = data;
+  const { toolName, args, resultObj, resultText, errorMessage, truncated } = data;
 
   const op = asStr(args?.op);
+  const normOp = op?.trim().toLowerCase();
   const actionVerb = resolveWorkOpVerb(toolName, op, args);
+  const argsPayloadRec = asRec(args?.payload);
+  const eventRec = asRec(resultObj?.event);
+  const eventPayloadRec = asRec(eventRec?.payload);
 
   const workList = useMemo(() => {
     const rawArr = Array.isArray(resultObj?.works)
@@ -7683,10 +8263,21 @@ export function MetisWorkCard({
   }, [resultObj]);
 
   const singleWork = asRec(resultObj?.work);
+  const progressRec = asRec(resultObj?.progress);
+  const progressTotal =
+    typeof progressRec?.total === "number" && Number.isFinite(progressRec.total)
+      ? progressRec.total
+      : 0;
+  const progressDone =
+    typeof progressRec?.done === "number" && Number.isFinite(progressRec.done)
+      ? progressRec.done
+      : 0;
+
   const recallHits = useMemo(() => {
     if (!Array.isArray(resultObj?.hits)) return undefined;
     const hits: Array<{
       readonly id: string;
+      readonly workId?: string;
       readonly title: string;
       readonly source?: string;
       readonly snippet?: string;
@@ -7695,13 +8286,15 @@ export function MetisWorkCard({
     for (const item of resultObj.hits) {
       const rec = asRec(item);
       if (!rec) continue;
-      const id = asStr(rec.id) ?? asStr(rec.workId) ?? String(hits.length);
-      const title = asStr(rec.title) ?? asStr(rec.workId) ?? "记忆条目";
+      const workId = asStr(rec.workId);
+      const id = asStr(rec.id) ?? workId ?? String(hits.length);
+      const title = asStr(rec.title) ?? workId ?? "记忆条目";
       const source = asStr(rec.source);
       const snippet = asStr(rec.snippet) ?? asStr(rec.summary);
       const freshness = asStr(rec.freshness);
       hits.push({
         id,
+        ...(workId ? { workId } : {}),
         title,
         ...(source ? { source } : {}),
         ...(snippet ? { snippet } : {}),
@@ -7711,45 +8304,406 @@ export function MetisWorkCard({
     return hits;
   }, [resultObj]);
 
+  const edgesList = useMemo(() => {
+    const rawList: BuiltinMcpRec[] = [];
+    if (Array.isArray(resultObj?.edges)) {
+      for (const item of resultObj.edges) {
+        const rec = asRec(item);
+        if (rec) rawList.push(rec);
+      }
+    } else if (asRec(resultObj?.edge)) {
+      rawList.push(asRec(resultObj?.edge)!);
+    }
+    const out: Array<{
+      readonly fromId: string;
+      readonly toId: string;
+      readonly kind: string;
+      readonly reason?: string;
+    }> = [];
+    for (const rec of rawList) {
+      const fromId = asStr(rec.fromId) ?? asStr(rec.from_id);
+      const toId = asStr(rec.toId) ?? asStr(rec.to_id);
+      if (!fromId || !toId) continue;
+      const kind = asStr(rec.kind) ?? "relates_to";
+      const reason = asStr(rec.reason);
+      out.push({
+        fromId,
+        toId,
+        kind,
+        ...(reason ? { reason } : {}),
+      });
+    }
+    return out.length > 0 ? out : undefined;
+  }, [resultObj]);
+
+  const showArtifacts = useMemo(() => {
+    if (!Array.isArray(resultObj?.artifacts)) return undefined;
+    const rows: Array<{
+      readonly id: string;
+      readonly kind?: string;
+      readonly title: string;
+      readonly freshness?: string;
+      readonly filePath?: string;
+    }> = [];
+    for (const item of resultObj.artifacts) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const id = asStr(rec.id) ?? String(rows.length);
+      const title = asStr(rec.title) ?? id;
+      const kind = asStr(rec.kind);
+      const freshness = asStr(rec.freshness);
+      const filePath = resolveWorkArtifactFilePath(rec);
+      rows.push({
+        id,
+        title,
+        ...(kind ? { kind } : {}),
+        ...(freshness ? { freshness } : {}),
+        ...(filePath ? { filePath } : {}),
+      });
+    }
+    return rows.length > 0 ? rows : undefined;
+  }, [resultObj]);
+
+  const showRuns = useMemo(() => {
+    if (!Array.isArray(resultObj?.runs)) return undefined;
+    const rows: Array<{
+      readonly id: string;
+      readonly status?: string;
+      readonly stage?: string;
+      readonly stopReason?: string;
+      readonly summary?: string;
+    }> = [];
+    for (const item of resultObj.runs) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const id = asStr(rec.id);
+      if (!id) continue;
+      const status = asStr(rec.status);
+      const stage = asStr(rec.stage);
+      const stopReason = asStr(rec.stopReason);
+      const summary = asStr(rec.summary);
+      rows.push({
+        id,
+        ...(status ? { status } : {}),
+        ...(stage ? { stage } : {}),
+        ...(stopReason ? { stopReason } : {}),
+        ...(summary ? { summary } : {}),
+      });
+    }
+    return rows.length > 0 ? rows : undefined;
+  }, [resultObj]);
+
+  const unlockedWorks = useMemo(() => {
+    if (!Array.isArray(resultObj?.unlockedWorks)) return undefined;
+    const rows: Array<{
+      readonly id: string;
+      readonly title: string;
+      readonly status?: string;
+    }> = [];
+    for (const item of resultObj.unlockedWorks) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const id = asStr(rec.id);
+      const title = asStr(rec.title) ?? id;
+      if (!id || !title) continue;
+      const status = asStr(rec.status);
+      rows.push({
+        id,
+        title,
+        ...(status ? { status } : {}),
+      });
+    }
+    return rows.length > 0 ? rows : undefined;
+  }, [resultObj]);
+
+  const splitChildren = useMemo(() => {
+    if (toolName !== "work_signal" || normOp !== "propose_split") return undefined;
+    const raw = Array.isArray(args?.children)
+      ? args.children
+      : Array.isArray(eventPayloadRec?.children)
+        ? eventPayloadRec.children
+        : Array.isArray(argsPayloadRec?.children)
+          ? argsPayloadRec.children
+          : undefined;
+    if (!raw || raw.length === 0) return undefined;
+    const rows: Array<{
+      readonly title: string;
+      readonly boundaryReason?: string;
+      readonly expectedOutputsCount: number;
+      readonly dependsOn: readonly string[];
+    }> = [];
+    for (const item of raw) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const title = asStr(rec.title);
+      if (!title) continue;
+      const boundaryReason = asStr(rec.boundaryReason);
+      const expectedOutputsCount = Array.isArray(rec.expectedOutputs)
+        ? rec.expectedOutputs.length
+        : 0;
+      const dependsOn = Array.isArray(rec.dependsOn)
+        ? rec.dependsOn
+            .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+            .map((d) => d.trim())
+        : [];
+      rows.push({
+        title,
+        ...(boundaryReason ? { boundaryReason } : {}),
+        expectedOutputsCount,
+        dependsOn,
+      });
+    }
+    return rows.length > 0 ? rows : undefined;
+  }, [toolName, normOp, args, argsPayloadRec, eventPayloadRec]);
+
+  const updateSpecInfo = useMemo(() => {
+    if (toolName !== "work_signal" || normOp !== "update_spec") return undefined;
+    const rawUpdated = Array.isArray(eventPayloadRec?.updatedFields)
+      ? eventPayloadRec.updatedFields.filter(
+          (f): f is string => typeof f === "string" && f.trim().length > 0,
+        )
+      : [];
+    const livingSpec =
+      asStr(args?.livingSpec) ??
+      asStr(argsPayloadRec?.livingSpec) ??
+      asStr(singleWork?.livingSpec);
+    const rawAcceptance = Array.isArray(args?.acceptance)
+      ? args.acceptance
+      : Array.isArray(argsPayloadRec?.acceptance)
+        ? argsPayloadRec.acceptance
+        : Array.isArray(singleWork?.acceptance)
+          ? singleWork.acceptance
+          : undefined;
+    const acceptance = rawAcceptance
+      ? rawAcceptance
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : undefined;
+    const rawOutputs = Array.isArray(args?.expectedOutputs)
+      ? args.expectedOutputs
+      : Array.isArray(argsPayloadRec?.expectedOutputs)
+        ? argsPayloadRec.expectedOutputs
+        : Array.isArray(singleWork?.expectedOutputs)
+          ? singleWork.expectedOutputs
+          : undefined;
+    const expectedOutputs: Array<{ readonly title: string; readonly path?: string }> = [];
+    if (rawOutputs) {
+      for (const item of rawOutputs) {
+        const rec = asRec(item);
+        if (!rec) continue;
+        const title = asStr(rec.title) ?? asStr(rec.path);
+        if (!title) continue;
+        const path = sanitizeWorkArtifactPathCandidate(asStr(rec.path));
+        expectedOutputs.push({ title, ...(path ? { path } : {}) });
+      }
+    }
+    const fields =
+      rawUpdated.length > 0
+        ? rawUpdated
+        : [
+            ...(livingSpec ? ["livingSpec"] : []),
+            ...(acceptance && acceptance.length > 0 ? ["acceptance"] : []),
+            ...(expectedOutputs.length > 0 ? ["expectedOutputs"] : []),
+          ];
+    if (
+      fields.length === 0 &&
+      !livingSpec &&
+      (!acceptance || acceptance.length === 0) &&
+      expectedOutputs.length === 0
+    ) {
+      return undefined;
+    }
+    return {
+      fields,
+      livingSpec,
+      acceptance,
+      expectedOutputs: expectedOutputs.length > 0 ? expectedOutputs : undefined,
+    };
+  }, [toolName, normOp, args, argsPayloadRec, eventPayloadRec, singleWork]);
+
   const countsMap = asRec(resultObj?.counts);
-  const edgeRec = asRec(resultObj?.edge);
   const removedEdge =
     asBool(resultObj?.removed) === true &&
     (asStr(resultObj?.fromId) || asStr(resultObj?.toId))
       ? {
           fromId: asStr(resultObj?.fromId),
-          kind: asStr(resultObj?.kind) ?? "rel",
+          kind: asStr(resultObj?.kind) ?? "relates_to",
           toId: asStr(resultObj?.toId),
         }
       : undefined;
-  const artifactRec = asRec(resultObj?.artifact);
-  const eventRec = asRec(resultObj?.event);
-  const eventRecKind = eventRec ? extractWorkEventKind(eventRec) : undefined;
+  const createDeduplicated =
+    toolName === "work_mutate" &&
+    normOp === "create" &&
+    asStr(resultObj?.action)?.toLowerCase() === "deduplicated";
+
+  // Normalize flat L1 `work_recall(artifact, layer="l1")` object as `artifactRec`
+  const artifactRec =
+    asRec(resultObj?.artifact) ??
+    (resultObj && asStr(resultObj.id)?.startsWith("art_")
+      ? resultObj
+      : undefined);
+  const artifactFilePath = resolveWorkArtifactFilePath(artifactRec, args);
+  const artifactL2Raw =
+    asRec(artifactRec?.l2Detail) ??
+    asRec(args?.l2) ??
+    asRec(args?.l2Detail) ??
+    asRec(argsPayloadRec?.l2);
+  const parsedL2Envelope = useMemo(
+    () => (artifactL2Raw ? parseWorkArtifactL2Envelope(artifactL2Raw) : null),
+    [artifactL2Raw],
+  );
+  const remainingL2Record = useMemo(() => {
+    if (!artifactL2Raw || parsedL2Envelope) return undefined;
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(artifactL2Raw)) {
+      if (
+        k === "summary" ||
+        k === "path" ||
+        k === "relativePath" ||
+        k === "verdict" ||
+        k === "envelopeKind" ||
+        v === undefined ||
+        v === null
+      ) {
+        continue;
+      }
+      out[k] = v;
+      count += 1;
+    }
+    return count > 0 ? out : undefined;
+  }, [artifactL2Raw, parsedL2Envelope]);
+
+  const casRec = asRec(resultObj?.cas);
+  const casContent =
+    typeof casRec?.content === "string" && casRec.content.length > 0
+      ? casRec.content
+      : undefined;
+  const casTruncated = casRec?.truncated === true;
+
+  const runRec =
+    toolName === "work_recall" && normOp === "run"
+      ? asRec(resultObj?.run)
+      : undefined;
+
   const eventRecSummary = eventRec ? extractWorkEventSummary(eventRec) : undefined;
-  const hasEventRecContent = Boolean(eventRecKind || eventRecSummary);
-  const eventsArr = Array.isArray(resultObj?.events)
-    ? resultObj.events
-        .map((e) => asRec(e))
-        .filter((e): e is BuiltinMcpRec => Boolean(e))
-    : undefined;
+  const eventsArr =
+    toolName === "work_recall" && Array.isArray(resultObj?.events)
+      ? resultObj.events
+          .map((e) => asRec(e))
+          .filter((e): e is BuiltinMcpRec => Boolean(e))
+      : undefined;
 
   const headerSubject = extractWorkCardHeaderSubject({
+    toolName,
+    op,
     args,
     resultObj,
     singleWork,
+    artifactRec,
     eventRecSummary,
-    nonRedundantBrief,
+    knownWorksById,
+    boundWorkId,
   });
+
+  // Short-receipt signals (`stage_ready`, `needs_input`, `report_blocker`, V1 signals):
+  // Only expand when there is meaningful extra structure beyond the header (no `signal.*` echo!).
+  const isReceiptSignalOp =
+    toolName === "work_signal" &&
+    normOp !== "report_artifact" &&
+    normOp !== "propose_split" &&
+    normOp !== "update_spec";
+  const signalFromStage = asStr(eventPayloadRec?.fromStage);
+  const signalTargetStage =
+    asStr(args?.targetStage) ??
+    asStr(argsPayloadRec?.targetStage) ??
+    asStr(eventPayloadRec?.targetStage);
+  const signalBlockerWorkId =
+    asStr(args?.blockerWorkId) ??
+    asStr(argsPayloadRec?.blockerWorkId) ??
+    asStr(eventPayloadRec?.blockerWorkId);
+  const signalDetailSummary =
+    asStr(args?.summary) ??
+    asStr(argsPayloadRec?.summary) ??
+    eventRecSummary;
+  const signalHasLongSummary = Boolean(
+    signalDetailSummary &&
+      (signalDetailSummary.length > 72 || signalDetailSummary.includes("\n")),
+  );
+  const signalHasStageDiff = Boolean(
+    signalFromStage && signalTargetStage && signalFromStage !== signalTargetStage,
+  );
+  const hasSignalExtraDetail = Boolean(
+    isReceiptSignalOp &&
+      (signalHasLongSummary || signalBlockerWorkId || signalHasStageDiff),
+  );
+  const isSuppressedShortReceiptSignal = Boolean(
+    isReceiptSignalOp && !errorMessage && !hasSignalExtraDetail && (eventRec || resultObj),
+  );
+
+  // Extract singleWork subfields for `work_query(show | graph)` and `work_mutate`
+  const workAcceptance = useMemo(() => {
+    if (updateSpecInfo?.acceptance) return updateSpecInfo.acceptance;
+    if (!Array.isArray(singleWork?.acceptance)) return undefined;
+    const list = singleWork.acceptance
+      .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+      .map((a) => a.trim());
+    return list.length > 0 ? list : undefined;
+  }, [singleWork, updateSpecInfo]);
+
+  const workExpectedOutputs = useMemo(() => {
+    if (updateSpecInfo?.expectedOutputs) return updateSpecInfo.expectedOutputs;
+    if (!Array.isArray(singleWork?.expectedOutputs)) return undefined;
+    const list: Array<{ readonly title: string; readonly path?: string }> = [];
+    for (const item of singleWork.expectedOutputs) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const title = asStr(rec.title) ?? asStr(rec.path);
+      if (!title) continue;
+      const path = sanitizeWorkArtifactPathCandidate(asStr(rec.path));
+      list.push({ title, ...(path ? { path } : {}) });
+    }
+    return list.length > 0 ? list : undefined;
+  }, [singleWork, updateSpecInfo]);
+
+  const artifactVerdict = (
+    asStr(args?.verdict) ??
+    asStr(argsPayloadRec?.verdict) ??
+    asStr(artifactL2Raw?.verdict) ??
+    asStr(eventPayloadRec?.verdict) ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const showArtifactCard = Boolean(
+    artifactRec ||
+      (toolName === "work_signal" &&
+        normOp === "report_artifact" &&
+        (artifactFilePath || parsedL2Envelope || remainingL2Record || artifactVerdict)),
+  );
 
   const headerMetric = (() => {
     if (errorMessage) return null;
     if (workList !== undefined) return `${workList.length} 项`;
     if (recallHits !== undefined) return `${recallHits.length} 条记忆`;
     if (eventsArr !== undefined) return `${eventsArr.length} 条事件`;
+    if (toolName === "work_query" && normOp === "graph") {
+      const count = Array.isArray(resultObj?.edges) ? resultObj.edges.length : 0;
+      return `${count} 条关联`;
+    }
+    if (splitChildren && splitChildren.length > 0) {
+      return `${splitChildren.length} 个子事项`;
+    }
+    if (unlockedWorks && unlockedWorks.length > 0) {
+      return `已解锁 ${unlockedWorks.length} 项`;
+    }
+    if (createDeduplicated) return "复用既有事项";
     if (removedEdge) return "已解除关联";
     if (singleWork && asStr(singleWork.status)) {
       const st = lookupWorkStatusLabel(asStr(singleWork.status));
-      return st?.label ?? asStr(singleWork.status)!;
+      const base = st?.label ?? asStr(singleWork.status)!;
+      return progressTotal > 0 ? `${base} · ${progressDone}/${progressTotal}` : base;
     }
     if (countsMap) {
       let sum = 0;
@@ -7761,23 +8715,89 @@ export function MetisWorkCard({
     return null;
   })();
 
+  const renderWorkLink = (
+    workId: string | undefined,
+    label?: string,
+    linkOpts?: { readonly mono?: boolean; readonly maxLen?: number },
+  ): ReactNode => {
+    const cleanId = workId?.trim();
+    if (!cleanId) return null;
+    const displayText =
+      label?.trim() ||
+      knownWorksById?.get(cleanId)?.title ||
+      shortOpaqueId(cleanId, linkOpts?.maxLen ?? 16) ||
+      cleanId;
+    if (onOpenWork && cleanId.startsWith("wrk_")) {
+      return (
+        <button
+          type="button"
+          className={`tool-work-link${linkOpts?.mono ? " mono" : ""}`}
+          data-testid="tool-work-link"
+          data-work-id={cleanId}
+          title={`查看事项 ${cleanId}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenWork(cleanId);
+          }}
+        >
+          {displayText}
+        </button>
+      );
+    }
+    return (
+      <span className={linkOpts?.mono ? "mono" : undefined} title={cleanId}>
+        {displayText}
+      </span>
+    );
+  };
+
   const renderedStructured = Boolean(
     workList !== undefined ||
       recallHits !== undefined ||
       singleWork ||
       countsMap ||
-      edgeRec ||
+      edgesList ||
       removedEdge ||
-      artifactRec ||
-      hasEventRecContent ||
-      eventsArr !== undefined,
+      showArtifactCard ||
+      casContent ||
+      runRec ||
+      eventsArr !== undefined ||
+      splitChildren ||
+      updateSpecInfo ||
+      unlockedWorks ||
+      hasSignalExtraDetail,
   );
-  const hasDetail = Boolean(
-    errorMessage ||
-      renderedStructured ||
-      (args && Object.keys(args).length > 0) ||
-      resultText,
+
+  const hasDetail = isSuppressedShortReceiptSignal
+    ? false
+    : Boolean(
+        errorMessage ||
+          renderedStructured ||
+          resultText ||
+          (args && Object.keys(args).length > 0 && tool.status === "running" && !isReceiptSignalOp),
+      );
+
+  const artifactL1Summary = asStr(artifactRec?.l1Summary);
+  const showArtifactL1Summary = Boolean(
+    artifactL1Summary &&
+      artifactL1Summary !== headerSubject &&
+      !headerSubject?.includes(artifactL1Summary) &&
+      (!parsedL2Envelope ||
+        (parsedL2Envelope.envelopeKind === "spec_brief_v1" &&
+          artifactL1Summary !== parsedL2Envelope.goal)),
   );
+
+  const workSizingTier = parseWorkSizingTier(singleWork?.sizingTier);
+  const workAutonomy = asStr(singleWork?.autonomy);
+  const workCadence = asStr(singleWork?.cadence);
+  const workProjectKey = asStr(singleWork?.projectKey);
+  const workRevision =
+    typeof singleWork?.revision === "number" && Number.isFinite(singleWork.revision)
+      ? singleWork.revision
+      : undefined;
+  const workLivingSpec = updateSpecInfo?.livingSpec ?? asStr(singleWork?.livingSpec);
+  const workSummaryText = asStr(singleWork?.summary) ?? asStr(singleWork?.description);
+  const splitValidationValid = asBool(asRec(resultObj?.validation)?.valid);
 
   return (
     <CollapsibleSpineBlock
@@ -7838,11 +8858,12 @@ export function MetisWorkCard({
         </div>
       )}
 
-      {workList !== undefined && (
-        workList.length > 0 ? (
+      {workList !== undefined &&
+        (workList.length > 0 ? (
           <div className="tool-metis-roster" data-testid="tool-work-list">
             {workList.slice(0, 24).map((item) => {
               const st = lookupWorkStatusLabel(item.status);
+              const isLinkable = Boolean(onOpenWork && item.id.startsWith("wrk_"));
               return (
                 <div key={item.id} className="tool-metis-roster-row">
                   <span className="tool-metis-roster-main">
@@ -7859,12 +8880,28 @@ export function MetisWorkCard({
                         aria-hidden="true"
                       />
                     )}
-                    <span
-                      className="tool-metis-roster-title"
-                      title={item.title}
-                    >
-                      {item.title}
-                    </span>
+                    {isLinkable ? (
+                      <button
+                        type="button"
+                        className="tool-work-link tool-metis-roster-title"
+                        data-testid="tool-work-link"
+                        data-work-id={item.id}
+                        title={item.title}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenWork?.(item.id);
+                        }}
+                      >
+                        {item.title}
+                      </button>
+                    ) : (
+                      <span
+                        className="tool-metis-roster-title"
+                        title={item.title}
+                      >
+                        {item.title}
+                      </span>
+                    )}
                     <span className="tool-metis-roster-meta mono">
                       {shortOpaqueId(item.id, 12)}
                     </span>
@@ -7891,7 +8928,26 @@ export function MetisWorkCard({
           </div>
         ) : (
           <div className="tool-empty-note">暂无匹配事项</div>
-        )
+        ))}
+
+      {updateSpecInfo && (
+        <div className="tool-metis-kv-strip" data-testid="tool-work-update-spec">
+          <span className="tool-metis-kv-k">已更新</span>
+          <span>
+            {updateSpecInfo.fields
+              .map((f) => {
+                const label = WORK_SPEC_FIELD_LABEL[f] ?? f;
+                if (f === "acceptance" && updateSpecInfo.acceptance) {
+                  return `${label} ${updateSpecInfo.acceptance.length} 条`;
+                }
+                if (f === "expectedOutputs" && updateSpecInfo.expectedOutputs) {
+                  return `${label} ${updateSpecInfo.expectedOutputs.length} 项`;
+                }
+                return label;
+              })
+              .join(" · ")}
+          </span>
+        </div>
       )}
 
       {singleWork && (
@@ -7899,31 +8955,74 @@ export function MetisWorkCard({
           <div className="tool-metis-kv-strip mono">
             {asStr(singleWork.id) && (
               <span>
-                <span className="tool-metis-kv-k">ID</span>{" "}
-                {shortOpaqueId(asStr(singleWork.id), 16)}
+                {renderWorkLink(
+                  asStr(singleWork.id),
+                  `#${shortOpaqueId(asStr(singleWork.id), 16)}`,
+                  { mono: true },
+                )}
               </span>
             )}
-            {asStr(singleWork.status) && (() => {
-              const rawStatus = asStr(singleWork.status)!;
-              const st = lookupWorkStatusLabel(rawStatus);
-              return (
-                <span className="tool-metis-status-inline">
-                  {st && (
-                    <WorkStatusMark
-                      status={st.status}
-                      size={12}
-                      pulse={false}
-                      decorative
-                    />
-                  )}
-                  <span
-                    className={`tool-metis-status-text is-${st?.tone ?? "muted"}`}
-                  >
-                    {st?.label ?? rawStatus}
+            {asStr(singleWork.status) &&
+              (() => {
+                const rawStatus = asStr(singleWork.status)!;
+                const st = lookupWorkStatusLabel(rawStatus);
+                return (
+                  <span className="tool-metis-status-inline">
+                    {st && (
+                      <WorkStatusMark
+                        status={st.status}
+                        size={12}
+                        pulse={false}
+                        decorative
+                      />
+                    )}
+                    <span
+                      className={`tool-metis-status-text is-${st?.tone ?? "muted"}`}
+                    >
+                      {st?.label ?? rawStatus}
+                    </span>
                   </span>
-                </span>
-              );
-            })()}
+                );
+              })()}
+            {createDeduplicated && (
+              <span className="tool-metis-inline-tag">复用既有事项</span>
+            )}
+            {workSizingTier && (
+              <span>
+                <span className="tool-metis-kv-k">体量</span>{" "}
+                {formatSizingTierLabel(workSizingTier)}
+              </span>
+            )}
+            {workAutonomy && (
+              <span>
+                <span className="tool-metis-kv-k">推进</span>{" "}
+                {WORK_AUTONOMY_LABEL[
+                  workAutonomy as keyof typeof WORK_AUTONOMY_LABEL
+                ] ?? workAutonomy}
+              </span>
+            )}
+            {workCadence && (
+              <span>
+                <span className="tool-metis-kv-k">节律</span>{" "}
+                {WORK_CADENCE_LABEL[
+                  workCadence as keyof typeof WORK_CADENCE_LABEL
+                ] ?? workCadence}
+              </span>
+            )}
+            {workProjectKey && (
+              <span>
+                <span className="tool-metis-kv-k">项目</span> {workProjectKey}
+              </span>
+            )}
+            {workRevision !== undefined && (
+              <span className="tool-metis-kv-k">v{workRevision}</span>
+            )}
+            {progressTotal > 0 && (
+              <span>
+                <span className="tool-metis-kv-k">子事项</span> {progressDone}/
+                {progressTotal}
+              </span>
+            )}
             {asStr(singleWork.priority) && (
               <span>
                 <span className="tool-metis-kv-k">优先级</span>{" "}
@@ -7931,11 +9030,279 @@ export function MetisWorkCard({
               </span>
             )}
           </div>
-          {(asStr(singleWork.summary) || asStr(singleWork.description)) && (
-            <div className="tool-metis-desc">
-              {asStr(singleWork.summary) ?? asStr(singleWork.description)}
+          {workSummaryText && (
+            <div className="tool-metis-desc">{workSummaryText}</div>
+          )}
+          {workLivingSpec && (
+            <div className="tool-work-spec-preview" data-testid="tool-work-living-spec">
+              <MarkdownBody
+                content={truncateWorkPreviewText(workLivingSpec, 900)}
+                compact
+                onOpenFile={onOpenFile}
+              />
             </div>
           )}
+        </div>
+      )}
+
+      {!singleWork && updateSpecInfo?.livingSpec && (
+        <div className="tool-work-spec-preview" data-testid="tool-work-living-spec">
+          <MarkdownBody
+            content={truncateWorkPreviewText(updateSpecInfo.livingSpec, 900)}
+            compact
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      )}
+
+      {workAcceptance && workAcceptance.length > 0 && (
+        <div className="tool-metis-section" data-testid="tool-work-acceptance">
+          <div className="tool-metis-kv-k mono">
+            验收标准 ({workAcceptance.length})
+          </div>
+          <div className="tool-work-checklist">
+            {workAcceptance.slice(0, 6).map((criterion, idx) => (
+              <div key={idx} className="tool-work-check-row">
+                <span className="tool-metis-kv-k mono tnum">{idx + 1}.</span>
+                <span>{criterion}</span>
+              </div>
+            ))}
+            {workAcceptance.length > 6 && (
+              <div className="tool-inline-hint">
+                其余 {workAcceptance.length - 6} 条验收标准
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {workExpectedOutputs && workExpectedOutputs.length > 0 && (
+        <div
+          className="tool-metis-section"
+          data-testid="tool-work-expected-outputs"
+        >
+          <div className="tool-metis-kv-k mono">
+            预期产出 ({workExpectedOutputs.length})
+          </div>
+          <div className="tool-work-checklist">
+            {workExpectedOutputs.slice(0, 6).map((out, idx) => (
+              <div key={`${out.title}-${idx}`} className="tool-work-check-row">
+                <span>{out.title}</span>
+                {out.path &&
+                  (onOpenFile ? (
+                    <button
+                      type="button"
+                      className="tool-inline-file-link mono"
+                      data-testid="tool-file-link"
+                      data-file-ref={out.path}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenFile({ rawPath: out.path! });
+                      }}
+                    >
+                      {out.path}
+                    </button>
+                  ) : (
+                    <span className="tool-metis-roster-meta mono">
+                      {out.path}
+                    </span>
+                  ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {edgesList && (
+        <div className="tool-metis-roster" data-testid="tool-work-edges">
+          {edgesList.slice(0, 16).map((edge, idx) => (
+            <div
+              key={`${edge.fromId}-${edge.kind}-${edge.toId}-${idx}`}
+              className="tool-work-edge-row"
+            >
+              {renderWorkLink(
+                edge.fromId,
+                knownWorksById?.get(edge.fromId)?.title ??
+                  shortOpaqueId(edge.fromId, 14),
+                { mono: !knownWorksById?.has(edge.fromId) },
+              )}
+              <span className="tool-metis-inline-tag">
+                —{formatWorkEdgeKindLabel(edge.kind)}→
+              </span>
+              {renderWorkLink(
+                edge.toId,
+                knownWorksById?.get(edge.toId)?.title ??
+                  shortOpaqueId(edge.toId, 14),
+                { mono: !knownWorksById?.has(edge.toId) },
+              )}
+              {edge.reason && (
+                <span className="tool-metis-roster-meta" title={edge.reason}>
+                  · {edge.reason}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {removedEdge && (
+        <div className="tool-work-edge-row">
+          <span className="tool-metis-kv-k">已解除关联</span>
+          {renderWorkLink(removedEdge.fromId, undefined, { mono: true })}
+          <span className="tool-metis-inline-tag">
+            —{formatWorkEdgeKindLabel(removedEdge.kind)}→
+          </span>
+          {renderWorkLink(removedEdge.toId, undefined, { mono: true })}
+        </div>
+      )}
+
+      {unlockedWorks && (
+        <div className="tool-metis-section" data-testid="tool-work-unlocked">
+          <div className="tool-metis-kv-k mono">
+            已解锁下游 ({unlockedWorks.length})
+          </div>
+          <div className="tool-metis-roster">
+            {unlockedWorks.slice(0, 12).map((w) => {
+              const st = lookupWorkStatusLabel(w.status);
+              return (
+                <div key={w.id} className="tool-metis-roster-row">
+                  <span className="tool-metis-roster-main">
+                    {renderWorkLink(w.id, w.title)}
+                    <span className="tool-metis-roster-meta mono">
+                      {shortOpaqueId(w.id, 12)}
+                    </span>
+                  </span>
+                  {st && (
+                    <span className={`tool-metis-status-text is-${st.tone}`}>
+                      {st.label}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {showArtifacts && (
+        <div className="tool-metis-section" data-testid="tool-work-artifacts">
+          <div className="tool-metis-kv-k mono">
+            关联产物 ({showArtifacts.length})
+          </div>
+          <div className="tool-metis-roster">
+            {showArtifacts.slice(0, 8).map((art) => (
+              <div key={art.id} className="tool-metis-roster-row">
+                <span className="tool-metis-roster-main">
+                  {art.kind && (
+                    <span className="tool-metis-inline-tag">
+                      {formatWorkArtifactKindLabel(art.kind)}
+                    </span>
+                  )}
+                  <span className="tool-metis-roster-title" title={art.title}>
+                    {art.title}
+                  </span>
+                  {art.filePath && onOpenFile && (
+                    <button
+                      type="button"
+                      className="tool-inline-file-link mono"
+                      data-testid="tool-file-link"
+                      data-file-ref={art.filePath}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenFile({ rawPath: art.filePath! });
+                      }}
+                    >
+                      {art.filePath}
+                    </button>
+                  )}
+                </span>
+                {art.freshness && art.freshness !== "fresh" && (
+                  <span className="tool-metis-inline-tag is-warn">
+                    {art.freshness}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showRuns && (
+        <div className="tool-metis-section" data-testid="tool-work-runs">
+          <div className="tool-metis-kv-k mono">
+            最近运行 ({showRuns.length})
+          </div>
+          <div className="tool-metis-roster">
+            {showRuns.slice(0, 4).map((run) => (
+              <div key={run.id} className="tool-metis-roster-row">
+                <span className="tool-metis-roster-main">
+                  <span className="tool-metis-roster-key mono">
+                    #{shortOpaqueId(run.id, 12)}
+                  </span>
+                  {run.stage && (
+                    <span className="tool-metis-inline-tag">
+                      {lookupWorkStatusLabel(run.stage)?.label ?? run.stage}
+                    </span>
+                  )}
+                  {run.summary && (
+                    <span className="tool-metis-roster-title" title={run.summary}>
+                      {run.summary}
+                    </span>
+                  )}
+                </span>
+                {run.status && (
+                  <span className="tool-metis-roster-meta mono">
+                    {formatWorkRunStatusLabelLocal(run.status)}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {splitChildren && (
+        <div
+          className="tool-metis-section"
+          data-testid="tool-work-split-children"
+        >
+          <div className="tool-metis-kv-strip mono">
+            <span className="tool-metis-kv-k">
+              拆解提案 ({splitChildren.length} 个子事项)
+            </span>
+            {splitValidationValid === true && (
+              <span className="tool-metis-status-text is-done">校验通过</span>
+            )}
+          </div>
+          <div className="tool-metis-roster">
+            {splitChildren.slice(0, 16).map((ch, idx) => (
+              <div key={`${ch.title}-${idx}`} className="tool-work-split-row">
+                <span className="tool-metis-roster-main">
+                  <span className="tool-metis-kv-k mono tnum">{idx + 1}.</span>
+                  <span className="tool-metis-roster-title" title={ch.title}>
+                    {ch.title}
+                  </span>
+                  {ch.boundaryReason && (
+                    <span className="tool-metis-inline-tag">
+                      {formatWorkBoundaryReasonLabel(ch.boundaryReason)}
+                    </span>
+                  )}
+                </span>
+                <span className="tool-metis-roster-right mono">
+                  {ch.expectedOutputsCount > 0 && (
+                    <span className="tool-metis-roster-meta">
+                      {ch.expectedOutputsCount} 项产出
+                    </span>
+                  )}
+                  {ch.dependsOn.length > 0 && (
+                    <span className="tool-metis-roster-meta">
+                      依赖 {ch.dependsOn.join(", ")}
+                    </span>
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -7953,14 +9320,18 @@ export function MetisWorkCard({
         </div>
       )}
 
-      {recallHits !== undefined && (
-        recallHits.length > 0 ? (
+      {recallHits !== undefined &&
+        (recallHits.length > 0 ? (
           <div className="tool-metis-roster" data-testid="tool-work-recall-hits">
             {recallHits.slice(0, 16).map((hit) => (
               <div key={hit.id} className="tool-metis-hit-item">
                 <div className="tool-metis-roster-row">
                   <span className="tool-metis-roster-main">
-                    <span className="tool-metis-roster-title">{hit.title}</span>
+                    {hit.workId && hit.workId.startsWith("wrk_") && onOpenWork ? (
+                      renderWorkLink(hit.workId, hit.title)
+                    ) : (
+                      <span className="tool-metis-roster-title">{hit.title}</span>
+                    )}
                     {hit.source && (
                       <span className="tool-metis-inline-tag mono">
                         {hit.source}
@@ -7981,78 +9352,158 @@ export function MetisWorkCard({
           </div>
         ) : (
           <div className="tool-empty-note">未找到相关工作记忆</div>
-        )
-      )}
+        ))}
 
-      {edgeRec && (
-        <div className="tool-metis-kv-strip mono">
-          <span>{asStr(edgeRec.fromId) ?? asStr(edgeRec.from_id)}</span>
-          <span className="tool-metis-kv-k">
-            —{asStr(edgeRec.kind) ?? "rel"}→
-          </span>
-          <span>{asStr(edgeRec.toId) ?? asStr(edgeRec.to_id)}</span>
-        </div>
-      )}
-
-      {removedEdge && (
-        <div className="tool-metis-kv-strip mono">
-          <span className="tool-metis-kv-k">已解除关联</span>
-          <span>{removedEdge.fromId}</span>
-          <span className="tool-metis-kv-k">—{removedEdge.kind}→</span>
-          <span>{removedEdge.toId}</span>
-        </div>
-      )}
-
-      {artifactRec && (
-        <div className="tool-metis-section">
+      {showArtifactCard && (
+        <div className="tool-metis-section" data-testid="tool-work-artifact">
           <div className="tool-metis-kv-strip mono">
-            {asStr(artifactRec.kind) && (
+            {(asStr(artifactRec?.kind) ?? asStr(args?.artifactKind)) && (
               <span className="tool-metis-inline-tag">
-                {asStr(artifactRec.kind)}
+                {formatWorkArtifactKindLabel(
+                  asStr(artifactRec?.kind) ?? asStr(args?.artifactKind),
+                )}
               </span>
             )}
-            <span>{asStr(artifactRec.title) ?? asStr(artifactRec.path)}</span>
-            {asStr(artifactRec.freshness) && (
-              <span className="tool-metis-roster-meta">
-                {asStr(artifactRec.freshness)}
-              </span>
-            )}
-            {asStr(artifactRec.path) && onOpenFile && (
-              <button
-                type="button"
-                className="tool-inline-file-link mono"
-                data-testid="tool-file-link"
-                data-file-ref={asStr(artifactRec.path)}
-                onClick={() =>
-                  onOpenFile({ rawPath: asStr(artifactRec.path)! })
-                }
+            {artifactVerdict && (
+              <span
+                className={`tool-metis-status-text ${
+                  artifactVerdict === "approved"
+                    ? "is-done"
+                    : artifactVerdict === "changes_requested"
+                      ? "is-error"
+                      : "is-waiting"
+                }`}
               >
-                {asStr(artifactRec.path)}
-              </button>
+                {WORK_VERDICT_LABEL[artifactVerdict] ?? artifactVerdict}
+              </span>
+            )}
+            {asStr(artifactRec?.title) &&
+              asStr(artifactRec?.title) !== artifactFilePath && (
+                <span>{asStr(artifactRec?.title)}</span>
+              )}
+            {asStr(artifactRec?.freshness) &&
+              asStr(artifactRec?.freshness) !== "fresh" && (
+                <span className="tool-metis-inline-tag is-warn">
+                  {asStr(artifactRec?.freshness)}
+                </span>
+              )}
+            {artifactFilePath &&
+              (onOpenFile ? (
+                <button
+                  type="button"
+                  className="tool-inline-file-link mono"
+                  data-testid="tool-file-link"
+                  data-file-ref={artifactFilePath}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenFile({ rawPath: artifactFilePath });
+                  }}
+                >
+                  {artifactFilePath}
+                </button>
+              ) : (
+                <span className="tool-metis-roster-meta mono">
+                  {artifactFilePath}
+                </span>
+              ))}
+          </div>
+          {showArtifactL1Summary && (
+            <div className="tool-metis-desc">{artifactL1Summary}</div>
+          )}
+          {parsedL2Envelope && (
+            <WorkL2EnvelopeCompactView
+              envelope={parsedL2Envelope}
+              onOpenFile={onOpenFile}
+            />
+          )}
+          {remainingL2Record && (
+            <StructuredKvTable
+              label="结构化摘要"
+              args={remainingL2Record}
+              onOpenFile={onOpenFile}
+            />
+          )}
+        </div>
+      )}
+
+      {casContent && (
+        <div className="tool-metis-section" data-testid="tool-work-cas-content">
+          <SmartResultViewer
+            label="产物正文"
+            text={casContent}
+            onOpenFile={onOpenFile}
+          />
+          {casTruncated && (
+            <div className="tool-inline-hint">产物正文已截断</div>
+          )}
+        </div>
+      )}
+
+      {hasSignalExtraDetail && (
+        <div
+          className="tool-metis-section"
+          data-testid="tool-work-signal-detail"
+        >
+          {(signalHasStageDiff || signalBlockerWorkId) && (
+            <div className="tool-metis-kv-strip mono">
+              {signalHasStageDiff && (
+                <span>
+                  {lookupWorkStatusLabel(signalFromStage)?.label ??
+                    signalFromStage}{" "}
+                  →{" "}
+                  {WORK_TARGET_STAGE_LABEL[signalTargetStage!.toLowerCase()] ??
+                    lookupWorkStatusLabel(signalTargetStage)?.label ??
+                    signalTargetStage}
+                </span>
+              )}
+              {signalBlockerWorkId && (
+                <span>
+                  <span className="tool-metis-kv-k">关联事项</span>{" "}
+                  {renderWorkLink(signalBlockerWorkId)}
+                </span>
+              )}
+            </div>
+          )}
+          {signalHasLongSummary && signalDetailSummary && (
+            <div className="tool-metis-desc">{signalDetailSummary}</div>
+          )}
+        </div>
+      )}
+
+      {runRec && (
+        <div className="tool-metis-section" data-testid="tool-work-run">
+          <div className="tool-metis-kv-strip mono">
+            {asStr(runRec.id) && (
+              <span className="tool-metis-roster-key">
+                #{shortOpaqueId(asStr(runRec.id), 14)}
+              </span>
+            )}
+            {asStr(runRec.stage) && (
+              <span className="tool-metis-inline-tag">
+                {lookupWorkStatusLabel(asStr(runRec.stage))?.label ??
+                  asStr(runRec.stage)}
+              </span>
+            )}
+            {asStr(runRec.status) && (
+              <span className="tool-metis-status-text">
+                {formatWorkRunStatusLabelLocal(asStr(runRec.status))}
+              </span>
+            )}
+            {asStr(runRec.stopReason) && (
+              <span className="tool-metis-kv-k">{asStr(runRec.stopReason)}</span>
             )}
           </div>
-          {asStr(artifactRec.l1Summary) && (
-            <div className="tool-metis-desc">{asStr(artifactRec.l1Summary)}</div>
+          {asStr(runRec.summary) && (
+            <div className="tool-metis-desc">{asStr(runRec.summary)}</div>
           )}
         </div>
       )}
 
-      {hasEventRecContent && (
-        <div className="tool-metis-kv-strip">
-          {eventRecKind && (
-            <span className="tool-metis-inline-tag mono">{eventRecKind}</span>
-          )}
-          {eventRecSummary && (
-            <span className="tool-metis-desc">{eventRecSummary}</span>
-          )}
-        </div>
-      )}
-
-      {eventsArr !== undefined && (
-        eventsArr.length > 0 ? (
+      {eventsArr !== undefined &&
+        (eventsArr.length > 0 ? (
           <div className="tool-metis-roster" data-testid="tool-work-events">
             {eventsArr.slice(0, 16).map((ev, idx) => {
-              const evKind = extractWorkEventKind(ev);
+              const evKind = formatWorkEventTypeLabel(extractWorkEventKind(ev));
               const evSummary = extractWorkEventSummary(ev);
               return (
                 <div
@@ -8061,9 +9512,7 @@ export function MetisWorkCard({
                 >
                   <span className="tool-metis-roster-main">
                     {evKind && (
-                      <span className="tool-metis-roster-key mono">
-                        {evKind}
-                      </span>
+                      <span className="tool-metis-roster-key">{evKind}</span>
                     )}
                     <span className="tool-metis-roster-title">
                       {evSummary ?? (evKind ? "" : "—")}
@@ -8080,18 +9529,21 @@ export function MetisWorkCard({
           </div>
         ) : (
           <div className="tool-empty-note">暂无事件记录</div>
-        )
-      )}
-
-      {!renderedStructured && !errorMessage && resultText && (
-        <SmartResultViewer
-          label={tool.status === "error" ? "错误" : "结果"}
-          text={resultText}
-          onOpenFile={onOpenFile}
-        />
-      )}
+        ))}
 
       {!renderedStructured &&
+        !isSuppressedShortReceiptSignal &&
+        !errorMessage &&
+        resultText && (
+          <SmartResultViewer
+            label={tool.status === "error" ? "错误" : "结果"}
+            text={resultText}
+            onOpenFile={onOpenFile}
+          />
+        )}
+
+      {!renderedStructured &&
+        !isSuppressedShortReceiptSignal &&
         !errorMessage &&
         !resultText &&
         args &&
@@ -8103,9 +9555,95 @@ export function MetisWorkCard({
           />
         )}
 
-      {truncated && (
+      {truncated && !casTruncated && (
         <div className="tool-inline-hint">结果已截断</div>
       )}
+    </CollapsibleSpineBlock>
+  );
+}
+
+export function WorkReadRollupRow({
+  entry,
+  isExpanded,
+  onToggle,
+  stepExpandedMap,
+  onToggleStep,
+  defaultStepExpanded = false,
+  onOpenFile,
+  onOpenWork,
+  knownWorksById,
+  boundWorkId,
+}: {
+  entry: Extract<ToolTimelineGroupEntry, { kind: "work-read-rollup" }>;
+  isExpanded: boolean;
+  onToggle: () => void;
+  stepExpandedMap: Record<string, boolean>;
+  onToggleStep: (toolId: string, currentExpanded: boolean) => void;
+  defaultStepExpanded?: boolean;
+  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenWork?: (workId: string) => void;
+  knownWorksById?: ReadonlyMap<string, KnownWorkMeta>;
+  boundWorkId?: string;
+}) {
+  const isRunning = entry.status === "running";
+  const label = formatWorkReadRollupLabel(entry.counts, isRunning);
+
+  return (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      className="tool-spine-item tool-work-read-rollup"
+      bodyClassName="tool-spine-indent tool-rollup-steps"
+      testId="tool-work-read-rollup"
+      dataStatus={entry.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-rollup-trigger"
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
+          aria-expanded={open}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-rollup-main">
+            {inlineChevron}
+            {isRunning ? (
+              <span className="tool-micro-dot is-running" aria-hidden="true" />
+            ) : (
+              <Layers
+                size={12}
+                className="tool-kind-icon tone-mcp"
+                aria-hidden="true"
+              />
+            )}
+            <span className="tool-rollup-label">{label}</span>
+          </span>
+          <span className="tool-rollup-meta mono tnum">
+            {!isRunning && entry.totalDurationMs > 0
+              ? formatToolDuration(entry.totalDurationMs)
+              : null}
+          </span>
+        </button>
+      )}
+    >
+      {entry.tools.map((step) => {
+        const stepExpanded =
+          stepExpandedMap[step.id] ??
+          (defaultStepExpanded || hasWorkToolStructuredError(step));
+        return (
+          <MetisWorkCard
+            key={step.id}
+            tool={step}
+            isExpanded={stepExpanded}
+            onToggle={() => onToggleStep(step.id, stepExpanded)}
+            onOpenFile={onOpenFile}
+            onOpenWork={onOpenWork}
+            knownWorksById={knownWorksById}
+            boundWorkId={boundWorkId}
+          />
+        );
+      })}
     </CollapsibleSpineBlock>
   );
 }
@@ -8349,6 +9887,9 @@ export function ToolCallCardDispatcher({
   onOpenSubagentSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  onOpenWork,
+  knownWorksById,
+  boundWorkId,
 }: {
   entry: Extract<ToolTimelineGroupEntry, { kind: "single" }>;
   isExpanded: boolean;
@@ -8359,6 +9900,9 @@ export function ToolCallCardDispatcher({
   onOpenSubagentSession?: (childSessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenWork?: (workId: string) => void;
+  knownWorksById?: ReadonlyMap<string, KnownWorkMeta>;
+  boundWorkId?: string;
 }) {
   const { tool, intent, resolvedKind, matchedSubagent } = entry;
   switch (intent) {
@@ -8468,6 +10012,9 @@ export function ToolCallCardDispatcher({
             isExpanded={isExpanded}
             onToggle={onToggle}
             onOpenFile={onOpenFile}
+            onOpenWork={onOpenWork}
+            knownWorksById={knownWorksById}
+            boundWorkId={boundWorkId}
           />
         );
       }
@@ -8533,6 +10080,9 @@ export function ToolCallCardDispatcher({
             isExpanded={isExpanded}
             onToggle={onToggle}
             onOpenFile={onOpenFile}
+            onOpenWork={onOpenWork}
+            knownWorksById={knownWorksById}
+            boundWorkId={boundWorkId}
           />
         );
       }

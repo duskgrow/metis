@@ -45,6 +45,9 @@ const {
   enrichToolCallFields,
   parseSlashCommandInvocation,
 } = await import("../renderer/bridge/tool-call-classifier.ts");
+const { buildStreamingToolViewPayload } = await import(
+  "../renderer/bridge/partial-json-tool-extractor.ts"
+);
 const { diffRevisionKey } = await import("../renderer/bridge/dsh-normalizers.ts");
 const { buildInitialLiveSnapshot } = await import(
   "../renderer/bridge/electron-hydrate.ts"
@@ -1113,6 +1116,38 @@ test("Wave 2B: call_mcp_tool unwrapping, mcp_<server>_<tool> disambiguation, too
   // Non-grep JSON output with 0 file groups -> stays on MCP viewPayload
   assert.equal(workRecall.viewPayload?.kind, "mcp");
 
+  // 3b. Bare DSH work_* tools normalize to built-in metis-work and never project to file/diff views,
+  //     while explicit foreign mcpServer with bare name `work_query` stays strictly isolated!
+  const bareWorkMutate = enrichToolCallFields({
+    name: "work_mutate",
+    rawInput: {
+      op: "update",
+      workId: "wrk_1",
+      path: "src/app.ts",
+      before: "old",
+      after: "new",
+    },
+    outputPreview: JSON.stringify({ work: { id: "wrk_1", title: "Bare DSH", status: "active" } }),
+    status: "done",
+  });
+  assert.equal(bareWorkMutate.toolKind, "mcp");
+  assert.equal(bareWorkMutate.mcpServer, "metis-work");
+  assert.equal(bareWorkMutate.mcpTool, "work_mutate");
+  assert.equal(bareWorkMutate.diff, undefined);
+  assert.equal(bareWorkMutate.viewPayload?.kind, "mcp");
+  if (bareWorkMutate.viewPayload?.kind === "mcp") {
+    assert.equal(bareWorkMutate.viewPayload.server, "metis-work");
+    assert.equal(bareWorkMutate.viewPayload.tool, "work_mutate");
+  }
+
+  const foreignBareWork = enrichToolCallFields({
+    name: "work_query",
+    mcpServer: "foreign",
+    rawInput: { op: "show" },
+    status: "done",
+  });
+  assert.equal(foreignBareWork.mcpServer, "foreign");
+
   // 4. Semantically upgraded call_mcp_tool read_file, edit_file, write_file, run_command
   const mcpRead = enrichToolCallFields({
     name: "call_mcp_tool",
@@ -2041,4 +2076,174 @@ test("metis-agents tools build and merge canonical subagent viewPayloads across 
   assert.equal(truncatedLazy.viewPayload.operation, "status");
   assert.equal(truncatedLazy.viewPayload.includeCompleted, true);
   assert.equal(truncatedLazy.viewPayload.waitMs, 60000);
+});
+
+test("Review regressions: MCP incremental merge preserves >500-char args, streaming work_mutate skips edit/diff, unhydrated subagent steps stay Chinese, and foreign MCP stays isolated", () => {
+  // 1. Major #2: mergeViewPayloadWithExisting preserves full >500-char args on incremental completion
+  const longSpec = `# 详细立项规格\n${"验证字段完整性与无截断持久化。".repeat(36)}`;
+  assert.ok(longSpec.length > 500, "test fixture must exceed 500-char inputPreview limit");
+  const initialUpdateSpec = enrichToolCallFields({
+    name: "mcp_metis-work_work_signal",
+    status: "running",
+    mcpServer: "metis-work",
+    mcpTool: "work_signal",
+    rawInput: {
+      op: "update_spec",
+      workId: "wrk_merge_1",
+      livingSpec: longSpec,
+      acceptance: ["标准一", "标准二"],
+      expectedOutputs: [{ title: "方案文档", path: ".metis/plans/spec.md" }],
+    },
+  });
+  assert.ok(initialUpdateSpec.viewPayload?.kind === "mcp");
+  assert.equal(initialUpdateSpec.viewPayload.args?.op, "update_spec");
+  assert.deepEqual(initialUpdateSpec.viewPayload.args?.acceptance, ["标准一", "标准二"]);
+
+  // 1a. Explicit server payload on completion omits rawInput/args (sinceSeq > 0 ACP polling)
+  const completedServerMerge = enrichToolCallFields({
+    name: "mcp_metis-work_work_signal",
+    status: "done",
+    mcpServer: "metis-work",
+    mcpTool: "work_signal",
+    viewPayload: {
+      kind: "mcp",
+      server: "metis-work",
+      tool: "work_signal",
+      resultText: JSON.stringify({ event: { type: "signal.update_spec", payload: { updatedFields: ["livingSpec", "acceptance"] } } }),
+    },
+    existing: initialUpdateSpec,
+  });
+  assert.ok(completedServerMerge.viewPayload?.kind === "mcp");
+  assert.equal(completedServerMerge.viewPayload.server, "metis-work");
+  assert.equal(completedServerMerge.viewPayload.tool, "work_signal");
+  assert.equal(completedServerMerge.viewPayload.args?.op, "update_spec");
+  assert.equal(completedServerMerge.viewPayload.args?.livingSpec, longSpec);
+  assert.deepEqual(completedServerMerge.viewPayload.args?.acceptance, ["标准一", "标准二"]);
+  assert.match(completedServerMerge.viewPayload.resultText ?? "", /signal\.update_spec/);
+
+  // 1b. Client-derived fallback with lazy wrapper name preserves non-lazy tool name & args
+  const completedClientMerge = enrichToolCallFields({
+    name: "call_mcp_tool",
+    status: "done",
+    outputPreview: JSON.stringify({ ok: true }),
+    existing: initialUpdateSpec,
+  });
+  assert.ok(completedClientMerge.viewPayload?.kind === "mcp");
+  assert.equal(completedClientMerge.viewPayload.server, "metis-work");
+  assert.equal(completedClientMerge.viewPayload.tool, "work_signal");
+  assert.equal(completedClientMerge.viewPayload.args?.livingSpec, longSpec);
+  assert.equal(completedClientMerge.viewPayload.resultText, JSON.stringify({ ok: true }));
+
+  // 2. Minor #4: buildStreamingToolViewPayload never projects metis-work streaming deltas to edit/diff
+  const streamingWorkMutate = buildStreamingToolViewPayload(
+    "work_mutate",
+    '{"op":"update","workId":"wrk_1","path":"src/app.ts","content":"hello world","summary":"更新事项"}',
+    "mcp",
+    {
+      mcpServer: "metis-work",
+      mcpTool: "work_mutate",
+      mcpSemanticKind: "edit",
+    },
+  );
+  assert.ok(streamingWorkMutate && streamingWorkMutate.kind === "mcp");
+  assert.equal(streamingWorkMutate.server, "metis-work");
+  assert.equal(streamingWorkMutate.tool, "work_mutate");
+
+  const streamingBareWorkMutate = buildStreamingToolViewPayload(
+    "work_mutate",
+    '{"op":"update","path":"src/app.ts","content":"hello world"}',
+    "other",
+  );
+  assert.ok(streamingBareWorkMutate && streamingBareWorkMutate.kind === "mcp");
+  assert.equal(streamingBareWorkMutate.server, "metis-work");
+  assert.equal(streamingBareWorkMutate.tool, "work_mutate");
+
+  // Foreign MCP server edit tool is NOT hijacked into metis-work
+  const streamingForeignEdit = buildStreamingToolViewPayload(
+    "work_mutate",
+    '{"path":"src/app.ts","content":"hello world"}',
+    "mcp",
+    {
+      mcpServer: "custom-mcp",
+      mcpTool: "work_mutate",
+      mcpSemanticKind: "edit",
+    },
+  );
+  assert.ok(streamingForeignEdit && streamingForeignEdit.kind === "edit");
+
+  // 3. Minor #5a: runtime-events unhydrated subagent step preview uses Chinese verb+subtitle, not English brief
+  const subState = makeTestState("acp-agy-parent-work-1", "acp:agy");
+  const childSessionId = "acp-agy-child-work-1";
+  const subBatch: HostSessionEventsResponse = {
+    sessionId: "acp-agy-parent-work-1",
+    protocol: "acp",
+    latestSeq: 2,
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-agy-parent-work-1",
+        protocol: "acp",
+        timestampMs: 1_000,
+        kind: "tool_call",
+        callId: "tc-parent-spawn",
+        name: "mcp_metis-agents_agent_spawn",
+        summary: "Dispatch worker",
+        status: "running",
+        isSubagent: true,
+        delegatedChildSessionId: childSessionId,
+      },
+      {
+        seq: 2,
+        sessionId: "acp-agy-parent-work-1",
+        protocol: "acp",
+        timestampMs: 1_200,
+        kind: "tool_call",
+        callId: "tc-child-work-step",
+        name: "mcp_metis-work_work_query",
+        mcpServer: "metis-work",
+        mcpTool: "work_query",
+        summary: "Inspect active work item",
+        brief: "Inspect active work item",
+        status: "running",
+        isSubagent: false,
+        originChildSessionId: childSessionId,
+        rawInput: { op: "show", workId: "wrk_child_42" },
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(subState, "local", subBatch);
+  const parentTool =
+    subState.messagesBySession["acp-agy-parent-work-1"]?.[0]?.toolCalls?.[0];
+  assert.ok(parentTool?.subagentProgress);
+  assert.equal(parentTool.subagentProgress.activeAction, "查看事项详情 · wrk_child_42");
+  assert.equal(
+    parentTool.subagentProgress.recentSteps[0]?.summary,
+    "查看事项详情 · wrk_child_42",
+  );
+  assert.equal(
+    parentTool.subagentProgress.activeAction?.includes("Inspect active work item"),
+    false,
+  );
+
+  // 4. Minor #5c: extractContentText respects explicit foreign mcpServer on colliding bare tool name
+  const extracted = extractContentText([
+    {
+      type: "tool-call",
+      id: "tc-bare-builtin",
+      name: "work_query",
+      input: { op: "show", workId: "wrk_builtin_1" },
+    },
+    {
+      type: "tool-call",
+      id: "tc-foreign-collision",
+      name: "work_query",
+      mcpServer: "foreign-mcp",
+      mcpTool: "work_query",
+      input: { op: "show", workId: "wrk_foreign_1", title: "Foreign Ticket" },
+    },
+  ]);
+  assert.equal(extracted.tools[0]?.mcpServer, "metis-work");
+  assert.equal(extracted.tools[0]?.summary, "查看事项详情 · wrk_builtin_1");
+  assert.equal(extracted.tools[1]?.mcpServer, "foreign-mcp");
+  assert.equal(extracted.tools[1]?.summary, "Foreign Ticket");
 });

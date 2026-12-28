@@ -1,10 +1,13 @@
 import {
   MCP_SYNTHETIC_INPUT_KEYS,
+  METIS_WORK_MCP_SERVER,
   buildSubagentToolViewPayload,
   classifyMcpSemanticKind,
   classifyMetisToolKind,
   extractToolBrief,
+  isBareMetisWorkToolName,
   isLazyMcpToolName,
+  isMetisWorkMcpServer,
   parseMcpToolCall,
   parseMetisToolViewPayload,
   stripMcpSyntheticInputKeys,
@@ -773,12 +776,19 @@ export function buildStreamingToolViewPayload(
   const strippedName = stripToolNamespace(name);
   const lowerName = strippedName.toLowerCase();
   const isLazyMcp = isLazyMcpToolName(name);
-  const effectiveKind: MetisToolKind =
-    toolKind && toolKind !== "other"
+  const isBareWorkTool =
+    !opts?.mcpServer && !opts?.mcpTool && isBareMetisWorkToolName(name);
+  const effectiveMcpServer =
+    opts?.mcpServer ?? (isBareWorkTool ? METIS_WORK_MCP_SERVER : undefined);
+  const effectiveMcpTool =
+    opts?.mcpTool ?? (isBareWorkTool ? name.trim().toLowerCase() : undefined);
+  const effectiveKind: MetisToolKind = isMetisWorkMcpServer(effectiveMcpServer)
+    ? "mcp"
+    : toolKind && toolKind !== "other"
       ? toolKind
       : classifyMetisToolKind({
           name,
-          ...(opts?.mcpServer ? { mcpServer: opts.mcpServer } : {}),
+          ...(effectiveMcpServer ? { mcpServer: effectiveMcpServer } : {}),
         });
 
   const topFields = extractPartialJsonStrings(partialJson);
@@ -967,12 +977,12 @@ export function buildStreamingToolViewPayload(
       const parsedMcp = parseMcpToolCall({
         name,
         structuredInput: structuredOuter,
-        explicitServer: opts?.mcpServer,
-        explicitTool: opts?.mcpTool,
+        explicitServer: effectiveMcpServer,
+        explicitTool: effectiveMcpTool,
         knownMcpServers: opts?.knownMcpServers,
       });
-      const resolvedServer = parsedMcp.mcpServer ?? opts?.mcpServer;
-      const resolvedTool = parsedMcp.mcpTool ?? opts?.mcpTool;
+      const resolvedServer = parsedMcp.mcpServer ?? effectiveMcpServer;
+      const resolvedTool = parsedMcp.mcpTool ?? effectiveMcpTool;
       const effectiveSemanticKind: MetisToolKind | undefined =
         opts?.mcpSemanticKind ??
         classifyMcpSemanticKind({
@@ -983,7 +993,10 @@ export function buildStreamingToolViewPayload(
           explicitSemanticKind: parsedMcp.explicitSemanticKind,
         });
 
-      if (effectiveSemanticKind === "edit") {
+      if (
+        effectiveSemanticKind === "edit" &&
+        !isMetisWorkMcpServer(resolvedServer)
+      ) {
         const editToolLower = (resolvedTool ?? strippedName).trim().toLowerCase();
         const editPayload = buildStreamingEditPayload(
           editToolLower,

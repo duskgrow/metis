@@ -338,6 +338,17 @@ export const LAZY_MCP_DISPATCHER_NAMES: ReadonlySet<string> = new Set([
   'mcp_call_tool',
 ])
 
+/** Canonical MCP server name for the Metis built-in Work OS runtime. */
+export const METIS_WORK_MCP_SERVER = 'metis-work' as const
+
+/** Canonical built-in Metis Work OS 4-verb tool names (bare DSH native & MCP forms). */
+export const METIS_WORK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'work_query',
+  'work_recall',
+  'work_mutate',
+  'work_signal',
+])
+
 /** Canonical MCP server name for the Metis built-in terminal runtime. */
 export const METIS_TERMINAL_MCP_SERVER = 'metis-terminal' as const
 
@@ -352,7 +363,7 @@ export const METIS_CONFIG_MCP_SERVER = 'metis-config' as const
 
 /** Built-in Metis-owned MCP server names always known for prefix disambiguation & canonicalization. */
 export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = [
-  'metis-work',
+  METIS_WORK_MCP_SERVER,
   METIS_TERMINAL_MCP_SERVER,
   METIS_SEARCH_MCP_SERVER,
   METIS_AGENTS_MCP_SERVER,
@@ -824,6 +835,20 @@ export function isLazyMcpToolName(name: string | undefined): boolean {
   return LAZY_MCP_DISPATCHER_NAMES.has(stripToolNamespace(raw).toLowerCase())
 }
 
+/**
+ * Return true when `name` is an unprefixed, non-namespaced bare built-in Metis Work OS
+ * tool name (`work_query`, `work_recall`, `work_mutate`, `work_signal`) as registered
+ * natively on DSH sessions. Rejects MCP-prefixed (`mcp_*`), lazy (`call_mcp_tool`),
+ * and external namespaced (`foreign:work_query`, `foreign/work_query`) forms.
+ */
+export function isBareMetisWorkToolName(name: string | undefined): boolean {
+  const trimmed = optStr(name)
+  if (!trimmed) return false
+  if (trimmed.includes(':') || trimmed.includes('/')) return false
+  if (isMcpPrefixedToolName(trimmed) || isLazyMcpToolName(trimmed)) return false
+  return METIS_WORK_TOOL_NAMES.has(trimmed.toLowerCase())
+}
+
 const UNSAFE_MCP_INPUT_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -1166,8 +1191,14 @@ export function classifyMcpToolAccess(input: ClassifyMcpSemanticsInput): MetisMc
   const rawTool = optStr(input.mcpTool)
   const toolLower = rawTool ? stripToolNamespace(rawTool).toLowerCase() : undefined
   if (isMetisWorkMcpServer(input.mcpServer) && toolLower) {
-    if (toolLower === 'work_query' || toolLower === 'work_recall') return 'read'
-    if (toolLower === 'work_mutate' || toolLower === 'work_signal') return 'write'
+    if (
+      toolLower === 'work_query' ||
+      toolLower === 'work_recall' ||
+      toolLower === 'work_signal'
+    ) {
+      return 'read'
+    }
+    if (toolLower === 'work_mutate') return 'write'
   }
   if (isMetisTerminalMcpServer(input.mcpServer) && toolLower) {
     if (toolLower === 'run_command' || toolLower === 'task_control') return 'write'
@@ -1278,6 +1309,9 @@ export function isFileModifyingToolName(
     ? stripToolNamespace(effectiveMcpTool).toLowerCase()
     : undefined
 
+  if (!effectiveMcpServer && rawName && isBareMetisWorkToolName(rawName)) {
+    return false
+  }
   if (isMetisWorkMcpServer(effectiveMcpServer)) {
     return false
   }

@@ -1,6 +1,7 @@
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   MCP_SYNTHETIC_INPUT_KEYS,
+  METIS_WORK_MCP_SERVER,
   MUTATION_SLASH_COMMANDS,
   PATCH_LIKE_TOOL_NAMES,
   WRITE_LIKE_TOOL_NAMES,
@@ -9,9 +10,11 @@ import {
   classifyMetisToolKind,
   extractToolBrief,
   extractToolCommand,
+  isBareMetisWorkToolName,
   isLazyMcpToolName,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isMetisWorkMcpServer,
   mergeSubagentToolViewPayload,
   parseMcpToolCall,
   parseMetisCommandCategory,
@@ -2573,8 +2576,20 @@ export function buildDesktopToolViewPayload(
           ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
         })
       : undefined;
-  const resolvedMcpServer = parsedMcp?.mcpServer ?? mcpServer;
-  const resolvedMcpTool = parsedMcp?.mcpTool ?? mcpTool;
+  const isBareWorkTool =
+    !parsedMcp?.isMcp &&
+    !parsedMcp?.mcpServer &&
+    !mcpServer &&
+    isBareMetisWorkToolName(name);
+  const resolvedMcpServer =
+    parsedMcp?.mcpServer ??
+    mcpServer ??
+    (isBareWorkTool ? METIS_WORK_MCP_SERVER : undefined);
+  const resolvedMcpTool =
+    parsedMcp?.mcpTool ??
+    mcpTool ??
+    (isBareWorkTool ? name.trim().toLowerCase() : undefined);
+  const effectiveToolKind: MetisToolKind = isBareWorkTool ? "mcp" : toolKind;
   const structuredInput = parsedMcp?.isLazyCall
     ? parsedMcp.unwrappedInput
     : (parsedMcp?.unwrappedInput ?? rawStructuredInput);
@@ -2592,7 +2607,7 @@ export function buildDesktopToolViewPayload(
       ? outputPreview
       : undefined);
 
-  if (toolKind === "mcp") {
+  if (effectiveToolKind === "mcp") {
     const resolvedSemanticKind: MetisMcpSemanticKind | undefined =
       mcpSemanticKind ??
       parsedMcp?.explicitSemanticKind ??
@@ -2603,7 +2618,7 @@ export function buildDesktopToolViewPayload(
         annotations: parsedMcp?.annotations,
       });
 
-    if (resolvedSemanticKind) {
+    if (resolvedSemanticKind && !isMetisWorkMcpServer(resolvedMcpServer)) {
       const extractedCmd =
         command ??
         (resolvedSemanticKind === "execute"
@@ -2758,6 +2773,34 @@ export interface EnrichedToolCallFields {
   readonly originChildSessionId?: string;
 }
 
+function mergeMcpToolViewPayload(
+  existing: Extract<MetisToolViewPayload, { kind: "mcp" }>,
+  built: Extract<MetisToolViewPayload, { kind: "mcp" }>,
+): Extract<MetisToolViewPayload, { kind: "mcp" }> {
+  const mergedServer = built.server ?? existing.server;
+  const mergedTool =
+    built.tool && !isLazyMcpToolName(built.tool)
+      ? built.tool
+      : existing.tool || built.tool;
+  const mergedArgs =
+    built.args && Object.keys(built.args).length > 0
+      ? built.args
+      : (existing.args ?? built.args);
+  const mergedResultText =
+    built.resultText !== undefined && built.resultText.length > 0
+      ? built.resultText
+      : (existing.resultText ?? built.resultText);
+  const mergedTruncated = built.truncated ?? existing.truncated;
+  return {
+    kind: "mcp",
+    ...(mergedServer !== undefined ? { server: mergedServer } : {}),
+    tool: mergedTool,
+    ...(mergedArgs !== undefined ? { args: mergedArgs } : {}),
+    ...(mergedResultText !== undefined ? { resultText: mergedResultText } : {}),
+    ...(mergedTruncated !== undefined ? { truncated: mergedTruncated } : {}),
+  };
+}
+
 function mergeViewPayloadWithExisting(
   built: MetisToolViewPayload | undefined,
   existing: MetisToolViewPayload | undefined,
@@ -2766,6 +2809,9 @@ function mergeViewPayloadWithExisting(
   if (hasExplicitServerPayload && built) {
     if (built.kind === "subagent" && existing?.kind === "subagent") {
       return mergeSubagentToolViewPayload(existing, built);
+    }
+    if (built.kind === "mcp" && existing?.kind === "mcp") {
+      return mergeMcpToolViewPayload(existing, built);
     }
     if (
       built.kind === "execute" &&
@@ -2790,6 +2836,9 @@ function mergeViewPayloadWithExisting(
 
   if (built.kind === "subagent" && existing.kind === "subagent") {
     return mergeSubagentToolViewPayload(existing, built);
+  }
+  if (built.kind === "mcp" && existing.kind === "mcp") {
+    return mergeMcpToolViewPayload(existing, built);
   }
 
   if (built.kind === "execute" && existing.kind === "execute") {
@@ -2891,8 +2940,20 @@ export function enrichToolCallFields(
       ? { hashedBuiltinMcpServers: input.hashedBuiltinMcpServers }
       : {}),
   });
-  const mcpServer = parsedMcp.mcpServer ?? existing?.mcpServer;
-  const mcpTool = parsedMcp.mcpTool ?? existing?.mcpTool;
+  const isBareWorkTool =
+    !parsedMcp.isMcp &&
+    !parsedMcp.mcpServer &&
+    !input.mcpServer &&
+    !existing?.mcpServer &&
+    isBareMetisWorkToolName(input.name);
+  const mcpServer =
+    parsedMcp.mcpServer ??
+    existing?.mcpServer ??
+    (isBareWorkTool ? METIS_WORK_MCP_SERVER : undefined);
+  const mcpTool =
+    parsedMcp.mcpTool ??
+    existing?.mcpTool ??
+    (isBareWorkTool && input.name ? input.name.trim().toLowerCase() : undefined);
 
   const classifiedKind = classifyDesktopToolKind({
     name: input.name,
@@ -2944,21 +3005,25 @@ export function enrichToolCallFields(
         ? [...existing.locations]
         : undefined;
 
-  const extractedDiff = extractDiffPreview({
-    explicitDiff: input.diff ?? meta?.diff,
-    rawInput: effectiveExtractionRawInput,
-    rawOutput:
-      input.rawOutput !== undefined
-        ? input.rawOutput
-        : (input.outputTail ?? input.outputPreview),
-    structuredInput: effectiveInput,
-    name: input.name,
-    toolKind,
-    mcpTool,
-    mcpSemanticKind,
-    fallbackPath: locations?.[0]?.path,
-  });
-  const diff = extractedDiff ?? existing?.diff;
+  const extractedDiff = isMetisWorkMcpServer(mcpServer)
+    ? undefined
+    : extractDiffPreview({
+        explicitDiff: input.diff ?? meta?.diff,
+        rawInput: effectiveExtractionRawInput,
+        rawOutput:
+          input.rawOutput !== undefined
+            ? input.rawOutput
+            : (input.outputTail ?? input.outputPreview),
+        structuredInput: effectiveInput,
+        name: input.name,
+        toolKind,
+        mcpTool,
+        mcpSemanticKind,
+        fallbackPath: locations?.[0]?.path,
+      });
+  const diff = isMetisWorkMcpServer(mcpServer)
+    ? undefined
+    : (extractedDiff ?? existing?.diff);
 
   let finalLocations = locations;
   if (diff?.path) {

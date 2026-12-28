@@ -1273,10 +1273,10 @@ test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin b
   assert.equal(html.includes("toolSummary"), false);
   assert.equal(html.includes("ServerName"), false);
 
-  // Built-in metis-work upgrades to dedicated MetisWorkCard cleanly
+  // Built-in metis-work upgrades to dedicated MetisWorkCard cleanly and ignores synthetic English toolSummary
   assert.ok(html.includes('data-testid="tool-card-work"'));
   assert.ok(html.includes("查询事项"));
-  assert.ok(html.includes("Query active work items"));
+  assert.equal(html.includes("Query active work items"), false);
   assert.ok(html.includes("暂无匹配事项"));
 
   // CSS contract: .tool-mcp-origin-badge uses semantic tokens and never 999px capsule radius
@@ -1842,4 +1842,466 @@ test("Built-in Metis MCP cards render crisp Chinese names & semantic views acros
   );
   assert.ok(compactRunningHtml.includes("正在执行 读取配置"));
   assert.equal(compactRunningHtml.includes("mcp_metis-config"), false);
+});
+
+test("Work OS tool call unification: DSH bare parity, AGY zero-flicker, read rollup, and V2 MetisWorkCard payloads", async () => {
+  const snap = makeSnapshot([makeSession("s-work-unify")]);
+  const knownWork = {
+    id: "wrk_unify_01" as const,
+    title: "统一 Work OS 工具调用链路",
+    summary: "端到端统一 DSH 与 ACP",
+    livingSpec: "## 目标\n统一四动词身份与渲染。",
+    status: "active" as const,
+    cadence: "once" as const,
+    cadenceState: {},
+    autonomy: "observe" as const,
+    prototypeMode: false,
+    workspaceMountId: null,
+    projectKey: "metis",
+    acceptance: ["DSH 与 ACP 一致渲染"],
+    anchors: [],
+    traits: {},
+    priorityScore: 50,
+    ttlAt: null,
+    revision: 5,
+    createdAt: "2026-12-28T00:00:00.000Z",
+    updatedAt: "2026-12-28T01:00:00.000Z",
+  };
+  const snapWithWork = {
+    ...snap,
+    workByNode: {
+      ...(snap.workByNode ?? {}),
+      local: {
+        ...(snap.workByNode?.local ?? { status: "ready" as const }),
+        status: "ready" as const,
+        works: [knownWork, ...(snap.workByNode?.local?.works ?? [])],
+      },
+    },
+  };
+
+  // 1. DSH bare legacy persisted work_query & work_signal route to MetisWorkCard (NEVER GenericToolCard)
+  //    and foreign/shadowed work_query stays isolated on McpToolCard.
+  const dshBareCompactHtml = renderToStaticMarkup(
+    wrapBridge(
+      snapWithWork,
+      React.createElement(ToolTimeline, {
+        density: "compact",
+        tools: [
+          {
+            id: "dsh-bare-running",
+            name: "work_query",
+            toolKind: "other",
+            summary: "work_query",
+            brief: "Inspect current work item",
+            status: "running",
+            durationMs: 0,
+            inputPreview: JSON.stringify({ op: "show", workId: "wrk_unify_01" }),
+          },
+        ],
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+  assert.ok(
+    dshBareCompactHtml.includes("正在执行 查看事项详情"),
+    `expected compact pill to display Chinese verb, got: ${dshBareCompactHtml}`,
+  );
+  assert.equal(dshBareCompactHtml.includes("Inspect current work item"), false);
+  assert.equal(dshBareCompactHtml.includes("work_query"), false);
+
+  // 2. AGY running work_query(show) with English toolSummary resolves frame-0 title from knownWorksById
+  const agyRunningHtml = renderToStaticMarkup(
+    wrapBridge(
+      snapWithWork,
+      React.createElement(ToolTimeline, {
+        density: "standard",
+        tools: [
+          {
+            id: "agy-running-show",
+            name: "mcp_metis-work_work_query",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_query",
+            summary: "Inspect current work item",
+            brief: "Inspect current work item",
+            status: "running",
+            durationMs: 0,
+            inputPreview: JSON.stringify({ op: "show", workId: "wrk_unify_01" }),
+          },
+          {
+            id: "foreign-work-query",
+            name: "mcp_foreign_work_query",
+            toolKind: "mcp",
+            mcpServer: "foreign",
+            mcpTool: "work_query",
+            summary: "Foreign tool",
+            status: "done",
+            durationMs: 12,
+            outputPreview: '{"ok":true}',
+          },
+          {
+            id: "shadowed-work-hashed",
+            name: "mcp_metis-work_deadbeef_work_query",
+            toolKind: "mcp",
+            summary: "Shadowed work server",
+            status: "done",
+            durationMs: 10,
+            outputPreview: '{"ok":true}',
+          },
+        ],
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+  assert.ok(agyRunningHtml.includes('data-testid="tool-card-work"'));
+  assert.ok(agyRunningHtml.includes("查看事项详情"));
+  assert.ok(agyRunningHtml.includes("统一 Work OS 工具调用链路"));
+  assert.equal(agyRunningHtml.includes("Inspect current work item"), false);
+  assert.equal(agyRunningHtml.includes('data-testid="tool-card-generic"'), false);
+  // Both foreign and unauthorized hashed servers remain isolated on McpToolCard
+  assert.ok(agyRunningHtml.includes("foreign / "));
+  assert.ok(agyRunningHtml.includes("deadbeef_work_query"));
+
+  // 3. Consecutive >= 2 error-free read-only work_query / work_recall roll up into WorkReadRollupRow,
+  //    while following work_signal stays independent and errored read breaks out of rollup!
+  const rollupTools = [
+    {
+      id: "wr-1",
+      name: "work_query",
+      toolKind: "other" as const,
+      summary: "work_query",
+      status: "done" as const,
+      durationMs: 25,
+      inputPreview: JSON.stringify({ op: "show", workId: "wrk_unify_01" }),
+      outputPreview: JSON.stringify({ work: { id: "wrk_unify_01", title: "统一 Work OS 工具调用链路", status: "active" } }),
+    },
+    {
+      id: "wr-2",
+      name: "mcp_metis-work_work_recall",
+      toolKind: "mcp" as const,
+      mcpServer: "metis-work",
+      mcpTool: "work_recall",
+      summary: "work_recall",
+      status: "done" as const,
+      durationMs: 30,
+      inputPreview: JSON.stringify({ op: "artifact", targetId: "art_1", layer: "l1" }),
+      outputPreview: JSON.stringify({ id: "art_1", workId: "wrk_unify_01", kind: "spec", title: "执行规格", freshness: "fresh", l1Summary: "核心执行规格摘要" }),
+    },
+    {
+      id: "ws-after",
+      name: "work_signal",
+      toolKind: "other" as const,
+      summary: "work_signal",
+      status: "done" as const,
+      durationMs: 15,
+      inputPreview: JSON.stringify({ op: "stage_ready", targetStage: "review", summary: "全部自测通过" }),
+      outputPreview: JSON.stringify({ event: { type: "signal.stage_ready", payload: { summary: "全部自测通过", fromStage: "active", targetStage: "review" } } }),
+    },
+    {
+      id: "wr-ok-before-err",
+      name: "work_query",
+      toolKind: "mcp" as const,
+      mcpServer: "metis-work",
+      mcpTool: "work_query",
+      summary: "work_query",
+      status: "done" as const,
+      durationMs: 12,
+      inputPreview: JSON.stringify({ op: "list" }),
+      outputPreview: JSON.stringify({ works: [] }),
+    },
+    {
+      id: "wr-structured-err",
+      name: "work_query",
+      toolKind: "mcp" as const,
+      mcpServer: "metis-work",
+      mcpTool: "work_query",
+      summary: "work_query",
+      status: "done" as const,
+      durationMs: 8,
+      inputPreview: JSON.stringify({ op: "show", workId: "wrk_missing" }),
+      outputPreview: JSON.stringify({ error: { code: "ERR_NOT_FOUND", message: "Work not found" } }),
+    },
+  ];
+  const groupedWork = groupToolTimelineEntries(rollupTools);
+  assert.equal(groupedWork.length, 4);
+  assert.equal(groupedWork[0]?.kind, "work-read-rollup");
+  if (groupedWork[0]?.kind === "work-read-rollup") {
+    assert.deepEqual(groupedWork[0].counts, { query: 1, recall: 1 });
+    assert.equal(groupedWork[0].totalDurationMs, 55);
+  }
+  assert.equal(groupedWork[1]?.kind, "single");
+  assert.equal(groupedWork[2]?.kind, "single");
+  assert.equal(groupedWork[3]?.kind, "single");
+
+  const rollupHtml = renderToStaticMarkup(
+    wrapBridge(
+      snapWithWork,
+      React.createElement(ToolTimeline, {
+        density: "standard",
+        tools: rollupTools,
+        onOpenFile: () => {},
+        onOpenWork: () => {},
+      }),
+    ),
+  );
+  assert.ok(rollupHtml.includes('data-testid="tool-work-read-rollup"'));
+  assert.ok(rollupHtml.includes("已查阅事项 · 1 次查询、1 次记忆检索"));
+  assert.ok(rollupHtml.includes("宣告阶段就绪"));
+  // Structured error on work_query stays visible & expanded outside rollup
+  assert.ok(rollupHtml.includes("ERR_NOT_FOUND: Work not found"));
+  // NEVER leak raw signal.* event names
+  assert.equal(rollupHtml.includes("signal.stage_ready"), false);
+
+  // 4. V2 full structured payloads across all 4 verbs
+  const v2Html = renderToStaticMarkup(
+    wrapBridge(
+      snapWithWork,
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools: [
+          // work_query(graph) with edges[]
+          {
+            id: "v2-graph",
+            name: "work_query",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_query",
+            summary: "work_query",
+            status: "done",
+            durationMs: 18,
+            inputPreview: JSON.stringify({ op: "graph", workId: "wrk_unify_01" }),
+            outputPreview: JSON.stringify({
+              work: { id: "wrk_unify_01", title: "统一 Work OS 工具调用链路", status: "active" },
+              edges: [
+                { fromId: "wrk_unify_01", toId: "wrk_child_02", kind: "parent_of", reason: "子阶段实现" },
+                { fromId: "wrk_dep_03", toId: "wrk_unify_01", kind: "blocks", reason: "等待协议发布" },
+              ],
+            }),
+          },
+          // work_signal(propose_split) with children[]
+          {
+            id: "v2-split",
+            name: "work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "work_signal",
+            status: "done",
+            durationMs: 21,
+            inputPreview: JSON.stringify({
+              op: "propose_split",
+              summary: "按协议与桌面两层拆解",
+              children: [
+                {
+                  title: "协议与服务端收口",
+                  boundaryReason: "independent_deliverable",
+                  expectedOutputs: [{ title: "tool-metadata", path: "packages/protocol/src/tool-metadata.ts" }],
+                },
+                {
+                  title: "桌面卡片重塑",
+                  boundaryReason: "multi_milestone",
+                  expectedOutputs: [{ title: "ToolCallCards", path: "apps/desktop/renderer/components/ToolCallCards.tsx" }],
+                  dependsOn: ["协议与服务端收口"],
+                },
+              ],
+            }),
+            outputPreview: JSON.stringify({
+              event: { type: "signal.propose_split", payload: { summary: "按协议与桌面两层拆解" } },
+              validation: { valid: true },
+            }),
+          },
+          // work_signal(update_spec)
+          {
+            id: "v2-update-spec",
+            name: "work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "work_signal",
+            status: "done",
+            durationMs: 14,
+            inputPreview: JSON.stringify({
+              op: "update_spec",
+              livingSpec: "### 方案\n统一身份识别",
+              acceptance: ["DSH/ACP 一致", "零英文噪音"],
+              expectedOutputs: [{ title: "协议更新", path: "packages/protocol/src/tool-metadata.ts" }],
+            }),
+            outputPreview: JSON.stringify({
+              work: { id: "wrk_unify_01", title: "统一 Work OS 工具调用链路", status: "shaping", revision: 6 },
+              event: { type: "signal.update_spec", payload: { updatedFields: ["livingSpec", "acceptance", "expectedOutputs"] } },
+            }),
+          },
+          // work_recall(artifact) L1 flat
+          {
+            id: "v2-art-l1",
+            name: "work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 11,
+            inputPreview: JSON.stringify({ op: "artifact", targetId: "art_l1_flat", layer: "l1" }),
+            outputPreview: JSON.stringify({
+              id: "art_l1_flat",
+              workId: "wrk_unify_01",
+              kind: "spec",
+              title: "扁平 L1 规格",
+              freshness: "fresh",
+              l1Summary: "L1 单行摘要说明",
+            }),
+          },
+          // work_recall(artifact) L2 structured envelope
+          {
+            id: "v2-art-l2",
+            name: "work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 13,
+            inputPreview: JSON.stringify({ op: "artifact", targetId: "art_l2_env", layer: "l2" }),
+            outputPreview: JSON.stringify({
+              artifact: {
+                id: "art_l2_env",
+                kind: "spec",
+                title: "L2 结构化立项方案",
+                freshness: "fresh",
+                sourceRef: "file:.metis/plans/work-os-tool-call-unification.md",
+                l1Summary: "L2 摘要",
+                l2Detail: {
+                  envelopeKind: "spec_brief_v1",
+                  goal: "端到端统一 Work OS 工具调用",
+                  sizingTier: "milestone",
+                  affectedModules: ["packages/protocol/src/tool-metadata.ts"],
+                  keyDecisions: [{ topic: "范围", decision: "全链路收口" }],
+                  path: ".metis/plans/work-os-tool-call-unification.md",
+                },
+              },
+            }),
+          },
+          // work_recall(artifact) L3 CAS content
+          {
+            id: "v2-art-l3",
+            name: "work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 19,
+            inputPreview: JSON.stringify({ op: "artifact", targetId: "art_l3_cas", layer: "l3" }),
+            outputPreview: JSON.stringify({
+              artifact: { id: "art_l3_cas", kind: "proof", title: "L3 完整正文", freshness: "fresh" },
+              cas: { content: "VERIFIED_L3_CAS_BODY_LINE", truncated: false },
+            }),
+          },
+          // work_signal(report_artifact) with file link and zero signal.report_artifact leak
+          {
+            id: "v2-report-art",
+            name: "work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "work_signal",
+            status: "done",
+            durationMs: 15,
+            inputPreview: JSON.stringify({
+              op: "report_artifact",
+              artifactKind: "review",
+              verdict: "approved",
+              title: "独立审查结论",
+              path: ".metis/review/work-os.md",
+              summary: "全部验收标准满足",
+            }),
+            outputPreview: JSON.stringify({
+              event: { type: "signal.report_artifact", payload: { summary: "全部验收标准满足" } },
+              artifact: {
+                id: "art_rev_1",
+                kind: "review",
+                title: "独立审查结论",
+                freshness: "fresh",
+                sourceRef: "file:.metis/review/work-os.md",
+                l1Summary: "全部验收标准满足",
+                l2Detail: { path: ".metis/review/work-os.md", verdict: "approved" },
+              },
+            }),
+          },
+          // work_recall(run) with run summary + translated events
+          {
+            id: "v2-run",
+            name: "work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 16,
+            inputPreview: JSON.stringify({ op: "run", targetId: "run_abc123" }),
+            outputPreview: JSON.stringify({
+              run: { id: "run_abc123", status: "completed", stage: "active", stopReason: "completed", summary: "编排执行完成" },
+              events: [
+                { id: "ev-1", type: "signal.stage_ready", actor: "orchestrator", payload: { summary: "提交验收" } },
+              ],
+            }),
+          },
+          // work_mutate(transition) with unlockedWorks
+          {
+            id: "v2-transition",
+            name: "work_mutate",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_mutate",
+            summary: "work_mutate",
+            status: "done",
+            durationMs: 17,
+            inputPreview: JSON.stringify({ op: "transition", workId: "wrk_unify_01", status: "review" }),
+            outputPreview: JSON.stringify({
+              work: { id: "wrk_unify_01", title: "统一 Work OS 工具调用链路", status: "review" },
+              unlockedWorks: [{ id: "wrk_downstream_9", title: "下游集成测试", status: "ready" }],
+            }),
+          },
+        ],
+        onOpenFile: () => {},
+        onOpenWork: () => {},
+      }),
+    ),
+  );
+
+  // Graph edges[] rendered with Chinese relation labels & clickable work links
+  assert.ok(v2Html.includes('data-testid="tool-work-edges"'));
+  assert.ok(v2Html.includes("—子事项→"));
+  assert.ok(v2Html.includes("—阻塞→"));
+  assert.ok(v2Html.includes('data-testid="tool-work-link"'));
+  assert.ok(v2Html.includes('data-work-id="wrk_child_02"'));
+  // Propose split children[] rendered with Chinese boundaryReason & validation badge
+  assert.ok(v2Html.includes('data-testid="tool-work-split-children"'));
+  assert.ok(v2Html.includes("协议与服务端收口"));
+  assert.ok(v2Html.includes("独立交付"));
+  assert.ok(v2Html.includes("校验通过"));
+  // Update spec summary & outputs
+  assert.ok(v2Html.includes('data-testid="tool-work-update-spec"'));
+  assert.ok(v2Html.includes("方案说明 · 验收标准 2 条 · 预期产出 1 项"));
+  // L1 flat, L2 envelope, L3 CAS
+  assert.ok(v2Html.includes("扁平 L1 规格"));
+  assert.ok(v2Html.includes("L1 单行摘要说明"));
+  assert.ok(v2Html.includes('data-testid="tool-work-l2-brief"'));
+  assert.ok(v2Html.includes("端到端统一 Work OS 工具调用"));
+  assert.ok(v2Html.includes('data-testid="tool-work-cas-content"'));
+  assert.ok(v2Html.includes("VERIFIED_L3_CAS_BODY_LINE"));
+  // report_artifact clickable file link & zero signal.report_artifact leak
+  assert.ok(v2Html.includes('data-file-ref=".metis/review/work-os.md"'));
+  assert.equal(v2Html.includes("signal.report_artifact"), false);
+  assert.equal(v2Html.includes("signal.propose_split"), false);
+  assert.equal(v2Html.includes("signal.update_spec"), false);
+  assert.equal(v2Html.includes("signal.stage_ready"), false);
+  // work_recall(run) summary + translated Chinese event label
+  assert.ok(v2Html.includes('data-testid="tool-work-run"'));
+  assert.ok(v2Html.includes("编排执行完成"));
+  assert.ok(v2Html.includes("阶段就绪"));
+  // work_mutate(transition) unlockedWorks
+  assert.ok(v2Html.includes('data-testid="tool-work-unlocked"'));
+  assert.ok(v2Html.includes("下游集成测试"));
+  assert.ok(v2Html.includes('data-work-id="wrk_downstream_9"'));
 });

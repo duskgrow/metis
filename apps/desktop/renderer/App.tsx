@@ -3349,6 +3349,9 @@ function DesktopWorkspace({
                   onRequestWorkFriction={handleRequestThreadWorkFriction}
                   onOpenBridge={handleBackToOverview}
                   onOpenWorkHome={handleBackToWorkHome}
+                  onSelectWork={(wid) =>
+                    handleSelectWorkId(wid, activeSession?.hostId)
+                  }
                   onFocusProjectInGraph={(projectKey) =>
                     handleFocusProjectInGraph(projectKey)
                   }

@@ -9,7 +9,9 @@ import {
   type HostSessionState,
 } from "@metis/protocol/runtime";
 import {
+  formatBuiltinMetisWorkStepSummary,
   formatToolDisplayName,
+  isBuiltinMetisWorkTool,
   isRedundantToolDisplaySubtitle,
 } from "./tool-display-utils";
 import type {
@@ -314,6 +316,10 @@ function extractLatestThinkingCue(msg: MessageItem): string | undefined {
 }
 
 function resolveToolStepSummary(tool: ToolCallItem): string {
+  if (isBuiltinMetisWorkTool(tool)) {
+    const combined = formatBuiltinMetisWorkStepSummary(tool);
+    return collapseInlineText(combined, MAX_ACTIVE_ACTION_CHARS) ?? combined;
+  }
   const brief =
     tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
       ? collapseInlineText(tool.brief, MAX_ACTIVE_ACTION_CHARS)

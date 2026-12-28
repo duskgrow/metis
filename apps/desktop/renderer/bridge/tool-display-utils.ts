@@ -1,6 +1,8 @@
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  METIS_WORK_MCP_SERVER,
   isAnyBuiltinMcpServer,
+  isBareMetisWorkToolName,
   isLazyMcpToolName,
   isMetisAgentsMcpServer,
   isMetisConfigMcpServer,
@@ -9,6 +11,7 @@ import {
   isMetisWorkMcpServer,
   isRedundantToolBrief,
   parseMcpToolCall,
+  parseMetisJsonObjectLenient,
   stripToolNamespace,
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
@@ -117,6 +120,20 @@ export function resolveNormalizedMcpIdentity(
     knownMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
   });
 
+  if (
+    !explicitServer &&
+    !parsed.isMcp &&
+    !parsed.mcpServer &&
+    isBareMetisWorkToolName(tool.name)
+  ) {
+    return {
+      server: METIS_WORK_MCP_SERVER,
+      toolName: tool.name.trim().toLowerCase(),
+      isMcp: true,
+      isBuiltinMetis: true,
+    };
+  }
+
   const server = parsed.mcpServer;
   const canonBuiltin = normalizeBuiltinServerKey(server);
   const resolvedTool = parsed.mcpTool || stripToolNamespace(tool.name) || tool.name;
@@ -127,6 +144,78 @@ export function resolveNormalizedMcpIdentity(
     isMcp: parsed.isMcp || Boolean(server),
     isBuiltinMetis: Boolean(canonBuiltin),
   };
+}
+
+/**
+ * Return true when `tool` resolves to one of the 4 built-in `metis-work` verbs
+ * (either via canonical/authorized MCP identity or bare DSH native name),
+ * while strictly excluding explicit foreign/shadowed MCP servers.
+ */
+export function isBuiltinMetisWorkTool(tool: ToolDisplayIdentityInput): boolean {
+  const identity = resolveNormalizedMcpIdentity(tool);
+  if (!identity.isBuiltinMetis || !isMetisWorkMcpServer(identity.server)) {
+    return false;
+  }
+  return Boolean(
+    KNOWN_BUILTIN_TOOL_NAMES["metis-work"]?.has(
+      identity.toolName.trim().toLowerCase(),
+    ),
+  );
+}
+
+/**
+ * Format a concise single-line Chinese action summary (`动词 · 副标题`) for a
+ * built-in `metis-work` step across subagent previews and live progress cues,
+ * intentionally ignoring synthetic English `toolSummary` / `brief` text.
+ */
+export function formatBuiltinMetisWorkStepSummary(
+  tool: ToolDisplayIdentityInput,
+): string {
+  const verb = formatToolDisplayName(tool);
+  const identity = resolveNormalizedMcpIdentity(tool);
+  const args = extractWorkToolArgsForDisplay(tool);
+  const sub = resolveWorkToolDisplaySubtitle(identity.toolName, args);
+  return sub && sub.trim().toLowerCase() !== verb.trim().toLowerCase()
+    ? `${verb} · ${sub}`
+    : verb;
+}
+
+/**
+ * Extract structured argument record for display helpers from `viewPayload.args`
+ * or leniently parsed `inputPreview` (unwrapping lazy `call_mcp_tool` envelopes).
+ */
+export function extractWorkToolArgsForDisplay(
+  tool: ToolDisplayIdentityInput,
+): Readonly<Record<string, unknown>> | undefined {
+  if (tool.viewPayload?.kind === "mcp" && tool.viewPayload.args) {
+    return tool.viewPayload.args;
+  }
+  if (!tool.inputPreview) return undefined;
+  const rawRec = parseMetisJsonObjectLenient(tool.inputPreview).record;
+  if (!rawRec) return undefined;
+  if (isLazyMcpToolName(tool.name)) {
+    const parsed = parseMcpToolCall({
+      name: tool.name,
+      structuredInput: rawRec,
+      explicitServer: tool.mcpServer,
+      explicitTool: tool.mcpTool,
+      knownMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+    });
+    return parsed.unwrappedInput ?? rawRec;
+  }
+  return rawRec;
+}
+
+/**
+ * Return true when `candidate` (typically model-injected ACP `toolSummary` stored
+ * in `tool.brief`) should be ignored on built-in `metis-work` tools so Work rows
+ * and pills render stable structured Chinese semantics without English flicker.
+ */
+export function isWorkSyntheticBriefNoise(
+  tool: ToolDisplayIdentityInput,
+  candidate: string | undefined,
+): boolean {
+  return Boolean(candidate?.trim() && isBuiltinMetisWorkTool(tool));
 }
 
 /** Map a canonical built-in Metis MCP `(server, tool)` pair to a crisp Chinese display verb. */
@@ -214,6 +303,15 @@ export function resolveBuiltinMetisToolLabel(
 export function formatToolDisplayName(tool: ToolDisplayIdentityInput): string {
   const identity = resolveNormalizedMcpIdentity(tool);
   if (identity.isBuiltinMetis) {
+    if (
+      isMetisWorkMcpServer(identity.server) &&
+      KNOWN_BUILTIN_TOOL_NAMES["metis-work"]?.has(
+        identity.toolName.trim().toLowerCase(),
+      )
+    ) {
+      const args = extractWorkToolArgsForDisplay(tool);
+      return resolveWorkToolActionVerb(identity.toolName, args);
+    }
     const builtinLabel = resolveBuiltinMetisToolLabel(
       identity.server,
       identity.toolName,
@@ -424,7 +522,7 @@ export function resolveWorkToolActionVerb(
       case "digest":
         return "获取事项摘要";
       case "graph":
-        return "查询事项图谱";
+        return "查询依赖图谱";
       case "status":
       case "counts":
         return "统计事项状态";
@@ -476,6 +574,8 @@ export function resolveWorkToolActionVerb(
         return "记录事项产物";
       case "mount":
         return "挂载工作区";
+      case "handback":
+        return "交还事项控制权";
       default:
         return "更新事项";
     }

@@ -2122,6 +2122,17 @@ test('agent/created prefers dynamic workService.getToolDefinitionsForSession and
     'report_artifact',
     'update_spec',
   ])
+  // Static fallback matches orchestrator policy byte-for-byte: `review` & `verdict`
+  // stay restricted to independent reviewer/audit roles via getToolDefinitionsForSession.
+  assert.deepEqual(signalProps.artifactKind?.enum, [
+    'spec',
+    'decision',
+    'proof',
+    'note',
+    'lesson',
+    'digest',
+  ])
+  assert.equal('verdict' in signalProps, false)
   assert.equal('payload' in signalProps, false)
   const mutateSpec = METIS_WORK_TOOL_SPECS.find((s) => s.name === 'work_mutate')
   assert.ok(mutateSpec)

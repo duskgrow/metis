@@ -1,5 +1,7 @@
 import {
+  isBareMetisWorkToolName,
   isLazyMcpToolName,
+  isMetisWorkMcpServer,
   isSubagentDelegationToolName,
   mergeSubagentToolViewPayload,
   parseExecutionContextEnvelope,
@@ -37,6 +39,10 @@ import {
   classifySlashCommandCategory,
   enrichToolCallFields,
 } from "./tool-call-classifier";
+import {
+  resolveWorkToolActionVerb,
+  resolveWorkToolDisplaySubtitle,
+} from "./tool-display-utils";
 import {
   earliestValidTimestamp,
   mergeSyntheticSubagentCardIntoRealTool,
@@ -191,7 +197,14 @@ function previewJson(value: unknown, limit = 240): string | undefined {
   }
 }
 
-function formatToolSummary(name: string, rawInput: unknown): string {
+function formatToolSummary(
+  name: string,
+  rawInput: unknown,
+  explicitMcpServer?: string,
+): string {
+  const isBuiltinBareWork =
+    (!explicitMcpServer || isMetisWorkMcpServer(explicitMcpServer)) &&
+    isBareMetisWorkToolName(name);
   let obj: Rec | null = isRec(rawInput) ? rawInput : null;
   if (!obj && typeof rawInput === "string" && rawInput.trim().startsWith("{")) {
     try {
@@ -212,6 +225,11 @@ function formatToolSummary(name: string, rawInput: unknown): string {
               ? obj.args
               : null) ?? obj)
       : obj;
+    if (isBuiltinBareWork) {
+      const verb = resolveWorkToolActionVerb(name, targetObj);
+      const sub = resolveWorkToolDisplaySubtitle(name, targetObj);
+      return sub ? `${verb} · ${sub.slice(0, 96)}` : verb;
+    }
     const desc =
       str(targetObj.description) ??
       str(targetObj.summary) ??
@@ -250,6 +268,9 @@ function formatToolSummary(name: string, rawInput: unknown): string {
       if (serverName && toolName) return `${serverName} / ${toolName}`;
       if (toolName) return toolName;
     }
+  }
+  if (isBuiltinBareWork) {
+    return resolveWorkToolActionVerb(name);
   }
   return previewJson(rawInput, 100) ?? name;
 }
@@ -368,7 +389,8 @@ export function extractContentText(
         : block.isSubagent === true ||
           meta?.isSubagent === true ||
           Boolean(rawDelegatedChildId);
-      const summary = formatToolSummary(name, rawIn);
+      const explicitMcpServer = str(block.mcpServer) ?? str(meta?.mcpServer);
+      const summary = formatToolSummary(name, rawIn, explicitMcpServer);
       const inputPreview = previewJson(rawIn, TOOL_INPUT_PREVIEW_LIMIT);
       const explicitOutputTail =
         typeof block.outputTail === "string" && block.outputTail.length > 0
