@@ -84,21 +84,102 @@ const SESSION_HINT_WORK_EVENT_KINDS = new Set([
   "decision_queue_updated",
 ]);
 
-function hotPatchBridgeWorks(
+interface BridgeMountStreamHint {
+  readonly op: "mount" | "unmount";
+  readonly mountId?: string;
+  readonly rootPath?: string;
+}
+
+function deriveStreamBasename(rootPath: string | undefined): string | null {
+  if (!rootPath) return null;
+  const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const last = parts[parts.length - 1];
+  if (!last || /^[A-Za-z]:$/.test(last)) return null;
+  return last;
+}
+
+function deriveStreamNodeWorkspaces(
+  work: WorkRecordDto,
+  mountRootPath: string | null | undefined,
+): readonly string[] {
+  const set = new Set<string>();
+  if (work.projectKey?.trim()) set.add(work.projectKey.trim());
+  const base = deriveStreamBasename(mountRootPath ?? undefined);
+  if (base) set.add(base);
+  if (Array.isArray(work.traits.workspaces)) {
+    for (const item of work.traits.workspaces) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        set.add(item.trim());
+      }
+    }
+  }
+  return [...set];
+}
+
+export function hotPatchBridgeWorks(
   bridge: WorkBridgeResponse,
   upsertedById: ReadonlyMap<string, WorkRecordDto>,
   bindingPatches: ReadonlyMap<string, WorkId | null>,
+  mountHintsById?: ReadonlyMap<string, BridgeMountStreamHint>,
 ): WorkBridgeResponse {
   let changed = false;
 
-  const patchNodes = <T extends { readonly work: WorkRecordDto }>(
-    nodes: readonly T[],
-  ): readonly T[] => {
+  const patchNodes = (
+    nodes: readonly WorkBridgeResponse["standaloneWorks"][number][],
+  ): readonly WorkBridgeResponse["standaloneWorks"][number][] => {
     let nodesChanged = false;
     const next = nodes.map((node) => {
       const updated = upsertedById.get(node.work.id);
       if (!updated) return node;
       nodesChanged = true;
+      const hint = mountHintsById?.get(node.work.id);
+      if (hint?.op === "unmount" || updated.workspaceMountId === null) {
+        const nextWorkspaces = deriveStreamNodeWorkspaces(updated, null);
+        return {
+          ...node,
+          work: updated,
+          mount: null,
+          workspaces: nextWorkspaces,
+          workspaceLabel: nextWorkspaces[0] ?? null,
+        };
+      }
+      if (hint?.op === "mount" && hint.rootPath) {
+        const nextMount = {
+          id: (hint.mountId ??
+            updated.workspaceMountId ??
+            node.mount?.id ??
+            "mnt_stream") as NonNullable<typeof node.mount>["id"],
+          driver: node.mount?.driver ?? ("folder" as const),
+          rootPath: hint.rootPath,
+          config: node.mount?.config ?? {},
+          createdAt: node.mount?.createdAt ?? updated.updatedAt,
+        };
+        const nextWorkspaces = deriveStreamNodeWorkspaces(
+          updated,
+          nextMount.rootPath,
+        );
+        return {
+          ...node,
+          work: updated,
+          mount: nextMount,
+          workspaces: nextWorkspaces,
+          workspaceLabel: nextWorkspaces[0] ?? null,
+        };
+      }
+      if (updated.projectKey !== node.work.projectKey) {
+        const nextWorkspaces = deriveStreamNodeWorkspaces(
+          updated,
+          node.mount?.driver === "null" ? null : node.mount?.rootPath,
+        );
+        return {
+          ...node,
+          work: updated,
+          workspaces: nextWorkspaces,
+          workspaceLabel: nextWorkspaces[0] ?? null,
+        };
+      }
       return { ...node, work: updated };
     });
     if (nodesChanged) changed = true;
@@ -276,6 +357,7 @@ export function createHostSubscriptionSupervisor(
     const touchedIds: string[] = [];
     const seenTouched = new Set<string>();
     const upsertedById = new Map<string, WorkRecordDto>();
+    const mountHintsById = new Map<string, BridgeMountStreamHint>();
     const bindingPatches = new Map<string, WorkId | null>();
     let needsSessionHint = meta.resyncRequired;
     const needsAutopilotRefresh = meta.resyncRequired;
@@ -290,6 +372,18 @@ export function createHostSubscriptionSupervisor(
         if (!seenTouched.has(ev.work.id)) {
           seenTouched.add(ev.work.id);
           touchedIds.push(ev.work.id);
+        }
+        const op = ev.payload?.op;
+        if (op === "mount" || op === "unmount") {
+          mountHintsById.set(ev.work.id, {
+            op,
+            ...(typeof ev.payload?.mountId === "string"
+              ? { mountId: ev.payload.mountId }
+              : {}),
+            ...(typeof ev.payload?.rootPath === "string"
+              ? { rootPath: ev.payload.rootPath }
+              : {}),
+          });
         }
       }
       if (ev.kind === "binding_updated" && ev.sessionId) {
@@ -324,7 +418,12 @@ export function createHostSubscriptionSupervisor(
 
     const nextBridge =
       prev?.bridge && (upsertedById.size > 0 || bindingPatches.size > 0)
-        ? hotPatchBridgeWorks(prev.bridge, upsertedById, bindingPatches)
+        ? hotPatchBridgeWorks(
+            prev.bridge,
+            upsertedById,
+            bindingPatches,
+            mountHintsById,
+          )
         : prev?.bridge;
 
     const nextState: WorkHostSnapshotState = {

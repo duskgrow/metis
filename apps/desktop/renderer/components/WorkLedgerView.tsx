@@ -38,9 +38,11 @@ import {
   useRegisterNodePeek,
 } from "../keyboard/context";
 import type { FormattedSemanticQuestionAnswer } from "../bridge/ask-question-semantics";
-import type {
-  OpenFileReferenceOptions,
-  ParsedFileReference,
+import {
+  isInternalMetisControlCwd,
+  sameWorkspacePath,
+  type OpenFileReferenceOptions,
+  type ParsedFileReference,
 } from "../bridge/path-utils";
 import type {
   ApprovalDecision,
@@ -1593,10 +1595,22 @@ export function WorkLedgerView({
   const resolveWorkCwd = useCallback(
     (w: WorkRecordDto | null): string | undefined => {
       if (!w) return undefined;
-      const activeLeasePath = w.activeLeases?.find(
-        (l) => l.status === "active" && l.checkoutPath?.trim(),
-      )?.checkoutPath?.trim();
-      if (activeLeasePath) return activeLeasePath;
+      if (w.workspaceMountId) {
+        const mountNode = bridgeNodeByWorkId.get(w.id)?.mount;
+        const mountRoot =
+          mountNode && mountNode.id === w.workspaceMountId
+            ? mountNode.rootPath?.trim()
+            : undefined;
+        if (mountRoot && !isInternalMetisControlCwd(mountRoot)) return mountRoot;
+        const activeLeasePath = w.activeLeases?.find(
+          (l) =>
+            l.status === "active" &&
+            l.mountId === w.workspaceMountId &&
+            l.checkoutPath?.trim() &&
+            !isInternalMetisControlCwd(l.checkoutPath),
+        )?.checkoutPath?.trim();
+        if (activeLeasePath) return activeLeasePath;
+      }
       const workspaces = extractWorkWorkspaces(w);
       const wsEntries = activeHost?.workspaceEntries ?? [];
       for (const candidate of workspaces) {
@@ -1605,39 +1619,32 @@ export function WorkLedgerView({
           candidate.startsWith("~") ||
           /^[A-Za-z]:[\\/]/.test(candidate)
         ) {
-          return candidate;
+          if (!isInternalMetisControlCwd(candidate)) return candidate;
+          continue;
         }
         const match = wsEntries.find(
           (e) =>
             e.project.toLowerCase() === candidate.toLowerCase() ||
-            e.cwd === candidate,
+            sameWorkspacePath(e.cwd, candidate),
         );
-        if (match?.cwd) return match.cwd;
+        if (match?.cwd && !isInternalMetisControlCwd(match.cwd)) return match.cwd;
       }
       if (w.projectKey) {
         const match = wsEntries.find(
           (e) =>
             e.project.toLowerCase() === w.projectKey!.toLowerCase() ||
-            e.cwd === w.projectKey,
+            sameWorkspacePath(e.cwd, w.projectKey!),
         );
-        if (match?.cwd) return match.cwd;
-      }
-      const bindings = bridgeData.sessionBindings ?? {};
-      for (const s of hostSessions) {
-        const boundWorkId = bindings[s.id] ?? s.pendingWorkId;
-        if (boundWorkId === w.id && s.cwd?.trim()) {
-          return s.cwd.trim();
-        }
+        if (match?.cwd && !isInternalMetisControlCwd(match.cwd)) return match.cwd;
       }
       return undefined;
     },
-    [activeHost?.workspaceEntries, bridgeData.sessionBindings, hostSessions],
+    [activeHost?.workspaceEntries, bridgeNodeByWorkId],
   );
   const inspectedWorkCwd = useMemo(() => {
     if (!inspectedWork) return undefined;
-    const sessionCwd = inspectedBoundSessions.find((s) => s.cwd?.trim())?.cwd;
-    return resolveWorkCwd(inspectedWork) ?? sessionCwd;
-  }, [inspectedBoundSessions, inspectedWork, resolveWorkCwd]);
+    return resolveWorkCwd(inspectedWork);
+  }, [inspectedWork, resolveWorkCwd]);
 
   const selectInspectedWork = useCallback(
     (workId: WorkId | null) => {
@@ -2044,13 +2051,20 @@ export function WorkLedgerView({
       const targetRoleId = opts?.roleId ?? "orchestrator";
       const useIsolated =
         opts?.isolation === "isolated" || opts?.createWorktree === true;
+      const hostWsEntries =
+        snapshot.hosts.find((h) => h.id === hostId)?.workspaceEntries ?? [];
+      const matchedDispatchWs = hostWsEntries.find((ws) =>
+        sameWorkspacePath(ws.cwd, targetCwd),
+      );
+      const dispatchProjectKey =
+        work.projectKey?.trim() || matchedDispatchWs?.project || undefined;
       setBusyWorkId(work.id);
       setBanner(null);
       try {
         const res = await bridge.dispatchWork(hostId, {
           workId: work.id,
           title: work.title,
-          projectKey: work.projectKey,
+          ...(dispatchProjectKey ? { projectKey: dispatchProjectKey } : {}),
           cwd: targetCwd,
           roleId: targetRoleId,
           isolation: useIsolated ? "isolated" : "in_place",
@@ -2098,6 +2112,7 @@ export function WorkLedgerView({
       onSelectSession,
       resolveWorkCwd,
       rolesCatalog,
+      snapshot.hosts,
       snapshot.rolesByNode,
     ],
   );
@@ -2225,16 +2240,52 @@ export function WorkLedgerView({
   ) => {
     const hostId = effectiveHostIdRef.current;
     if (!hostId || !bridge.mountWorkWorkspace) return;
+    const hostWsEntries =
+      snapshot.hosts.find((h) => h.id === hostId)?.workspaceEntries ?? [];
+    const cleanPath = opts?.rootPath?.trim() ?? "";
+    const matchedWs =
+      op === "mount" && cleanPath
+        ? hostWsEntries.find((ws) => sameWorkspacePath(ws.cwd, cleanPath))
+        : undefined;
     setBusyWorkId(workId);
     try {
-      await bridge.mountWorkWorkspace(hostId, {
+      const res = await bridge.mountWorkWorkspace(hostId, {
         workId,
         op,
         ...(opts?.driver ? { driver: opts.driver } : {}),
-        ...(opts?.rootPath ? { rootPath: opts.rootPath } : {}),
+        ...(cleanPath ? { rootPath: cleanPath } : {}),
+        ...(op === "mount" && matchedWs?.project
+          ? { projectKey: matchedWs.project }
+          : {}),
       });
       if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+      if (!res.ok) {
+        setBanner({
+          tone: "error",
+          text:
+            res.error ??
+            (op === "unmount" ? "取消目录关联失败" : "关联工作目录失败"),
+        });
+        return;
+      }
+      if (op === "mount") {
+        const mountedRootPath = res.result?.mount?.rootPath?.trim() || cleanPath;
+        const alreadyRegistered =
+          Boolean(matchedWs) ||
+          (mountedRootPath
+            ? hostWsEntries.some((ws) => sameWorkspacePath(ws.cwd, mountedRootPath))
+            : true);
+        if (
+          !alreadyRegistered &&
+          mountedRootPath &&
+          typeof bridge.createWorkspace === "function"
+        ) {
+          await bridge.createWorkspace(hostId, mountedRootPath).catch(() => null);
+        }
+      }
+      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
       await loadHostWorkData(hostId);
+      if (ledgerTabRef.current === "graph") void loadGraph(hostId);
       setDrawerRefreshSeq((n) => n + 1);
     } finally {
       if (mountedRef.current && effectiveHostIdRef.current === hostId) {

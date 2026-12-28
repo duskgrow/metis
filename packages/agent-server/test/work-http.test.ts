@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
@@ -17,6 +17,7 @@ import {
   type WorkCreateResponse,
   type WorkDetailResponse,
   type WorkDigestResponse,
+  type WorkDispatchResponse,
   type WorkErrorResponse,
   type WorkEventsResponse,
   type WorkEvolveResponse,
@@ -32,6 +33,7 @@ import {
   type WorkRecallResponse,
   type WorkRecordDto,
   type WorkSessionBindResponse,
+  type WorkStreamResponse,
   type WorkUpdateResponse,
 } from '@metis/protocol'
 import {
@@ -51,11 +53,15 @@ import {
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   MAX_WORK_HTTP_BODY_BYTES,
+  MetisRoleRegistry,
+  MetisSessionPolicyRegistry,
   MetisWorkService,
   WorkHttpError,
   buildWorkMermaidGraph,
   createWorkFetchHandler,
   enforceWorkIntentionalFriction,
+  type MetisWorkHostRuntimeLike,
+  type MetisWorkWorkspaceGitServiceLike,
 } from '../dist/index.js'
 
 function createManualClock(startIso: string): {
@@ -2714,6 +2720,298 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
       )
       assert.equal(confirmedConflict.status, 200)
       assert.equal(confirmedConflict.body.work.status, 'ready')
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('delayed mount/unmount syncs projectKey bidirectionally, normalizes git worktree roots, broadcasts work_upserted, blocks session.cwd leakage, and backfills dispatch projectKey', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-mount-sync-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const mainRepoDir = join(tempDir, 'repos', 'metis-core')
+    const worktreeSubDir = join(tempDir, 'worktrees', 'metis-wt-1')
+    const scratchDir = join(metisHome, 'work', 'scratch')
+    mkdirSync(join(mainRepoDir, '.git', 'refs', 'heads'), { recursive: true })
+    writeFileSync(join(mainRepoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+    writeFileSync(
+      join(mainRepoDir, '.git', 'refs', 'heads', 'main'),
+      '1111111111111111111111111111111111111111\n',
+      'utf8',
+    )
+    mkdirSync(worktreeSubDir, { recursive: true })
+    mkdirSync(scratchDir, { recursive: true })
+
+    const canonicalMainRepo = canonicalizePathWithAncestors(mainRepoDir)
+    const canonicalWorktree = canonicalizePathWithAncestors(worktreeSubDir)
+
+    const liveSessions: HostSessionSummary[] = [
+      {
+        sessionId: 'sess-scratch-1',
+        title: '立项讨论会话',
+        cwd: scratchDir,
+        state: 'idle',
+        lastActivityMs: Date.now(),
+        engineId: 'dsh',
+        model: 'test-model',
+        roleId: 'planner',
+      },
+    ]
+
+    const hostRuntime: MetisWorkHostRuntimeLike = {
+      async listSessions() {
+        return liveSessions
+      },
+      async listPendingPermissions() {
+        return []
+      },
+      async listPendingQuestions() {
+        return []
+      },
+      async listPendingElicitations() {
+        return []
+      },
+      async createSession(req) {
+        const createdId = `sess-dispatched-${liveSessions.length + 1}`
+        liveSessions.push({
+          sessionId: createdId,
+          title: req.title ?? 'Dispatched session',
+          cwd: req.cwd,
+          state: 'running',
+          lastActivityMs: Date.now(),
+          engineId: 'dsh',
+          roleId: req.roleId,
+        })
+        return { sessionId: createdId }
+      },
+      async sendPrompt() {
+        return { ok: true }
+      },
+    }
+
+    const mockGitService: MetisWorkWorkspaceGitServiceLike = {
+      async getWorkspaceGit(cwd) {
+        const norm = canonicalizePathWithAncestors(cwd)
+        if (norm === canonicalMainRepo || norm === canonicalWorktree) {
+          return {
+            isGitRepo: true,
+            repoRoot: norm,
+            mainRepoRoot: canonicalMainRepo,
+          }
+        }
+        return { isGitRepo: false }
+      },
+      async createWorktree(req) {
+        return {
+          ok: true,
+          worktreePath: canonicalWorktree,
+          branch: req.branch ?? 'metis/test',
+          mainRepoRoot: canonicalMainRepo,
+        }
+      },
+      async removeWorktree() {
+        return { ok: true }
+      },
+    }
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(metisHome, 'roles'),
+      hostConfigDir: join(metisHome, 'host'),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+    const service = new MetisWorkService({
+      metisHome,
+      hostRuntime,
+      workspaceGitService: mockGitService,
+      roleRegistry,
+      sessionPolicyRegistry,
+      listRegisteredWorkspaces: () => [canonicalMainRepo],
+    })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // 1. Create unbound work and bind a scratch session to it
+      const created = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Unbound shaping item',
+          status: 'shaping',
+          projectKey: null,
+        }),
+      )
+      assert.equal(created.status, 201)
+      const workId = created.body.work.id
+      assert.equal(created.body.work.projectKey, null)
+      assert.equal(created.body.work.workspaceMountId, null)
+
+      const bindRes = await fetchJson<WorkSessionBindResponse>(
+        handler,
+        METIS_WORK_ROUTES.bind,
+        postJson({ op: 'bind', sessionId: 'sess-scratch-1', workId }),
+      )
+      assert.equal(bindRes.status, 200)
+
+      // Bridge snapshot MUST NOT leak 'scratch' from bound session.cwd into unbound work!
+      const bridgeBefore = await fetchJson<WorkBridgeResponse>(
+        handler,
+        METIS_WORK_ROUTES.bridge,
+      )
+      assert.equal(bridgeBefore.status, 200)
+      const nodeBefore = bridgeBefore.body.standaloneWorks.find((n) => n.work.id === workId)
+      assert.ok(nodeBefore)
+      assert.deepEqual(nodeBefore.workspaces, [])
+      assert.equal(nodeBefore.workspaceLabel, null)
+
+      // Capture stream cursor before mounting
+      const streamBefore = await fetchJson<WorkStreamResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.stream}?afterSeq=0&waitMs=0`,
+      )
+      assert.equal(streamBefore.status, 200)
+      const seqBeforeMount = streamBefore.body.latestStreamSeq
+
+      // 2. Mount work via Git worktree subpath with explicit custom projectKey
+      const mountRes = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({
+          op: 'mount',
+          workId,
+          driver: 'git',
+          rootPath: worktreeSubDir,
+          projectKey: 'Metis Studio',
+        }),
+      )
+      assert.equal(mountRes.status, 200)
+      assert.equal(mountRes.body.mount?.driver, 'git')
+      assert.equal(
+        mountRes.body.mount?.rootPath,
+        canonicalMainRepo,
+        'git worktree mount must normalize to logical main repo root',
+      )
+      assert.equal(mountRes.body.work.projectKey, 'Metis Studio')
+      assert.equal(mountRes.body.work.workspaceMountId, mountRes.body.mount?.id)
+
+      // Stream must have broadcast work_upserted with mount payload
+      const streamAfterMount = await fetchJson<WorkStreamResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.stream}?afterSeq=${seqBeforeMount}&waitMs=0`,
+      )
+      const mountUpsert = streamAfterMount.body.events.find(
+        (ev) =>
+          ev.kind === 'work_upserted' &&
+          ev.workId === workId &&
+          ev.payload?.op === 'mount',
+      )
+      assert.ok(mountUpsert, 'expected work_upserted event on mount')
+      assert.equal(mountUpsert.projectKey, 'Metis Studio')
+      assert.equal(mountUpsert.work?.projectKey, 'Metis Studio')
+      assert.equal(mountUpsert.payload?.rootPath, canonicalMainRepo)
+
+      // Default basename derivation when projectKey is omitted
+      const remountDefault = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({
+          op: 'mount',
+          workId,
+          rootPath: worktreeSubDir,
+        }),
+      )
+      assert.equal(remountDefault.status, 200)
+      assert.equal(remountDefault.body.work.projectKey, basename(canonicalMainRepo))
+      assert.equal(remountDefault.body.mount?.rootPath, canonicalMainRepo)
+
+      // 3. Active read_write lease blocks unmount with 409 ERR_CONFLICT
+      const rwLease = service.getKernel().createLease({
+        mountId: remountDefault.body.mount!.id,
+        workId,
+        checkoutPath: canonicalMainRepo,
+        isolationKind: 'none',
+        access: 'read_write',
+      })
+      const blockedUnmount = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'unmount', workId }),
+      )
+      assert.equal(blockedUnmount.status, 409)
+      assert.equal(blockedUnmount.body.code, 'ERR_CONFLICT')
+      service.getKernel().releaseLease(rwLease.id)
+
+      // 4. Unmount clears workspaceMountId + projectKey, publishes work_upserted, and stays immune to bound scratch session
+      const seqBeforeUnmount = (
+        await fetchJson<WorkStreamResponse>(
+          handler,
+          `${METIS_WORK_ROUTES.stream}?afterSeq=0&waitMs=0`,
+        )
+      ).body.latestStreamSeq
+      const unmountRes = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'unmount', workId }),
+      )
+      assert.equal(unmountRes.status, 200)
+      assert.equal(unmountRes.body.work.workspaceMountId, null)
+      assert.equal(unmountRes.body.work.projectKey, null)
+      assert.equal(unmountRes.body.mount, null)
+
+      const streamAfterUnmount = await fetchJson<WorkStreamResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.stream}?afterSeq=${seqBeforeUnmount}&waitMs=0`,
+      )
+      const unmountUpsert = streamAfterUnmount.body.events.find(
+        (ev) =>
+          ev.kind === 'work_upserted' &&
+          ev.workId === workId &&
+          ev.payload?.op === 'unmount',
+      )
+      assert.ok(unmountUpsert, 'expected work_upserted event on unmount')
+      assert.equal(unmountUpsert.projectKey, null)
+      assert.equal(unmountUpsert.work?.projectKey, null)
+
+      const bridgeAfterUnmount = await fetchJson<WorkBridgeResponse>(
+        handler,
+        METIS_WORK_ROUTES.bridge,
+      )
+      const nodeAfterUnmount = bridgeAfterUnmount.body.standaloneWorks.find(
+        (n) => n.work.id === workId,
+      )
+      assert.ok(nodeAfterUnmount)
+      assert.deepEqual(nodeAfterUnmount.workspaces, [])
+      assert.equal(nodeAfterUnmount.workspaceLabel, null)
+
+      // 5. Unbound work dispatched via POST /api/metis/work/dispatch with projectKey: null auto-backfills projectKey!
+      const unboundForDispatch = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Unbound work dispatched later',
+          status: 'ready',
+          projectKey: null,
+        }),
+      )
+      assert.equal(unboundForDispatch.status, 201)
+      const dispatchRes = await fetchJson<WorkDispatchResponse>(
+        handler,
+        METIS_WORK_ROUTES.dispatch,
+        postJson({
+          workId: unboundForDispatch.body.work.id,
+          title: unboundForDispatch.body.work.title,
+          projectKey: null,
+          cwd: canonicalMainRepo,
+          roleId: 'orchestrator',
+          isolation: 'in_place',
+        }),
+      )
+      assert.equal(dispatchRes.status, 201)
+      assert.equal(
+        dispatchRes.body.work.projectKey,
+        basename(canonicalMainRepo),
+        'dispatching an unbound work with projectKey: null must auto-backfill projectKey',
+      )
+      assert.ok(dispatchRes.body.work.workspaceMountId)
     } finally {
       await service.dispose()
       safeRemoveTree(tempDir)

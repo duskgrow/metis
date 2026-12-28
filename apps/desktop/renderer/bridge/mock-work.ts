@@ -4309,10 +4309,46 @@ export function createMockWorkActions(
       if (idx === -1) return { ok: false, code: "ERR_NOT_FOUND", error: `Work not found: ${workId}` };
       const cur = ds.works[idx]!;
       const nowIso = new Date().toISOString();
+      const stripWorkspacesTrait = (
+        traits: Readonly<Record<string, unknown>>,
+      ): Readonly<Record<string, unknown>> => {
+        if (!Object.prototype.hasOwnProperty.call(traits, "workspaces")) {
+          return traits;
+        }
+        const next: Record<string, unknown> = { ...traits };
+        delete next.workspaces;
+        return next;
+      };
       if (req.op === "unmount") {
-        const updated: WorkRecordDto = { ...cur, workspaceMountId: null, updatedAt: nowIso };
+        const activeWrite = ds.leases.find(
+          (l) =>
+            l.workId === workId &&
+            l.status === "active" &&
+            l.access === "read_write",
+        );
+        if (activeWrite) {
+          return {
+            ok: false,
+            code: "ERR_CONFLICT",
+            error: "存在活跃读写执行租约，请先暂停或完成执行后再取消目录关联",
+          };
+        }
+        const updated: WorkRecordDto = {
+          ...cur,
+          workspaceMountId: null,
+          projectKey: null,
+          traits: stripWorkspacesTrait(cur.traits),
+          revision: cur.revision + 1,
+          updatedAt: nowIso,
+        };
         ds.works[idx] = updated;
         syncNodeState(nodeId);
+        pushMockStreamEvent(ds, "work_upserted", {
+          workId: updated.id,
+          projectKey: updated.projectKey,
+          work: updated,
+          payload: { op: "unmount", previousMountId: cur.workspaceMountId },
+        });
         const result: WorkMountResponse = {
           ok: true,
           op: "unmount",
@@ -4322,18 +4358,56 @@ export function createMockWorkActions(
         };
         return { ok: true, result };
       }
-      const mountId = `mnt_mock_${++ds.nextId}` as WorkMountId;
-      const mount: WorkMountDto = {
+      const rootPath = req.rootPath?.trim() || "~/project/metis";
+      const driver = req.driver ?? "folder";
+      const existingMount = Object.values(ds.mounts).find(
+        (m) => m.driver === driver && m.rootPath === rootPath,
+      );
+      const mountId =
+        existingMount?.id ?? (`mnt_mock_${++ds.nextId}` as WorkMountId);
+      const activeWrite = ds.leases.find(
+        (l) =>
+          l.workId === workId &&
+          l.status === "active" &&
+          l.access === "read_write",
+      );
+      if (activeWrite && activeWrite.mountId !== mountId) {
+        return {
+          ok: false,
+          code: "ERR_CONFLICT",
+          error: "存在活跃读写执行租约，无法中途切换工作目录",
+        };
+      }
+      const mount: WorkMountDto = existingMount ?? {
         id: mountId,
-        driver: req.driver ?? "folder",
-        rootPath: req.rootPath?.trim() || "~/project/metis",
+        driver,
+        rootPath,
         config: {},
         createdAt: nowIso,
       };
       ds.mounts[mountId] = mount;
-      const updated: WorkRecordDto = { ...cur, workspaceMountId: mountId, updatedAt: nowIso };
+      const derivedKey =
+        driver === "null"
+          ? cur.projectKey
+          : typeof req.projectKey === "string" && req.projectKey.trim().length > 0
+            ? req.projectKey.trim()
+            : rootPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() ?? null;
+      const updated: WorkRecordDto = {
+        ...cur,
+        workspaceMountId: mountId,
+        projectKey: derivedKey,
+        traits: driver === "null" ? cur.traits : stripWorkspacesTrait(cur.traits),
+        revision: cur.revision + 1,
+        updatedAt: nowIso,
+      };
       ds.works[idx] = updated;
       syncNodeState(nodeId);
+      pushMockStreamEvent(ds, "work_upserted", {
+        workId: updated.id,
+        projectKey: updated.projectKey,
+        work: updated,
+        payload: { op: "mount", mountId, rootPath },
+      });
       const result: WorkMountResponse = {
         ok: true,
         op: "mount",
@@ -4914,12 +4988,30 @@ export function createMockWorkActions(
         nextTraits.discussing = false;
         nextTraits.lastStageReady = null;
       }
+      const effectiveDispatchedProjectKey = existingWork
+        ? (typeof req.projectKey === "string" && req.projectKey.trim().length > 0
+            ? req.projectKey.trim()
+            : null) ??
+          (existingWork.projectKey?.trim() ? existingWork.projectKey.trim() : null) ??
+          (mount.rootPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() ?? null)
+        : (typeof req.projectKey === "string" && req.projectKey.trim().length > 0
+            ? req.projectKey.trim()
+            : null);
+      if (
+        existingWork &&
+        effectiveDispatchedProjectKey &&
+        effectiveDispatchedProjectKey !== existingWork.projectKey &&
+        Object.prototype.hasOwnProperty.call(nextTraits, "workspaces")
+      ) {
+        delete nextTraits.workspaces;
+      }
 
       const work: WorkRecordDto = existingWork
         ? {
             ...existingWork,
             status: nextStatus,
             workspaceMountId: existingWork.workspaceMountId ?? mount.id,
+            projectKey: effectiveDispatchedProjectKey,
             traits: nextTraits,
             ...(effectiveRoleId === "orchestrator" ? { stageReady: null } : {}),
             revision: existingWork.revision + 1,

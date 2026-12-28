@@ -174,7 +174,7 @@ $METIS_HOME/work/
 | `GET /api/metis/work/ask/status` | 轮询事项级只读追问 `Run` 状态、渐进/最终回答与关联事件 |
 | `POST /api/metis/work/ask/promote` | 将追问发现沉淀为笔记文档，或经入库派生带 `discovered_from` 边的新事项 |
 | `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与到期归档清理 |
-| `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护） |
+| `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护与 Git Worktree 逻辑根归一；在单事务内双向同步 `workspaceMountId`、`projectKey` 并清理陈旧 `traits.workspaces`，存在活跃 `read_write` 租约时以 `ERR_CONFLICT` 保护禁止卸载或跨仓库切换，并经 `WorkHostEventBus` 实时广播 `work_upserted`） |
 | `GET /api/metis/work/recall` | 跨工作与文档的 FTS5 + 短词 `LIKE` 全量召回 |
 | `GET /api/metis/work/lens` | 投影零表用户态透镜（`?kind=learning\|life\|evolution`，可选 `windowDays`、`minOccurrences`） |
 | `POST /api/metis/work/checkin` | 记录 `recurring` 周期习惯打卡（`completed` / 温和 `skipped`，零逾期积压） |

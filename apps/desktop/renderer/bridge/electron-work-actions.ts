@@ -12,6 +12,7 @@ export type {
 import type {
   DesktopSnapshot,
   RendererBridge,
+  WorkBridgeNodeDto,
   WorkBridgeResponse,
   WorkCompiledBootContextDto,
   WorkDigestQuery,
@@ -20,6 +21,8 @@ import type {
   WorkHostSnapshotState,
   WorkLensQuery,
   WorkMemoryHitDto,
+  WorkMountDto,
+  WorkRecordDto,
 } from "./types";
 
 type WorkBridgeMethods = Pick<
@@ -92,6 +95,81 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const items = value.filter((item): item is string => typeof item === "string");
   return items.length > 0 ? items : undefined;
+}
+
+function deriveMountBasename(rootPath: string | undefined): string | null {
+  if (!rootPath) return null;
+  const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const last = parts[parts.length - 1];
+  if (!last || /^[A-Za-z]:$/.test(last)) return null;
+  return last;
+}
+
+function patchBridgeWorkMountState(
+  bridge: WorkBridgeResponse,
+  updatedWork: WorkRecordDto,
+  updatedMount: WorkMountDto | null,
+): WorkBridgeResponse {
+  const workspacesSet = new Set<string>();
+  if (updatedWork.projectKey?.trim()) {
+    workspacesSet.add(updatedWork.projectKey.trim());
+  }
+  if (updatedMount && updatedMount.driver !== "null") {
+    const base = deriveMountBasename(updatedMount.rootPath);
+    if (base) workspacesSet.add(base);
+  }
+  if (Array.isArray(updatedWork.traits.workspaces)) {
+    for (const item of updatedWork.traits.workspaces) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        workspacesSet.add(item.trim());
+      }
+    }
+  }
+  const workspaces = [...workspacesSet];
+  const workspaceLabel = workspaces[0] ?? null;
+
+  let changed = false;
+  const patchNodes = (
+    nodes: readonly WorkBridgeNodeDto[],
+  ): readonly WorkBridgeNodeDto[] => {
+    let nodesChanged = false;
+    const next = nodes.map((node) => {
+      if (node.work.id !== updatedWork.id) return node;
+      nodesChanged = true;
+      return {
+        ...node,
+        work: updatedWork,
+        mount: updatedMount,
+        workspaceLabel,
+        workspaces,
+      };
+    });
+    if (nodesChanged) changed = true;
+    return nodesChanged ? next : nodes;
+  };
+
+  const nextClusters = bridge.connectedClusters.map((cluster) => {
+    const nextNodes = patchNodes(cluster.nodes);
+    if (nextNodes === cluster.nodes) return cluster;
+    const clusterWorkspaces = new Set<string>();
+    for (const n of nextNodes) {
+      for (const ws of n.workspaces) clusterWorkspaces.add(ws);
+    }
+    return {
+      ...cluster,
+      nodes: nextNodes,
+      workspaces: [...clusterWorkspaces],
+    };
+  });
+  const nextStandalone = patchNodes(bridge.standaloneWorks);
+  if (!changed) return bridge;
+  return {
+    ...bridge,
+    connectedClusters: nextClusters,
+    standaloneWorks: nextStandalone,
+  };
 }
 
 export interface ElectronWorkActionsOptions {
@@ -571,6 +649,23 @@ export function createElectronWorkActions(
       const res = await safeInvoke(() => api.work!.mount({ nodeId, ...req }));
       if (!res?.ok || !res.data) {
         return { ok: false, ...formatWorkFailure(res, "目录挂载操作失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest) {
+        const updatedWork = res.data.work;
+        const updatedMount = res.data.mount ?? null;
+        const nextWorks = latest.works
+          ? latest.works.map((w) => (w.id === updatedWork.id ? updatedWork : w))
+          : latest.works;
+        const nextBridge = latest.bridge
+          ? patchBridgeWorkMountState(latest.bridge, updatedWork, updatedMount)
+          : latest.bridge;
+        setNodeWorkState(nodeId, {
+          ...latest,
+          ...(nextWorks ? { works: nextWorks } : {}),
+          ...(nextBridge ? { bridge: nextBridge } : {}),
+          updatedAtMs: now(),
+        });
       }
       return { ok: true, result: res.data };
     },

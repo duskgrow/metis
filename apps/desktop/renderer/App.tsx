@@ -33,6 +33,7 @@ import {
 } from "./bridge/session-tree";
 import { workspaceGitKey } from "./bridge/electron-actions";
 import {
+  isInternalMetisControlCwd,
   pathBaseName,
   sameWorkspacePath,
   type OpenFileReferenceOptions,
@@ -2447,18 +2448,47 @@ function DesktopWorkspace({
         return;
       }
       const targetHost = snapshot.hosts.find((h) => h.id === targetHostId);
-      const cleanCwd = (opts?.cwd ?? cwd ?? "").trim();
+      const rawExplicitCwd = (opts?.cwd ?? "").trim();
+      const cleanExplicitCwd =
+        rawExplicitCwd && !isInternalMetisControlCwd(rawExplicitCwd)
+          ? rawExplicitCwd
+          : "";
+      const rawCallerCwd = (cwd ?? "").trim();
+      const cleanCallerCwd =
+        rawCallerCwd && !isInternalMetisControlCwd(rawCallerCwd)
+          ? rawCallerCwd
+          : "";
       const cleanProject = work.projectKey?.trim() || "";
       const matchedWs =
-        !cleanCwd && cleanProject
+        !cleanExplicitCwd && !cleanCallerCwd && !work.workspaceMountId && cleanProject
           ? targetHost?.workspaceEntries?.find(
-              (ws) => ws.project.toLowerCase() === cleanProject.toLowerCase(),
+              (ws) =>
+                ws.project.toLowerCase() === cleanProject.toLowerCase() &&
+                !isInternalMetisControlCwd(ws.cwd),
             )
           : undefined;
-      const effectiveCwd =
-        cleanCwd ||
-        matchedWs?.cwd?.trim() ||
-        (!work.workspaceMountId ? activeSession?.cwd?.trim() || "" : "");
+      const safeActiveSessionCwd =
+        activeSession?.cwd?.trim() && !isInternalMetisControlCwd(activeSession.cwd)
+          ? activeSession.cwd.trim()
+          : "";
+      // When the work already has a mounted workspace, omit cwd unless caller
+      // explicitly specified opts.cwd so the server resolves existingMount.rootPath
+      // instead of inheriting a retained pre-mount session cwd (e.g. work/scratch
+      // or an old repository).
+      const effectiveCwd = work.workspaceMountId
+        ? cleanExplicitCwd
+        : cleanExplicitCwd ||
+          cleanCallerCwd ||
+          matchedWs?.cwd?.trim() ||
+          safeActiveSessionCwd;
+      const matchedDispatchWs =
+        !cleanProject && effectiveCwd
+          ? targetHost?.workspaceEntries?.find((ws) =>
+              sameWorkspacePath(ws.cwd, effectiveCwd),
+            )
+          : undefined;
+      const dispatchProjectKey =
+        cleanProject || matchedDispatchWs?.project || undefined;
       const res = await bridge.dispatchWork(targetHostId, {
         title: work.title,
         workId: work.id,
@@ -2472,10 +2502,16 @@ function DesktopWorkspace({
           ? { handoffFromSessionId: opts.handoffFromSessionId }
           : {}),
         ...(opts?.handoffSummary ? { handoffSummary: opts.handoffSummary } : {}),
-        ...(work.projectKey ? { projectKey: work.projectKey } : {}),
+        ...(dispatchProjectKey ? { projectKey: dispatchProjectKey } : {}),
       });
       if (!res?.ok || !res.data) {
-        emitInfoToast(res?.error ?? "移交执行失败，请稍后重试");
+        emitInfoToast(
+          !work.workspaceMountId &&
+            !effectiveCwd &&
+            res?.code === "ERR_INVALID_INPUT"
+            ? "请先为事项关联工作目录后再移交执行"
+            : (res?.error ?? "移交执行失败，请稍后重试"),
+        );
         return;
       }
       await Promise.allSettled([
@@ -3463,13 +3499,64 @@ function DesktopWorkspace({
                       if (!bridge.mountWorkWorkspace || !threadLinkedWorkHostId) {
                         return;
                       }
-                      await bridge.mountWorkWorkspace(threadLinkedWorkHostId, {
-                        workId,
-                        op,
-                        ...(opts?.driver ? { driver: opts.driver } : {}),
-                        ...(opts?.rootPath ? { rootPath: opts.rootPath } : {}),
-                      });
-                      await bridge.loadWorkDigest?.(threadLinkedWorkHostId);
+                      const hostWsEntries =
+                        snapshot.hosts.find((h) => h.id === threadLinkedWorkHostId)
+                          ?.workspaceEntries ?? [];
+                      const cleanPath = opts?.rootPath?.trim() ?? "";
+                      const matchedWs =
+                        op === "mount" && cleanPath
+                          ? hostWsEntries.find((ws) =>
+                              sameWorkspacePath(ws.cwd, cleanPath),
+                            )
+                          : undefined;
+                      const res = await bridge.mountWorkWorkspace(
+                        threadLinkedWorkHostId,
+                        {
+                          workId,
+                          op,
+                          ...(opts?.driver ? { driver: opts.driver } : {}),
+                          ...(cleanPath ? { rootPath: cleanPath } : {}),
+                          ...(op === "mount" && matchedWs?.project
+                            ? { projectKey: matchedWs.project }
+                            : {}),
+                        },
+                      );
+                      if (!res.ok) {
+                        emitInfoToast(
+                          res.error ??
+                            (op === "unmount"
+                              ? "取消目录关联失败"
+                              : "关联工作目录失败"),
+                        );
+                        return;
+                      }
+                      if (op === "mount") {
+                        const mountedRootPath =
+                          res.result?.mount?.rootPath?.trim() || cleanPath;
+                        const alreadyRegistered =
+                          Boolean(matchedWs) ||
+                          (mountedRootPath
+                            ? hostWsEntries.some((ws) =>
+                                sameWorkspacePath(ws.cwd, mountedRootPath),
+                              )
+                            : true);
+                        if (
+                          !alreadyRegistered &&
+                          mountedRootPath &&
+                          typeof bridge.createWorkspace === "function"
+                        ) {
+                          await bridge
+                            .createWorkspace(
+                              threadLinkedWorkHostId,
+                              mountedRootPath,
+                            )
+                            .catch(() => null);
+                        }
+                      }
+                      await Promise.allSettled([
+                        bridge.loadWorkDigest?.(threadLinkedWorkHostId),
+                        bridge.loadWorkBridge?.(threadLinkedWorkHostId),
+                      ]);
                       setThreadWorkDockRefreshSeq((n) => n + 1);
                     }}
                     onInheritHeritage={async (sourceWorkId, targetWorkId) => {

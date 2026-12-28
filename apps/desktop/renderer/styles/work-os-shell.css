@@ -3497,11 +3497,41 @@ button.wk-brief-path-btn:hover {
   flex-direction: column;
   gap: 6px;
 }
+.wk-rail-session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
 .wk-rail-session-row {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
+}
+.wk-session-cwd-mismatch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid color-mix(in oklch, var(--metis-status-degraded) 32%, var(--metis-border-hairline));
+  background: color-mix(in oklch, var(--metis-status-degraded) 7%, var(--metis-bg-canvas) 93%);
+  min-width: 0;
+}
+.wk-session-cwd-mismatch-text {
+  width: 100%;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--metis-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wk-session-cwd-relay-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .wk-session-primary-btn,
 .wk-session-secondary-btn {

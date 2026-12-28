@@ -25,7 +25,11 @@ import {
 import { formatDurationMs } from "@metis/client-core/presentation";
 import type { WorkIntakeTriageMetadataDto } from "@metis/protocol/work";
 import { useMetisBridge } from "../bridge/context";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import {
+  isInternalMetisControlCwd,
+  sameWorkspacePath,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type {
   ApprovalDecision,
@@ -574,32 +578,48 @@ export function WorkStageDrawer({
   const effectiveCwd = useMemo(() => {
     const fromDetail =
       activeDetail?.linkedCwd?.trim() || activeDetail?.mount?.rootPath?.trim();
-    if (fromDetail) return fromDetail;
-    const leasePath = (activeDetail?.leases ?? work.activeLeases ?? []).find(
-      (l) => l.status === "active" && l.checkoutPath?.trim(),
-    )?.checkoutPath?.trim();
-    if (leasePath) return leasePath;
-    if (propEffectiveCwd?.trim()) return propEffectiveCwd.trim();
+    if (fromDetail && !isInternalMetisControlCwd(fromDetail)) return fromDetail;
+    const activeMountId =
+      activeDetail?.work.id === work.id
+        ? (activeDetail.mount?.id ?? activeDetail.work.workspaceMountId ?? null)
+        : (activeDetail?.mount?.id ?? work.workspaceMountId ?? null);
+    if (activeMountId) {
+      const leasePath = (activeDetail?.leases ?? work.activeLeases ?? []).find(
+        (l) =>
+          l.status === "active" &&
+          l.mountId === activeMountId &&
+          l.checkoutPath?.trim() &&
+          !isInternalMetisControlCwd(l.checkoutPath),
+      )?.checkoutPath?.trim();
+      if (leasePath) return leasePath;
+    }
+    if (propEffectiveCwd?.trim() && !isInternalMetisControlCwd(propEffectiveCwd)) {
+      return propEffectiveCwd.trim();
+    }
     if (work.projectKey) {
       const matched = hostWorkspaces.find(
         (ws) =>
           ws.project.toLowerCase() === work.projectKey!.toLowerCase() ||
-          ws.cwd === work.projectKey,
+          sameWorkspacePath(ws.cwd, work.projectKey!),
       );
-      if (matched?.cwd?.trim()) return matched.cwd.trim();
+      if (matched?.cwd?.trim() && !isInternalMetisControlCwd(matched.cwd)) {
+        return matched.cwd.trim();
+      }
     }
-    const boundCwd = boundSessions.find((s) => s.cwd?.trim())?.cwd?.trim();
-    if (boundCwd) return boundCwd;
     return undefined;
   }, [
     activeDetail?.leases,
     activeDetail?.linkedCwd,
+    activeDetail?.mount?.id,
     activeDetail?.mount?.rootPath,
-    boundSessions,
+    activeDetail?.work.id,
+    activeDetail?.work.workspaceMountId,
     hostWorkspaces,
     propEffectiveCwd,
     work.activeLeases,
+    work.id,
     work.projectKey,
+    work.workspaceMountId,
   ]);
 
   const supportsDiff = useMemo(() => {
@@ -611,7 +631,9 @@ export function WorkStageDrawer({
       return driver === "git" || driver === "git_worktree";
     }
     if (effectiveCwd) {
-      const matchedWs = hostWorkspaces.find((ws) => ws.cwd === effectiveCwd);
+      const matchedWs = hostWorkspaces.find((ws) =>
+        sameWorkspacePath(ws.cwd, effectiveCwd),
+      );
       if (matchedWs) return matchedWs.isGitRepo === true;
     }
     return false;

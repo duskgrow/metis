@@ -1775,6 +1775,7 @@ export interface WorkMountRequest {
   readonly id?: WorkId
   readonly driver?: WorkWorkspaceDriverKind
   readonly rootPath?: string
+  readonly projectKey?: string | null
   readonly isolated?: boolean
   readonly actor?: string
 }

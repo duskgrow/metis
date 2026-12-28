@@ -177,17 +177,20 @@ async function openSessionFromSidebar(page, sessionId) {
   let target = sidebar.locator(`.session-row[data-session-id="${sessionId}"]`).first()
   if (!(await target.isVisible().catch(() => false))) {
     const wsExpanders = sidebar.locator('button.ws-tree-chevron[aria-label^="展开"]')
-    const wsCount = await wsExpanders.count()
-    for (let i = 0; i < wsCount; i += 1) {
-      const btn = wsExpanders.nth(i)
-      if (await btn.isVisible().catch(() => false)) await btn.click()
-    }
-    const workExpanders = sidebar.locator('.sidebar-work-toggle')
-    const workCount = await workExpanders.count()
-    for (let i = 0; i < workCount; i += 1) {
+    const wsMax = await wsExpanders.count()
+    for (let i = 0; i < wsMax; i += 1) {
       if (await target.isVisible().catch(() => false)) break
-      const btn = workExpanders.nth(i)
-      if (await btn.isVisible().catch(() => false)) await btn.click()
+      const btn = wsExpanders.first()
+      if ((await btn.count()) === 0 || !(await btn.isVisible().catch(() => false))) break
+      await btn.click()
+    }
+    const workExpanders = sidebar.locator('button.sidebar-work-chevron[aria-expanded="false"]')
+    const workMax = await workExpanders.count()
+    for (let i = 0; i < workMax; i += 1) {
+      if (await target.isVisible().catch(() => false)) break
+      const btn = workExpanders.first()
+      if ((await btn.count()) === 0 || !(await btn.isVisible().catch(() => false))) break
+      await btn.click()
     }
   }
   if (!(await target.isVisible().catch(() => false))) {

@@ -99,11 +99,16 @@ const { WorkStageDrawer } = await import(
 const { WorkLedgerView } = await import(
   "../renderer/components/WorkLedgerView.tsx"
 );
-const { WorkItemHomeView } = await import(
+const { WorkItemHomeView, isBoundSessionCwdMismatched } = await import(
   "../renderer/components/WorkItemHomeView.tsx"
 );
-const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
+const { Sidebar, resolveSidebarWorkspaceKeyForWork } = await import(
+  "../renderer/components/Sidebar.tsx"
+);
 const { App } = await import("../renderer/App.tsx");
+const { ConversationPane } = await import(
+  "../renderer/components/ConversationPane.tsx"
+);
 const {
   UNLABELED_ARTIFACT_STAGE,
   formatArtifactStageGroupLabel,
@@ -755,7 +760,12 @@ function installMiniDom() {
       globalThis.clearInterval(id);
     }
     getSelection() {
-      return null;
+      return {
+        anchorNode: null,
+        anchorOffset: 0,
+        focusNode: null,
+        focusOffset: 0,
+      };
     }
     getComputedStyle() {
       return { display: "block", visibility: "visible" };
@@ -5021,6 +5031,1345 @@ test("M5 & C3 UI regression: WorkItemHomeView forwards commitInPlace through fri
       makeHighRiskCard(awaitingHighRiskWork),
     );
     assert.deepEqual(landChecklist, ["已确认不可逆影响"]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Delayed mount/unmount: WorkItemHomeView syncs DAG/breadcrumb, auto-registers custom paths, strips scratch cwd leakage, and sends non-null projectKey on dispatch", async () => {
+  const { win, MiniEvent, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const baseSnap = buildFixtureSnapshot("normal");
+  const baseWork = baseSnap.workByNode!.local!.works![0]!;
+  const peerWork: WorkRecordDto = {
+    ...baseWork,
+    id: "wrk_peer_dep" as WorkId,
+    title: "下游关联事项",
+    status: "ready",
+    projectKey: "docs",
+    workspaceMountId: null,
+  };
+  let currentWork: WorkRecordDto = {
+    ...baseWork,
+    id: "wrk_delayed_mount" as WorkId,
+    title: "未绑定卡片延迟挂载",
+    status: "shaping",
+    projectKey: null,
+    workspaceMountId: null,
+    traits: {},
+  };
+  let currentMount: WorkDetailResponse["mount"] = null;
+  let currentLinkedCwd: string | null = null;
+  const edgeToPeer: WorkEdgeDto = {
+    fromId: currentWork.id,
+    toId: peerWork.id,
+    kind: "relates_to",
+    reason: "相关需求",
+    source: "human",
+    createdAt: "2026-12-28T07:00:00.000Z",
+  };
+
+  const scratchSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_scratch_bound",
+    hostId: "local",
+    title: "绑定前临时讨论",
+    cwd: "/home/duskgrow/.metis/work/scratch",
+    roleId: "planner",
+    roleName: "架构规划",
+    status: "idle",
+    archived: false,
+  };
+
+  const hostWorkspaces = [
+    {
+      id: "ws-custom-metis",
+      project: "Metis Studio",
+      cwd: "/repo/metis",
+      isGitRepo: true,
+    },
+  ];
+
+  const mountCalls: WorkMountRequest[] = [];
+  const createWorkspaceCalls: Array<{ hostId: string; cwd: string }> = [];
+  const dispatchCalls: WorkDispatchRequest[] = [];
+
+  const residualReadOnlyLease = {
+    id: "lse_ro_shaping" as const,
+    mountId: "mnt_custom" as const,
+    workId: currentWork.id,
+    runId: null,
+    checkoutPath: "/repo/metis",
+    isolationKind: "none" as const,
+    access: "read_only" as const,
+    status: "active" as const,
+    baseRef: null,
+    refName: null,
+    metadata: {},
+    createdAt: "2026-12-28T07:02:00.000Z",
+    releasedAt: null,
+  };
+  let currentLeases: NonNullable<WorkDetailResponse["leases"]> = [];
+
+  const makeDetail = (): WorkDetailResponse => ({
+    ok: true,
+    work: currentWork,
+    card: baseSnap.workByNode!.local!.cardsByWorkId![baseWork.id]!,
+    children: [],
+    parents: [],
+    parentProgress: null,
+    edges: [edgeToPeer],
+    artifacts: [],
+    runs: [],
+    events: [],
+    heritagePreview: {
+      sourceWorkId: currentWork.id,
+      items: [],
+      totalBytes: 0,
+      truncated: false,
+    },
+    mount: currentMount,
+    linkedCwd: currentLinkedCwd,
+    leases: currentLeases,
+  });
+
+  const makeBridgeData = () => ({
+    ...baseSnap.workByNode!.local!.bridge!,
+    standaloneWorks: [
+      {
+        work: currentWork,
+        card: baseSnap.workByNode!.local!.cardsByWorkId![baseWork.id]!,
+        mount: currentMount,
+        workspaceLabel: currentWork.projectKey,
+        workspaces: currentWork.projectKey ? [currentWork.projectKey] : [],
+        subtaskProgress: { done: 0, total: 0 },
+        boundSessions: [
+          {
+            sessionId: scratchSession.id,
+            title: scratchSession.title,
+            state: "idle" as const,
+            cwd: scratchSession.cwd,
+          },
+        ],
+        activeSubagents: [],
+      },
+    ],
+    sessionBindings: {
+      [scratchSession.id]: currentWork.id,
+    },
+  });
+
+  const baseBridge = createMockBridge("normal");
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkDetail: async () => ({ ok: true, detail: makeDetail() }),
+    createWorkspace: async (hostId, cwd) => {
+      createWorkspaceCalls.push({ hostId, cwd });
+      return { ok: true };
+    },
+    dispatchWork: async (_nodeId, req) => {
+      dispatchCalls.push(req);
+      return { ok: true };
+    },
+    mountWorkWorkspace: async (_nodeId, req) => {
+      mountCalls.push(req);
+      if (req.op === "unmount") {
+        currentMount = null;
+        currentLinkedCwd = null;
+        // Simulate a shaping planner read_only lease remaining active across unmount (F1 regression)
+        currentLeases = [residualReadOnlyLease];
+        currentWork = {
+          ...currentWork,
+          workspaceMountId: null,
+          projectKey: null,
+          traits: {},
+          activeLeases: currentLeases,
+          revision: currentWork.revision + 1,
+        };
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            op: "unmount",
+            work: currentWork,
+            mount: null,
+            previousMountId: "mnt_custom",
+          },
+        };
+      }
+      const rootPath = req.rootPath?.trim() || "/repo/metis";
+      const derivedKey =
+        typeof req.projectKey === "string" && req.projectKey.trim().length > 0
+          ? req.projectKey.trim()
+          : rootPath.split("/").filter(Boolean).pop() ?? null;
+      currentMount = {
+        id: "mnt_custom",
+        driver: req.driver ?? "folder",
+        rootPath,
+        config: {},
+        createdAt: "2026-12-28T07:05:00.000Z",
+      };
+      currentLinkedCwd = rootPath;
+      currentWork = {
+        ...currentWork,
+        workspaceMountId: currentMount.id,
+        projectKey: derivedKey,
+        traits: {},
+        revision: currentWork.revision + 1,
+      };
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          op: "mount",
+          work: currentWork,
+          mount: currentMount,
+        },
+      };
+    },
+  };
+
+  let refreshSeq = 0;
+  const renderView = async () => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: currentWork.id,
+              bridgeData: makeBridgeData(),
+              allWorks: [currentWork, peerWork],
+              graphEdges: [edgeToPeer],
+              sessions: [scratchSession],
+              hostWorkspaces,
+              onBack: () => {},
+              onSelectWork: () => {},
+              onUpdated: async () => {
+                refreshSeq += 1;
+              },
+              refreshSeq,
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  try {
+    // 1. Initial unbound work: DAG shows 「未绑定工作区」 and mount trigger is visible
+    await renderView();
+    const dagBefore = container.querySelector(
+      '[data-testid="work-home-neighborhood-dag"]',
+    );
+    assert.ok(dagBefore, "expected neighborhood DAG to render");
+    assert.ok(
+      (dagBefore!.textContent ?? "").includes("未绑定工作区"),
+      "initial unbound work must sit in 未绑定工作区 DAG cluster",
+    );
+
+    // 2. Click 「关联工作目录」 and pick registered workspace with custom display name "Metis Studio"
+    const mountTrigger = container.querySelector(
+      '[data-testid="work-home-mount-trigger"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(mountTrigger, "expected 关联工作目录 button");
+    await act(async () => {
+      mountTrigger!.click();
+      await Promise.resolve();
+    });
+    const presetBtn = Array.from(
+      container.querySelectorAll('[data-testid="work-home-mount-picker"] button'),
+    ).find((btn) => (btn.textContent ?? "").includes("Metis Studio")) as
+      | HTMLButtonElement
+      | undefined;
+    assert.ok(presetBtn, "expected Metis Studio workspace preset button");
+    await act(async () => {
+      presetBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await renderView();
+
+    assert.equal(mountCalls.length, 1);
+    assert.equal(mountCalls[0]!.op, "mount");
+    assert.equal(mountCalls[0]!.rootPath, "/repo/metis");
+    assert.equal(
+      mountCalls[0]!.projectKey,
+      "Metis Studio",
+      "mounting a registered workspace must pass its custom display name as projectKey",
+    );
+    assert.equal(
+      createWorkspaceCalls.length,
+      0,
+      "already-registered workspace must not call createWorkspace",
+    );
+
+    const dagMounted = container.querySelector(
+      '[data-testid="work-home-neighborhood-dag"]',
+    );
+    assert.ok(
+      (dagMounted!.textContent ?? "").includes("Metis Studio"),
+      "DAG cluster must switch immediately to Metis Studio after mount",
+    );
+    assert.equal(
+      (dagMounted!.textContent ?? "").includes("未绑定工作区"),
+      false,
+      "DAG must no longer show 未绑定工作区 after mount",
+    );
+
+    // 3. Click 「取消关联」 -> symmetrically returns to 未绑定工作区 and scratch session cwd MUST NOT leak!
+    const unmountBtn = container.querySelector(
+      '[data-testid="work-home-unmount-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(unmountBtn, "expected 取消关联 button after mount");
+    await act(async () => {
+      unmountBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await renderView();
+
+    assert.equal(mountCalls.length, 2);
+    assert.equal(mountCalls[1]!.op, "unmount");
+    const dagUnmounted = container.querySelector(
+      '[data-testid="work-home-neighborhood-dag"]',
+    );
+    assert.ok(
+      (dagUnmounted!.textContent ?? "").includes("未绑定工作区"),
+      "DAG cluster must return to 未绑定工作区 after unmount",
+    );
+
+    // Clicking handoff on unbound work (even with bound scratch session AND residual active read_only lease!)
+    // MUST open cwd picker instead of leaking /repo/metis or scratch!
+    const handoffBtn = container.querySelector(
+      '[data-testid="work-stage-bar-advance-page"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(
+      handoffBtn,
+      "expected real stage advance/handoff button (work-stage-bar-advance-page)",
+    );
+    await act(async () => {
+      handoffBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      dispatchCalls.length,
+      0,
+      "unbound work with bound scratch session and residual read_only lease must open workspace picker rather than dispatching leaked cwd",
+    );
+    const handoffPickerBtn = Array.from(
+      container.querySelectorAll('[data-testid="work-home-handoff-cwd-picker"] button'),
+    ).find((b) => (b.textContent ?? "").includes("Metis Studio")) as
+      | HTMLButtonElement
+      | undefined;
+    assert.ok(handoffPickerBtn, "expected workspace choice in handoff picker");
+    await act(async () => {
+      handoffPickerBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0]!.cwd, "/repo/metis");
+    assert.equal(
+      dispatchCalls[0]!.projectKey,
+      "Metis Studio",
+      "handoff dispatch for unbound work must send matched workspace projectKey (never null)",
+    );
+
+    // 4. Mounting an unregistered custom directory triggers bridge.createWorkspace automatically (A2)
+    const mountTrigger2 = container.querySelector(
+      '[data-testid="work-home-mount-trigger"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(mountTrigger2);
+    await act(async () => {
+      mountTrigger2!.click();
+      await Promise.resolve();
+    });
+    const customInput = container.querySelector(
+      '[data-testid="work-home-mount-picker"] input',
+    ) as HTMLInputElement | null;
+    assert.ok(customInput);
+    const confirmCustomBtn = Array.from(
+      container.querySelectorAll('[data-testid="work-home-mount-picker"] button'),
+    ).find((b) => (b.textContent ?? "").trim() === "确定") as
+      | HTMLButtonElement
+      | undefined;
+    assert.ok(confirmCustomBtn);
+    await act(async () => {
+      customInput!.focus();
+      customInput!.dispatchEvent(new MiniEvent("focusin", { bubbles: true }));
+      const setter = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(customInput),
+        "value",
+      )?.set;
+      if (setter) setter.call(customInput, "/repo/brand-new-app");
+      else customInput!.value = "/repo/brand-new-app";
+      customInput!.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+      customInput!.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      customInput!.dispatchEvent(new MiniEvent("keyup", { bubbles: true, key: "p" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      confirmCustomBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.deepEqual(createWorkspaceCalls, [
+      { hostId: "local", cwd: "/repo/brand-new-app" },
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("A3 old bound session cwd mismatch: keeps running old sessions alive, excludes isolated worktrees, and offers 1-click relay in new directory", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const baseSnap = buildFixtureSnapshot("normal");
+  const baseWork = baseSnap.workByNode!.local!.works![0]!;
+  const mountedWork: WorkRecordDto = {
+    ...baseWork,
+    id: "wrk_relay_mismatch" as WorkId,
+    title: "延迟挂载旧会话接力",
+    status: "shaping",
+    projectKey: "metis",
+    workspaceMountId: "mnt_metis",
+  };
+
+  const scratchPlannerSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_old_scratch",
+    hostId: "local",
+    title: "构想规划会话",
+    cwd: "/home/duskgrow/.metis/work/scratch",
+    roleId: "planner",
+    roleName: "架构规划",
+    status: "running",
+    archived: false,
+  };
+  const otherDirSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_old_other",
+    hostId: "local",
+    title: "旧目录会话",
+    cwd: "/repo/other-project",
+    roleId: "orchestrator",
+    roleName: "任务编排",
+    status: "idle",
+    archived: false,
+  };
+  const worktreeSession: SessionItem = {
+    ...baseSnap.sessions[0]!,
+    id: "ses_same_wt",
+    hostId: "local",
+    title: "同仓隔离 Worktree 会话",
+    cwd: "/home/duskgrow/.metis/worktrees/metis/wt-1",
+    mainRepoRoot: "/repo/metis",
+    isWorktree: true,
+    roleId: "orchestrator",
+    roleName: "任务编排",
+    status: "idle",
+    archived: false,
+  };
+
+  // Pure helper assertions
+  assert.equal(
+    isBoundSessionCwdMismatched(scratchPlannerSession, "/repo/metis", []),
+    true,
+  );
+  assert.equal(
+    isBoundSessionCwdMismatched(otherDirSession, "/repo/metis", []),
+    true,
+  );
+  assert.equal(
+    isBoundSessionCwdMismatched(worktreeSession, "/repo/metis", []),
+    false,
+  );
+  assert.equal(
+    isBoundSessionCwdMismatched(scratchPlannerSession, null, []),
+    false,
+  );
+
+  const detail: WorkDetailResponse = {
+    ok: true,
+    work: mountedWork,
+    card: baseSnap.workByNode!.local!.cardsByWorkId![baseWork.id]!,
+    children: [],
+    parents: [],
+    parentProgress: null,
+    edges: [],
+    artifacts: [],
+    runs: [],
+    events: [],
+    heritagePreview: {
+      sourceWorkId: mountedWork.id,
+      items: [],
+      totalBytes: 0,
+      truncated: false,
+    },
+    mount: {
+      id: "mnt_metis",
+      driver: "git",
+      rootPath: "/repo/metis",
+      config: {},
+      createdAt: "2026-12-28T07:00:00.000Z",
+    },
+    linkedCwd: "/repo/metis",
+    leases: [],
+  };
+
+  const createdRelaySessions: Array<{
+    workId: WorkId;
+    cwd: string | null | undefined;
+    hostId: string | undefined;
+    roleId: string | null | undefined;
+  }> = [];
+
+  const baseBridge = createMockBridge("normal");
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkDetail: async () => ({ ok: true, detail }),
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: mountedWork.id,
+              bridgeData: {
+                ...baseSnap.workByNode!.local!.bridge!,
+                sessionBindings: {
+                  [scratchPlannerSession.id]: mountedWork.id,
+                  [otherDirSession.id]: mountedWork.id,
+                  [worktreeSession.id]: mountedWork.id,
+                },
+              },
+              allWorks: [mountedWork],
+              sessions: [scratchPlannerSession, otherDirSession, worktreeSession],
+              hostWorkspaces: [
+                {
+                  id: "ws-metis",
+                  project: "metis",
+                  cwd: "/repo/metis",
+                  isGitRepo: true,
+                },
+              ],
+              onBack: () => {},
+              onSelectWork: () => {},
+              onCreateWorkSession: async (w, cwd, hostId, roleId) => {
+                createdRelaySessions.push({
+                  workId: w.id,
+                  cwd,
+                  hostId,
+                  roleId,
+                });
+              },
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Scratch planner session stays intact and renders mismatch hint + relay button
+    const scratchHint = container.querySelector(
+      `[data-testid="work-home-session-cwd-mismatch-${scratchPlannerSession.id}"]`,
+    );
+    assert.ok(scratchHint, "expected mismatch hint for scratch session");
+    assert.ok(
+      (scratchHint!.textContent ?? "").includes("该对话启动于绑定前的临时目录"),
+    );
+
+    // 2. Other-directory session renders path-specific mismatch hint
+    const otherHint = container.querySelector(
+      `[data-testid="work-home-session-cwd-mismatch-${otherDirSession.id}"]`,
+    );
+    assert.ok(otherHint, "expected mismatch hint for other-dir session");
+    assert.ok(
+      (otherHint!.textContent ?? "").includes("该对话运行于其他目录（/repo/other-project）"),
+    );
+
+    // 3. Same-repo isolated worktree session MUST NOT show mismatch hint
+    assert.equal(
+      container.querySelector(
+        `[data-testid="work-home-session-cwd-mismatch-${worktreeSession.id}"]`,
+      ),
+      null,
+      "worktree session belonging to mounted repo must not trigger cwd mismatch hint",
+    );
+
+    // 4. Clicking 「在新目录新建接力对话」 preserves the old session role and uses new mounted cwd
+    const relayBtn = container.querySelector(
+      `[data-testid="work-home-session-relay-new-${scratchPlannerSession.id}"]`,
+    ) as HTMLButtonElement | null;
+    assert.ok(relayBtn, "expected relay button on scratch session hint");
+    await act(async () => {
+      relayBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(createdRelaySessions, [
+      {
+        workId: mountedWork.id,
+        cwd: "/repo/metis",
+        hostId: "local",
+        roleId: "planner",
+      },
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("node-rpc-dispatch work:mount forwards optional projectKey cleanly", async () => {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const fakeHandle = {
+    nodeId: "local",
+    fetchJson: async (path: string, init?: { method?: string; body?: string }) => {
+      if (path.endsWith("/api/metis/work/mount") && init?.body) {
+        const body = JSON.parse(init.body) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return {
+          ok: true,
+          op: body.op,
+          work: {},
+          mount: null,
+        };
+      }
+      throw new Error(`unexpected path: ${path}`);
+    },
+    invoke: async () => ({}),
+    openStream: () => ({ dispose: () => {} }) as never,
+  } as unknown as MetisNodeHandle;
+
+  const ctx = {
+    handle: fakeHandle,
+    streams: {} as never,
+    waterfalls: {} as never,
+    nextId: () => "req_mount_1",
+  };
+  const res1 = await dispatchNodeRpc(ctx, "work:mount", {
+    op: "mount",
+    workId: "wrk_rpc_1",
+    driver: "git",
+    rootPath: "/repo/metis",
+    projectKey: "Metis Studio",
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(capturedBodies.length, 1);
+  assert.equal(capturedBodies[0]?.projectKey, "Metis Studio");
+  assert.equal(capturedBodies[0]?.rootPath, "/repo/metis");
+
+  const res2 = await dispatchNodeRpc(ctx, "work:mount", {
+    op: "mount",
+    workId: "wrk_rpc_2",
+    rootPath: "/repo/metis",
+    projectKey: null,
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(capturedBodies.length, 2);
+  assert.equal(capturedBodies[1]?.projectKey, null);
+});
+
+test("Review rework F1 & F3: WorkLedgerView blocks residual read_only lease cwd leakage and surfaces mount/unmount ERR_CONFLICT errors", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const baseSnap = buildFixtureSnapshot("normal");
+  const templateWork = baseSnap.workByNode!.local!.works![0]!;
+  const templateCard: WorkGlassBoxCardDto = {
+    ...baseSnap.workByNode!.local!.cardsByWorkId![templateWork.id]!,
+    kind: "intake",
+  };
+
+  // Work 1: Unbound after unmount, but carrying a residual active read_only lease -> MUST NOT leak /repo/metis on handoff
+  const unmountedWithRoLease: WorkRecordDto = {
+    ...templateWork,
+    id: "wrk_ledger_ro_unmounted" as WorkId,
+    title: "解绑后残留只读租约事项",
+    status: "ready",
+    projectKey: null,
+    workspaceMountId: null,
+    traits: {},
+    activeLeases: [
+      {
+        id: "lse_ledger_ro",
+        mountId: "mnt_old_gone",
+        workId: "wrk_ledger_ro_unmounted" as WorkId,
+        runId: null,
+        checkoutPath: "/repo/metis",
+        isolationKind: "none",
+        access: "read_only",
+        status: "active",
+        baseRef: null,
+        refName: null,
+        metadata: {},
+        createdAt: "2026-12-28T07:00:00.000Z",
+        releasedAt: null,
+      },
+    ],
+  };
+
+  // Work 2: Mounted work with active read_write lease whose unmount returns ERR_CONFLICT -> MUST show error banner
+  const mountedRwWork: WorkRecordDto = {
+    ...templateWork,
+    id: "wrk_ledger_rw_conflict" as WorkId,
+    title: "持有写租约的冲突事项",
+    status: "active",
+    projectKey: "metis",
+    workspaceMountId: "mnt_active_rw",
+    traits: {},
+  };
+
+  const snap: DesktopSnapshot = {
+    ...baseSnap,
+    hosts: baseSnap.hosts.map((h) =>
+      h.id === "local"
+        ? {
+            ...h,
+            workspaceEntries: [
+              {
+                id: "ws-metis",
+                project: "Metis Studio",
+                cwd: "/repo/metis",
+                isGitRepo: true,
+              },
+            ],
+          }
+        : h,
+    ),
+    workByNode: {
+      ...baseSnap.workByNode,
+      local: {
+        ...baseSnap.workByNode!.local!,
+        works: [unmountedWithRoLease, mountedRwWork],
+        cardsByWorkId: {
+          [unmountedWithRoLease.id]: { ...templateCard, workId: unmountedWithRoLease.id },
+          [mountedRwWork.id]: { ...templateCard, workId: mountedRwWork.id },
+        },
+        bridge: {
+          ...baseSnap.workByNode!.local!.bridge!,
+          connectedClusters: [],
+          standaloneWorks: [
+            {
+              work: unmountedWithRoLease,
+              card: { ...templateCard, workId: unmountedWithRoLease.id },
+              mount: null,
+              workspaceLabel: null,
+              workspaces: [],
+              subtaskProgress: { done: 0, total: 0 },
+              boundSessions: [],
+              activeSubagents: [],
+            },
+            {
+              work: mountedRwWork,
+              card: { ...templateCard, workId: mountedRwWork.id },
+              mount: {
+                id: "mnt_active_rw",
+                driver: "git",
+                rootPath: "/repo/metis",
+                config: {},
+                createdAt: "2026-12-28T07:00:00.000Z",
+              },
+              workspaceLabel: "metis",
+              workspaces: ["metis"],
+              subtaskProgress: { done: 0, total: 0 },
+              boundSessions: [],
+              activeSubagents: [],
+            },
+          ],
+          sessionBindings: {},
+        },
+      },
+    },
+  };
+
+  const dispatched: WorkDispatchRequest[] = [];
+  const baseBridge = createMockBridge("normal");
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkStream: async () => ({ ok: true, supported: false }),
+    getWorkAutopilot: async () => ({ ok: true, supported: false }),
+    loadWorkDigest: async () => snap.workByNode!.local!,
+    loadWorkBridge: async () => snap.workByNode!.local!,
+    getWorkDetail: async (_nodeId, wid) => {
+      const target =
+        wid === mountedRwWork.id ? mountedRwWork : unmountedWithRoLease;
+      return {
+        ok: true,
+        detail: {
+          ok: true,
+          work: target,
+          card: snap.workByNode!.local!.cardsByWorkId![target.id]!,
+          children: [],
+          parents: [],
+          parentProgress: null,
+          edges: [],
+          artifacts: [],
+          runs: [],
+          events: [],
+          heritagePreview: {
+            sourceWorkId: target.id,
+            items: [],
+            totalBytes: 0,
+            truncated: false,
+          },
+          mount:
+            target.id === mountedRwWork.id
+              ? {
+                  id: "mnt_active_rw",
+                  driver: "git",
+                  rootPath: "/repo/metis",
+                  config: {},
+                  createdAt: "2026-12-28T07:00:00.000Z",
+                }
+              : null,
+          linkedCwd: target.id === mountedRwWork.id ? "/repo/metis" : null,
+          leases: target.activeLeases ?? [],
+        },
+      };
+    },
+    dispatchWork: async (_nodeId, req) => {
+      dispatched.push(req);
+      return { ok: true };
+    },
+    mountWorkWorkspace: async (_nodeId, req) => {
+      if (req.op === "unmount" && req.workId === mountedRwWork.id) {
+        return {
+          ok: false,
+          code: "ERR_CONFLICT",
+          error: "存在活跃读写执行租约，请先暂停或完成执行后再取消目录关联",
+        };
+      }
+      return { ok: true };
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkLedgerView, {
+              snapshot: snap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Select unmounted work with residual read_only lease -> click drawer advance CTA -> MUST warn & NOT dispatch /repo/metis!
+    const roRow = container.querySelector(
+      `[data-testid="ledger-list-row-${unmountedWithRoLease.id}"] .ledger-row-main`,
+    ) as HTMLButtonElement | null;
+    assert.ok(roRow, "expected unmounted work row in ledger list");
+    await act(async () => {
+      roRow!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const drawerAdvance = container.querySelector(
+      `[data-testid="work-card-primary-${unmountedWithRoLease.id}"]`,
+    ) as HTMLButtonElement | null;
+    assert.ok(drawerAdvance, "expected drawer primary handoff CTA");
+    await act(async () => {
+      drawerAdvance!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      dispatched.length,
+      0,
+      "WorkLedgerView resolveWorkCwd must NOT leak residual active read_only lease checkoutPath after unmount",
+    );
+    assert.ok(
+      (container.textContent ?? "").includes("请先为"),
+      "expected missing-workspace warning banner instead of dispatching stale lease cwd",
+    );
+
+    // 2. Select mounted RW work -> open ··· menu & click 卸载目录 -> ERR_CONFLICT MUST surface in banner!
+    const rwRow = container.querySelector(
+      `[data-testid="ledger-list-row-${mountedRwWork.id}"] .ledger-row-main`,
+    ) as HTMLButtonElement | null;
+    assert.ok(rwRow, "expected mounted RW work row in ledger list");
+    await act(async () => {
+      rwRow!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const moreBtn = container.querySelector(
+      '[data-testid="work-stage-more-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(moreBtn, "expected ··· menu button in WorkStageDrawer");
+    await act(async () => {
+      moreBtn!.click();
+      await Promise.resolve();
+    });
+    const unmountDrawerBtn = Array.from(
+      container.querySelectorAll('[data-testid="work-stage-more-menu"] button'),
+    ).find((b) => (b.textContent ?? "").includes("卸载目录")) as
+      | HTMLButtonElement
+      | undefined;
+    assert.ok(unmountDrawerBtn, "expected 卸载目录 menu item inside work-stage-more-menu");
+    await act(async () => {
+      unmountDrawerBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(
+      (container.textContent ?? "").includes("存在活跃读写执行租约"),
+      "WorkLedgerView must surface ERR_CONFLICT failure banner when drawer unmount fails",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Review rework F1: delayed mount handoff from retained scratch/old-dir session omits stale cwd across ConversationPane and App", async () => {
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const scratchCwd = "/home/tester/.metis/work/scratch";
+  const oldOtherCwd = "/repo/other-old";
+  const mountedRepoCwd = "/repo/metis";
+
+  const makePlannerSession = (id: string, workId: WorkId, cwd: string): SessionItem => ({
+    id,
+    title: "旧规划会话",
+    hostId: "local",
+    hostName: "本机",
+    isRemote: false,
+    project: cwd === scratchCwd ? "scratch" : "other-old",
+    cwd,
+    branch: "",
+    status: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: "刚刚",
+    roleId: "planner",
+    workId,
+    telemetry: {
+      hostName: "本机",
+      branch: "",
+      mcpConnected: 0,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "",
+    },
+  });
+
+  try {
+    const baseBridge = createMockBridge("normal");
+    await baseBridge.loadWorkDigest?.("local");
+    await baseBridge.loadWorkBridge?.("local");
+    const baseSnap = await baseBridge.getSnapshot();
+    const templateCard = Object.values(
+      baseSnap.workByNode?.local?.cardsByWorkId ?? {},
+    )[0]!;
+    const templateWork = (baseSnap.workByNode?.local?.works ?? [])[0]!;
+
+    const delayedMountedWork: WorkRecordDto = {
+      ...templateWork,
+      id: "wrk_delayed_scratch_handoff" as WorkId,
+      title: "延迟挂载后在旧 scratch 会话移交",
+      status: "shaping",
+      workspaceMountId: "mnt_delayed_metis",
+      projectKey: "metis",
+      stageReady: {
+        fromStage: "shaping",
+        targetStage: "ready",
+        summary: "方案定稿，准备移交编排执行",
+        originRoleId: "planner",
+        sessionId: "ses-old-scratch",
+        emittedAt: "2026-12-28T09:10:00.000Z",
+      },
+      activeLeases: [],
+    };
+    const stillUnboundWork: WorkRecordDto = {
+      ...delayedMountedWork,
+      id: "wrk_still_unbound_handoff" as WorkId,
+      title: "仍未挂载目录的 scratch 事项",
+      workspaceMountId: null,
+      projectKey: null,
+      stageReady: {
+        fromStage: "shaping",
+        targetStage: "ready",
+        summary: "仍未挂载目录时尝试移交",
+        originRoleId: "planner",
+        sessionId: "ses-still-unbound-scratch",
+        emittedAt: "2026-12-28T09:11:00.000Z",
+      },
+    };
+
+    const scratchSession = makePlannerSession(
+      "ses-old-scratch",
+      delayedMountedWork.id,
+      scratchCwd,
+    );
+    const oldDirSession = makePlannerSession(
+      "ses-old-dir",
+      delayedMountedWork.id,
+      oldOtherCwd,
+    );
+    const unboundScratchSession = makePlannerSession(
+      "ses-still-unbound-scratch",
+      stillUnboundWork.id,
+      scratchCwd,
+    );
+
+    const buildSnapFor = (
+      activeSession: SessionItem,
+      work: WorkRecordDto,
+    ): DesktopSnapshot => ({
+      ...baseSnap,
+      sessions: [activeSession],
+      activeSessionId: activeSession.id,
+      activeWorkspace: {
+        hostId: "local",
+        project: activeSession.project,
+        cwd: activeSession.cwd,
+      },
+      messagesBySession: {
+        ...baseSnap.messagesBySession,
+        [activeSession.id]: [],
+      },
+      gitStatusByCwd: {
+        ...baseSnap.gitStatusByCwd,
+        [`local::${mountedRepoCwd}`]: {
+          cwd: mountedRepoCwd,
+          pathExists: true,
+          isGitRepo: true,
+          repoRoot: mountedRepoCwd,
+          isWorktree: false,
+          branch: "main",
+          detached: false,
+          refreshedAt: Date.now(),
+        },
+      },
+      workByNode: {
+        ...baseSnap.workByNode,
+        local: {
+          ...baseSnap.workByNode!.local!,
+          works: [work],
+          cardsByWorkId: {
+            [work.id]: { ...templateCard, workId: work.id, title: work.title },
+          },
+          bridge: {
+            ...baseSnap.workByNode!.local!.bridge!,
+            connectedClusters: [],
+            standaloneWorks: [
+              {
+                work,
+                card: { ...templateCard, workId: work.id, title: work.title },
+                mount: work.workspaceMountId
+                  ? {
+                      id: work.workspaceMountId,
+                      driver: "git",
+                      rootPath: mountedRepoCwd,
+                      config: {},
+                      createdAt: "2026-12-28T09:00:00.000Z",
+                    }
+                  : null,
+                workspaceLabel: work.projectKey,
+                workspaces: work.projectKey ? [work.projectKey] : [],
+                subtaskProgress: { done: 0, total: 0 },
+                boundSessions: [
+                  {
+                    sessionId: activeSession.id,
+                    title: activeSession.title,
+                    state: "idle",
+                    roleId: activeSession.roleId ?? "planner",
+                    updatedAt: "2026-12-28T09:10:00.000Z",
+                  },
+                ],
+                activeSubagents: [],
+              },
+            ],
+            sessionBindings: {
+              [activeSession.id]: work.id,
+            },
+          },
+        },
+      },
+    });
+
+    // 1. ConversationPane with onHandoffWorkDispatch: retained scratch session + delayed mount ->
+    //    must expose git isolate toggle from mounted repo AND pass cwd=null (never scratchCwd).
+    const callbackCalls: Array<{ workId: string; cwd: string | null | undefined }> = [];
+    const directDispatches: WorkDispatchRequest[] = [];
+    const testBridge: RendererBridge = {
+      ...baseBridge,
+      async dispatchWork(_nodeId, req) {
+        directDispatches.push(req);
+        if (!req.cwd && req.workId === stillUnboundWork.id) {
+          return {
+            ok: false,
+            code: "ERR_INVALID_INPUT",
+            error: "Missing required field: cwd",
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            workId: req.workId ?? delayedMountedWork.id,
+            runId: "run_handoff_ok" as never,
+            sessionId: "ses-handoff-new",
+            createdWork: false,
+            reusedWork: true,
+            createdWorktree: false,
+            workspaceMountId: "mnt_delayed_metis" as never,
+            checkoutPath: mountedRepoCwd,
+            roleId: "orchestrator",
+            work: delayedMountedWork,
+          },
+        };
+      },
+      async loadWorkDigest() {},
+      async loadWorkBridge() {},
+    };
+
+    const snapScratch = buildSnapFor(scratchSession, delayedMountedWork);
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge: testBridge, snapshot: snapScratch, theme: "dark", setTheme: () => {} } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ConversationPane, {
+              snapshot: snapScratch,
+              session: scratchSession,
+              activeWorkspace: snapScratch.activeWorkspace,
+              sidebarOpen: true,
+              onRenameSession: () => {},
+              onToggleArchiveSession: () => {},
+              onCreateSession: () => {},
+              onSendPrompt: () => {},
+              onStopRun: () => {},
+              onResolveApproval: async () => true,
+              onAnswerQuestion: async () => true,
+              onReconnectHost: () => {},
+              onHandoffWorkDispatch: (w, cwd) => {
+                callbackCalls.push({ workId: w.id, cwd });
+              },
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    assert.ok(
+      container.querySelector('[data-testid="thread-stage-ready-isolate-toggle"]'),
+      "retained scratch session on git-mounted work must resolve isolate toggle from mounted repo",
+    );
+    const handoffBtn1 = container.querySelector(
+      '[data-testid="thread-stage-ready-handoff-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(handoffBtn1, "expected thread-stage-ready-handoff-btn");
+    await act(async () => {
+      handoffBtn1!.click();
+      await Promise.resolve();
+    });
+    assert.equal(callbackCalls.length, 1);
+    assert.equal(
+      callbackCalls[0]!.cwd,
+      null,
+      "ConversationPane must pass cwd=null (NOT scratchCwd) when linked work is already mounted",
+    );
+
+    // 2. ConversationPane without onHandoffWorkDispatch (direct bridge.dispatchWork fallback):
+    //    retained session in ANOTHER directory (/repo/other-old) -> must omit cwd (never pass /repo/other-old).
+    const snapOldDir = buildSnapFor(oldDirSession, delayedMountedWork);
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge: testBridge, snapshot: snapOldDir, theme: "dark", setTheme: () => {} } },
+          React.createElement(
+            KeyboardProvider,
+            null,
+            React.createElement(ConversationPane, {
+              snapshot: snapOldDir,
+              session: oldDirSession,
+              activeWorkspace: snapOldDir.activeWorkspace,
+              sidebarOpen: true,
+              onRenameSession: () => {},
+              onToggleArchiveSession: () => {},
+              onCreateSession: () => {},
+              onSendPrompt: () => {},
+              onStopRun: () => {},
+              onResolveApproval: async () => true,
+              onAnswerQuestion: async () => true,
+              onReconnectHost: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+    const handoffBtn2 = container.querySelector(
+      '[data-testid="thread-stage-ready-handoff-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(handoffBtn2, "expected handoff button in old-dir retained session");
+    await act(async () => {
+      handoffBtn2!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(directDispatches.length, 1);
+    assert.equal(directDispatches[0]!.workId, delayedMountedWork.id);
+    assert.equal(
+      directDispatches[0]!.cwd,
+      undefined,
+      "direct dispatch fallback must omit stale old-dir sessionCwd so server resolves existingMount.rootPath",
+    );
+
+    // 3. Full <App /> end-to-end: App.handleHandoffWorkDispatch from retained scratch session
+    //    both when delayed-mounted AND when still unmounted must NEVER forward work/scratch cwd.
+    directDispatches.length = 0;
+    const renderAppWith = async (snap: DesktopSnapshot) => {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: testBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(App, null),
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await renderAppWith(snapScratch);
+    // Navigate from Work Control Room into the bound scratch session
+    const delayedRow = container.querySelector(
+      `[data-testid="ledger-list-row-${delayedMountedWork.id}"] .ledger-row-main`,
+    ) as HTMLButtonElement | null;
+    assert.ok(delayedRow, "expected delayed mounted work row in App WorkLedgerView");
+    await act(async () => {
+      delayedRow!.click();
+      await Promise.resolve();
+    });
+    const enterMainBtn = container.querySelector(
+      '[data-testid="work-stage-enter-main-session"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(enterMainBtn, "expected enter main session button in drawer");
+    await act(async () => {
+      enterMainBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const appHandoffBtn = container.querySelector(
+      '[data-testid="thread-stage-ready-handoff-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(appHandoffBtn, "expected thread-stage-ready-handoff-btn inside App ConversationPane");
+    await act(async () => {
+      appHandoffBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(directDispatches.length, 1);
+    assert.equal(directDispatches[0]!.workId, delayedMountedWork.id);
+    assert.equal(
+      directDispatches[0]!.cwd,
+      undefined,
+      "App handleHandoffWorkDispatch must omit cwd for already-mounted work so server uses existingMount.rootPath",
+    );
+
+    // 4. Full <App /> when work is STILL unbound and session is in work/scratch ->
+    //    must STILL never leak work/scratch cwd (no 403 ERR_WORKSPACE_PATH_ESCAPE).
+    const snapUnbound = buildSnapFor(unboundScratchSession, stillUnboundWork);
+    await renderAppWith(snapUnbound);
+    const appUnboundHandoffBtn = container.querySelector(
+      '[data-testid="thread-stage-ready-handoff-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(
+      appUnboundHandoffBtn,
+      "expected handoff button in still-unbound scratch session",
+    );
+    await act(async () => {
+      appUnboundHandoffBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(directDispatches.length, 2);
+    assert.equal(directDispatches[1]!.workId, stillUnboundWork.id);
+    assert.equal(
+      directDispatches[1]!.cwd,
+      undefined,
+      "App handleHandoffWorkDispatch must NEVER forward internal work/scratch cwd for unmounted works",
+    );
   } finally {
     await act(async () => {
       root.unmount();

@@ -1066,7 +1066,9 @@ const { ThreadHeader } = await import(
 const { FilesView, isWorkspaceFileEditable } = await import(
   "../renderer/components/FilesView.tsx"
 );
-const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
+const { Sidebar, resolveSidebarWorkspaceKeyForWork } = await import(
+  "../renderer/components/Sidebar.tsx"
+);
 const { InspectorPane, resolveVisibleInspectorTabs } = await import(
   "../renderer/components/InspectorPane.tsx"
 );
@@ -3250,7 +3252,21 @@ test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane c
   const root = createRoot(container as unknown as HTMLElement);
 
   const mockBridge = createMockBridge("normal");
-  const snap = await mockBridge.getSnapshot();
+  const rawSnap = await mockBridge.getSnapshot();
+  // Include a genuinely unbound local session alongside s-1 (which is bound to wrk_bridge_desktop,
+  // now properly matched to metis via mountCwd instead of vanishing).
+  const snap: DesktopSnapshot = {
+    ...rawSnap,
+    sessions: [
+      ...rawSnap.sessions,
+      {
+        ...rawSnap.sessions[0]!,
+        id: "s-unbound-local",
+        title: "独立临时排查对话",
+        pinned: false,
+      },
+    ],
+  };
   const selectedWorks: WorkId[] = [];
   const selectedSessions: string[] = [];
   const copilotRequests: Array<{ project: string; hostId?: string }> = [];
@@ -3322,6 +3338,10 @@ test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane c
     // Clicking WorkItem opens WorkItemHomeView (onSelectWorkId), NEVER jumping directly to a session
     const workRow = container.querySelector('[data-testid="sidebar-work-row-wrk_review_ipc"]')!;
     assert.ok(workRow, "expected WorkItem row under metis workspace");
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-work-row-wrk_bridge_desktop"]'),
+      "wrk_bridge_desktop (mounted at ~/project/metis) must appear under metis workspace via mountCwd path matching",
+    );
     await act(async () => {
       workRow.querySelector(".sidebar-work-main")!.click();
     });
@@ -4968,7 +4988,21 @@ test("P0-4: draft pendingWorkId prevents same-workspace normal draft & external 
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as HTMLElement);
   const mockBridge = createMockBridge("normal");
-  const snap = await mockBridge.getSnapshot();
+  const rawSnap = await mockBridge.getSnapshot();
+  // Include a genuinely unbound local session alongside s-1 (which is bound to wrk_bridge_desktop,
+  // now properly matched to metis via mountCwd instead of vanishing).
+  const snap: DesktopSnapshot = {
+    ...rawSnap,
+    sessions: [
+      ...rawSnap.sessions,
+      {
+        ...rawSnap.sessions[0]!,
+        id: "s-unbound-local",
+        title: "独立临时排查对话",
+        pinned: false,
+      },
+    ],
+  };
 
   const dWorkA = createDeferred<NonNullable<DesktopSnapshot["sessions"][number]> | null>();
   const dWorkB = createDeferred<NonNullable<DesktopSnapshot["sessions"][number]> | null>();
@@ -6499,5 +6533,453 @@ test("Work 6: WorkItemHomeView deps omit fabricated active mark when peer status
     });
     restore();
   }
+});
+
+test("Sidebar delayed mount/unmount path-first matching, custom workspace display names, anti-vanish fallback, and electron-work-actions hot-patching", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const bridge = createMockBridge("normal");
+  const baseSnap = buildFixtureSnapshot("normal");
+  const localWorkState = baseSnap.workByNode!.local!;
+  const templateWork = localWorkState.works![0]!;
+  const templateCard = localWorkState.cardsByWorkId![templateWork.id]!;
+
+  // 1. Pure unit assertions for resolveSidebarWorkspaceKeyForWork
+  const targetWork: WorkRecordDto = {
+    ...templateWork,
+    id: "wrk_sidebar_mount_sync" as WorkId,
+    title: "延迟绑定归位卡片",
+    status: "shaping",
+    projectKey: null,
+    workspaceMountId: null,
+    traits: {},
+  };
+  const candidates = [
+    {
+      hostId: "local",
+      project: "Metis Studio",
+      cwd: "/repo/metis",
+      worktreePaths: ["/home/duskgrow/.metis/worktrees/metis/wt-abc"],
+    },
+  ];
+  assert.equal(
+    resolveSidebarWorkspaceKeyForWork({
+      hostId: "local",
+      work: targetWork,
+      mountCwd: null,
+      candidates,
+    }),
+    null,
+    "unbound work resolves to null -> 未绑定目录",
+  );
+  assert.equal(
+    resolveSidebarWorkspaceKeyForWork({
+      hostId: "local",
+      work: { ...targetWork, projectKey: "metis" },
+      mountCwd: "/repo/metis",
+      candidates,
+    }),
+    "local::metis studio",
+    "path-first matching resolves custom display name even when projectKey is folder basename",
+  );
+  assert.equal(
+    resolveSidebarWorkspaceKeyForWork({
+      hostId: "local",
+      work: targetWork,
+      mountCwd: "/home/duskgrow/.metis/worktrees/metis/wt-abc",
+      candidates,
+    }),
+    "local::metis studio",
+    "worktree path matches owning repository workspace bucket",
+  );
+  assert.equal(
+    resolveSidebarWorkspaceKeyForWork({
+      hostId: "local",
+      work: { ...targetWork, projectKey: "unregistered-app" },
+      mountCwd: "/repo/unregistered-app",
+      candidates,
+    }),
+    null,
+    "unregistered directory falls back to null so work stays visible in 未绑定目录 instead of vanishing",
+  );
+
+  // 2. Real Sidebar DOM transitions: unbound -> custom workspace -> unmounted -> unregistered fallback
+  const buildSnapshot = (
+    work: WorkRecordDto,
+    mountRootPath: string | null,
+  ): DesktopSnapshot => ({
+    ...baseSnap,
+    hosts: baseSnap.hosts.map((h) =>
+      h.id === "local"
+        ? {
+            ...h,
+            projects: ["Metis Studio"],
+            workspaceEntries: [
+              {
+                id: "ws-custom-studio",
+                project: "Metis Studio",
+                cwd: "/repo/metis",
+                isGitRepo: true,
+              },
+            ],
+          }
+        : h,
+    ),
+    workByNode: {
+      ...baseSnap.workByNode,
+      local: {
+        ...localWorkState,
+        works: [work],
+        bridge: {
+          ...localWorkState.bridge!,
+          connectedClusters: [],
+          standaloneWorks: [
+            {
+              work,
+              card: templateCard,
+              mount: mountRootPath
+                ? {
+                    id: work.workspaceMountId ?? "mnt_sidebar_1",
+                    driver: "git",
+                    rootPath: mountRootPath,
+                    config: {},
+                    createdAt: "2026-12-28T07:00:00.000Z",
+                  }
+                : null,
+              workspaceLabel: work.projectKey,
+              workspaces: work.projectKey ? [work.projectKey] : [],
+              subtaskProgress: { done: 0, total: 0 },
+              boundSessions: [],
+              activeSubagents: [],
+            },
+          ],
+          sessionBindings: {},
+        },
+      },
+    },
+  });
+
+  const createdWorkSessions: Array<{
+    workId: string;
+    cwd: string | null | undefined;
+    hostId: string | undefined;
+  }> = [];
+
+  const renderSidebarWith = async (
+    snap: DesktopSnapshot,
+    selectedId: WorkId | null = targetWork.id,
+  ) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(Sidebar, {
+              snapshot: snap,
+              canvasMode: "work_item",
+              selectedWorkId: selectedId,
+              defaultGroupBy: "project",
+              onSelectTab: () => {},
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+              onCreateSession: () => {},
+              onCreateWorkSession: (w, cwd, hostId) => {
+                createdWorkSessions.push({ workId: w.id, cwd, hostId });
+              },
+              onOpenSettings: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+  };
+
+  try {
+    // State A: Unbound -> rendered inside sidebar-unmounted-works-group
+    await renderSidebarWith(buildSnapshot(targetWork, null));
+    const unmountedGroupA = container.querySelector(
+      '[data-testid="sidebar-unmounted-works-group"]',
+    );
+    assert.ok(unmountedGroupA, "expected 未绑定目录 group for unbound work");
+    assert.ok(
+      unmountedGroupA!.querySelector(
+        `[data-testid="sidebar-work-row-${targetWork.id}"]`,
+      ),
+      "unbound work must appear inside 未绑定目录 group",
+    );
+
+    // State B: Mounted onto /repo/metis (whose Sidebar display name is "Metis Studio", even with projectKey="metis")
+    const mountedWork: WorkRecordDto = {
+      ...targetWork,
+      workspaceMountId: "mnt_sidebar_1",
+      projectKey: "metis",
+    };
+    await renderSidebarWith(buildSnapshot(mountedWork, "/repo/metis"));
+    assert.equal(
+      container.querySelector('[data-testid="sidebar-unmounted-works-group"]'),
+      null,
+      "未绑定目录 group must disappear once its only work moves into Metis Studio",
+    );
+    const movedRow = container.querySelector(
+      `[data-testid="sidebar-work-row-${targetWork.id}"]`,
+    );
+    assert.ok(
+      movedRow,
+      "mounted work must immediately render inside its matched workspace group",
+    );
+    const parentGroupText =
+      movedRow!.closest(".ws-tree-group")?.textContent ?? "";
+    assert.ok(
+      parentGroupText.includes("Metis Studio"),
+      `expected work row to live under Metis Studio group, got: ${parentGroupText}`,
+    );
+
+    // State C: Unmounted -> symmetrically returns to 未绑定目录
+    await renderSidebarWith(buildSnapshot(targetWork, null));
+    const unmountedGroupC = container.querySelector(
+      '[data-testid="sidebar-unmounted-works-group"]',
+    );
+    assert.ok(
+      unmountedGroupC?.querySelector(
+        `[data-testid="sidebar-work-row-${targetWork.id}"]`,
+      ),
+      "unmounted work must symmetrically return to 未绑定目录",
+    );
+
+    // State D: Mounted onto unregistered path (e.g. createWorkspace failed) -> anti-vanish fallback in 未绑定目录!
+    const unregisteredWork: WorkRecordDto = {
+      ...targetWork,
+      workspaceMountId: "mnt_sidebar_unreg",
+      projectKey: "unregistered-dir",
+    };
+    await renderSidebarWith(
+      buildSnapshot(unregisteredWork, "/repo/unregistered-dir"),
+    );
+    const unmountedGroupD = container.querySelector(
+      '[data-testid="sidebar-unmounted-works-group"]',
+    );
+    assert.ok(
+      unmountedGroupD?.querySelector(
+        `[data-testid="sidebar-work-row-${targetWork.id}"]`,
+      ),
+      "work mounted on an unregistered path MUST stay visible in 未绑定目录 instead of vanishing",
+    );
+
+    // State E (Review rework F2): Done work mounted on an unregistered path falls back into
+    // 未绑定目录 -> 已完成, and clicking its '+' button MUST forward mountCwd (not null)!
+    const doneUnregisteredWork: WorkRecordDto = {
+      ...unregisteredWork,
+      status: "done",
+    };
+    await renderSidebarWith(
+      buildSnapshot(doneUnregisteredWork, "/repo/unregistered-dir"),
+      null,
+    );
+    const unmountedGroupToggle = container.querySelector(
+      '[data-testid="sidebar-unmounted-works-toggle"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(
+      unmountedGroupToggle,
+      "expected 未绑定目录 group toggle for done fallback work",
+    );
+    if (unmountedGroupToggle!.getAttribute("aria-expanded") !== "true") {
+      await act(async () => {
+        unmountedGroupToggle!.click();
+        await Promise.resolve();
+      });
+    }
+    const doneUnmountedToggle = container.querySelector(
+      '[data-testid="sidebar-done-works-toggle-unmounted"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(
+      doneUnmountedToggle,
+      "expected 已完成 disclosure toggle under 未绑定目录 for done fallback work",
+    );
+    if (doneUnmountedToggle!.getAttribute("aria-expanded") !== "true") {
+      await act(async () => {
+        doneUnmountedToggle!.click();
+        await Promise.resolve();
+      });
+    }
+    const doneAddSessionBtn = container.querySelector(
+      `[data-testid="sidebar-done-works-list-unmounted"] [data-testid="sidebar-work-add-session-${targetWork.id}"]`,
+    ) as HTMLButtonElement | null;
+    assert.ok(
+      doneAddSessionBtn,
+      "expected '+' new-session button inside 未绑定目录 -> 已完成 row",
+    );
+    await act(async () => {
+      doneAddSessionBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(createdWorkSessions.length, 1);
+    assert.equal(createdWorkSessions[0]!.workId, targetWork.id);
+    assert.equal(
+      createdWorkSessions[0]!.cwd,
+      "/repo/unregistered-dir",
+      "doneUnmounted row must pass entry.mountCwd to onCreateWorkSession instead of null",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+
+  // 3. electron-work-actions mountWorkWorkspace hot-patches both works[] and bridge nodes immediately
+  const hotState = buildSnapshot(targetWork, null);
+  let emits = 0;
+  const fakeApi: ElectronDesktopApi = {
+    work: {
+      async mount(req) {
+        if (req.op === "unmount") {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              op: "unmount",
+              work: {
+                ...targetWork,
+                workspaceMountId: null,
+                projectKey: null,
+                revision: 3,
+              },
+              mount: null,
+              previousMountId: "mnt_hot",
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            op: "mount",
+            work: {
+              ...targetWork,
+              workspaceMountId: "mnt_hot",
+              projectKey: req.projectKey ?? "metis",
+              revision: 2,
+            },
+            mount: {
+              id: "mnt_hot",
+              driver: "git",
+              rootPath: req.rootPath ?? "/repo/metis",
+              config: {},
+              createdAt: "2026-12-28T07:00:00.000Z",
+            },
+          },
+        };
+      },
+    },
+  };
+  const actions = createElectronWorkActions(fakeApi, hotState, () => {
+    emits += 1;
+  });
+  const mRes = await actions.mountWorkWorkspace!("local", {
+    workId: targetWork.id,
+    op: "mount",
+    driver: "git",
+    rootPath: "/repo/metis",
+    projectKey: "Metis Studio",
+  });
+  assert.equal(mRes.ok, true);
+  assert.equal(hotState.workByNode?.local?.works?.[0]?.projectKey, "Metis Studio");
+  assert.equal(
+    hotState.workByNode?.local?.bridge?.standaloneWorks?.[0]?.work.projectKey,
+    "Metis Studio",
+  );
+  assert.equal(
+    hotState.workByNode?.local?.bridge?.standaloneWorks?.[0]?.mount?.rootPath,
+    "/repo/metis",
+  );
+  assert.ok(emits >= 1);
+
+  const uRes = await actions.mountWorkWorkspace!("local", {
+    workId: targetWork.id,
+    op: "unmount",
+  });
+  assert.equal(uRes.ok, true);
+  assert.equal(hotState.workByNode?.local?.works?.[0]?.projectKey, null);
+  assert.equal(
+    hotState.workByNode?.local?.bridge?.standaloneWorks?.[0]?.work.projectKey,
+    null,
+  );
+  assert.equal(
+    hotState.workByNode?.local?.bridge?.standaloneWorks?.[0]?.mount,
+    null,
+  );
+  assert.deepEqual(
+    hotState.workByNode?.local?.bridge?.standaloneWorks?.[0]?.workspaces,
+    [],
+  );
+
+  // 4. host-subscription-supervisor hotPatchBridgeWorks 0ms patches mount/unmount stream hints
+  const { hotPatchBridgeWorks } = await import(
+    "../renderer/bridge/host-subscription-supervisor.ts"
+  );
+  const initialBridge = buildSnapshot(targetWork, null).workByNode!.local!.bridge!;
+  const mountedStreamWork: WorkRecordDto = {
+    ...targetWork,
+    workspaceMountId: "mnt_stream_1",
+    projectKey: "Metis Studio",
+    revision: 4,
+  };
+  const patchedMounted = hotPatchBridgeWorks(
+    initialBridge,
+    new Map([[targetWork.id, mountedStreamWork]]),
+    new Map(),
+    new Map([
+      [
+        targetWork.id,
+        { op: "mount", mountId: "mnt_stream_1", rootPath: "/repo/metis" },
+      ],
+    ]),
+  );
+  assert.equal(
+    patchedMounted.standaloneWorks[0]?.work.projectKey,
+    "Metis Studio",
+  );
+  assert.equal(
+    patchedMounted.standaloneWorks[0]?.mount?.rootPath,
+    "/repo/metis",
+  );
+  assert.equal(
+    patchedMounted.standaloneWorks[0]?.workspaceLabel,
+    "Metis Studio",
+  );
+  assert.ok(
+    patchedMounted.standaloneWorks[0]?.workspaces.includes("Metis Studio"),
+  );
+
+  const unmountedStreamWork: WorkRecordDto = {
+    ...mountedStreamWork,
+    workspaceMountId: null,
+    projectKey: null,
+    revision: 5,
+  };
+  const patchedUnmounted = hotPatchBridgeWorks(
+    patchedMounted,
+    new Map([[targetWork.id, unmountedStreamWork]]),
+    new Map(),
+    new Map([[targetWork.id, { op: "unmount" }]]),
+  );
+  assert.equal(patchedUnmounted.standaloneWorks[0]?.work.projectKey, null);
+  assert.equal(patchedUnmounted.standaloneWorks[0]?.mount, null);
+  assert.equal(patchedUnmounted.standaloneWorks[0]?.workspaceLabel, null);
+  assert.deepEqual(patchedUnmounted.standaloneWorks[0]?.workspaces, []);
 });
 

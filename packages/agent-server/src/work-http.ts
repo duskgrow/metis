@@ -5608,11 +5608,19 @@ export class MetisWorkService {
     const actor = optStr(req.actor) ?? 'human'
 
     if (req.op === 'unmount') {
-      const res = kernel.unmountWorkspace(workId, { actor })
+      const res = kernel.unmountWorkspace(workId, { actor, clearProjectKey: true })
+      const enriched = this.enrichWorkRecord(kernel, res.work)
+      this.eventBus.publish({
+        kind: 'work_upserted',
+        workId: enriched.id,
+        projectKey: enriched.projectKey,
+        work: enriched,
+        payload: { op: 'unmount', previousMountId: res.previousMountId },
+      })
       return {
         ok: true,
         op: 'unmount',
-        work: res.work,
+        work: enriched,
         mount: null,
         previousMountId: res.previousMountId,
       }
@@ -5621,7 +5629,7 @@ export class MetisWorkService {
     // Verify work exists before filesystem path validation
     kernel.requireWork(workId)
 
-    const driver: WorkWorkspaceDriverKind = req.driver ?? 'folder'
+    let driver: WorkWorkspaceDriverKind = req.driver ?? 'folder'
     let rootPath = ''
     if (driver !== 'null') {
       const rawPath = typeof req.rootPath === 'string' ? req.rootPath.trim() : ''
@@ -5632,19 +5640,49 @@ export class MetisWorkService {
         )
       }
       rootPath = this.assertSafeMountPath(rawPath, kernel)
+      if (req.driver === undefined || req.driver === 'git') {
+        const logicalWs = await this.leaseCoordinator.resolveLogicalWorkspace(rootPath)
+        if (logicalWs.driver === 'git') {
+          rootPath = this.assertSafeMountPath(logicalWs.rootPath, kernel)
+          if (req.driver === undefined) {
+            driver = 'git'
+          }
+        }
+      }
     }
+
+    const explicitProjectKey =
+      driver !== 'null'
+        ? typeof req.projectKey === 'string' && req.projectKey.trim().length > 0
+          ? req.projectKey.trim()
+          : deriveWorkspaceLabelFromCwd(rootPath)
+        : undefined
 
     const res = await kernel.mountWorkspace(workId, {
       driver,
       rootPath,
       isolated: req.isolated === true,
       actor,
+      ...(driver !== 'null' ? { projectKey: explicitProjectKey } : {}),
+    })
+
+    const enriched = this.enrichWorkRecord(kernel, res.work)
+    this.eventBus.publish({
+      kind: 'work_upserted',
+      workId: enriched.id,
+      projectKey: enriched.projectKey,
+      work: enriched,
+      payload: {
+        op: 'mount',
+        mountId: res.mount.id,
+        rootPath: res.mount.rootPath,
+      },
     })
 
     return {
       ok: true,
       op: 'mount',
-      work: res.work,
+      work: enriched,
       mount: res.mount,
       handle: res.handle,
     }
@@ -7007,10 +7045,30 @@ export class MetisWorkService {
           }
         }
 
+        const effectiveDispatchedProjectKey =
+          (typeof req.projectKey === 'string' && req.projectKey.trim().length > 0
+            ? req.projectKey.trim()
+            : null) ??
+          (existing.projectKey && existing.projectKey.trim().length > 0
+            ? existing.projectKey.trim()
+            : null) ??
+          deriveWorkspaceLabelFromCwd(logicalWorkspace.rootPath)
+        if (
+          effectiveDispatchedProjectKey &&
+          Object.prototype.hasOwnProperty.call(nextTraits, 'workspaces') &&
+          (effectiveDispatchedProjectKey !== existing.projectKey ||
+            (Array.isArray(nextTraits.workspaces) && nextTraits.workspaces.length === 0))
+        ) {
+          delete nextTraits.workspaces
+          traitsChanged = true
+        }
+
         committedWork = kernel.repo.updateWork(existing.id, {
           workspaceMountId: existing.workspaceMountId ?? committedMount.id,
           status: nextStatus,
-          ...(req.projectKey !== undefined ? { projectKey: req.projectKey } : {}),
+          ...(effectiveDispatchedProjectKey !== existing.projectKey
+            ? { projectKey: effectiveDispatchedProjectKey }
+            : {}),
           ...(typeof req.summary === 'string' ? { summary: req.summary } : {}),
           ...(typeof req.livingSpec === 'string' ? { livingSpec: req.livingSpec } : {}),
           ...(req.acceptance !== undefined ? { acceptance: req.acceptance } : {}),
@@ -8357,7 +8415,7 @@ function deriveWorkspaceLabelFromCwd(cwd: string | undefined): string | null {
 function deriveWorkspaceLabelForWork(
   work: Work,
   mount: WorkMountDto | null,
-  session?: HostSessionSummary,
+  _session?: HostSessionSummary,
 ): string | null {
   if (work.projectKey && work.projectKey.trim().length > 0) {
     return work.projectKey.trim()
@@ -8371,13 +8429,13 @@ function deriveWorkspaceLabelForWork(
     )
     if (first) return first.trim()
   }
-  return deriveWorkspaceLabelFromCwd(session?.cwd)
+  return null
 }
 
 function deriveWorkspacesListForWork(
   work: Work,
   mount: WorkMountDto | null,
-  session?: HostSessionSummary,
+  _session?: HostSessionSummary,
 ): readonly string[] {
   const set = new Set<string>()
   if (work.projectKey && work.projectKey.trim().length > 0) {
@@ -8393,10 +8451,6 @@ function deriveWorkspacesListForWork(
         set.add(item.trim())
       }
     }
-  }
-  if (set.size === 0 && session?.cwd) {
-    const label = deriveWorkspaceLabelFromCwd(session.cwd)
-    if (label) set.add(label)
   }
   return [...set]
 }
@@ -9588,6 +9642,11 @@ export function createWorkFetchHandler(
           workId,
           driver,
           rootPath: typeof body.rootPath === 'string' ? body.rootPath : undefined,
+          ...(body.projectKey === null
+            ? { projectKey: null }
+            : typeof body.projectKey === 'string'
+              ? { projectKey: body.projectKey }
+              : {}),
           isolated: body.isolated === true,
           actor: optStr(body.actor),
         }

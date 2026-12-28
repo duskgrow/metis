@@ -1502,6 +1502,11 @@ async function dispatchWork(
         workId,
         ...(driver ? { driver } : {}),
         ...(strTrim(p, "rootPath") ? { rootPath: strTrim(p, "rootPath") } : {}),
+        ...(p.projectKey === null
+          ? { projectKey: null }
+          : strTrim(p, "projectKey")
+            ? { projectKey: strTrim(p, "projectKey") }
+            : {}),
         ...(typeof p.isolated === "boolean" ? { isolated: p.isolated } : {}),
         ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
       };

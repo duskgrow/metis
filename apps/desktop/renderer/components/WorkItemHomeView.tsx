@@ -33,9 +33,11 @@ import type { WorkRunKind } from "@metis/protocol/work";
 import { useMetisBridge } from "../bridge/context";
 import { useRegisterOverlay } from "../keyboard/context";
 import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
-import type {
-  OpenFileReferenceOptions,
-  ParsedFileReference,
+import {
+  isInternalMetisControlCwd,
+  sameWorkspacePath,
+  type OpenFileReferenceOptions,
+  type ParsedFileReference,
 } from "../bridge/path-utils";
 import type {
   SessionItem,
@@ -47,6 +49,7 @@ import type {
   WorkDetailResponse,
   WorkEdgeDto,
   WorkEdgeKind,
+  WorkExecutionLeaseDto,
   WorkGlassBoxCardDto,
   WorkId,
   WorkRecordDto,
@@ -159,6 +162,38 @@ const LEASE_STATUS_LABEL: Readonly<Record<string, string>> = {
   released: "已释放",
   orphaned: "待回收",
 };
+
+export function isBoundSessionCwdMismatched(
+  session: SessionItem | undefined,
+  linkedCwd: string | null,
+  leases: readonly WorkExecutionLeaseDto[] | undefined,
+  currentMountId?: string | null,
+): boolean {
+  const targetCwd = linkedCwd?.trim();
+  const sessionCwd = session?.cwd?.trim();
+  if (!targetCwd || !sessionCwd) return false;
+  if (sameWorkspacePath(sessionCwd, targetCwd)) return false;
+  if (
+    session?.mainRepoRoot &&
+    sameWorkspacePath(session.mainRepoRoot, targetCwd)
+  ) {
+    return false;
+  }
+  if (session?.repoRoot && sameWorkspacePath(session.repoRoot, targetCwd)) {
+    return false;
+  }
+  if (
+    leases?.some(
+      (lease) =>
+        lease.checkoutPath?.trim() &&
+        (!currentMountId || lease.mountId === currentMountId) &&
+        sameWorkspacePath(lease.checkoutPath, sessionCwd),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function WorkItemHomeView({
   nodeId,
@@ -421,24 +456,49 @@ export function WorkItemHomeView({
 
   const workspaces = useMemo(() => {
     const list: string[] = [];
-    for (const ws of bridgeNode?.workspaces ?? []) {
-      if (ws.trim() && !list.includes(ws.trim())) list.push(ws.trim());
-    }
     if (work) {
       for (const ws of extractWorkWorkspaces(work)) {
         if (!list.includes(ws)) list.push(ws);
       }
     }
+    const detailAuthoritativelyUnbound =
+      detail?.work.id === workId &&
+      !detail.mount &&
+      !detail.work.workspaceMountId &&
+      !detail.work.projectKey?.trim();
+    if (!detailAuthoritativelyUnbound) {
+      for (const ws of bridgeNode?.workspaces ?? []) {
+        if (ws.trim() && !list.includes(ws.trim())) list.push(ws.trim());
+      }
+    }
     return list;
-  }, [bridgeNode?.workspaces, work]);
+  }, [
+    bridgeNode?.workspaces,
+    detail?.mount,
+    detail?.work.id,
+    detail?.work.projectKey,
+    detail?.work.workspaceMountId,
+    work,
+    workId,
+  ]);
 
   const effectiveWorkCwd = useMemo(() => {
     const direct = detail?.linkedCwd?.trim() || detail?.mount?.rootPath?.trim();
-    if (direct) return direct;
-    const leasePath = (detail?.leases ?? work?.activeLeases ?? []).find(
-      (l) => l.status === "active" && l.checkoutPath?.trim(),
-    )?.checkoutPath?.trim();
-    if (leasePath) return leasePath;
+    if (direct && !isInternalMetisControlCwd(direct)) return direct;
+    const activeMountId =
+      detail?.work.id === workId
+        ? (detail.mount?.id ?? detail.work.workspaceMountId ?? null)
+        : (detail?.mount?.id ?? work?.workspaceMountId ?? null);
+    if (activeMountId) {
+      const leasePath = (detail?.leases ?? work?.activeLeases ?? []).find(
+        (l) =>
+          l.status === "active" &&
+          l.mountId === activeMountId &&
+          l.checkoutPath?.trim() &&
+          !isInternalMetisControlCwd(l.checkoutPath),
+      )?.checkoutPath?.trim();
+      if (leasePath) return leasePath;
+    }
     const candidates = [
       ...(work?.projectKey?.trim() ? [work.projectKey.trim()] : []),
       ...workspaces,
@@ -449,44 +509,30 @@ export function WorkItemHomeView({
         candidate.startsWith("~") ||
         /^[A-Za-z]:[\\/]/.test(candidate)
       ) {
-        return candidate;
+        if (!isInternalMetisControlCwd(candidate)) return candidate;
+        continue;
       }
       const matched = hostWorkspaces.find(
         (ws) =>
           ws.project.toLowerCase() === candidate.toLowerCase() ||
-          ws.cwd === candidate,
+          sameWorkspacePath(ws.cwd, candidate),
       );
-      if (matched?.cwd?.trim()) return matched.cwd.trim();
-    }
-    const boundIds = new Set<string>();
-    for (const s of bridgeNode?.boundSessions ?? []) boundIds.add(s.sessionId);
-    if (bridgeData?.sessionBindings) {
-      for (const [sid, wid] of Object.entries(bridgeData.sessionBindings)) {
-        if (wid === workId) boundIds.add(sid);
-      }
-    }
-    for (const s of sessions) {
-      if (
-        !s.archived &&
-        s.hostId === nodeId &&
-        (boundIds.has(s.id) || s.pendingWorkId === workId) &&
-        s.cwd?.trim()
-      ) {
-        return s.cwd.trim();
+      if (matched?.cwd?.trim() && !isInternalMetisControlCwd(matched.cwd)) {
+        return matched.cwd.trim();
       }
     }
     return undefined;
   }, [
-    bridgeData?.sessionBindings,
-    bridgeNode?.boundSessions,
     detail?.leases,
     detail?.linkedCwd,
+    detail?.mount?.id,
     detail?.mount?.rootPath,
+    detail?.work.id,
+    detail?.work.workspaceMountId,
     hostWorkspaces,
-    nodeId,
-    sessions,
     work?.activeLeases,
     work?.projectKey,
+    work?.workspaceMountId,
     workId,
     workspaces,
   ]);
@@ -500,8 +546,8 @@ export function WorkItemHomeView({
       return driver === "git" || driver === "git_worktree";
     }
     if (effectiveWorkCwd) {
-      const matchedWs = hostWorkspaces.find(
-        (ws) => ws.cwd === effectiveWorkCwd,
+      const matchedWs = hostWorkspaces.find((ws) =>
+        sameWorkspacePath(ws.cwd, effectiveWorkCwd),
       );
       if (matchedWs) return matchedWs.isGitRepo === true;
     }
@@ -763,6 +809,7 @@ export function WorkItemHomeView({
   }, [mergedEdges, workId]);
 
   const neighborhoodWorks = useMemo(() => {
+    const currentProjectKey = work?.projectKey?.trim() || workspaces[0] || null;
     const map = new Map<
       WorkId,
       {
@@ -777,7 +824,10 @@ export function WorkItemHomeView({
         id: record.id,
         title: record.title,
         status: record.status,
-        projectKey: record.projectKey,
+        projectKey:
+          id === workId
+            ? (work?.projectKey ?? record.projectKey ?? currentProjectKey)
+            : record.projectKey,
       });
     }
     for (const e of mergedEdges) {
@@ -793,7 +843,7 @@ export function WorkItemHomeView({
       }
     }
     return [...map.values()];
-  }, [mergedEdges, work?.projectKey, worksById]);
+  }, [mergedEdges, work?.projectKey, workId, worksById, workspaces]);
 
   const hasNeighborhoodEdges = useMemo(
     () => mergedEdges.some((e) => e.fromId === workId || e.toId === workId),
@@ -1187,26 +1237,42 @@ export function WorkItemHomeView({
     const clean = rootPath.trim();
     if (!work || !clean || !bridge.mountWorkWorkspace || busyAction) return;
     const targetNodeId = nodeIdRef.current;
-    const matchedWs = hostWorkspaces.find((ws) => ws.cwd === clean);
-    const detectedDriver: "git" | "folder" =
-      explicitDriver ?? (matchedWs?.isGitRepo ? "git" : "folder");
+    const matchedWs = hostWorkspaces.find((ws) =>
+      sameWorkspacePath(ws.cwd, clean),
+    );
+    const detectedDriver: "git" | "folder" | undefined =
+      explicitDriver ??
+      (matchedWs ? (matchedWs.isGitRepo ? "git" : "folder") : undefined);
     setBusyAction("mount");
     setError(null);
     try {
       const res = await bridge.mountWorkWorkspace(targetNodeId, {
         workId: work.id,
         op: "mount",
-        driver: detectedDriver,
+        ...(detectedDriver ? { driver: detectedDriver } : {}),
         rootPath: clean,
+        ...(matchedWs?.project ? { projectKey: matchedWs.project } : {}),
       });
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!res.ok) {
         setError(res.error ?? "关联目录失败");
         return;
       }
+      const mountedRootPath = res.result?.mount?.rootPath?.trim() || clean;
+      const alreadyRegistered =
+        Boolean(matchedWs) ||
+        hostWorkspaces.some((ws) =>
+          sameWorkspacePath(ws.cwd, mountedRootPath),
+        );
+      if (!alreadyRegistered && typeof bridge.createWorkspace === "function") {
+        await bridge
+          .createWorkspace(targetNodeId, mountedRootPath)
+          .catch(() => null);
+      }
+      if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       setMountPickerOpen(false);
       setMountPathInput("");
-      setNotice(`已关联目录：${clean}`);
+      setNotice(`已关联目录：${mountedRootPath}`);
       await loadDetail({ silent: true });
       await onUpdated?.();
     } finally {
@@ -1259,13 +1325,18 @@ export function WorkItemHomeView({
     const targetRoleId = opts?.roleId ?? "orchestrator";
     const useIsolated =
       opts?.isolation === "isolated" || opts?.createWorktree === true;
+    const matchedDispatchWs = hostWorkspaces.find((ws) =>
+      sameWorkspacePath(ws.cwd, targetCwd),
+    );
+    const dispatchProjectKey =
+      work.projectKey?.trim() || matchedDispatchWs?.project || undefined;
     setBusyAction("dispatch");
     setError(null);
     try {
       const res = await bridge.dispatchWork(targetNodeId, {
         workId: work.id,
         title: work.title,
-        projectKey: work.projectKey,
+        ...(dispatchProjectKey ? { projectKey: dispatchProjectKey } : {}),
         cwd: targetCwd,
         roleId: targetRoleId,
         isolation: useIsolated ? "isolated" : "in_place",
@@ -1443,7 +1514,8 @@ export function WorkItemHomeView({
       const matchedWs =
         hostWorkspaces.find(
           (ws) =>
-            (detail?.linkedCwd && ws.cwd === detail.linkedCwd) ||
+            (detail?.linkedCwd &&
+              sameWorkspacePath(ws.cwd, detail.linkedCwd)) ||
             (work.projectKey &&
               ws.project.toLowerCase() === work.projectKey.toLowerCase()),
         ) ?? hostWorkspaces[0];
@@ -1530,7 +1602,11 @@ export function WorkItemHomeView({
   const childrenWorks = detail?.children ?? [];
   const acceptanceChecks =
     detail?.acceptanceChecks ?? card?.l2.acceptanceChecks;
-  const linkedCwd = detail?.linkedCwd ?? detail?.mount?.rootPath ?? null;
+  const rawLinkedCwd = detail?.linkedCwd ?? detail?.mount?.rootPath ?? null;
+  const linkedCwd =
+    rawLinkedCwd && !isInternalMetisControlCwd(rawLinkedCwd)
+      ? rawLinkedCwd
+      : null;
   const runsCount = detail?.runs.length ?? 0;
 
   const worktreeCtx = useMemo(
@@ -2316,50 +2392,94 @@ export function WorkItemHomeView({
 
                   {topLevelBoundSessions.length > 0 ? (
                     <div className="wk-rail-session-stack">
-                      {topLevelBoundSessions.map((s, idx) => (
-                        <div key={s.sessionId} className="wk-rail-session-row">
-                          <button
-                            type="button"
-                            className={`bridge-session-link ${
-                              idx === 0
-                                ? "wk-session-primary-btn"
-                                : "wk-session-secondary-btn"
-                            }`}
-                            onClick={() => openSession(s.sessionId)}
-                          >
-                            <div className="wk-session-btn-copy">
-                              <strong className="wk-session-btn-title">
-                                <span
-                                  className={`bridge-session-dot is-${s.status}`}
-                                />
-                                <span>{s.title}</span>
-                              </strong>
-                              <span className="wk-session-btn-meta">
-                                <span
-                                  className={`wk-role-badge${
-                                    s.isReadOnly ? " is-readonly" : " is-write"
-                                  }`}
-                                  data-testid={`work-home-session-role-${s.sessionId}`}
-                                >
-                                  {s.roleLabel}
-                                </span>
-                                {s.model ? ` · ${s.model}` : ""}
-                              </span>
+                      {topLevelBoundSessions.map((s, idx) => {
+                        const cwdMismatched = isBoundSessionCwdMismatched(
+                          s.session,
+                          linkedCwd,
+                          detail?.leases ?? work?.activeLeases,
+                          detail?.mount?.id,
+                        );
+                        return (
+                          <div key={s.sessionId} className="wk-rail-session-item">
+                            <div className="wk-rail-session-row">
+                              <button
+                                type="button"
+                                className={`bridge-session-link ${
+                                  idx === 0
+                                    ? "wk-session-primary-btn"
+                                    : "wk-session-secondary-btn"
+                                }`}
+                                onClick={() => openSession(s.sessionId)}
+                              >
+                                <div className="wk-session-btn-copy">
+                                  <strong className="wk-session-btn-title">
+                                    <span
+                                      className={`bridge-session-dot is-${s.status}`}
+                                    />
+                                    <span>{s.title}</span>
+                                  </strong>
+                                  <span className="wk-session-btn-meta">
+                                    <span
+                                      className={`wk-role-badge${
+                                        s.isReadOnly ? " is-readonly" : " is-write"
+                                      }`}
+                                      data-testid={`work-home-session-role-${s.sessionId}`}
+                                    >
+                                      {s.roleLabel}
+                                    </span>
+                                    {s.model ? ` · ${s.model}` : ""}
+                                  </span>
+                                </div>
+                                <span className="wk-session-go">进入 →</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="work-icon-btn"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleUnbindSession(s.sessionId)
+                                }
+                                aria-label="解除对话关联"
+                                title="解除对话关联"
+                              >
+                                <Unlink size={12} />
+                              </button>
                             </div>
-                            <span className="wk-session-go">进入 →</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="work-icon-btn"
-                            disabled={isBusy}
-                            onClick={() => void handleUnbindSession(s.sessionId)}
-                            aria-label="解除对话关联"
-                            title="解除对话关联"
-                          >
-                            <Unlink size={12} />
-                          </button>
-                        </div>
-                      ))}
+                            {cwdMismatched && (
+                              <div
+                                className="wk-session-cwd-mismatch"
+                                data-testid={`work-home-session-cwd-mismatch-${s.sessionId}`}
+                              >
+                                <span
+                                  className="wk-session-cwd-mismatch-text"
+                                  title={s.session?.cwd}
+                                >
+                                  {isInternalMetisControlCwd(s.session?.cwd)
+                                    ? "该对话启动于绑定前的临时目录"
+                                    : `该对话运行于其他目录（${s.session?.cwd}）`}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="work-btn work-btn-xs work-btn-secondary wk-session-cwd-relay-btn"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleCreateBoundSession(
+                                      s.roleId ?? recommendedRoleId,
+                                    )
+                                  }
+                                  data-testid={`work-home-session-relay-new-${s.sessionId}`}
+                                >
+                                  <MessageSquarePlus
+                                    size={11}
+                                    aria-hidden="true"
+                                  />
+                                  <span>在新目录新建接力对话</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="work-muted-hint">

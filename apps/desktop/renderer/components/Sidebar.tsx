@@ -184,6 +184,65 @@ export function partitionIndependentSessions(
   return { visible, older, autoExpandOlder };
 }
 
+export interface SidebarWorkspaceMatchCandidate {
+  readonly hostId: string;
+  readonly project: string;
+  readonly cwd?: string;
+  readonly worktreePaths?: readonly string[];
+}
+
+export function resolveSidebarWorkspaceKeyForWork(opts: {
+  readonly hostId: string;
+  readonly work: WorkRecordDto;
+  readonly mountCwd?: string | null;
+  readonly bridgeWorkspaces?: readonly string[];
+  readonly candidates: readonly SidebarWorkspaceMatchCandidate[];
+}): string | null {
+  const { hostId, work, mountCwd, bridgeWorkspaces, candidates } = opts;
+  const hostCandidates = candidates.filter((c) => c.hostId === hostId);
+  if (hostCandidates.length === 0) return null;
+
+  // 1. Path-first match: prefer canonical mountCwd against registered workspace cwd or linked worktrees.
+  const cleanMountCwd = mountCwd?.trim() || "";
+  if (cleanMountCwd) {
+    for (const candidate of hostCandidates) {
+      if (candidate.cwd && sameWorkspacePath(candidate.cwd, cleanMountCwd)) {
+        return `${hostId}::${candidate.project.toLowerCase()}`;
+      }
+      if (
+        candidate.worktreePaths?.some((wtPath) =>
+          sameWorkspacePath(wtPath, cleanMountCwd),
+        )
+      ) {
+        return `${hostId}::${candidate.project.toLowerCase()}`;
+      }
+    }
+  }
+
+  // 2. Name match: fall back to work projectKey / traits.workspaces / bridge workspaces.
+  const candidateKeys = new Set(
+    hostCandidates.map((c) => `${hostId}::${c.project.toLowerCase()}`),
+  );
+  const candidateNames = new Set<string>();
+  for (const name of extractWorkWorkspaces(work)) {
+    const trimmed = name.trim();
+    if (trimmed) candidateNames.add(trimmed);
+  }
+  for (const name of bridgeWorkspaces ?? []) {
+    const trimmed = name.trim();
+    if (trimmed) candidateNames.add(trimmed);
+  }
+  for (const name of candidateNames) {
+    const key = `${hostId}::${name.toLowerCase()}`;
+    if (candidateKeys.has(key)) {
+      return key;
+    }
+  }
+
+  // 3. Anti-vanish fallback: unmatched works always stay visible under 「未绑定目录」.
+  return null;
+}
+
 function getLiveStripPriority(status: SessionItem["status"]): number {
   if (status === "approval") return 0;
   if (status === "question") return 1;
@@ -2216,19 +2275,66 @@ export function Sidebar({
       const hostRootSessions = activeForest.rootSessions.filter(
         (s) => !s.archived && s.hostId === host.id,
       );
+      const mountByWorkId = new Map<WorkId, string | null>();
+      const bridgeWorkspacesByWorkId = new Map<WorkId, readonly string[]>();
+      if (hostState.bridge) {
+        for (const c of hostState.bridge.connectedClusters) {
+          for (const n of c.nodes) {
+            mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+            bridgeWorkspacesByWorkId.set(n.work.id, n.workspaces ?? []);
+          }
+        }
+        for (const n of hostState.bridge.standaloneWorks) {
+          mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+          bridgeWorkspacesByWorkId.set(n.work.id, n.workspaces ?? []);
+        }
+      }
+      const mainEntries = filterMainWorkspaceEntries(
+        host,
+        snapshot.worktreesByRepo,
+      );
+      const hostCandidates: SidebarWorkspaceMatchCandidate[] =
+        mainEntries.length > 0
+          ? mainEntries.map((entry) => {
+              const bucket = entry.cwd
+                ? snapshot.worktreesByRepo[workspaceGitKey(host.id, entry.cwd)]
+                : undefined;
+              return {
+                hostId: host.id,
+                project: entry.project,
+                cwd: entry.cwd,
+                worktreePaths: bucket?.worktrees.map((wt) => wt.path),
+              };
+            })
+          : host.workspaceEntries === undefined
+            ? host.projects.map((project) => ({
+                hostId: host.id,
+                project,
+              }))
+            : [];
+
       for (const work of collectHostWorkMap(hostState).values()) {
         if (work.status === "composted" || work.status === "superseded") {
           continue;
         }
+        const mountCwd = mountByWorkId.get(work.id) ?? null;
+        const bridgeWorkspaces = bridgeWorkspacesByWorkId.get(work.id);
+        const resolvedWsKey = resolveSidebarWorkspaceKeyForWork({
+          hostId: host.id,
+          work,
+          mountCwd,
+          bridgeWorkspaces,
+          candidates: hostCandidates,
+        });
+        if (!resolvedWsKey) continue;
         const workspaces = extractWorkWorkspaces(work);
-        if (workspaces.length === 0) continue;
         const boundMatch = hostRootSessions.some(
           (s) => effectiveWorkBinding(s, bindings) === work.id,
         );
         const workHay =
-          `${work.title} ${work.summary} ${WORK_STATUS_LABEL[work.status]} ${workspaces.join(" ")}`.toLowerCase();
+          `${work.title} ${work.summary} ${WORK_STATUS_LABEL[work.status]} ${workspaces.join(" ")} ${(bridgeWorkspaces ?? []).join(" ")} ${mountCwd ?? ""}`.toLowerCase();
         if (workHay.includes(q) || boundMatch) {
-          keys.add(`${host.id}::${workspaces[0]!.toLowerCase()}`);
+          keys.add(resolvedWsKey);
         }
       }
     }
@@ -2237,6 +2343,7 @@ export function Sidebar({
     activeForest.rootSessions,
     scopedHosts,
     snapshot.workByNode,
+    snapshot.worktreesByRepo,
     trimmedFilterQuery,
   ]);
 
@@ -2285,6 +2392,7 @@ export function Sidebar({
       readonly hostName: string;
       readonly hostOffline: boolean;
       readonly work: WorkRecordDto;
+      readonly mountCwd: string | null;
       readonly boundSessions: SessionItem[];
       readonly searchMatchedSelf: boolean;
     }> = [];
@@ -2316,8 +2424,31 @@ export function Sidebar({
         return b.work.updatedAt.localeCompare(a.work.updatedAt);
       });
 
-    const renderedWsKeys = new Set(
-      projectTree.map((ws) => `${ws.hostId}::${ws.project.toLowerCase()}`),
+    const renderedWsCandidates: SidebarWorkspaceMatchCandidate[] =
+      projectTree.map((ws) => {
+        const wtPaths = new Set<string>();
+        for (const wt of ws.worktrees) {
+          if (wt.worktree.path) wtPaths.add(wt.worktree.path);
+        }
+        if (ws.cwd) {
+          const bucket =
+            snapshot.worktreesByRepo[workspaceGitKey(ws.hostId, ws.cwd)];
+          for (const wt of bucket?.worktrees ?? []) {
+            if (wt.path) wtPaths.add(wt.path);
+          }
+        }
+        return {
+          hostId: ws.hostId,
+          project: ws.project,
+          cwd: ws.cwd,
+          worktreePaths: wtPaths.size > 0 ? [...wtPaths] : undefined,
+        };
+      });
+    const renderedProjectByKey = new Map<string, string>(
+      projectTree.map((ws) => [
+        `${ws.hostId}::${ws.project.toLowerCase()}`,
+        ws.project,
+      ]),
     );
 
     for (const host of scopedHosts) {
@@ -2332,14 +2463,17 @@ export function Sidebar({
       const renderedWorkIds = new Set<WorkId>();
 
       const mountByWorkId = new Map<WorkId, string | null>();
+      const bridgeWorkspacesByWorkId = new Map<WorkId, readonly string[]>();
       if (hostState.bridge) {
         for (const c of hostState.bridge.connectedClusters) {
           for (const n of c.nodes) {
             mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+            bridgeWorkspacesByWorkId.set(n.work.id, n.workspaces ?? []);
           }
         }
         for (const n of hostState.bridge.standaloneWorks) {
           mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+          bridgeWorkspacesByWorkId.set(n.work.id, n.workspaces ?? []);
         }
       }
 
@@ -2358,6 +2492,15 @@ export function Sidebar({
           continue;
         }
         const workspaces = extractWorkWorkspaces(work);
+        const mountCwd = mountByWorkId.get(work.id) ?? null;
+        const bridgeWorkspaces = bridgeWorkspacesByWorkId.get(work.id);
+        const primaryWsKey = resolveSidebarWorkspaceKeyForWork({
+          hostId: host.id,
+          work,
+          mountCwd,
+          bridgeWorkspaces,
+          candidates: renderedWsCandidates,
+        });
         const persistedBound = hostSessions.filter(
           (s) => effectiveWorkBinding(s, bindings) === work.id,
         );
@@ -2370,7 +2513,17 @@ export function Sidebar({
           const boundMatch = persistedBound.length > 0;
           const workOwnHay =
             `${work.title} ${work.summary} ${WORK_STATUS_LABEL[work.status]}`.toLowerCase();
-          const workWsHay = workspaces.join(" ").toLowerCase();
+          const matchedProjectLabel = primaryWsKey
+            ? (renderedProjectByKey.get(primaryWsKey) ?? "")
+            : "";
+          const workWsHay = [
+            ...workspaces,
+            ...(bridgeWorkspaces ?? []),
+            ...(mountCwd ? [mountCwd] : []),
+            ...(matchedProjectLabel ? [matchedProjectLabel] : []),
+          ]
+            .join(" ")
+            .toLowerCase();
           if (
             !workOwnHay.includes(needle) &&
             !workWsHay.includes(needle) &&
@@ -2382,27 +2535,25 @@ export function Sidebar({
             workOwnHay.includes(needle) ||
             persistedBound.some((s) => sessionMatchesSpecific(s, needle));
         }
-        if (workspaces.length === 0) {
+        if (!primaryWsKey) {
           renderedWorkIds.add(work.id);
           unmountedWorks.push({
             hostId: host.id,
             hostName: host.name,
             hostOffline: offlineHosts.has(host.id),
             work,
+            mountCwd,
             boundSessions,
             searchMatchedSelf,
           });
           continue;
         }
-        const primaryWsKey = `${host.id}::${workspaces[0]!.toLowerCase()}`;
-        if (renderedWsKeys.has(primaryWsKey)) {
-          renderedWorkIds.add(work.id);
-        }
+        renderedWorkIds.add(work.id);
         const bucket = worksByHostAndWs.get(primaryWsKey) ?? [];
         bucket.push({
           work,
           workspaces,
-          mountCwd: mountByWorkId.get(work.id) ?? null,
+          mountCwd,
           boundSessions,
           searchMatchedSelf,
         });
@@ -2442,6 +2593,7 @@ export function Sidebar({
     projectTree,
     scopedHosts,
     snapshot.workByNode,
+    snapshot.worktreesByRepo,
     trimmedFilterQuery,
     visibleDraftSession,
   ]);
@@ -6868,6 +7020,7 @@ export function Sidebar({
                           work: entry.work,
                           hostId: entry.hostId,
                           hostOffline: entry.hostOffline,
+                          mountCwd: entry.mountCwd,
                           boundSessions: entry.boundSessions,
                         }),
                       )}
@@ -6913,6 +7066,7 @@ export function Sidebar({
                                   work: entry.work,
                                   hostId: entry.hostId,
                                   hostOffline: entry.hostOffline,
+                                  mountCwd: entry.mountCwd,
                                   boundSessions: entry.boundSessions,
                                 }),
                               )}

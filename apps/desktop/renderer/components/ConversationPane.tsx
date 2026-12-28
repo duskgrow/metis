@@ -52,6 +52,7 @@ import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
 import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
 import { isHostConnecting } from "./host-status-utils";
 import {
+  isInternalMetisControlCwd,
   resolveUniqueWorkspaceFilePath,
   sameWorkspacePath,
   workspaceGitKey,
@@ -1839,14 +1840,77 @@ export function ConversationPane({
       emitInfoToast("已取消事项关联");
     }
   }, [session?.isDraft, sessionId, sessionHostId, onUnbindFromWork, bridge]);
+  const linkedWorkMountCwd = useMemo(() => {
+    if (!effectiveLinkedWork?.workspaceMountId) return "";
+    const workBridge = nodeWorkState?.bridge;
+    if (workBridge) {
+      const findMount = (
+        nodes: readonly {
+          readonly work: WorkRecordDto;
+          readonly mount?: {
+            readonly id: string;
+            readonly driver: string;
+            readonly rootPath: string;
+          } | null;
+        }[],
+      ): string => {
+        for (const node of nodes) {
+          if (node.work.id !== effectiveLinkedWork.id) continue;
+          if (
+            node.mount &&
+            node.mount.driver !== "null" &&
+            node.mount.id === effectiveLinkedWork.workspaceMountId
+          ) {
+            const root = node.mount.rootPath?.trim() ?? "";
+            if (root && !isInternalMetisControlCwd(root)) return root;
+          }
+        }
+        return "";
+      };
+      for (const cluster of workBridge.connectedClusters ?? []) {
+        const found = findMount(cluster.nodes ?? []);
+        if (found) return found;
+      }
+      const standaloneFound = findMount(workBridge.standaloneWorks ?? []);
+      if (standaloneFound) return standaloneFound;
+    }
+    const leasePath = effectiveLinkedWork.activeLeases?.find(
+      (l) =>
+        l.status === "active" &&
+        l.mountId === effectiveLinkedWork.workspaceMountId &&
+        l.checkoutPath?.trim() &&
+        !isInternalMetisControlCwd(l.checkoutPath),
+    )?.checkoutPath?.trim();
+    return leasePath || "";
+  }, [
+    effectiveLinkedWork?.activeLeases,
+    effectiveLinkedWork?.id,
+    effectiveLinkedWork?.workspaceMountId,
+    nodeWorkState?.bridge,
+  ]);
   const sessionGitStatus = useMemo(() => {
-    const trimmed = sessionCwd.trim();
-    if (!sessionHostId || !trimmed) return undefined;
+    if (!sessionHostId) return undefined;
+    // When the linked work has an explicit mounted directory, check git status
+    // against that mounted root instead of a retained pre-mount session cwd
+    // (e.g. $METIS_HOME/work/scratch or another repo) so the handoff "隔离分支"
+    // toggle reflects the real target mount rather than a stale session repo.
+    const targetCwd = effectiveLinkedWork?.workspaceMountId
+      ? linkedWorkMountCwd
+      : sessionCwd.trim();
+    if (!targetCwd || isInternalMetisControlCwd(targetCwd)) return undefined;
     return (
-      snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, trimmed)] ??
-      snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, sessionCwd)]
+      snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, targetCwd)] ??
+      (!effectiveLinkedWork?.workspaceMountId
+        ? snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, sessionCwd)]
+        : undefined)
     );
-  }, [sessionHostId, sessionCwd, snapshot.gitStatusByCwd]);
+  }, [
+    effectiveLinkedWork?.workspaceMountId,
+    linkedWorkMountCwd,
+    sessionHostId,
+    sessionCwd,
+    snapshot.gitStatusByCwd,
+  ]);
   const supportsIsolatedCheckout = Boolean(sessionGitStatus?.isGitRepo);
   const handleFetchContextPreview = useCallback(async (): Promise<WorkContextPreviewDto | null> => {
     if (!effectiveLinkedWork || !sessionHostId || !bridge.getWorkDetail) {
@@ -1871,12 +1935,26 @@ export function ConversationPane({
           ? { handoffSummary: effectiveLinkedWork.stageReady.summary }
           : {}),
       };
+      // Never forward a stale pre-mount sessionCwd (such as $METIS_HOME/work/scratch
+      // or an old workspace retained across delayed mount) when the work is already
+      // mounted or when sessionCwd is an internal Metis control directory. Passing
+      // null/omitting cwd lets App/server resolve existingMount.rootPath cleanly.
+      const rawExplicitOptCwd = opts?.cwd?.trim() || "";
+      const safeFallbackCwd = rawExplicitOptCwd
+        ? isInternalMetisControlCwd(rawExplicitOptCwd)
+          ? null
+          : rawExplicitOptCwd
+        : effectiveLinkedWork.workspaceMountId
+          ? null
+          : sessionCwd.trim() && !isInternalMetisControlCwd(sessionCwd)
+            ? sessionCwd.trim()
+            : null;
       if (onHandoffWorkDispatch) {
         setThreadWorkBusy(true);
         try {
           await onHandoffWorkDispatch(
             effectiveLinkedWork,
-            opts?.cwd ?? (sessionCwd || null),
+            safeFallbackCwd,
             mergedOpts,
           );
         } finally {
@@ -1887,7 +1965,7 @@ export function ConversationPane({
       if (!bridge.dispatchWork) return;
       setThreadWorkBusy(true);
       try {
-        const resolvedCwd = (opts?.cwd ?? sessionCwd)?.trim() || undefined;
+        const resolvedCwd = safeFallbackCwd ?? undefined;
         const res = await bridge.dispatchWork(sessionHostId, {
           title: effectiveLinkedWork.title,
           workId: effectiveLinkedWork.id,
@@ -1908,7 +1986,13 @@ export function ConversationPane({
             : {}),
         });
         if (!res?.ok || !res.data) {
-          emitInfoToast(res?.error ?? "移交执行失败，请稍后重试");
+          emitInfoToast(
+            !effectiveLinkedWork.workspaceMountId &&
+              !resolvedCwd &&
+              res?.code === "ERR_INVALID_INPUT"
+              ? "请先为事项关联工作目录后再移交执行"
+              : (res?.error ?? "移交执行失败，请稍后重试"),
+          );
           return;
         }
         await refreshLinkedWorkAfterAction(sessionHostId);

@@ -222,6 +222,27 @@ export interface SetCoordinatorSessionResult extends CoordinatorSessionRecord {
   readonly rotated: boolean
 }
 
+export function deriveProjectKeyFromMountPath(rootPath: string): string | null {
+  const trimmed = rootPath.trim().replace(/[\\/]+$/, '')
+  if (!trimmed) return null
+  const parts = trimmed.split(/[\\/]/).filter(Boolean)
+  if (parts.length === 0) return null
+  const last = parts[parts.length - 1]
+  if (!last || /^[A-Za-z]:$/.test(last)) return null
+  return last
+}
+
+function stripWorkspacesTrait(
+  traits: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!Object.prototype.hasOwnProperty.call(traits, 'workspaces')) {
+    return undefined
+  }
+  const next: Record<string, unknown> = { ...traits }
+  delete next.workspaces
+  return next
+}
+
 export function normalizeCoordinatorScopeKey(rawScopeKey: string): string {
   if (typeof rawScopeKey !== 'string') {
     throw new WorkKernelError('ERR_INVALID_INPUT', 'Coordinator scopeKey must be a string')
@@ -1206,6 +1227,8 @@ export class WorkKernel {
       readonly config?: Readonly<Record<string, unknown>>
       readonly isolated?: boolean
       readonly actor?: string
+      readonly projectKey?: string | null
+      readonly syncProjectKey?: boolean
     },
   ): Promise<MountWorkspaceResult> {
     const actor = opts.actor ?? 'human'
@@ -1225,6 +1248,7 @@ export class WorkKernel {
     })
 
     return this.store.transaction(() => {
+      const current = this.repo.requireWork(workId)
       const mount = this.repo.upsertMount({
         driver: opts.driver,
         rootPath: handle.rootPath,
@@ -1234,7 +1258,38 @@ export class WorkKernel {
           baseSnapId: handle.baseSnapId,
         },
       })
-      const work = this.repo.updateWork(workId, { workspaceMountId: mount.id })
+      const activeWriteLease = this.repo.findActiveWriteLeaseForWork(workId)
+      if (activeWriteLease && activeWriteLease.mountId !== mount.id) {
+        throw new WorkKernelError(
+          'ERR_CONFLICT',
+          'Cannot switch workspace mount while an active read_write execution lease exists',
+          {
+            workId,
+            activeLeaseId: activeWriteLease.id,
+            currentMountId: activeWriteLease.mountId,
+            requestedMountId: mount.id,
+          },
+        )
+      }
+      const shouldSyncProjectKey =
+        opts.projectKey !== undefined ||
+        (opts.driver !== 'null' && opts.syncProjectKey !== false)
+      const nextProjectKey: string | null | undefined =
+        opts.projectKey !== undefined
+          ? typeof opts.projectKey === 'string' && opts.projectKey.trim().length > 0
+            ? opts.projectKey.trim()
+            : null
+          : opts.driver !== 'null' && opts.syncProjectKey !== false
+            ? deriveProjectKeyFromMountPath(handle.rootPath)
+            : undefined
+      const nextTraits = shouldSyncProjectKey
+        ? stripWorkspacesTrait(current.traits)
+        : undefined
+      const work = this.repo.updateWork(workId, {
+        workspaceMountId: mount.id,
+        ...(nextProjectKey !== undefined ? { projectKey: nextProjectKey } : {}),
+        ...(nextTraits !== undefined ? { traits: nextTraits } : {}),
+      })
       this.repo.appendEvent({
         workId,
         actor,
@@ -1244,6 +1299,8 @@ export class WorkKernel {
           driver: mount.driver,
           rootPath: mount.rootPath,
           baseSnapId: handle.baseSnapId,
+          projectKey: work.projectKey,
+          previousProjectKey: current.projectKey,
         },
       })
       return {
@@ -1257,17 +1314,46 @@ export class WorkKernel {
     })
   }
 
-  unmountWorkspace(workId: WorkId, opts: { readonly actor?: string } = {}): UnmountWorkspaceResult {
+  unmountWorkspace(
+    workId: WorkId,
+    opts: {
+      readonly actor?: string
+      readonly clearProjectKey?: boolean
+    } = {},
+  ): UnmountWorkspaceResult {
     const actor = opts.actor ?? 'human'
     return this.store.transaction(() => {
       const current = this.repo.requireWork(workId)
+      const activeWriteLease = this.repo.findActiveWriteLeaseForWork(workId)
+      if (activeWriteLease) {
+        throw new WorkKernelError(
+          'ERR_CONFLICT',
+          'Cannot unmount workspace while an active read_write execution lease exists',
+          {
+            workId,
+            activeLeaseId: activeWriteLease.id,
+          },
+        )
+      }
       const previousMountId = current.workspaceMountId
-      const work = this.repo.updateWork(workId, { workspaceMountId: null })
+      const previousProjectKey = current.projectKey
+      const shouldClearProjectKey = opts.clearProjectKey !== false
+      const nextTraits = shouldClearProjectKey
+        ? stripWorkspacesTrait(current.traits)
+        : undefined
+      const work = this.repo.updateWork(workId, {
+        workspaceMountId: null,
+        ...(shouldClearProjectKey ? { projectKey: null } : {}),
+        ...(nextTraits !== undefined ? { traits: nextTraits } : {}),
+      })
       this.repo.appendEvent({
         workId,
         actor,
         type: 'workspace.unmounted',
-        payload: { previousMountId },
+        payload: {
+          previousMountId,
+          previousProjectKey,
+        },
       })
       return { work, previousMountId }
     })

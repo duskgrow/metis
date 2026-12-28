@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   assertPathWithinRoot,
@@ -392,5 +392,132 @@ describe('Graph solver, cross-project blocks, parent rollup & delayed workspace 
     if (process.platform !== 'win32') {
       assert.equal(assertPathWithinRoot('/', 'tmp/nonexistent-check'), '/tmp/nonexistent-check')
     }
+  })
+
+  it('atomically syncs projectKey & strips stale traits.workspaces on mount/unmount and guards active read_write leases with ERR_CONFLICT', async (t) => {
+    const cleanup = createLifoCleanup(t)
+    const dataDir = createTempDir(cleanup)
+    const alphaDir = createTempDir(cleanup, 'metis-alpha-')
+    const betaDir = createTempDir(cleanup, 'metis-beta-')
+
+    const kernel = createWorkKernel({
+      dataDir,
+      clock: createTestClock(),
+      idGen: createSequentialIdGen(),
+    })
+    cleanup.add(() => kernel.close())
+
+    // 1. Unbound work with stale traits.workspaces
+    const created = (
+      await kernel.createWork({
+        title: 'Delayed mount sync test',
+        status: 'shaping',
+        projectKey: null,
+        traits: { workspaces: ['stale-ws'], keepFlag: true },
+      })
+    ).work
+    assert.equal(created.workspaceMountId, null)
+    assert.equal(created.projectKey, null)
+    const revBeforeMount = created.revision
+
+    // 2. Mount alphaDir without explicit projectKey -> derives basename, strips stale traits.workspaces in single revision
+    const mountedAlpha = await kernel.mountWorkspace(created.id, {
+      driver: 'folder',
+      rootPath: alphaDir,
+      actor: 'human',
+    })
+    assert.equal(mountedAlpha.work.workspaceMountId, mountedAlpha.mount.id)
+    assert.equal(mountedAlpha.work.projectKey, basename(alphaDir))
+    assert.equal(mountedAlpha.work.revision, revBeforeMount + 1)
+    assert.equal('workspaces' in mountedAlpha.work.traits, false)
+    assert.equal(mountedAlpha.work.traits.keepFlag, true)
+
+    const mountEvents = kernel.listEvents({ workId: created.id, types: ['workspace.mounted'] })
+    assert.equal(mountEvents.length, 1)
+    assert.equal(mountEvents[0]?.payload.projectKey, basename(alphaDir))
+    assert.equal(mountEvents[0]?.payload.previousProjectKey, null)
+
+    // 3. Explicit projectKey override (custom workspace display name != folder basename)
+    const mountedCustom = await kernel.mountWorkspace(created.id, {
+      driver: 'folder',
+      rootPath: alphaDir,
+      projectKey: 'Metis Studio',
+      actor: 'human',
+    })
+    assert.equal(mountedCustom.work.projectKey, 'Metis Studio')
+    assert.equal(mountedCustom.work.revision, mountedAlpha.work.revision + 1)
+
+    // 4. Active read_only lease (e.g. planner/explorer in shaping) allows free switch & unmount
+    const roLease = kernel.createLease({
+      mountId: mountedAlpha.mount.id,
+      workId: created.id,
+      checkoutPath: alphaDir,
+      isolationKind: 'none',
+      access: 'read_only',
+    })
+    const switchedUnderRo = await kernel.mountWorkspace(created.id, {
+      driver: 'folder',
+      rootPath: betaDir,
+      actor: 'human',
+    })
+    assert.equal(switchedUnderRo.work.workspaceMountId, switchedUnderRo.mount.id)
+    assert.equal(switchedUnderRo.work.projectKey, basename(betaDir))
+    kernel.releaseLease(roLease.id)
+
+    // 5. Active read_write lease blocks unmount and cross-workspace mount switch with ERR_CONFLICT
+    const rwLease = kernel.createLease({
+      mountId: switchedUnderRo.mount.id,
+      workId: created.id,
+      checkoutPath: betaDir,
+      isolationKind: 'none',
+      access: 'read_write',
+    })
+
+    assert.throws(
+      () => kernel.unmountWorkspace(created.id, { actor: 'human' }),
+      (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+    )
+    await assert.rejects(
+      () =>
+        kernel.mountWorkspace(created.id, {
+          driver: 'folder',
+          rootPath: alphaDir,
+          actor: 'human',
+        }),
+      (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+    )
+    // Verify state unchanged after rejected conflict
+    const afterConflict = kernel.requireWork(created.id)
+    assert.equal(afterConflict.workspaceMountId, switchedUnderRo.mount.id)
+    assert.equal(afterConflict.projectKey, basename(betaDir))
+
+    // Idempotent re-mount to the SAME mount is allowed even with an active write lease (e.g. projectKey repair)
+    const idempotentRemount = await kernel.mountWorkspace(created.id, {
+      driver: 'folder',
+      rootPath: betaDir,
+      projectKey: 'Beta Display',
+      actor: 'human',
+    })
+    assert.equal(idempotentRemount.work.workspaceMountId, switchedUnderRo.mount.id)
+    assert.equal(idempotentRemount.work.projectKey, 'Beta Display')
+
+    // 6. Release write lease -> unmount atomically clears workspaceMountId, projectKey & traits.workspaces
+    kernel.releaseLease(rwLease.id)
+    kernel.updateWork(created.id, {
+      traits: { ...idempotentRemount.work.traits, workspaces: ['Beta Display'] },
+    })
+    const beforeUnmount = kernel.requireWork(created.id)
+    const unmounted = kernel.unmountWorkspace(created.id, { actor: 'human' })
+    assert.equal(unmounted.work.workspaceMountId, null)
+    assert.equal(unmounted.work.projectKey, null)
+    assert.equal('workspaces' in unmounted.work.traits, false)
+    assert.equal(unmounted.work.traits.keepFlag, true)
+    assert.equal(unmounted.work.revision, beforeUnmount.revision + 1)
+    assert.equal(unmounted.previousMountId, switchedUnderRo.mount.id)
+
+    const unmountEvents = kernel.listEvents({ workId: created.id, types: ['workspace.unmounted'] })
+    assert.equal(unmountEvents.length, 1)
+    assert.equal(unmountEvents[0]?.payload.previousMountId, switchedUnderRo.mount.id)
+    assert.equal(unmountEvents[0]?.payload.previousProjectKey, 'Beta Display')
   })
 })
