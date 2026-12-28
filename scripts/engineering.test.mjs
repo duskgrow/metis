@@ -16,10 +16,16 @@ import {
   readBuiltServerVersion,
   readDshBaselineVersion,
   readHeadlessRuntimeDependencies,
+  readRuntimeDependencies,
   renderPosixLauncher,
   renderWindowsLauncher,
   stripWorkspaceDepsForBundle,
 } from './package-host.mjs'
+import {
+  DESKTOP_WORKSPACE_PACKAGES,
+  renderDesktopPnpmWorkspace,
+  renderDesktopRuntimeManifest,
+} from './package-desktop.mjs'
 
 describe('engineering scripts', () => {
   it('validates Node.js version compatibility against .node-version', () => {
@@ -177,6 +183,40 @@ describe('engineering scripts', () => {
       ),
       'HEADLESS_WORKSPACE_PACKAGES must bundle @metis/work-core',
     )
+  })
+
+  it('assembles desktop runtime manifests and workspace settings for cross-target installs', () => {
+    assert.ok(
+      DESKTOP_WORKSPACE_PACKAGES.some(
+        (pkg) => pkg.name === '@metis/client-core' && pkg.assets.includes('dist'),
+      ),
+      'Desktop bundle must include @metis/client-core for main-process imports',
+    )
+    const desktopDeps = readRuntimeDependencies(undefined, DESKTOP_WORKSPACE_PACKAGES)
+    assert.equal(desktopDeps['@deepseek-ai/dsh'], readDshBaselineVersion())
+    assert.ok(
+      Object.values(desktopDeps).every(
+        (range) => !String(range).startsWith('workspace:') && range !== 'catalog:',
+      ),
+    )
+
+    const winWorkspace = renderDesktopPnpmWorkspace('win32', 'x64')
+    assert.match(winWorkspace, /nodeLinker: hoisted/)
+    assert.match(winWorkspace, /\n {4}- win32\n/)
+    assert.match(winWorkspace, /\n {4}- x64\n/)
+    assert.doesNotMatch(winWorkspace, /libc:/)
+    assert.match(renderDesktopPnpmWorkspace('linux', 'x64'), /libc:\n {4}- glibc/)
+    assert.throws(() => renderDesktopPnpmWorkspace('darwin', 'arm64'), /Unsupported desktop platform/)
+
+    const manifest = renderDesktopRuntimeManifest({
+      version: '0.1.0',
+      dependencies: { ws: '^8.18.3' },
+      packageManager: 'pnpm@11.28.5',
+    })
+    assert.equal(manifest.type, 'module')
+    assert.equal(manifest.main, './dist/electron-main.js')
+    assert.equal(manifest.packageManager, 'pnpm@11.28.5')
+    assert.deepEqual(manifest.dependencies, { ws: '^8.18.3' })
   })
 
   it('reads the built server version from the generated version module (manifest SSOT)', () => {

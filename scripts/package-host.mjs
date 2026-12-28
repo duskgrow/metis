@@ -151,12 +151,13 @@ export function mergeRuntimeDependencies(packageJsons, { dshVersion, resolveCata
   )
 }
 
-export function readHeadlessRuntimeDependencies(
+export function readRuntimeDependencies(
   workspaceRoot = rootDir,
+  workspacePackages = HEADLESS_WORKSPACE_PACKAGES,
   dshVersion = readDshBaselineVersion(workspaceRoot),
 ) {
   const workspaceYaml = readFileSync(join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8')
-  const packageJsons = HEADLESS_WORKSPACE_PACKAGES.map((pkg) =>
+  const packageJsons = workspacePackages.map((pkg) =>
     JSON.parse(readFileSync(join(workspaceRoot, pkg.relDir, 'package.json'), 'utf8')),
   )
   return mergeRuntimeDependencies(packageJsons, {
@@ -170,6 +171,13 @@ export function readHeadlessRuntimeDependencies(
       return match?.[1]
     },
   })
+}
+
+export function readHeadlessRuntimeDependencies(
+  workspaceRoot = rootDir,
+  dshVersion = readDshBaselineVersion(workspaceRoot),
+) {
+  return readRuntimeDependencies(workspaceRoot, HEADLESS_WORKSPACE_PACKAGES, dshVersion)
 }
 
 function getArg(argv, flag) {

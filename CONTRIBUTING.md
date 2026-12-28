@@ -19,6 +19,7 @@ pnpm run ci:workspace   # 构建、TypeScript 类型检查与全部测试
 pnpm run lint           # Desktop 渲染层 ESLint（React Hooks 规则，已纳入本地 ci，不进入 GitHub CI）
 pnpm run verify:ui      # Desktop 渲染层多 fixture UI 冒烟与截图（含 hydrating fixture，已纳入本地 ci，不进入 GitHub CI）
 pnpm run package:host   # 构建自包含无头主机发行包（dist/release/metis-host-<os>-<arch>.tar.gz）
+pnpm run package:desktop # 构建自包含桌面发行包（dist/release/metis-desktop-<os>-<arch>.tar.gz）
 pnpm run smoke:server   # 真实主机运行冒烟测试
 pnpm run smoke:desktop  # Desktop 私有本地 Server 冒烟测试
 ```

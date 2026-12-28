@@ -45,6 +45,7 @@ pnpm run dev:desktop
 ```bash
 pnpm run dev:stack      # 在隔离的 .metis-dev 下同时拉起开发态 Hub + Server，用于秒级联调
 pnpm run package:host   # 打出单一自包含无头发行包（内置匹配 Node 与 bin/metis 统一入口）
+pnpm run package:desktop # 打出便携桌面发行包（内置 Electron 运行时，目标机无需 Node）
 pnpm run dev:tui        # 启动终端客户端
 ```
 

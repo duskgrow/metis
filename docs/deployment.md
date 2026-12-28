@@ -129,10 +129,13 @@ EOF
 
 ```bash
 pnpm run build
-pnpm run package:host   # 产出 dist/release/metis-host-<os>-<arch>.tar.gz
+pnpm run package:host      # 产出 dist/release/metis-host-<os>-<arch>.tar.gz
+pnpm run package:desktop   # 产出 dist/release/metis-desktop-<os>-<arch>.tar.gz
 ```
 
 便携包仅按根目录 `.node-version` 固定的 Node 版本验证；不要用任意系统 Node 替换包内 Node，否则可能破坏 `node-addon-require-builtin` 原生插件启动钩子。
+
+Desktop 便携包内置 Electron 运行时与无头主机依赖，目标机无需 Node 或源码：解压后直接运行根目录的 `metis-desktop`（Windows 为 `metis-desktop.exe`）。需要为其他目标架构打包时可在构建机交叉组装并追加 `-- --platform <linux|win32> --arch <arch>`；Linux 目标仍依赖系统桌面动态库（如 GTK/NSS）。当前便携包未包含安装器、代码签名与可执行文件图标替换。
 
 ## 4. Hub 公网接入与节点连接方向
 

@@ -14,6 +14,7 @@ Metis Desktop 是面向主力开发场景的跨平台桌面工作台，在同一
 ```bash
 pnpm run build
 pnpm run dev:desktop
+pnpm run package:desktop
 pnpm run lint
 pnpm run verify:ui
 ```
