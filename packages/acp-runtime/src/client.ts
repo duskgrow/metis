@@ -109,6 +109,7 @@ export interface AcpSendPromptResult {
   readonly turnId: string
   readonly messageId?: string
   readonly stopReason?: AcpStopReason
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown }
   readonly telemetry: AcpTurnTelemetry
   readonly ineligible?: { readonly reason: string; readonly verificationUrl?: string }
 }
@@ -130,7 +131,10 @@ interface ActiveTurnTracker {
   lastUsage?: AcpUsageSnapshot
   ineligible?: { readonly reason: string; readonly verificationUrl?: string }
   idleEmitted: boolean
-  v2Resolve?: (info: { readonly stopReason?: AcpStopReason }) => void
+  v2Resolve?: (info: {
+    readonly stopReason?: AcpStopReason
+    readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown }
+  }) => void
 }
 
 function computeMergedDurationMs(
@@ -348,7 +352,7 @@ export class AcpClient {
               error: errorPayload,
             })
           }
-          tracker.v2Resolve?.({ stopReason: 'error' })
+          tracker.v2Resolve?.({ stopReason: 'error', error: errorPayload })
           tracker.v2Resolve = undefined
         }
         this.activeTurns.clear()
@@ -809,7 +813,10 @@ export class AcpClient {
 
       // ACP v2: `session/prompt` acknowledges insertion with `messageId`;
       // turn completion arrives asynchronously via `state_update: idle`.
-      const idlePromise = new Promise<{ readonly stopReason?: AcpStopReason }>((resolve) => {
+      const idlePromise = new Promise<{
+        readonly stopReason?: AcpStopReason
+        readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown }
+      }>((resolve) => {
         tracker.v2Resolve = resolve
       })
       const ack = await this.rpc.request('session/prompt', wireParams, {
@@ -823,6 +830,7 @@ export class AcpClient {
         turnId,
         ...(messageId ? { messageId } : {}),
         ...(done.stopReason ? { stopReason: done.stopReason } : {}),
+        ...(done.error ? { error: done.error } : {}),
         telemetry,
         ...(tracker.ineligible ? { ineligible: tracker.ineligible } : {}),
       }
@@ -964,7 +972,10 @@ export class AcpClient {
       this.emit(event)
       if (tracker && event.kind === 'state_update' && event.state === 'idle') {
         tracker.idleEmitted = true
-        tracker.v2Resolve?.({ stopReason: event.stopReason })
+        tracker.v2Resolve?.({
+          ...(event.stopReason ? { stopReason: event.stopReason } : {}),
+          ...(event.error ? { error: event.error } : {}),
+        })
         tracker.v2Resolve = undefined
       }
     }

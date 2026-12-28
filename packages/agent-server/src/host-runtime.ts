@@ -399,6 +399,7 @@ export interface HostEngineRuntime {
   emitSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
   emitSubagentUpdate?(parentSessionId: string, input: DelegationSubagentUpdateInput): void
   getSubagentUpdateVersion?(sessionId: string): number
+  parkSessionTurn?(sessionId: string): () => void
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   reparentChildren?(fromParentSessionId: string, toParentSessionId: string): Promise<number>
@@ -1290,6 +1291,7 @@ export interface AcpEngineServiceLike {
     artifacts: readonly MetisSessionArtifact[],
   ): void
   emitSubagentUpdate?(parentSessionId: string, input: DelegationSubagentUpdateInput): void
+  parkSessionTurn?(sessionId: string): () => void
   ensurePersistedSessionsLoaded?(): Promise<void>
   getEventBus?(): SessionEventBus
 }
@@ -7052,6 +7054,10 @@ export function createAcpEngineRuntime(
       return typeof acpService.getEventBus === 'function' ? acpService.getEventBus() : undefined
     },
 
+    parkSessionTurn(sessionId: string): () => void {
+      return acpService.parkSessionTurn?.(sessionId) ?? (() => {})
+    },
+
     async listSessionArtifacts(sessionId: string): Promise<HostSessionArtifactsResponse> {
       await ensureLoaded()
       if (typeof acpService.refreshSessionArtifacts !== 'function') {
@@ -9180,6 +9186,15 @@ export class MetisHostRuntime {
     const runtime = this.runtimes.find((candidate) => candidate.ownsSession(parentSessionId))
     runtime?.emitSubagentUpdate?.(parentSessionId, input)
     this.getEventBus()?.notify(parentSessionId)
+  }
+
+  /**
+   * Temporarily park an active turn's concurrency slot (e.g. while a parent session
+   * synchronously waits for delegated children) and return an idempotent unpark callback.
+   */
+  parkSessionTurn(sessionId: string): () => void {
+    const runtime = this.runtimes.find((candidate) => candidate.ownsSession(sessionId))
+    return runtime?.parkSessionTurn?.(sessionId) ?? (() => {})
   }
 
   async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
@@ -11513,5 +11528,6 @@ export function createDelegationHostRuntimeAdapter(
     readSessionArtifact: (sessionId, target) => hostRuntime.readSessionArtifact(sessionId, target),
     emitArtifactUpdate: (sessionId, artifacts) =>
       hostRuntime.emitArtifactUpdate(sessionId, artifacts),
+    parkSessionTurn: (sessionId) => hostRuntime.parkSessionTurn(sessionId),
   }
 }

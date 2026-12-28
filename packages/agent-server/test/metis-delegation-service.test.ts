@@ -74,6 +74,8 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
     readonly parentSessionId: string
     readonly input: DelegationSubagentUpdateInput
   }> = []
+  readonly parkEvents: Array<{ readonly sessionId: string; readonly event: 'park' | 'unpark' }> = []
+  readonly activeParkDepthBySession = new Map<string, number>()
   eventBus?: SessionEventBus
   private nextId = 1
   onCreateSession?: (request: HostCreateSessionRequest) => void | Promise<void>
@@ -332,6 +334,24 @@ class MockHostRuntime implements DelegationHostRuntimeLike {
 
   emitArtifactUpdate(sessionId: string, artifacts: readonly MetisSessionArtifact[]): void {
     this.artifactUpdates.push({ sessionId, artifacts: [...artifacts] })
+  }
+
+  parkSessionTurn(sessionId: string): () => void {
+    this.parkEvents.push({ sessionId, event: 'park' })
+    this.activeParkDepthBySession.set(
+      sessionId,
+      (this.activeParkDepthBySession.get(sessionId) ?? 0) + 1,
+    )
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.parkEvents.push({ sessionId, event: 'unpark' })
+      this.activeParkDepthBySession.set(
+        sessionId,
+        Math.max(0, (this.activeParkDepthBySession.get(sessionId) ?? 0) - 1),
+      )
+    }
   }
 }
 
@@ -3156,6 +3176,104 @@ describe('MetisDelegationService', () => {
       detachWorkSync()
       service.dispose()
       await workService.dispose()
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
+
+  it('parks caller session turn during synchronous agent_spawn, agent_send, and agent_status waits and unparks cleanly in finally', async () => {
+    const root = makeTempDir('metis-delegation-park-')
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    const hostRuntime = new MockHostRuntime()
+    hostRuntime.eventBus = eventBus
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(root, 'roles'),
+      hostConfigDir: join(root, 'host'),
+    })
+    const sessionMetaStore = new InMemorySessionMetaStore()
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome: root })
+    const parentId = 'parent-park-1'
+    sessionMetaStore.set({
+      sessionId: parentId,
+      roleId: 'orchestrator',
+      cwd: workspace,
+      engine: 'acp:agy',
+      delegationDepth: 0,
+    })
+
+    const observedParkDepthDuringChildWait: number[] = []
+    hostRuntime.onPrompt = (childId, _text, _state) => {
+      setTimeout(() => {
+        observedParkDepthDuringChildWait.push(hostRuntime.activeParkDepthBySession.get(parentId) ?? 0)
+        hostRuntime.pushAssistantReply(childId, 'child done')
+      }, 25)
+    }
+
+    const service = new MetisDelegationService({
+      hostRuntime,
+      roleRegistry,
+      sessionMetaStore,
+      fileArtifactStore,
+      eventBus,
+      pollWaitMs: 20,
+    })
+
+    try {
+      // 1. agent_spawn with wait_ms parks caller during wait and unparks on completion
+      const spawnRes = await service.callTool(
+        { sessionId: parentId, cwd: workspace },
+        'agent_spawn',
+        { role: 'worker', prompt: 'do work', mode: 'continuable', wait_ms: 2_000 },
+      )
+      assert.equal(spawnRes.isError, undefined)
+      const childId = (spawnRes.result as { readonly child_session_id: string }).child_session_id
+      assert.equal(hostRuntime.activeParkDepthBySession.get(parentId), 0)
+      assert.ok(observedParkDepthDuringChildWait.some((d) => d >= 1))
+
+      // 2. agent_send with wait_ms parks caller and unparks on completion
+      const parksBeforeSend = hostRuntime.parkEvents.length
+      const sendRes = await service.callTool(
+        { sessionId: parentId, cwd: workspace },
+        'agent_send',
+        { child_session_id: childId, prompt: 'follow up', wait_ms: 2_000 },
+      )
+      assert.equal(sendRes.isError, undefined)
+      assert.equal(hostRuntime.activeParkDepthBySession.get(parentId), 0)
+      assert.ok(hostRuntime.parkEvents.length >= parksBeforeSend + 2)
+
+      // 3. agent_status(child_session_id, wait_ms) & agent_status(all, wait_ms) park caller and unpark cleanly
+      const childState = hostRuntime.sessions.get(childId)!
+      childState.summary = { ...childState.summary, state: 'running' }
+      setTimeout(() => {
+        childState.summary = { ...childState.summary, state: 'idle', lastSeq: childState.lastSeq + 1 }
+        eventBus.notify(childId)
+      }, 25)
+      const parksBeforeSingleStatus = hostRuntime.parkEvents.length
+      await service.callTool(
+        { sessionId: parentId, cwd: workspace },
+        'agent_status',
+        { child_session_id: childId, wait_ms: 2_000 },
+      )
+      assert.equal(hostRuntime.activeParkDepthBySession.get(parentId), 0)
+      assert.ok(hostRuntime.parkEvents.length >= parksBeforeSingleStatus + 2)
+
+      childState.summary = { ...childState.summary, state: 'running' }
+      setTimeout(() => {
+        childState.summary = { ...childState.summary, state: 'idle', lastSeq: childState.lastSeq + 2 }
+        eventBus.notify(childId)
+      }, 25)
+      const parksBeforeAllStatus = hostRuntime.parkEvents.length
+      await service.callTool(
+        { sessionId: parentId, cwd: workspace },
+        'agent_status',
+        { wait_ms: 2_000 },
+      )
+      assert.equal(hostRuntime.activeParkDepthBySession.get(parentId), 0)
+      assert.ok(hostRuntime.parkEvents.length >= parksBeforeAllStatus + 2)
+    } finally {
+      service.dispose()
       eventBus.dispose()
       safeRemoveTree(root)
     }

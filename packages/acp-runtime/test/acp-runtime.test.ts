@@ -9,11 +9,15 @@ import {
   AGY_DRIVER,
   AcpClient,
   AcpSupervisor,
+  DEFAULT_ACP_MAX_CONCURRENT_TURNS,
   JsonRpcError,
   buildSpawnSpec,
   checkRecommendedVersion,
+  classifyTransientRateLimit,
   createCustomAcpDriver,
   normalizeConfigOptions,
+  normalizeElicitationComplete,
+  normalizeElicitationRequest,
   normalizeInitializeResult,
   normalizeSessionUpdate,
   parseAgyModelsProbeOutput,
@@ -23,6 +27,7 @@ import {
   type AcpResumeSessionClientOptions,
   type AcpSpawnCommand,
   type AcpTransport,
+  type AcpTurnQueuedInfo,
   type ManagedChildProcess,
   type NormalizedSessionEvent,
 } from '../src/index.ts'
@@ -3046,64 +3051,64 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
       assert.equal(supervisor.activeConnectionCount, 2)
       assert.equal(supervisor.activeSessionCount, 4)
 
-      // 3. Generic auth/* and session/options probes must NOT reuse custom-profile connections
+      // 3. Generic auth/* reuses the live non-sandboxed `--agent` connection without spawning an extra process,
+      //    while session/options (no --agent) probes on a default `['acp']` connection.
       const authStatus = await supervisor.getAuthStatus(AGY_DRIVER)
       assert.equal(authStatus.state, 'authenticated')
+      assert.equal(spawned.length, 2)
+      assert.equal(spawned[0]?.methods.includes('auth/status'), true)
+
+      const authLogin = await supervisor.authenticate(AGY_DRIVER, 'oauth')
+      assert.equal(authLogin.ok, true)
+      assert.equal(spawned.length, 2)
+      assert.equal(spawned[0]?.methods.includes('auth/login'), true)
+
+      const authLogout = await supervisor.logout(AGY_DRIVER)
+      assert.equal(authLogout.ok, true)
+      assert.equal(spawned.length, 2)
+      assert.equal(spawned[0]?.methods.includes('auth/logout'), true)
+
+      const sessionOpts = await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo/probe' })
+      assert.equal(sessionOpts.supported, true)
       assert.equal(spawned.length, 3)
       assert.deepEqual(spawned[2]?.spec.args, ['acp'])
       assert.equal(spawned[2]?.peer.killed.value, true)
 
-      const authLogin = await supervisor.authenticate(AGY_DRIVER, 'oauth')
-      assert.equal(authLogin.ok, true)
-      assert.equal(spawned.length, 4)
-      assert.deepEqual(spawned[3]?.spec.args, ['acp'])
-      assert.equal(spawned[3]?.peer.killed.value, true)
-
-      const sessionOpts = await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo/probe' })
-      assert.equal(sessionOpts.supported, true)
-      assert.equal(spawned.length, 5)
-      assert.deepEqual(spawned[4]?.spec.args, ['acp'])
-      assert.equal(spawned[4]?.peer.killed.value, true)
-
-      // Neither custom-profile connection ever received auth/* or session/options
-      assert.equal(spawned[0]?.methods.some((m) => m.startsWith('auth/') || m === 'session/options'), false)
-      assert.equal(spawned[1]?.methods.some((m) => m.startsWith('auth/') || m === 'session/options'), false)
+      // Custom-profile connections stay alive and never received default session/options
+      assert.equal(spawned[0]?.methods.includes('session/options'), false)
+      assert.equal(spawned[1]?.methods.includes('session/options'), false)
       assert.equal(spawned[0]?.peer.killed.value, false)
       assert.equal(spawned[1]?.peer.killed.value, false)
 
       // 4. Default profile (omitted extraArgs and explicit empty []) share a single third pooled process
       await supervisor.openSession('default-1', AGY_DRIVER, { cwd: '/repo/def-1' })
       await supervisor.openSession('default-2', AGY_DRIVER, { cwd: '/repo/def-2', extraArgs: [] })
-      assert.equal(spawned.length, 6)
-      assert.deepEqual(spawned[5]?.spec.args, ['acp'])
+      assert.equal(spawned.length, 4)
+      assert.deepEqual(spawned[3]?.spec.args, ['acp'])
       assert.equal(supervisor.activeConnectionCount, 3)
       assert.equal(supervisor.activeSessionCount, 6)
 
-      // 5. Now that a default connection is live, generic auth/* & session/options reuse it without spawning
-      await supervisor.getAuthStatus(AGY_DRIVER)
+      // 5. Default connection serves session/options without spawning
       await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo/def-1' })
-      assert.equal(spawned.length, 6)
-      assert.equal(spawned[5]?.methods.includes('auth/status'), true)
-      assert.equal(spawned[5]?.methods.includes('session/options'), true)
+      assert.equal(spawned.length, 4)
+      assert.equal(spawned[3]?.methods.includes('session/options'), true)
     } finally {
       await supervisor.dispose()
     }
   })
 
-  it('prevents parent-child turn deadlock via separate delegated turn concurrency pool', async () => {
-    const pendingBySession = new Map<string, () => void>()
-    const startedOrder: string[] = []
-    let parentTurnStartedResolve!: () => void
-    const parentTurnStarted = new Promise<void>((resolve) => {
-      parentTurnStartedResolve = resolve
-    })
-    let childTurnStartedResolve!: () => void
-    const childTurnStarted = new Promise<void>((resolve) => {
-      childTurnStartedResolve = resolve
+  it('admits main and subagent turns equally in a unified per-driver governor (default 32 direct, cross-driver isolated)', async () => {
+    const pendingByLabel = new Map<string, () => void>()
+    const started: string[] = []
+    const otherDriver = createCustomAcpDriver({
+      id: 'other-engine',
+      displayName: 'Other Engine',
+      command: 'other-agent',
+      args: ['acp'],
+      supportsSharedProcess: true,
     })
 
     const supervisor = new AcpSupervisor({
-      maxConcurrentTurns: 1,
       sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         let nextSid = 0
@@ -3114,21 +3119,20 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
               id: msg.id,
               result: {
                 protocolVersion: 2,
-                info: { name: 'delegation-mock', version: '2.0.0' },
+                info: { name: 'unified-mock', version: '2.0.0' },
                 capabilities: { session: { close: {} } },
               },
             })
           } else if (msg.method === 'session/new') {
-            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `del-sid-${++nextSid}` } })
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `u-sid-${++nextSid}` } })
           } else if (msg.method === 'session/close') {
             p.send({ jsonrpc: '2.0', id: msg.id, result: null })
           } else if (msg.method === 'session/prompt') {
             const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
             const label = params.prompt[0]?.text ?? params.sessionId
-            startedOrder.push(label)
+            started.push(label)
             p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
-
-            const finish = () => {
+            pendingByLabel.set(label, () => {
               p.send({
                 jsonrpc: '2.0',
                 method: 'session/update',
@@ -3137,21 +3141,7 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
                   update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
                 },
               })
-            }
-            pendingBySession.set(label, finish)
-
-            if (label === 'parent-1') {
-              parentTurnStartedResolve()
-              // Synchronously delegate a child turn while holding the sole parent turn slot!
-              void supervisor
-                .sendPrompt('child-1', [{ type: 'text', text: 'child-1' }], { isDelegatedTurn: true })
-                .then(() => {
-                  // Only complete parent-1 AFTER child-1 has finished.
-                  pendingBySession.get('parent-1')?.()
-                })
-            } else if (label === 'child-1') {
-              childTurnStartedResolve()
-            }
+            })
           }
         })
         return peer.child
@@ -3159,61 +3149,89 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
     })
 
     try {
-      await supervisor.openSession('parent-1', AGY_DRIVER, { cwd: '/repo/p1' })
-      await supervisor.openSession('parent-2', AGY_DRIVER, { cwd: '/repo/p2' })
-      await supervisor.openSession('child-1', AGY_DRIVER, { cwd: '/repo/c1' })
+      // 1. Default ceiling (32): 6 main + 6 subagent turns on AGY all start immediately with 0 queuing
+      const keys: string[] = []
+      for (let i = 0; i < 12; i += 1) {
+        const key = i < 6 ? `main-${i}` : `sub-${i - 6}`
+        keys.push(key)
+        await supervisor.openSession(key, AGY_DRIVER, {
+          cwd: `/repo/${key}`,
+          ...(i >= 6 ? { isOneShotSubagent: true } : {}),
+        })
+      }
+      await supervisor.openSession('other-1', otherDriver, { cwd: '/repo/other-1' })
 
-      const parent1Promise = supervisor.sendPrompt('parent-1', [{ type: 'text', text: 'parent-1' }])
-      await parentTurnStarted
+      const queuedCallbacks: AcpTurnQueuedInfo[] = []
+      const promises = keys.map((key, idx) =>
+        supervisor.sendPrompt(key, [{ type: 'text', text: key }], {
+          ...(idx >= 6 ? { isDelegatedTurn: true } : {}),
+          onQueued: (info) => queuedCallbacks.push(info),
+        }),
+      )
+      promises.push(supervisor.sendPrompt('other-1', [{ type: 'text', text: 'other-1' }]))
 
-      // Queue a second top-level parent turn: it must wait on userTurnPool (maxConcurrentTurns: 1)
-      const parent2Promise = supervisor.sendPrompt('parent-2', [{ type: 'text', text: 'parent-2' }])
-
-      // Child turn initiated from inside parent-1 must acquire a delegated slot without deadlocking!
-      await Promise.race([
-        childTurnStarted,
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Deadlock: delegated child turn never started')), 2_000),
-        ),
-      ])
-
-      assert.equal(supervisor.runningTurnCount, 1)
-      assert.equal(supervisor.queuedTurnCount, 1)
-      assert.equal(supervisor.runningDelegatedTurnCount, 1)
-      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
-      assert.deepEqual(startedOrder, ['parent-1', 'child-1'])
-
-      // Finish child-1 -> unblocks parent-1 -> dequeues parent-2
-      pendingBySession.get('child-1')?.()
-      const parent1Res = await parent1Promise
-      assert.equal(parent1Res.stopReason, 'end_turn')
-
-      await new Promise((r) => setTimeout(r, 20))
-      assert.equal(supervisor.runningTurnCount, 1)
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal(queuedCallbacks.length, 0)
+      assert.equal(started.length, 13)
+      assert.equal(supervisor.runningTurnCount, 13)
+      assert.equal(supervisor.executingTurnCount, 13)
+      assert.equal(supervisor.parkedTurnCount, 0)
       assert.equal(supervisor.queuedTurnCount, 0)
-      assert.equal(supervisor.runningDelegatedTurnCount, 0)
-      assert.deepEqual(startedOrder, ['parent-1', 'child-1', 'parent-2'])
 
-      pendingBySession.get('parent-2')?.()
-      const parent2Res = await parent2Promise
-      assert.equal(parent2Res.stopReason, 'end_turn')
+      const diag = supervisor.getConcurrencyDiagnostics()
+      assert.equal(diag.totalInFlight, 13)
+      assert.equal(diag.totalExecuting, 13)
+      assert.equal(diag.totalParked, 0)
+      assert.equal(diag.totalQueued, 0)
+      assert.equal(diag.drivers[AGY_DRIVER.id]?.ceiling, DEFAULT_ACP_MAX_CONCURRENT_TURNS)
+      assert.equal(diag.drivers[AGY_DRIVER.id]?.cwnd, DEFAULT_ACP_MAX_CONCURRENT_TURNS)
+      assert.equal(diag.drivers[AGY_DRIVER.id]?.executing, 12)
+      assert.equal(diag.drivers[otherDriver.id]?.executing, 1)
+
+      for (const finish of pendingByLabel.values()) finish()
+      await Promise.all(promises)
       assert.equal(supervisor.runningTurnCount, 0)
-      assert.equal(supervisor.queuedTurnCount, 0)
-      assert.equal(supervisor.runningDelegatedTurnCount, 0)
-      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
     } finally {
       await supervisor.dispose()
     }
   })
 
-  it('enforces maxConcurrentDelegatedTurns FIFO limit, abort while queued, and dispose rejection', async () => {
+  it('isolates drivers, enforces FIFO ceiling/abort/dispose, and prevents deadlock via reference-counted parkSessionTurn (depth 1->2->3, permission & elicitation)', async () => {
     const pendingFinish = new Map<string, () => void>()
     const started: string[] = []
+    let resolvePerm!: (resp: { readonly outcome: { readonly outcome: 'selected'; readonly optionId: string } }) => void
+    let resolveElic!: (resp: { readonly action: 'accept'; readonly content: Record<string, unknown> }) => void
+    let permRequestedResolve!: () => void
+    const permRequested = new Promise<void>((r) => {
+      permRequestedResolve = r
+    })
+    let elicRequestedResolve!: () => void
+    const elicRequested = new Promise<void>((r) => {
+      elicRequestedResolve = r
+    })
+    const otherDriver = createCustomAcpDriver({
+      id: 'isolated-driver-b',
+      displayName: 'Driver B',
+      command: 'driver-b',
+      args: ['acp'],
+      supportsSharedProcess: true,
+    })
 
     const supervisor = new AcpSupervisor({
       maxConcurrentTurns: 1,
-      maxConcurrentDelegatedTurns: 2,
       sharedSpawnCwd: testSharedSpawnCwd,
+      onPermissionRequest: () => {
+        permRequestedResolve()
+        return new Promise((resolve) => {
+          resolvePerm = resolve
+        })
+      },
+      onElicitationRequest: () => {
+        elicRequestedResolve()
+        return new Promise((resolve) => {
+          resolveElic = resolve
+        })
+      },
       spawnImpl: () => {
         let nextSid = 0
         const peer = createMockAgentPeer((msg, p) => {
@@ -3223,12 +3241,12 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
               id: msg.id,
               result: {
                 protocolVersion: 2,
-                info: { name: 'delegated-pool-mock', version: '2.0.0' },
+                info: { name: 'park-mock', version: '2.0.0' },
                 capabilities: { session: { close: {} } },
               },
             })
           } else if (msg.method === 'session/new') {
-            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `dp-sid-${++nextSid}` } })
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `pk-sid-${++nextSid}` } })
           } else if (msg.method === 'session/close') {
             p.send({ jsonrpc: '2.0', id: msg.id, result: null })
           } else if (msg.method === 'session/prompt') {
@@ -3236,6 +3254,7 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
             const label = params.prompt[0]?.text ?? params.sessionId
             started.push(label)
             p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+
             pendingFinish.set(label, () => {
               p.send({
                 jsonrpc: '2.0',
@@ -3246,6 +3265,31 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
                 },
               })
             })
+
+            if (label === 'perm-trigger') {
+              p.send({
+                jsonrpc: '2.0',
+                id: 'req-perm-1',
+                method: 'session/request_permission',
+                params: {
+                  sessionId: params.sessionId,
+                  toolCall: { toolCallId: 'tc-1', title: 'Write file' },
+                  options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+                },
+              })
+            } else if (label === 'elic-trigger') {
+              p.send({
+                jsonrpc: '2.0',
+                id: 'req-elic-1',
+                method: 'elicitation/create',
+                params: {
+                  sessionId: params.sessionId,
+                  elicitationId: 'el-1',
+                  mode: 'form',
+                  message: 'Pick one',
+                },
+              })
+            }
           }
         })
         return peer.child
@@ -3253,52 +3297,480 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
     })
 
     try {
-      for (const key of ['d1', 'd2', 'd3', 'd4', 'd5']) {
-        await supervisor.openSession(key, AGY_DRIVER, { cwd: `/repo/${key}` })
+      for (const k of ['d1', 'd2', 'd3', 'sibling', 'perm-s', 'elic-s', 'q-abort', 'q-disp']) {
+        await supervisor.openSession(k, AGY_DRIVER, { cwd: `/repo/${k}` })
       }
+      await supervisor.openSession('other-drv-s', otherDriver, { cwd: '/repo/other' })
 
-      const d1 = supervisor.sendPrompt('d1', [{ type: 'text', text: 'd1' }], { isDelegatedTurn: true })
-      const d2 = supervisor.sendPrompt('d2', [{ type: 'text', text: 'd2' }], { isDelegatedTurn: true })
-      const abortD3 = new AbortController()
-      const d3 = supervisor.sendPrompt('d3', [{ type: 'text', text: 'd3' }], {
-        isDelegatedTurn: true,
-        signal: abortD3.signal,
+      // 1. Depth 1 -> 2 -> 3 nested synchronous delegation under strict maxConcurrentTurns: 1
+      const p1 = supervisor.sendPrompt('d1', [{ type: 'text', text: 'd1' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(supervisor.executingTurnCount, 1)
+      assert.equal(supervisor.parkedTurnCount, 0)
+
+      // Different driver is NOT blocked even while AGY is at ceiling 1
+      const pOther = supervisor.sendPrompt('other-drv-s', [{ type: 'text', text: 'other-drv-s' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(started.includes('other-drv-s'))
+      pendingFinish.get('other-drv-s')?.()
+      await pOther
+
+      // Overlapping parkSessionTurn calls on d1 conserve parked=1 (idempotent unpark)
+      const unparkD1a = supervisor.parkSessionTurn('d1')
+      const unparkD1b = supervisor.parkSessionTurn('d1')
+      assert.equal(supervisor.parkedTurnCount, 1)
+      assert.equal(supervisor.executingTurnCount, 0)
+
+      // d2 starts immediately because d1 is parked
+      const p2 = supervisor.sendPrompt('d2', [{ type: 'text', text: 'd2' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(started.includes('d2'))
+      assert.equal(supervisor.runningTurnCount, 2)
+      assert.equal(supervisor.executingTurnCount, 1)
+      assert.equal(supervisor.parkedTurnCount, 1)
+
+      // Park d2 -> d3 starts immediately (depth 3!)
+      const unparkD2 = supervisor.parkSessionTurn('d2')
+      const p3 = supervisor.sendPrompt('d3', [{ type: 'text', text: 'd3' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(started.includes('d3'))
+      assert.equal(supervisor.runningTurnCount, 3)
+      assert.equal(supervisor.executingTurnCount, 1)
+      assert.equal(supervisor.parkedTurnCount, 2)
+
+      // Unwinding: unpark d2 while d3 is still executing -> non-blocking!
+      unparkD2()
+      assert.equal(supervisor.parkedTurnCount, 1)
+      assert.equal(supervisor.executingTurnCount, 2)
+      // Releasing only one of d1's two park tokens keeps d1 parked
+      unparkD1a()
+      unparkD1a() // idempotent second call must not underflow
+      assert.equal(supervisor.parkedTurnCount, 1)
+      unparkD1b()
+      assert.equal(supervisor.parkedTurnCount, 0)
+      assert.equal(supervisor.executingTurnCount, 3)
+
+      pendingFinish.get('d3')?.()
+      pendingFinish.get('d2')?.()
+      pendingFinish.get('d1')?.()
+      await Promise.all([p1, p2, p3])
+      assert.equal(supervisor.runningTurnCount, 0)
+      assert.equal(supervisor.parkedTurnCount, 0)
+      assert.equal(supervisor.executingTurnCount, 0)
+
+      // 2. onPermissionRequest auto-parks the waiting session so a sibling turn runs immediately
+      const pPerm = supervisor.sendPrompt('perm-s', [{ type: 'text', text: 'perm-trigger' }])
+      await permRequested
+      assert.equal(supervisor.parkedTurnCount, 1)
+      assert.equal(supervisor.executingTurnCount, 0)
+
+      const pSib = supervisor.sendPrompt('sibling', [{ type: 'text', text: 'sibling-1' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(started.includes('sibling-1'))
+      resolvePerm({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+      pendingFinish.get('sibling-1')?.()
+      pendingFinish.get('perm-trigger')?.()
+      await Promise.all([pPerm, pSib])
+      assert.equal(supervisor.parkedTurnCount, 0)
+
+      // 3. onElicitationRequest auto-parks the waiting session so a queued turn runs immediately
+      const pElic = supervisor.sendPrompt('elic-s', [{ type: 'text', text: 'elic-trigger' }])
+      await elicRequested
+      assert.equal(supervisor.parkedTurnCount, 1)
+      const pSib2 = supervisor.sendPrompt('sibling', [{ type: 'text', text: 'sibling-2' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(started.includes('sibling-2'))
+      resolveElic({ action: 'accept', content: { answer: 'a' } })
+      pendingFinish.get('sibling-2')?.()
+      pendingFinish.get('elic-trigger')?.()
+      await Promise.all([pElic, pSib2])
+      assert.equal(supervisor.runningTurnCount, 0)
+      assert.equal(supervisor.parkedTurnCount, 0)
+
+      // 4. Queueing reason, abort while queued (-32800), and dispose rejection (-32099)
+      const queuedReasons: AcpTurnQueuedInfo[] = []
+      let admittedCount = 0
+      const pHold = supervisor.sendPrompt('d1', [{ type: 'text', text: 'hold-1' }])
+      await new Promise((r) => setTimeout(r, 15))
+      const abortCtrl = new AbortController()
+      const pAbort = supervisor.sendPrompt('q-abort', [{ type: 'text', text: 'q-abort' }], {
+        signal: abortCtrl.signal,
+        onQueued: (info) => queuedReasons.push(info),
       })
-      const d4 = supervisor.sendPrompt('d4', [{ type: 'text', text: 'd4' }], { isDelegatedTurn: true })
+      const pNext = supervisor.sendPrompt('d2', [{ type: 'text', text: 'next-after-abort' }], {
+        onQueued: (info) => queuedReasons.push(info),
+        onAdmitted: () => {
+          admittedCount += 1
+        },
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(supervisor.queuedTurnCount, 2)
+      assert.equal(queuedReasons[0]?.reason, 'concurrency_ceiling')
+      assert.equal(queuedReasons[0]?.queuePosition, 1)
+      assert.equal(queuedReasons[1]?.queuePosition, 2)
 
-      await new Promise((r) => setTimeout(r, 20))
-      assert.equal(supervisor.runningDelegatedTurnCount, 2)
-      assert.equal(supervisor.queuedDelegatedTurnCount, 2)
-      assert.deepEqual(started, ['d1', 'd2'])
-
-      // Abort d3 while queued -> rejects cleanly with -32800 and leaves d4 next in FIFO order
-      abortD3.abort()
+      abortCtrl.abort()
       await assert.rejects(
-        () => d3,
+        () => pAbort,
         (err: unknown) => err instanceof JsonRpcError && err.code === -32800,
       )
-      assert.equal(supervisor.queuedDelegatedTurnCount, 1)
+      assert.equal(supervisor.queuedTurnCount, 1)
 
-      // Finish d1 -> d4 dequeues immediately
-      pendingFinish.get('d1')?.()
-      await d1
+      pendingFinish.get('hold-1')?.()
+      await pHold
       await new Promise((r) => setTimeout(r, 20))
-      assert.equal(supervisor.runningDelegatedTurnCount, 2)
-      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
-      assert.deepEqual(started, ['d1', 'd2', 'd4'])
+      assert.equal(admittedCount, 1)
+      assert.ok(started.includes('next-after-abort'))
 
-      // Queue d5 and dispose supervisor while d5 is queued -> rejects with -32099
-      const d5 = supervisor.sendPrompt('d5', [{ type: 'text', text: 'd5' }], { isDelegatedTurn: true })
-      await new Promise((r) => setTimeout(r, 10))
-      assert.equal(supervisor.queuedDelegatedTurnCount, 1)
+      const pDisp = supervisor.sendPrompt('q-disp', [{ type: 'text', text: 'q-disp' }])
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(supervisor.queuedTurnCount, 1)
 
       const disposePromise = supervisor.dispose()
       await assert.rejects(
-        () => d5,
+        () => pDisp,
         (err: unknown) => err instanceof JsonRpcError && err.code === -32099,
       )
-      await Promise.allSettled([d2, d4])
+      await Promise.allSettled([pNext])
       await disposePromise
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('implements wave-coalesced 429 AIMD multiplicative decrease, Retry-After extension, additive recovery, and idle reset deterministically', async () => {
+    // Classifier boundary assertions
+    assert.equal(classifyTransientRateLimit(new JsonRpcError(429, 'Too Many Requests')).isRateLimit, true)
+    assert.equal(
+      classifyTransientRateLimit(new JsonRpcError(429, 'Rate limit', { retryAfterMs: 4200 })).retryAfterMs,
+      4200,
+    )
+    assert.equal(
+      classifyTransientRateLimit(new JsonRpcError(-32603, 'HTTP 429 retry after 3.5s')).retryAfterMs,
+      3500,
+    )
+    assert.equal(classifyTransientRateLimit(new JsonRpcError(-32003, 'Rate limit exceeded')).isRateLimit, true)
+    assert.equal(classifyTransientRateLimit(new JsonRpcError(-32003, 'Account ineligible')).isRateLimit, false)
+    assert.equal(classifyTransientRateLimit(new JsonRpcError(401, 'Unauthorized')).isRateLimit, false)
+    assert.equal(classifyTransientRateLimit(new JsonRpcError(-32000, 'Verification Required')).isRateLimit, false)
+
+    let fakeNow = 100_000
+    const timers: Array<{ readonly id: number; readonly fireAt: number; readonly cb: () => void; cleared: boolean }> = []
+    let nextTimerId = 1
+    const pendingResponders = new Map<string, { ok: () => void; fail: (code: number, message: string, data?: unknown) => void }>()
+
+    const advanceTimeAndFlushTimers = (deltaMs: number): void => {
+      fakeNow += deltaMs
+      for (const t of [...timers]) {
+        if (!t.cleared && t.fireAt <= fakeNow) {
+          t.cleared = true
+          t.cb()
+        }
+      }
+    }
+
+    const supervisor = new AcpSupervisor({
+      maxConcurrentTurns: 6,
+      sharedSpawnCwd: testSharedSpawnCwd,
+      now: () => fakeNow,
+      jitterFn: () => 0,
+      setTimeoutFn: (cb, ms) => {
+        const entry = { id: nextTimerId++, fireAt: fakeNow + ms, cb, cleared: false }
+        timers.push(entry)
+        return entry as unknown as ReturnType<typeof setTimeout>
+      },
+      clearTimeoutFn: (handle) => {
+        const entry = handle as unknown as { cleared: boolean }
+        if (entry) entry.cleared = true
+      },
+      spawnImpl: () => {
+        let nextSid = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                info: { name: 'aimd-mock', version: '1.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `aimd-sid-${++nextSid}` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? params.sessionId
+            pendingResponders.set(label, {
+              ok: () => p.send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }),
+              fail: (code, message, data) =>
+                p.send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code, message, ...(data !== undefined ? { data } : {}) },
+                }),
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      for (let i = 1; i <= 7; i += 1) {
+        await supervisor.openSession(`s${i}`, AGY_DRIVER, { cwd: `/repo/s${i}` })
+      }
+
+      // 1. Launch 6 concurrent turns and hit 429 on ALL 6 in the same wave -> cwnd halves ONCE (6 -> 3)
+      const wave = [1, 2, 3, 4, 5, 6].map((i) =>
+        supervisor.sendPrompt(`s${i}`, [{ type: 'text', text: `w-${i}` }]).catch((err) => err),
+      )
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(supervisor.executingTurnCount, 6)
+
+      // First failure opens 1500ms cooldown; second failure in same wave has Retry-After 2500ms (extends monotonically without re-halving)
+      pendingResponders.get('w-1')?.fail(429, 'Too Many Requests')
+      await new Promise((r) => setTimeout(r, 10))
+      pendingResponders.get('w-2')?.fail(429, 'Too Many Requests', { retryAfterMs: 2500 })
+      pendingResponders.get('w-3')?.fail(429, 'Too Many Requests')
+      pendingResponders.get('w-4')?.fail(429, 'Too Many Requests')
+      pendingResponders.get('w-5')?.fail(429, 'Too Many Requests')
+      pendingResponders.get('w-6')?.fail(429, 'Too Many Requests')
+      await Promise.all(wave)
+
+      const afterWave = supervisor.getConcurrencyDiagnostics().drivers[AGY_DRIVER.id]!
+      assert.equal(afterWave.cwnd, 3, 'same-wave 429 storm must halve cwnd ONCE (6 -> 3)')
+      assert.equal(afterWave.consecutiveRateLimits, 1)
+      assert.equal(afterWave.cooldownRemainingMs, 2500)
+
+      // 2. Permanent 401 auth error must NOT modify cwnd or cooldown
+      advanceTimeAndFlushTimers(2500)
+      const authErrPromise = supervisor.sendPrompt('s1', [{ type: 'text', text: 'auth-fail' }]).catch((e) => e)
+      await new Promise((r) => setTimeout(r, 15))
+      pendingResponders.get('auth-fail')?.fail(401, 'Unauthorized')
+      await authErrPromise
+      assert.equal(supervisor.getConcurrencyDiagnostics().drivers[AGY_DRIVER.id]?.cwnd, 3)
+
+      // 3. Second wave 429 while cooldown expired halves again (cwnd 3, executing+1=1 -> floor(max(2,1)/2)=1) and triggers cooldown queue notice
+      // First, test with 3 concurrent turns -> 3 -> 1, or let's first test queueing during cooldown:
+      const t2a = supervisor.sendPrompt('s1', [{ type: 'text', text: 'r2a' }]).catch((e) => e)
+      const t2b = supervisor.sendPrompt('s2', [{ type: 'text', text: 'r2b' }]).catch((e) => e)
+      const t2c = supervisor.sendPrompt('s3', [{ type: 'text', text: 'r2c' }]).catch((e) => e)
+      await new Promise((r) => setTimeout(r, 15))
+      pendingResponders.get('r2a')?.fail(429, 'Rate limit exceeded')
+      pendingResponders.get('r2b')?.ok()
+      pendingResponders.get('r2c')?.ok()
+      await Promise.all([t2a, t2b, t2c])
+
+      const queuedNotices: AcpTurnQueuedInfo[] = []
+      let admitted = false
+      const duringCooldown = supervisor.sendPrompt('s7', [{ type: 'text', text: 'after-cool' }], {
+        onQueued: (info) => queuedNotices.push(info),
+        onAdmitted: () => {
+          admitted = true
+        },
+      })
+      assert.equal(queuedNotices.length, 1)
+      assert.equal(queuedNotices[0]?.reason, 'rate_limit_backoff')
+      assert.equal(queuedNotices[0]?.queuePosition, 1)
+      assert.ok((queuedNotices[0]?.cooldownRemainingMs ?? 0) > 0)
+      assert.equal(admitted, false)
+
+      // Advance past cooldown -> auto-admitted!
+      advanceTimeAndFlushTimers(10_000)
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(admitted, true)
+      pendingResponders.get('after-cool')?.ok()
+      await duringCooldown
+
+      // 4. Additive increase: cwnd grows by +1 after cwnd consecutive successes
+      const cwndBeforeGrow = supervisor.getConcurrencyDiagnostics().drivers[AGY_DRIVER.id]!.cwnd!
+      for (let i = 0; i < cwndBeforeGrow; i += 1) {
+        const p = supervisor.sendPrompt('s1', [{ type: 'text', text: `grow-${i}` }])
+        await new Promise((r) => setTimeout(r, 10))
+        pendingResponders.get(`grow-${i}`)?.ok()
+        await p
+      }
+      const cwndAfterGrow = supervisor.getConcurrencyDiagnostics().drivers[AGY_DRIVER.id]!.cwnd!
+      assert.equal(cwndAfterGrow, Math.min(6, cwndBeforeGrow + 1))
+
+      // 5. Idle reset after 60s without 429 restores cwnd straight back to ceiling (6)
+      advanceTimeAndFlushTimers(60_000)
+      const resetTurn = supervisor.sendPrompt('s1', [{ type: 'text', text: 'idle-reset' }])
+      await new Promise((r) => setTimeout(r, 10))
+      pendingResponders.get('idle-reset')?.ok()
+      await resetTurn
+      assert.equal(supervisor.getConcurrencyDiagnostics().drivers[AGY_DRIVER.id]?.cwnd, 6)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('routes shared multi-session elicitation/create via _meta sessionId and unique active-turn fallback, and reaps one-shot subagents & excess idle shared connections by LRU', async () => {
+    // 1. normalizeElicitationRequest & normalizeElicitationComplete extract _meta conversation_id / sessionId
+    const normMeta = normalizeElicitationRequest({
+      elicitationId: 'el-meta-1',
+      mode: 'form',
+      message: 'Choose target',
+      _meta: { 'antigravity.google/conversation_id': 'drv-conv-meta' },
+    })
+    assert.equal(normMeta.sessionId, 'drv-conv-meta')
+    const normComp = normalizeElicitationComplete({
+      elicitationId: 'el-meta-1',
+      _meta: { sessionId: 'drv-conv-meta-2' },
+    })
+    assert.equal(normComp?.sessionId, 'drv-conv-meta-2')
+
+    // 2. Shared multi-session elicitation routing + LRU idle shared connection reaping
+    let fakeNow = 50_000
+    const routedElicitations: Array<{ sessionKey: string; message: string }> = []
+    const finishTurn = new Map<string, () => void>()
+    const peersByAgent = new Map<string, MockAgentPeer>()
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      now: () => fakeNow,
+      idleTimeoutMs: 15 * 60 * 1000,
+      oneShotSubagentIdleTimeoutMs: 2 * 60 * 1000,
+      maxIdleSharedConnectionsPerDriver: 3,
+      idleConnectionMinGraceMs: 60_000,
+      onElicitationRequest: (sessionKey, req) => {
+        routedElicitations.push({ sessionKey, message: req.message })
+        return { action: 'accept', content: { ok: true } }
+      },
+      spawnImpl: (spec) => {
+        let nextSid = 0
+        const agentIdx = spec.args.indexOf('--agent')
+        const profile = agentIdx >= 0 ? spec.args[agentIdx + 1]! : 'default'
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'pool-mock', version: '2.0.0' },
+                capabilities: { session: { close: {}, resume: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `${profile}-sid-${++nextSid}` } })
+          } else if (msg.method === 'session/resume') {
+            const params = msg.params as { sessionId?: string }
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: params.sessionId ?? `${profile}-resumed` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? params.sessionId
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+            finishTurn.set(label, () => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                },
+              })
+            })
+          }
+        })
+        peersByAgent.set(profile, peer)
+        return peer.child
+      },
+    })
+
+    try {
+      // Open 3 sessions on the same shared AGY connection (2 idle + 1 active)
+      await supervisor.openSession('shared-idle-1', AGY_DRIVER, { cwd: '/repo/1', extraArgs: ['--agent', 'p-main'] })
+      await supervisor.openSession('shared-idle-2', AGY_DRIVER, { cwd: '/repo/2', extraArgs: ['--agent', 'p-main'] })
+      await supervisor.openSession('shared-active', AGY_DRIVER, { cwd: '/repo/3', extraArgs: ['--agent', 'p-main'] })
+
+      const activeTurn = supervisor.sendPrompt('shared-active', [{ type: 'text', text: 'ask-now' }])
+      await new Promise((r) => setTimeout(r, 15))
+
+      // Send elicitation/create WITHOUT sessionId -> routes accurately to the unique active session!
+      const mainPeer = peersByAgent.get('p-main')!
+      mainPeer.send({
+        jsonrpc: '2.0',
+        id: 'elic-no-sid',
+        method: 'elicitation/create',
+        params: { mode: 'form', message: 'Confirm deployment?' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(routedElicitations, [{ sessionKey: 'shared-active', message: 'Confirm deployment?' }])
+
+      // When TWO sessions are active simultaneously and sessionId is omitted -> fail-closed cancel (not misrouted)
+      const secondActive = supervisor.sendPrompt('shared-idle-1', [{ type: 'text', text: 'ask-second' }])
+      await new Promise((r) => setTimeout(r, 15))
+      mainPeer.send({
+        jsonrpc: '2.0',
+        id: 'elic-ambiguous',
+        method: 'elicitation/create',
+        params: { mode: 'form', message: 'Ambiguous?' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(routedElicitations.length, 1, 'ambiguous multi-active elicitation must fail-closed')
+      const cancelFrame = mainPeer.received.find((f) => f.id === 'elic-ambiguous') as
+        | { readonly result?: { readonly action?: string } }
+        | undefined
+      assert.equal(cancelFrame?.result?.action, 'cancel')
+
+      finishTurn.get('ask-now')?.()
+      finishTurn.get('ask-second')?.()
+      await Promise.all([activeTurn, secondActive])
+
+      // 3. One-shot subagent fast idle reap (2 min) vs regular session (15 min), including resumed one-shot
+      const openedOneShot = await supervisor.openSession('oneshot-sub', AGY_DRIVER, {
+        cwd: '/repo/sub',
+        extraArgs: ['--agent', 'p-main'],
+        isOneShotSubagent: true,
+      })
+      assert.equal(openedOneShot.session.isOneShotSubagent, true)
+      fakeNow += 2 * 60 * 1000
+      const reapedOneShot = await supervisor.reapIdleSessions()
+      assert.deepEqual(reapedOneShot, ['oneshot-sub'])
+      assert.equal(supervisor.getSession('shared-active') !== undefined, true)
+      const resumedOneShot = await supervisor.resumeSession('oneshot-sub-resumed', AGY_DRIVER, {
+        cwd: '/repo/sub',
+        driverSessionId: 'drv-oneshot-resumed',
+        extraArgs: ['--agent', 'p-main'],
+        isOneShotSubagent: true,
+      })
+      assert.equal(resumedOneShot.resumed, true)
+      assert.equal(resumedOneShot.session.isOneShotSubagent, true)
+      await supervisor.closeSession('oneshot-sub-resumed')
+
+      // 4. Excess idle shared connections LRU eviction (keep newest 3, reap oldest 2 past 60s grace)
+      fakeNow += 1_000
+      await supervisor.openSession('p2-s', AGY_DRIVER, { cwd: '/repo/p2', extraArgs: ['--agent', 'p-2'] })
+      fakeNow += 1_000
+      await supervisor.openSession('p3-s', AGY_DRIVER, { cwd: '/repo/p3', extraArgs: ['--agent', 'p-3'] })
+      fakeNow += 1_000
+      await supervisor.openSession('p4-s', AGY_DRIVER, { cwd: '/repo/p4', extraArgs: ['--agent', 'p-4'] })
+      fakeNow += 1_000
+      await supervisor.openSession('p5-s', AGY_DRIVER, { cwd: '/repo/p5', extraArgs: ['--agent', 'p-5'] })
+      assert.equal(supervisor.activeConnectionCount, 5)
+
+      // Before grace (only 10s elapsed since p-main activity was ~2min+4s ago -> p-main is past grace, p-2 is only 13s old)
+      fakeNow += 10_000
+      const reapedPartial = await supervisor.reapIdleSessions()
+      assert.deepEqual(reapedPartial.sort(), ['shared-active', 'shared-idle-1', 'shared-idle-2'])
+      assert.equal(supervisor.activeConnectionCount, 4)
+      assert.equal(peersByAgent.get('p-main')?.killed.value, true)
+
+      // After grace (60s) -> oldest remaining idle connection (p-2) is LRU evicted, newest 3 (p-3, p-4, p-5) stay alive
+      fakeNow += 60_000
+      const reapedLru = await supervisor.reapIdleSessions()
+      assert.deepEqual(reapedLru, ['p2-s'])
+      assert.equal(supervisor.activeConnectionCount, 3)
+      assert.equal(peersByAgent.get('p-2')?.killed.value, true)
+      assert.equal(peersByAgent.get('p-3')?.killed.value, false)
+      assert.equal(peersByAgent.get('p-4')?.killed.value, false)
+      assert.equal(peersByAgent.get('p-5')?.killed.value, false)
     } finally {
       await supervisor.dispose()
     }
@@ -3440,6 +3912,346 @@ describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling &
       assert.notEqual(res1.turnId, res2.turnId)
     } finally {
       client.close()
+    }
+  })
+
+  it('AcpSupervisor handles ACP v2 async state_update 429 AIMD backoff without counting error/cancelled turns as successes', async () => {
+    let fakeNow = 200_000
+    const scheduled: Array<{ id: number; dueMs: number; cb: () => void; cancelled: boolean }> = []
+    let nextTimerId = 1
+    const v2PromptResolvers = new Map<
+      string,
+      (outcome: {
+        stopReason: string
+        error?: Record<string, unknown>
+      }) => void
+    >()
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      maxConcurrentTurns: 6,
+      now: () => fakeNow,
+      jitterFn: () => 0,
+      setTimeoutFn: (cb, ms) => {
+        const item = { id: nextTimerId++, dueMs: fakeNow + ms, cb, cancelled: false }
+        scheduled.push(item)
+        return item as unknown as ReturnType<typeof setTimeout>
+      },
+      clearTimeoutFn: (handle) => {
+        const item = handle as unknown as { cancelled?: boolean }
+        if (item) item.cancelled = true
+      },
+      spawnImpl: () => {
+        let sidSeq = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'v2-aimd-mock', version: '2.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `drv-v2-aimd-${++sidSeq}` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? String(msg.id)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+            v2PromptResolvers.set(label, (outcome) => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: {
+                    sessionUpdate: 'state_update',
+                    state: 'idle',
+                    stopReason: outcome.stopReason,
+                    ...(outcome.error ? { error: outcome.error } : {}),
+                  },
+                },
+              })
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    const flushDueTimers = (): void => {
+      for (const item of [...scheduled]) {
+        if (!item.cancelled && item.dueMs <= fakeNow) {
+          item.cancelled = true
+          item.cb()
+        }
+      }
+    }
+
+    try {
+      for (let i = 1; i <= 4; i += 1) {
+        await supervisor.openSession(`v2-s${i}`, AGY_DRIVER, { cwd: `/repo/v2-${i}` })
+      }
+
+      // 1. Launch 4 concurrent ACP v2 turns -> first fails via async state_update 429 with Retry-After 3000ms
+      const p1 = supervisor.sendPrompt('v2-s1', [{ type: 'text', text: 't1' }])
+      const p2 = supervisor.sendPrompt('v2-s2', [{ type: 'text', text: 't2' }])
+      const p3 = supervisor.sendPrompt('v2-s3', [{ type: 'text', text: 't3' }])
+      const p4 = supervisor.sendPrompt('v2-s4', [{ type: 'text', text: 't4' }])
+      await new Promise((r) => setTimeout(r, 25))
+
+      v2PromptResolvers.get('t1')?.({
+        stopReason: 'error',
+        error: { code: 429, message: 'RATE_LIMITED', data: { retryAfterMs: 3_000 } },
+      })
+      const r1 = await p1
+      assert.equal(r1.stopReason, 'error')
+      assert.equal(r1.error?.code, 429)
+
+      // cwnd halves from 4 -> 2, consecutiveRateLimits=1, cooldownRemainingMs=3000
+      let diag = supervisor.getConcurrencyDiagnostics()
+      assert.equal(diag.drivers.agy?.cwnd, 2)
+      assert.equal(diag.drivers.agy?.consecutiveRateLimits, 1)
+      assert.equal(diag.drivers.agy?.cooldownRemainingMs, 3_000)
+
+      // 2. Cancelled turn + permanent 401 turn must NOT reset consecutiveRateLimits or advance AIMD cwnd!
+      v2PromptResolvers.get('t2')?.({ stopReason: 'cancelled' })
+      const r2 = await p2
+      assert.equal(r2.stopReason, 'cancelled')
+      v2PromptResolvers.get('t3')?.({
+        stopReason: 'error',
+        error: { code: 401, message: 'Unauthorized' },
+      })
+      const r3 = await p3
+      assert.equal(r3.error?.code, 401)
+
+      diag = supervisor.getConcurrencyDiagnostics()
+      assert.equal(diag.drivers.agy?.cwnd, 2, 'cancelled/401 turns must not alter cwnd')
+      assert.equal(
+        diag.drivers.agy?.consecutiveRateLimits,
+        1,
+        'cancelled/401 turns must not reset consecutiveRateLimits',
+      )
+
+      // Same-wave string-coded RESOURCE_EXHAUSTED does not re-halve cwnd
+      v2PromptResolvers.get('t4')?.({
+        stopReason: 'error',
+        error: { code: 'RESOURCE_EXHAUSTED', message: 'Quota temporarily busy' },
+      })
+      const r4 = await p4
+      assert.equal(r4.stopReason, 'error')
+      diag = supervisor.getConcurrencyDiagnostics()
+      assert.equal(diag.drivers.agy?.cwnd, 2)
+
+      // 3. New turn during cooldown queues with rate_limit_backoff; after cooldown + 2 real successes, cwnd grows 2 -> 3
+      const queuedReasons: string[] = []
+      const p5 = supervisor.sendPrompt('v2-s1', [{ type: 'text', text: 't5' }], {
+        onQueued: (info) => queuedReasons.push(info.reason),
+      })
+      assert.deepEqual(queuedReasons, ['rate_limit_backoff'])
+      fakeNow += 3_000
+      flushDueTimers()
+      await new Promise((r) => setTimeout(r, 20))
+      v2PromptResolvers.get('t5')?.({ stopReason: 'end_turn' })
+      await p5
+      assert.equal(supervisor.getConcurrencyDiagnostics().drivers.agy?.consecutiveRateLimits, 0)
+      assert.equal(supervisor.getConcurrencyDiagnostics().drivers.agy?.cwnd, 2)
+
+      const p6 = supervisor.sendPrompt('v2-s2', [{ type: 'text', text: 't6' }])
+      await new Promise((r) => setTimeout(r, 20))
+      v2PromptResolvers.get('t6')?.({ stopReason: 'end_turn' })
+      await p6
+      assert.equal(supervisor.getConcurrencyDiagnostics().drivers.agy?.cwnd, 3)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('AcpSupervisor.cancelSession dequeues queued turns immediately with -32800 and zero wire dispatch, and withDriverConnection reuses matching-env --agent connections', async () => {
+    let spawnCount = 0
+    const wirePrompts: Array<{ sessionId: string; text: string }> = []
+    const wireCancels: string[] = []
+    const finishPrompt = new Map<string, () => void>()
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      maxConcurrentTurns: 1,
+      spawnImpl: () => {
+        spawnCount += 1
+        let sidSeq = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'cancel-queued-mock', version: '2.0.0' },
+                capabilities: { auth: { status: {}, logout: {} }, session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `drv-cq-${++sidSeq}` } })
+          } else if (msg.method === 'auth/status') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { state: 'authenticated' } })
+          } else if (msg.method === 'auth/logout') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+          } else if (msg.method === 'session/cancel') {
+            const params = msg.params as { sessionId: string }
+            wireCancels.push(params.sessionId)
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const text = params.prompt[0]?.text ?? ''
+            wirePrompts.push({ sessionId: params.sessionId, text })
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${text}` } })
+            finishPrompt.set(text, () => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                },
+              })
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      const runtimeEnv = { METIS_RUNTIME_FLAG: '1' }
+      await supervisor.openSession('cq-1', AGY_DRIVER, {
+        cwd: '/repo/cq-1',
+        extraArgs: ['--agent', 'metis-profile-abc12345'],
+        env: runtimeEnv,
+      })
+      await supervisor.openSession('cq-2', AGY_DRIVER, {
+        cwd: '/repo/cq-2',
+        extraArgs: ['--agent', 'metis-profile-abc12345'],
+        env: runtimeEnv,
+      })
+      assert.equal(spawnCount, 1)
+
+      // Matching-env auth calls reuse the live --agent connection without spawning a second process
+      const status = await supervisor.getAuthStatus(AGY_DRIVER, { env: runtimeEnv })
+      assert.equal(status.state, 'authenticated')
+      const logoutRes = await supervisor.logout(AGY_DRIVER, { env: runtimeEnv })
+      assert.equal(logoutRes.ok, true)
+      assert.equal(spawnCount, 1)
+
+      // Hold the single slot on cq-1, queue cq-2, then cancel cq-2 while queued
+      const p1 = supervisor.sendPrompt('cq-1', [{ type: 'text', text: 'hold-1' }])
+      await new Promise((r) => setTimeout(r, 20))
+      const p2 = supervisor.sendPrompt('cq-2', [{ type: 'text', text: 'should-never-run' }])
+      assert.equal(supervisor.queuedTurnCount, 1)
+
+      assert.equal(supervisor.cancelSession('cq-2'), true)
+      await assert.rejects(
+        () => p2,
+        (err: unknown) => err instanceof JsonRpcError && err.code === -32800,
+      )
+      assert.equal(supervisor.queuedTurnCount, 0)
+      assert.deepEqual(wireCancels, [], 'queued-only cancel must emit zero wire session/cancel')
+
+      // Finish cq-1 -> cq-2 must STILL never be dispatched over the wire
+      finishPrompt.get('hold-1')?.()
+      await p1
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(wirePrompts, [{ sessionId: 'drv-cq-1', text: 'hold-1' }])
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('AcpSupervisor.reapIdleSessions rechecks live idle state across async closeSession to prevent TOCTOU race', async () => {
+    let fakeNow = 50_000
+    let releaseCloseS1!: () => void
+    let s1CloseStarted = false
+    const finishPrompt = new Map<string, () => void>()
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      now: () => fakeNow,
+      idleTimeoutMs: 1_000,
+      spawnImpl: () => {
+        let sidSeq = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'toctou-mock', version: '2.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `drv-toctou-${++sidSeq}` } })
+          } else if (msg.method === 'session/close') {
+            const params = msg.params as { sessionId: string }
+            if (params.sessionId === 'drv-toctou-1') {
+              s1CloseStarted = true
+              releaseCloseS1 = () => {
+                p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+              }
+            } else {
+              p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+            }
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string }
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: 'm-live' } })
+            finishPrompt.set(params.sessionId, () => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                },
+              })
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('toctou-1', AGY_DRIVER, { cwd: '/repo/t1' })
+      await supervisor.openSession('toctou-2', AGY_DRIVER, { cwd: '/repo/t2' })
+
+      // Advance past idleTimeoutMs so both toctou-1 and toctou-2 are initially selected
+      fakeNow += 2_000
+      const reapPromise = supervisor.reapIdleSessions()
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(s1CloseStarted, true)
+
+      // While toctou-1 is awaiting session/close RPC, toctou-2 receives a new prompt!
+      const livePrompt = supervisor.sendPrompt('toctou-2', [{ type: 'text', text: 'wake-up' }])
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(supervisor.getSession('toctou-2')?.activeTurns, 1)
+
+      // Release toctou-1 close -> reapIdleSessions MUST skip now-active toctou-2 and return only ['toctou-1']
+      releaseCloseS1()
+      const reaped = await reapPromise
+      assert.deepEqual(reaped, ['toctou-1'])
+      assert.equal(supervisor.getSession('toctou-1'), undefined)
+      assert.ok(supervisor.getSession('toctou-2'), 'toctou-2 must stay alive')
+
+      finishPrompt.get('drv-toctou-2')?.()
+      const res = await livePrompt
+      assert.equal(res.stopReason, 'end_turn')
+    } finally {
+      await supervisor.dispose()
     }
   })
 })

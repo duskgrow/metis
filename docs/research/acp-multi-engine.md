@@ -40,15 +40,15 @@ flowchart TD
 
     IPC --> SRV[受管主机 Metis Server\n/api/metis/acp/* Owner 鉴权路由]
     SRV --> SVC[MetisAcpService\n$METIS_HOME/acp-engines.json]
-    SVC --> RT[packages/acp-runtime\nv1/v2 双栈 · 并发闸门 · 空闲回收 · 遥测]
+    SVC --> RT[packages/acp-runtime\nv1/v2 双栈 · 自适应并发治理 · 空闲 LRU · 遥测]
 
-    RT --> AGY[agy acp\n单进程多会话共用]
+    RT --> AGY[agy acp\n规范化工具签名共享进程池]
     RT --> OTHER[opencode / openclaw / codex-acp / claude-agent-acp / 自定义命令]
 ```
 
-- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）、空闲进程回收与 `AcpVendorPlugin` 厂商扩展插件（将 `agy` 侧车发现等厂商专有逻辑从通用服务剥离）；支持驱动声明的单进程多会话连接共享与按 `sessionId` 会话路由，未声明共享的引擎保持每会话独立进程；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
+- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 按引擎隔离的统一自适应并发治理器（主会话与子代理平等准入、默认 32 活跃上限乐观直通 + 审批/提问/委派等待挂起态让槽 + 上游 `429` AIMD 同波退避恢复）、空闲会话与多余空闲共享连接 LRU 回收以及 `AcpVendorPlugin` 厂商扩展插件（将 `agy` 侧车发现等厂商专有逻辑从通用服务剥离）；支持驱动声明的单进程多会话连接共享与按 `sessionId` 会话路由，未声明共享的引擎保持每会话独立进程；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
 - **受管主机服务（`packages/agent-server/src/acp-service.ts` & `engine-contract.ts`）**：
-  - 抽象出协议无关的 `HostExternalEngineRuntime` SPI 与动态 `configOptions` 解析（按 `category` 适配不同引擎的 `thought_level` / `reasoning_effort` / `model` 配置项）；
+  - 抽象出协议无关的 `HostExternalEngineRuntime` SPI 与动态 `configOptions` 解析（按 `category` 适配不同引擎的 `thought_level` / `reasoning_effort` / `model` 配置项），并通过 `AgyRoleCompiler` 按规范化内置工具集签名（`metis-profile-<hash8>`）合并 `agy` 共享进程池，在 `GET /api/metis/acp/diagnostics` 中统一暴露内存与各引擎实时并发快照；
   - 配置持久化在 `$METIS_HOME/acp-engines.json`，共享外部 ACP 进程统一以 `$METIS_HOME/acp-cwd/` 空目录作为启动目录以防 `$HOME`/`/tmp` 泄漏进 `workspacePaths`；未启用外部引擎时零探测、零后台进程；
   - 流式事件归并持久化（`coalesceSessionEvents`）与 `resetRequired` 游标回退恢复：落盘与全量回放前自动合并相邻 token 块和同类工具更新，长对话多轮后仍完整保留历史；
   - 协议版本动态缓存：首次连接或首个会话自动试探 v2 并记住实际协商版本，后续会话直连已知版本避免重复冷启；

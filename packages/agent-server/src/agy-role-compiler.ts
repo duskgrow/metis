@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -50,6 +50,7 @@ export interface CompileAgyRoleOptions {
 }
 
 export interface CompiledAgyRole {
+  readonly roleId: string
   readonly agentName: string
   readonly extraArgs: readonly string[]
   readonly overlayDir: string
@@ -62,6 +63,32 @@ export interface CompiledAgyRole {
   }
   readonly writeSessionPolicy: (driverSessionId: string, cwd?: string) => string
   readonly cleanupSessionPolicy: (driverSessionId: string) => void
+}
+
+/**
+ * Derive a deterministic AGY `--agent` profile name from the normalized built-in
+ * tool set signature so distinct roles sharing identical built-in tools reuse a
+ * single shared `agy acp` process while keeping per-session prompts, MCP servers,
+ * and PreToolUse policy files completely isolated.
+ */
+export function computeAgyToolProfileName(input: {
+  readonly tools: readonly string[]
+  readonly excludeDefaultComponents?: boolean
+  readonly origin?: HostSessionOrigin
+}): string {
+  if (input.origin === 'sidecar') {
+    return 'metis-sidecar'
+  }
+  const sortedTools = [...new Set(input.tools.map((t) => t.trim()).filter(Boolean))].sort(
+    (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+  )
+  const payload = JSON.stringify({
+    v: 1,
+    excludeDefaultComponents: input.excludeDefaultComponents === true,
+    tools: sortedTools,
+  })
+  const hash8 = createHash('sha256').update(payload).digest('hex').slice(0, 8)
+  return `metis-profile-${hash8}`
 }
 
 const KNOWN_AGY_BUILTIN_TOOLS: readonly string[] = [
@@ -511,29 +538,37 @@ function deriveEagerMcpServers(
 
 function buildAgentMarkdown(
   agentName: string,
-  role: MetisRoleSpec,
   tools: readonly string[],
+  excludeDefaultComponents: boolean,
 ): string {
+  const sortedTools = [...new Set(tools.map((t) => t.trim()).filter(Boolean))].sort(
+    (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+  )
+  const profileDescription =
+    agentName === 'metis-sidecar'
+      ? 'Metis zero-tool sidecar profile'
+      : 'Metis managed AGY tool profile'
   const lines: string[] = ['---']
   lines.push(`name: ${formatYamlScalarString(agentName)}`)
-  lines.push(`description: ${formatYamlScalarString(role.description || role.name)}`)
+  lines.push(`description: ${formatYamlScalarString(profileDescription)}`)
   lines.push('mainAgent: true')
   lines.push('subagent: false')
-  if (role.runtime?.excludeEngineDefaults === true) {
+  if (excludeDefaultComponents) {
     lines.push('excludeDefaultComponents: true')
   }
-  if (tools.length === 0) {
+  if (sortedTools.length === 0) {
     lines.push('tools: []')
   } else {
     lines.push('tools:')
-    for (const tool of tools) {
+    for (const tool of sortedTools) {
       lines.push(`  - ${tool}`)
     }
   }
   lines.push('---')
-  // Do NOT duplicate the full role prompt body here: AGY injects BOTH agent.md
-  // and `_meta.antigravity.systemPrompt.append`, where the full dynamic prompt
-  // stack (role persona, runtime boundaries, delegation roster, work context) lives.
+  // Do NOT write role-specific description or prompt body here: multiple roles sharing
+  // the same normalized built-in tool signature share one `agent.md` & `agy acp` process,
+  // while role persona, runtime boundaries, delegation roster, and work context are injected
+  // per session via `_meta.antigravity.systemPrompt.append` and `<policiesDir>/<driverSessionId>.json`.
   return `${lines.join('\n')}\n`
 }
 
@@ -614,7 +649,8 @@ function buildPolicyPathRules(
  * Uniform Antigravity (`agy`) role compiler.
  *
  * Compiles ANY `MetisRoleSpec` (built-in or user-defined, zero per-role special cases)
- * into `<overlayDir>/.agents/agents/metis-<roleId>/agent.md`, `<overlayDir>/.agents/hooks.json`,
+ * into `<overlayDir>/.agents/agents/metis-profile-<hash8>/agent.md` (or `metis-sidecar`
+ * for zero-tool sidecar sessions), `<overlayDir>/.agents/hooks.json`,
  * ACP `_meta.antigravity`, and per-session PreToolUse policy files under `<policiesDir>`.
  *
  * Strictly lazy: constructor performs zero filesystem mutations.
@@ -706,7 +742,6 @@ export class AgyRoleCompiler {
     const globalBaseline = options.globalBaseline ?? DEFAULT_GLOBAL_PERMISSION_BASELINE
 
     const isSidecar = options.origin === 'sidecar'
-    const agentName = isSidecar ? 'metis-sidecar' : `metis-${role.id}`
     const remainingDelegationDepth =
       options.delegationContext !== undefined
         ? Math.max(
@@ -723,10 +758,20 @@ export class AgyRoleCompiler {
           delegationBackend,
           remainingDelegationDepth,
         )
+    const excludeDefaultComponents = !isSidecar && role.runtime?.excludeEngineDefaults === true
+    const agentName = computeAgyToolProfileName({
+      tools,
+      excludeDefaultComponents,
+      ...(options.origin ? { origin: options.origin } : {}),
+    })
     const toolSet = new Set(tools)
 
     const agentMdPath = join(this.overlayDir, '.agents', 'agents', agentName, 'agent.md')
-    writeTextIfChangedAtomicSync(agentMdPath, buildAgentMarkdown(agentName, role, tools), 0o600)
+    writeTextIfChangedAtomicSync(
+      agentMdPath,
+      buildAgentMarkdown(agentName, tools, excludeDefaultComponents),
+      0o600,
+    )
     this.writeHooksConfig()
 
     const effectiveModelId =
@@ -809,6 +854,7 @@ export class AgyRoleCompiler {
     }
 
     return {
+      roleId: role.id,
       agentName,
       extraArgs: ['--agent', agentName],
       overlayDir: this.overlayDir,

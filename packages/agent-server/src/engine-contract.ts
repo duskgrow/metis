@@ -110,5 +110,6 @@ export function resolveHostConfigOptionId(
  */
 export interface HostExternalEngineRuntime {
   readonly protocol: Exclude<EngineProtocolKind, 'dsh'>
+  parkSessionTurn?(sessionId: string): () => void
   dispose(): Promise<void>
 }

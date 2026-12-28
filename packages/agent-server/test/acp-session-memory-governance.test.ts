@@ -1365,6 +1365,14 @@ describe('ACP session memory governance (lazy hydration, SQLite index, LRU/TTL e
       assert.ok(body.processMemory.heapTotalBytes > 0)
       assert.equal(typeof body.processMemory.externalBytes, 'number')
       assert.equal(typeof body.processMemory.arrayBuffersBytes, 'number')
+      assert.deepEqual(body.concurrency, {
+        totalInFlight: 0,
+        totalExecuting: 0,
+        totalParked: 0,
+        totalQueued: 0,
+        activeConnections: 0,
+        drivers: {},
+      })
       // Empty dir must never eagerly create index.sqlite
       assert.equal(existsSync(join(dir, 'acp-sessions', 'index.sqlite')), false)
     } finally {

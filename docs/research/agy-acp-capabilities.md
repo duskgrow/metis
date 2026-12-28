@@ -104,7 +104,7 @@
 - **自动压缩保留 vs 手动 `/compact` 边界**：
   - **自动压缩可用**：实测在 `AGY_CLI_AUTO_COMPACT_OVERRIDE=15000` 下，`--agent` 正常触发 `pre-invocation hook: context summarization` 并生成 `SYSTEM / CHECKPOINT` 摘要，将上下文从 `19,563` 压至 `9,987` token 且完整保留关键记忆。
   - **已知局限**：`1.6.2` 仍未修复 `#1472`——`--agent` 会缺失手动 `/compact` 与其余 10 个内置斜杠命令（向其发送 `"/compact"` 会当作普通文本交给模型，而默认 `agy acp` 下手动 `"/compact"` 正常触发 `CHECKPOINT`）；此外 `manage_task` 为唯一无法在 Schema 层移除的必然泄漏工具（挂载 MCP 时还会伴随 `list_resources`/`read_resource`）。
-- **Metis 当前策略**：默认驱动仍以原版默认 `agy acp` 运行以保留完整内置斜杠命令与手动 `/compact`；后续启用 Schema 级 `--agent` 角色时，配合 `PreToolUse` 拦死 `manage_task`，并通过平台级摘要交接补偿手动 `/compact`。
+- **Metis 当前策略**：`AgyRoleCompiler` 按规范化内置工具集签名派生 `metis-profile-<hash8>`（零工具侧车保持独立 `metis-sidecar`）合并同工具集 `--agent` 共享进程池，`agent.md` 仅声明规范化工具集元数据以保证跨角色字节一致，而角色系统提示词（`_meta.antigravity.systemPrompt.append`）、`eagerMcpServers` 与 `<policiesDir>/<driverSessionId>.json` `PreToolUse` 策略继续按会话独立隔离（含拦死 `manage_task`），并通过平台级摘要交接补偿手动 `/compact`；同时针对多会话共享进程下的 `ask_question`（`ui.ask_user`）闭合 `_meta` 会话提取、唯一活跃回合回退路由、`pendingElicitations` 先写后唤醒及答案选项问答卡桥接。
 
 ### 3.3 `PreToolUse` / `PostToolUse` 纵深拦截
 

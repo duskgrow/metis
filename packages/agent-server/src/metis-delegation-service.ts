@@ -142,6 +142,7 @@ export interface DelegationHostRuntimeLike {
     target: { readonly artifactId?: string; readonly relativePath?: string },
   ): Promise<HostSessionArtifactReadResponse | null>
   emitArtifactUpdate?(sessionId: string, artifacts: readonly MetisSessionArtifact[]): void
+  parkSessionTurn?(sessionId: string): () => void
 }
 
 export interface DelegationSessionMeta {
@@ -2916,6 +2917,18 @@ export class MetisDelegationService {
     }
   }
 
+  private async withCallerTurnParked<T>(
+    callerSessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const unpark = this.hostRuntime.parkSessionTurn?.(callerSessionId)
+    try {
+      return await fn()
+    } finally {
+      unpark?.()
+    }
+  }
+
   private async waitForChildTurnCompletion(
     childSessionId: string,
     sinceSeq: number,
@@ -3814,12 +3827,14 @@ export class MetisDelegationService {
     }
 
     if (effectiveWaitMs > 0) {
-      const outcome = await this.waitForChildTurnCompletion(
-        childSessionId,
-        0,
-        effectiveWaitMs,
-        ctx.signal,
-        'soft_wait',
+      const outcome = await this.withCallerTurnParked(ctx.sessionId, () =>
+        this.waitForChildTurnCompletion(
+          childSessionId,
+          0,
+          effectiveWaitMs,
+          ctx.signal,
+          'soft_wait',
+        ),
       )
       if (outcome.status === 'running') {
         void this.inspectChildForWakeup(childSessionId)
@@ -3885,12 +3900,14 @@ export class MetisDelegationService {
       return { result: payload }
     }
 
-    const outcome = await this.waitForChildTurnCompletion(
-      childSessionId,
-      0,
-      timeoutCheck.timeoutMs,
-      ctx.signal,
-      'hard_wait',
+    const outcome = await this.withCallerTurnParked(ctx.sessionId, () =>
+      this.waitForChildTurnCompletion(
+        childSessionId,
+        0,
+        timeoutCheck.timeoutMs,
+        ctx.signal,
+        'hard_wait',
+      ),
     )
     this.markChildCompleted(childSessionId, true)
     this.markChildConsumed(childSessionId, spawnedRecord?.turnEpoch)
@@ -4138,12 +4155,14 @@ export class MetisDelegationService {
     }
 
     if (effectiveWaitMs > 0) {
-      const outcome = await this.waitForChildTurnCompletion(
-        childSessionId,
-        sinceSeq,
-        effectiveWaitMs,
-        ctx.signal,
-        'soft_wait',
+      const outcome = await this.withCallerTurnParked(ctx.sessionId, () =>
+        this.waitForChildTurnCompletion(
+          childSessionId,
+          sinceSeq,
+          effectiveWaitMs,
+          ctx.signal,
+          'soft_wait',
+        ),
       )
       if (outcome.status === 'running') {
         void this.inspectChildForWakeup(childSessionId)
@@ -4206,12 +4225,14 @@ export class MetisDelegationService {
       return { result: payload }
     }
 
-    const outcome = await this.waitForChildTurnCompletion(
-      childSessionId,
-      sinceSeq,
-      timeoutCheck.timeoutMs,
-      ctx.signal,
-      'hard_wait',
+    const outcome = await this.withCallerTurnParked(ctx.sessionId, () =>
+      this.waitForChildTurnCompletion(
+        childSessionId,
+        sinceSeq,
+        timeoutCheck.timeoutMs,
+        ctx.signal,
+        'hard_wait',
+      ),
     )
     this.markChildCompleted(childSessionId, true)
     this.markChildConsumed(childSessionId, record.turnEpoch)
@@ -4370,7 +4391,9 @@ export class MetisDelegationService {
       }
 
       if (effectiveWaitMs > 0) {
-        await this.waitForSingleChildStateChange(childSessionId, effectiveWaitMs, ctx.signal)
+        await this.withCallerTurnParked(ctx.sessionId, () =>
+          this.waitForSingleChildStateChange(childSessionId, effectiveWaitMs, ctx.signal),
+        )
       }
 
       const summary = await this.hostRuntime.getSessionSummary(childSessionId)
@@ -4508,68 +4531,70 @@ export class MetisDelegationService {
     let summaries = await fetchOwnedSummaries()
 
     if (effectiveWaitMs > 0) {
-      const deadlineMs = this.now() + effectiveWaitMs
-      const isChildUnconsumedNonRunning = (
-        childId: string,
-        summary: HostSessionSummary | null,
-      ): boolean => {
-        if (!summary || summary.archived) return false
-        if (isBlockedWaitingState(summary.state)) return true
-        if (summary.state === 'idle' || summary.state === 'error') {
-          const rec = this.trackedChildren.get(childId)
-          if (summary.state === 'idle' && rec && !this.hasRecordProgressedForTurn(rec, summary)) {
-            return false
-          }
-          return Boolean(
-            rec &&
-              rec.armedForWakeup &&
-              rec.consumedTurnEpoch < rec.turnEpoch &&
-              rec.cancelledByCallerTurnEpoch < rec.turnEpoch,
-          )
-        }
-        return false
-      }
-
-      while (true) {
-        if (ctx.signal?.aborted) break
-        const hasAttentionReady = summaries.some(({ meta, summary }) =>
-          isChildUnconsumedNonRunning(meta.sessionId, summary),
-        )
-        if (hasAttentionReady) break
-
-        const runningIds = summaries
-          .filter(({ meta, summary }) => {
-            if (!summary || summary.archived) return false
-            if (summary.state === 'running') return true
-            if (summary.state === 'idle') {
-              const rec = this.trackedChildren.get(meta.sessionId)
-              return Boolean(rec && !this.hasRecordProgressedForTurn(rec, summary))
+      await this.withCallerTurnParked(ctx.sessionId, async () => {
+        const deadlineMs = this.now() + effectiveWaitMs
+        const isChildUnconsumedNonRunning = (
+          childId: string,
+          summary: HostSessionSummary | null,
+        ): boolean => {
+          if (!summary || summary.archived) return false
+          if (isBlockedWaitingState(summary.state)) return true
+          if (summary.state === 'idle' || summary.state === 'error') {
+            const rec = this.trackedChildren.get(childId)
+            if (summary.state === 'idle' && rec && !this.hasRecordProgressedForTurn(rec, summary)) {
+              return false
             }
-            return false
-          })
-          .map(({ meta }) => meta.sessionId)
-        if (runningIds.length === 0) break
-
-        const remainingMs = deadlineMs - this.now()
-        if (remainingMs <= 0) break
-
-        const outcome = await this.waitForAnySessionChange(runningIds, remainingMs, ctx.signal)
-        summaries = await fetchOwnedSummaries()
-        if (outcome === 'aborted') break
-
-        const anySettled = runningIds.some((id) => {
-          const entry = summaries.find((s) => s.meta.sessionId === id)
-          if (!entry || !entry.summary) return true
-          if (entry.summary.state === 'running') return false
-          if (entry.summary.state === 'idle') {
-            const rec = this.trackedChildren.get(id)
-            if (rec && !this.hasRecordProgressedForTurn(rec, entry.summary)) return false
+            return Boolean(
+              rec &&
+                rec.armedForWakeup &&
+                rec.consumedTurnEpoch < rec.turnEpoch &&
+                rec.cancelledByCallerTurnEpoch < rec.turnEpoch,
+            )
           }
-          return true
-        })
-        if (anySettled) break
-        if (outcome === 'timeout' && this.now() >= deadlineMs) break
-      }
+          return false
+        }
+
+        while (true) {
+          if (ctx.signal?.aborted) break
+          const hasAttentionReady = summaries.some(({ meta, summary }) =>
+            isChildUnconsumedNonRunning(meta.sessionId, summary),
+          )
+          if (hasAttentionReady) break
+
+          const runningIds = summaries
+            .filter(({ meta, summary }) => {
+              if (!summary || summary.archived) return false
+              if (summary.state === 'running') return true
+              if (summary.state === 'idle') {
+                const rec = this.trackedChildren.get(meta.sessionId)
+                return Boolean(rec && !this.hasRecordProgressedForTurn(rec, summary))
+              }
+              return false
+            })
+            .map(({ meta }) => meta.sessionId)
+          if (runningIds.length === 0) break
+
+          const remainingMs = deadlineMs - this.now()
+          if (remainingMs <= 0) break
+
+          const outcome = await this.waitForAnySessionChange(runningIds, remainingMs, ctx.signal)
+          summaries = await fetchOwnedSummaries()
+          if (outcome === 'aborted') break
+
+          const anySettled = runningIds.some((id) => {
+            const entry = summaries.find((s) => s.meta.sessionId === id)
+            if (!entry || !entry.summary) return true
+            if (entry.summary.state === 'running') return false
+            if (entry.summary.state === 'idle') {
+              const rec = this.trackedChildren.get(id)
+              if (rec && !this.hasRecordProgressedForTurn(rec, entry.summary)) return false
+            }
+            return true
+          })
+          if (anySettled) break
+          if (outcome === 'timeout' && this.now() >= deadlineMs) break
+        }
+      })
     }
 
     const items = summaries

@@ -18,7 +18,7 @@ import {
 } from '@metis/protocol'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { MetisAcpService } from '../src/acp-service.ts'
-import { AgyRoleCompiler } from '../src/agy-role-compiler.ts'
+import { AgyRoleCompiler, computeAgyToolProfileName } from '../src/agy-role-compiler.ts'
 import {
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
@@ -533,7 +533,14 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       assert.equal(mock.spawns.length, 1)
       const firstSpawn = mock.spawns[0]!
       assert.ok(firstSpawn.spec.args.includes('--agent'))
-      assert.ok(firstSpawn.spec.args.includes('metis-orchestrator'))
+      const agentArgIndex = firstSpawn.spec.args.indexOf('--agent')
+      const spawnedAgentProfile = firstSpawn.spec.args[agentArgIndex + 1]
+      assert.ok(spawnedAgentProfile)
+      assert.match(spawnedAgentProfile!, /^metis-profile-[0-9a-f]{8}$/)
+      const expectedOrchProfile = agyRoleCompiler.compileRole(
+        roleRegistry.getRole('orchestrator')!,
+      ).agentName
+      assert.equal(spawnedAgentProfile, expectedOrchProfile)
 
       const sessionNewReq = firstSpawn.requests.find((r) => r.method === 'session/new')
       assert.ok(sessionNewReq)
@@ -1400,6 +1407,144 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       assert.deepEqual(createdParams.mcpServerNames, ['metis-work'])
       assert.deepEqual(archivedIds, ['acp-orig-1'])
     } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+
+  it('shares a single agy acp process across distinct roles with identical normalized tool profiles while isolating prompts and PreToolUse policies', async () => {
+    const metisHome = mkdtempSync(join(tmpdir(), 'metis-agy-pool-share-'))
+    const workspaceDir = join(metisHome, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+    const overlayDir = join(metisHome, 'acp-overlay')
+    const policiesDir = join(metisHome, 'runtime', 'agy-policies')
+    const mock = createInteractiveAgyMockSpawner()
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(metisHome, 'roles'),
+      hostConfigDir: join(metisHome, 'host'),
+    })
+    roleRegistry.saveRole({
+      spec: {
+        schemaVersion: 1,
+        id: 'worker-specialist',
+        name: '专职实现员',
+        description: 'Custom worker sharing identical built-in tools with worker',
+        capabilities: ['fs.read', 'fs.write', 'terminal.exec', 'search.code'],
+        permissions: {
+          sandbox: 'workspace-write',
+          defaults: { 'fs.read': 'allow', 'fs.write': 'allow', 'terminal.exec': 'ask' },
+        },
+        delegation: { allow: [], maxDepth: 0, interaction: 'continuable' },
+        prompt: 'SPECIALIST_WORKER_IDENTITY_MARKER',
+      },
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+    })
+    const agyRoleCompiler = new AgyRoleCompiler({
+      overlayDir,
+      policiesDir,
+      hookShimPath: DIST_HOOK_SHIM_PATH,
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+    })
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      sharedSpawnCwd: join(metisHome, 'acp-cwd'),
+      agyBrainDir: join(metisHome, 'brain'),
+      execCommand: NOOP_EXEC,
+      resolveUserShellPath: NOOP_SHELL_PATH,
+      spawnImpl: mock.spawnImpl,
+      roleRegistry,
+      sessionPolicyRegistry,
+      agyRoleCompiler,
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+    })
+
+    try {
+      // 1. Built-in `orchestrator` and `planner` share ONE `agy acp` process in metis-mcp mode
+      const sOrch = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'orchestrator',
+      })
+      const sPlanner = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'planner',
+      })
+      const expectedOrchPlannerProfile = computeAgyToolProfileName({
+        tools: ['read_file', 'write_file', 'edit_file', 'search_web', 'ask_question', 'update_steps'],
+        excludeDefaultComponents: false,
+      })
+      assert.equal(mock.spawns.length, 1)
+      assert.ok(mock.spawns[0]!.spec.args.includes(expectedOrchPlannerProfile))
+
+      const orchPlannerReqs = mock.spawns[0]!.requests.filter((r) => r.method === 'session/new')
+      assert.equal(orchPlannerReqs.length, 2)
+      const orchMeta = orchPlannerReqs[0]!.params._meta as {
+        readonly antigravity: { readonly systemPrompt: { readonly append: string } }
+      }
+      const plannerMeta = orchPlannerReqs[1]!.params._meta as {
+        readonly antigravity: { readonly systemPrompt: { readonly append: string } }
+      }
+      assert.match(orchMeta.antigravity.systemPrompt.append, /orchestrator/)
+      assert.match(plannerMeta.antigravity.systemPrompt.append, /STRATEGIC SOFTWARE ARCHITECT AND PLANNER/)
+      assert.equal(
+        orchMeta.antigravity.systemPrompt.append.includes('STRATEGIC SOFTWARE ARCHITECT AND PLANNER'),
+        false,
+      )
+
+      // 2. Built-in `worker` and custom `worker-specialist` share ONE separate `agy acp` process
+      const sWorker = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'worker',
+      })
+      const sSpecialist = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'worker-specialist',
+      })
+      const expectedWorkerProfile = computeAgyToolProfileName({
+        tools: ['read_file', 'write_file', 'edit_file'],
+        excludeDefaultComponents: false,
+      })
+      assert.equal(mock.spawns.length, 2)
+      assert.ok(mock.spawns[1]!.spec.args.includes(expectedWorkerProfile))
+
+      const workerReqs = mock.spawns[1]!.requests.filter((r) => r.method === 'session/new')
+      assert.equal(workerReqs.length, 2)
+      const meta1 = workerReqs[0]!.params._meta as {
+        readonly antigravity: { readonly systemPrompt: { readonly append: string } }
+      }
+      const meta2 = workerReqs[1]!.params._meta as {
+        readonly antigravity: { readonly systemPrompt: { readonly append: string } }
+      }
+      assert.match(meta1.antigravity.systemPrompt.append, /worker/)
+      assert.equal(meta1.antigravity.systemPrompt.append.includes('SPECIALIST_WORKER_IDENTITY_MARKER'), false)
+      assert.match(meta2.antigravity.systemPrompt.append, /SPECIALIST_WORKER_IDENTITY_MARKER/)
+
+      // Per-session PreToolUse policies remain strictly isolated by driverSessionId
+      const pOrch = JSON.parse(readFileSync(join(policiesDir, 'agy-drv-1.json'), 'utf8')) as {
+        readonly roleId: string
+        readonly roleWriteAllowRules: readonly unknown[]
+      }
+      const pPlan = JSON.parse(readFileSync(join(policiesDir, 'agy-drv-2.json'), 'utf8')) as {
+        readonly roleId: string
+        readonly roleWriteAllowRules: readonly unknown[]
+      }
+      assert.equal(pOrch.roleId, 'orchestrator')
+      assert.equal(pPlan.roleId, 'planner')
+      assert.ok(pPlan.roleWriteAllowRules.length > 0, 'planner scoped write rules must stay isolated')
+      assert.equal(pOrch.roleWriteAllowRules.length, 0)
+      assert.notEqual(sOrch.sessionId, sPlanner.sessionId)
+      assert.notEqual(sWorker.sessionId, sSpecialist.sessionId)
+    } finally {
+      await acpService.dispose()
       safeRemoveTree(metisHome)
     }
   })

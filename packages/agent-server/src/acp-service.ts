@@ -202,6 +202,7 @@ import {
   AcpSupervisor,
   AgyArtifactError,
   BUILTIN_ACP_DRIVERS,
+  DEFAULT_ACP_MAX_CONCURRENT_TURNS,
   JsonRpcError,
   checkRecommendedVersion,
   createCustomAcpDriver,
@@ -217,6 +218,7 @@ import {
   type AcpAuthMethod,
   type AcpAuthStatusResult,
   type AcpAuthStatusUpdateNotification,
+  type AcpConcurrencyDiagnostics,
   type AcpConfigOption,
   type AcpElicitationFormSchema,
   type AcpElicitationRequest,
@@ -247,6 +249,35 @@ import {
 } from '@metis/acp-runtime'
 
 export const ACP_ROUTE_PREFIX = '/api/metis/acp'
+export const DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS = DEFAULT_ACP_MAX_CONCURRENT_TURNS
+
+export function resolveAcpMaxConcurrentTurns(
+  explicit?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (explicit !== undefined) {
+    if (explicit === 0 || explicit === Number.POSITIVE_INFINITY) {
+      return Number.POSITIVE_INFINITY
+    }
+    if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 1) {
+      return Math.floor(explicit)
+    }
+  }
+  const rawEnv = env.METIS_ACP_MAX_CONCURRENT_TURNS?.trim()
+  if (rawEnv) {
+    const lower = rawEnv.toLowerCase()
+    if (lower === 'unlimited' || lower === 'infinity' || lower === '0') {
+      return Number.POSITIVE_INFINITY
+    }
+    if (/^\d+$/.test(rawEnv)) {
+      const parsed = Number.parseInt(rawEnv, 10)
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        return parsed
+      }
+    }
+  }
+  return DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS
+}
 
 export const ACP_ROUTES = {
   engines: `${ACP_ROUTE_PREFIX}/engines`,
@@ -701,6 +732,7 @@ export interface AcpMemoryDiagnostics {
     readonly externalBytes: number
     readonly arrayBuffersBytes: number
   }
+  readonly concurrency: AcpConcurrencyDiagnostics
 }
 
 export interface ExecCommandResult {
@@ -2893,6 +2925,107 @@ function permissionOptionLooksAllowed(
   return !/reject|deny|denied|decline|cancel|\bno\b|不|拒|否/.test(text)
 }
 
+const STANDARD_ALLOW_OPTION_KIND_SET = new Set(['allow_once', 'allow_always'])
+const STANDARD_REJECT_OPTION_KIND_SET = new Set(['reject_once', 'reject_always'])
+const STANDARD_ALLOW_OPTION_TEXT_RE =
+  /^(?:allow(?:[\s_-]*(?:once|always|session|for[\s_-]*session|this[\s_-]*time))?|always[\s_-]*allow|approve(?:[\s_-]*(?:once|always))?|permit(?:[\s_-]*(?:once|always))?|accept(?:[\s_-]*(?:once|always))?|允许|仅此次允许|本次允许|允许一次|始终允许|总是允许|批准)$/i
+const STANDARD_REJECT_OPTION_TEXT_RE =
+  /^(?:reject(?:[\s_-]*(?:once|always))?|always[\s_-]*reject|deny(?:[\s_-]*(?:once|always))?|decline(?:[\s_-]*(?:once|always))?|cancel|abort|拒绝|仅此次拒绝|始终拒绝|总是拒绝|取消)$/i
+const EXPLICIT_OTHER_OPTION_RE = /^(?:other|custom|其他|其它|自定义)(?:$|[\s:：(-])/i
+
+function extractRawInputQuestionOptionLabels(effectiveReq: AcpPermissionRequest): Set<string> {
+  const labels = new Set<string>()
+  const rawObj = isRec(effectiveReq.raw) ? effectiveReq.raw : {}
+  const toolCallObj = isRec(rawObj.toolCall) ? rawObj.toolCall : {}
+  const rawInputVal =
+    toolCallObj.rawInput !== undefined
+      ? toolCallObj.rawInput
+      : rawObj.rawInput !== undefined
+        ? rawObj.rawInput
+        : undefined
+  const rawInput = extractRawInputRecordForTicket(rawInputVal)
+  const rawQuestions = Array.isArray(rawInput?.questions) ? rawInput.questions : undefined
+  if (!rawQuestions) return labels
+
+  const pushLabel = (val: unknown): void => {
+    if (typeof val === 'string') {
+      const normalized = val.trim().toLowerCase()
+      if (normalized.length > 0) labels.add(normalized)
+    } else if (isRec(val)) {
+      for (const candidate of [val.label, val.name, val.title, val.value, val.optionId, val.id]) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          labels.add(candidate.trim().toLowerCase())
+        }
+      }
+    }
+  }
+
+  for (const q of rawQuestions) {
+    if (!isRec(q)) continue
+    const rawOpts = Array.isArray(q.options)
+      ? q.options
+      : Array.isArray(q.choices)
+        ? q.choices
+        : undefined
+    if (!rawOpts) continue
+    for (const item of rawOpts) pushLabel(item)
+  }
+  return labels
+}
+
+function isStandardBinaryPermissionOptions(
+  options: AcpPendingPermissionView['options'],
+  effectiveReq?: AcpPermissionRequest,
+): boolean {
+  if (options.length === 0) return false
+  if (effectiveReq) {
+    const questionOptionLabels = extractRawInputQuestionOptionLabels(effectiveReq)
+    if (questionOptionLabels.size > 0) {
+      const overlapsExplicitQuestionChoice = options.some((opt) => {
+        const nameLower = opt.name.trim().toLowerCase()
+        const idLower = opt.optionId.trim().toLowerCase()
+        return (
+          (nameLower.length > 0 && questionOptionLabels.has(nameLower)) ||
+          (idLower.length > 0 && questionOptionLabels.has(idLower))
+        )
+      })
+      if (overlapsExplicitQuestionChoice) return false
+    }
+  }
+
+  let allowOnceCount = 0
+  let hasStandardAllow = false
+
+  for (const opt of options) {
+    const kind = opt.kind?.trim().toLowerCase()
+    const id = opt.optionId.trim()
+    const name = opt.name.trim()
+    if (kind === 'allow_once') allowOnceCount += 1
+
+    const isAllowKind = kind !== undefined && STANDARD_ALLOW_OPTION_KIND_SET.has(kind)
+    const isRejectKind = kind !== undefined && STANDARD_REJECT_OPTION_KIND_SET.has(kind)
+    if (kind !== undefined && !isAllowKind && !isRejectKind) {
+      return false
+    }
+
+    const idIsAllow = STANDARD_ALLOW_OPTION_TEXT_RE.test(id)
+    const nameIsAllow = name.length > 0 ? STANDARD_ALLOW_OPTION_TEXT_RE.test(name) : idIsAllow
+    const idIsReject = STANDARD_REJECT_OPTION_TEXT_RE.test(id)
+    const nameIsReject = name.length > 0 ? STANDARD_REJECT_OPTION_TEXT_RE.test(name) : idIsReject
+
+    const isStdAllow = nameIsAllow && !nameIsReject && !isRejectKind && (isAllowKind || idIsAllow)
+    const isStdReject = nameIsReject && !nameIsAllow && !isAllowKind && (isRejectKind || idIsReject)
+
+    if (isStdAllow) {
+      hasStandardAllow = true
+    } else if (!isStdReject) {
+      return false
+    }
+  }
+
+  return hasStandardAllow && allowOnceCount <= 1
+}
+
 function pickAllowPermissionOption(
   options: AcpPendingPermissionView['options'],
 ): string | undefined {
@@ -3449,7 +3582,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.supervisor =
       options.supervisor ??
       new AcpSupervisor({
-        maxConcurrentTurns: options.maxConcurrentTurns ?? 3,
+        maxConcurrentTurns: resolveAcpMaxConcurrentTurns(options.maxConcurrentTurns),
         idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60 * 1000,
         sharedSpawnCwd: this.sharedSpawnCwd,
         now: this.now,
@@ -3488,6 +3621,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   /** Return the shared in-process wakeup bus for session event long-polling. */
   getEventBus(): SessionEventBus {
     return this.eventBus
+  }
+
+  /**
+   * Temporarily release an active turn's executing slot while waiting on external work
+   * (e.g. synchronous delegated subagent wait). Returns an idempotent unpark callback.
+   */
+  parkSessionTurn(sessionId: string): () => void {
+    return this.supervisor.parkSessionTurn(sessionId)
   }
 
   /** Return the resolved Metis permission mode for an active tracked ACP session. */
@@ -5859,6 +6000,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(launchMcpSpecs && launchMcpSpecs.length > 0 ? { mcpServers: launchMcpSpecs } : {}),
         ...(openExtraArgs && openExtraArgs.length > 0 ? { extraArgs: openExtraArgs } : {}),
         ...(openMeta ? { meta: openMeta } : {}),
+        ...(effectiveOrigin === 'subagent' && params.subagentMode !== 'continuable'
+          ? { isOneShotSubagent: true }
+          : {}),
         commandOverride,
         env,
         preferredProtocolVersion: cachedVersion,
@@ -7058,7 +7202,27 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           toWirePromptBlocks(wireBlocks),
           {
             idempotencyKey: params.idempotencyKey,
-            ...(tracked.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
+            ...(params.signal ? { signal: params.signal } : {}),
+            onQueued: (info) => {
+              const detail =
+                info.reason === 'rate_limit_backoff'
+                  ? `上游触发速率限制，正在短暂退避后自动继续（队列第 ${info.queuePosition} 位）`
+                  : `当前引擎并发已达安全上限，排队等待执行（第 ${info.queuePosition} 位）`
+              this.appendTrackedEvent(
+                tracked,
+                {
+                  kind: 'system_notice',
+                  sessionId: tracked.sessionId,
+                  label: 'turn_admission_queued',
+                  detail,
+                  severity: 'info',
+                  code: 'TURN_ADMISSION_QUEUED',
+                },
+                this.now(),
+                false,
+              )
+              this.scheduleSessionFlush(tracked.sessionId)
+            },
           },
         )
         if (initialRolePreamble) {
@@ -7409,19 +7573,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           'ACP subagent session does not support cancellation',
         )
       }
-      const cancelled = this.supervisor.cancelSession(sessionId)
-      if (!cancelled) {
-        if (clearedQueue || hadInFlightLaunch) return
-        throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
-      }
-      return
     }
-    const managed = this.supervisor.getSession(sessionId)
-    if (!managed) {
+    const cancelled = this.supervisor.cancelSession(sessionId)
+    if (!cancelled) {
       if (clearedQueue || hadInFlightLaunch) return
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
     }
-    managed.client.cancelSession(managed.sessionId)
   }
 
   respondPermission(params: {
@@ -8594,6 +8751,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             : {}),
           ...(resumeExtraArgs && resumeExtraArgs.length > 0 ? { extraArgs: resumeExtraArgs } : {}),
           ...(resumeMeta ? { meta: resumeMeta } : {}),
+          ...(tracked.origin === 'subagent' && tracked.subagentMode !== 'continuable'
+            ? { isOneShotSubagent: true }
+            : {}),
           commandOverride,
           env,
           preferredProtocolVersion,
@@ -10718,6 +10878,24 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       decision = 'ask_strict'
     }
 
+    const isAskUserRequest =
+      (evalCapability ??
+        buildPermissionEvalRequestFromAcp(effectiveReq, {
+          cwd: tracked.cwd,
+          ...mcpParseOpts,
+        }).capability) === 'ui.ask_user'
+
+    // Invariant I-6: NEVER auto-select the first answer option when `ui.ask_user` arrives via
+    // `session/request_permission` with user answer choices instead of a binary allow/reject gate.
+    if (
+      isAskUserRequest &&
+      decision !== 'deny' &&
+      req.options.length > 0 &&
+      !isStandardBinaryPermissionOptions(req.options, effectiveReq)
+    ) {
+      return this.bridgeAskUserPermissionToElicitation(tracked, sessionKey, req, effectiveReq)
+    }
+
     // NEVER mint an approval ticket when policy auto-allows (`decision === 'allow'`).
     // If the tool call is genuinely allowed under current policy, `createInternalCapabilityAuthorizer`
     // evaluates `'allow'` directly without needing a ticket.
@@ -10805,6 +10983,190 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     })
   }
 
+  private bridgeAskUserPermissionToElicitation(
+    tracked: TrackedSession,
+    sessionKey: string,
+    req: AcpPermissionRequest,
+    effectiveReq: AcpPermissionRequest,
+  ): Promise<AcpPermissionResponse> {
+    const ts = this.now()
+    const cancelLabelRe = /^(?:cancel|decline|reject(?:[\s_-]*(?:once|always))?|abort|取消|拒绝)$/i
+    const isCancelLike = (opt: AcpPendingPermissionView['options'][number]): boolean => {
+      const id = opt.optionId.trim()
+      const name = opt.name.trim()
+      return cancelLabelRe.test(id) || cancelLabelRe.test(name)
+    }
+    const candidateReject = req.options.find(isCancelLike)
+    const filteredAnswers = candidateReject
+      ? req.options.filter((opt) => opt !== candidateReject)
+      : [...req.options]
+    const answerOptions = filteredAnswers.length > 0 ? filteredAnswers : [...req.options]
+    const rejectOption = filteredAnswers.length > 0 ? candidateReject : undefined
+
+    const rawObj = isRec(effectiveReq.raw) ? effectiveReq.raw : {}
+    const toolCallObj = isRec(rawObj.toolCall) ? rawObj.toolCall : {}
+    const rawInputVal =
+      toolCallObj.rawInput !== undefined
+        ? toolCallObj.rawInput
+        : rawObj.rawInput !== undefined
+          ? rawObj.rawInput
+          : undefined
+    const rawInput = extractRawInputRecordForTicket(rawInputVal)
+    const rawQuestions = Array.isArray(rawInput?.questions) ? rawInput.questions : undefined
+    const firstQuestion =
+      rawQuestions && rawQuestions.length > 0 && isRec(rawQuestions[0]) ? rawQuestions[0] : undefined
+
+    const questionText =
+      optStr(firstQuestion?.question) ??
+      optStr(rawInput?.question) ??
+      optStr(rawInput?.prompt) ??
+      optStr(rawInput?.message) ??
+      optStr(effectiveReq.title) ??
+      '请选择一个选项'
+    const title =
+      optStr(firstQuestion?.header) ??
+      optStr(effectiveReq.title) ??
+      '需要你的确认'
+    const isMultiSelect =
+      firstQuestion?.is_multi_select === true ||
+      firstQuestion?.multiSelect === true ||
+      rawInput?.is_multi_select === true ||
+      rawInput?.multiSelect === true
+
+    const enumValues = answerOptions.map((opt) => opt.optionId)
+    const enumNames = answerOptions.map((opt) => opt.name)
+    const schema: AcpElicitationFormSchema = {
+      type: 'object',
+      title,
+      properties: {
+        answer: isMultiSelect
+          ? {
+              type: 'array',
+              title: questionText,
+              items: {
+                type: 'string',
+                enum: enumValues,
+                enumNames,
+              },
+            }
+          : {
+              type: 'string',
+              title: questionText,
+              enum: enumValues,
+              enumNames,
+            },
+      },
+      required: ['answer'],
+    }
+
+    const requestId = randomUUID()
+    const view: AcpPendingElicitationView = {
+      requestId,
+      sessionId: sessionKey,
+      mode: 'form',
+      title,
+      message: questionText,
+      schema,
+      createdAtMs: ts,
+    }
+
+    const matchSelectedOptionId = (
+      content: Readonly<Record<string, unknown>> | undefined,
+    ): string | undefined => {
+      if (!content) return undefined
+      const candidates: string[] = []
+      const collect = (val: unknown): void => {
+        if (typeof val === 'string' && val.trim().length > 0) {
+          candidates.push(val.trim())
+        } else if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === 'string' && item.trim().length > 0) {
+              candidates.push(item.trim())
+            }
+          }
+        }
+      }
+      if ('answer' in content) collect(content.answer)
+      for (const [k, v] of Object.entries(content)) {
+        if (k !== 'answer') collect(v)
+      }
+      for (const cand of candidates) {
+        const byId = answerOptions.find((opt) => opt.optionId === cand)
+        if (byId) return byId.optionId
+        const byName = answerOptions.find((opt) => opt.name === cand)
+        if (byName) return byName.optionId
+        const lower = cand.toLowerCase()
+        const byLower = answerOptions.find(
+          (opt) => opt.optionId.toLowerCase() === lower || opt.name.toLowerCase() === lower,
+        )
+        if (byLower) return byLower.optionId
+      }
+      return undefined
+    }
+
+    let resolvePermission!: (response: AcpPermissionResponse) => void
+    const permissionPromise = new Promise<AcpPermissionResponse>((resolve) => {
+      resolvePermission = resolve
+    })
+
+    // Register in pendingElicitations BEFORE state/event/eventBus notifications (Invariant I-6).
+    tracked.pendingElicitations.set(requestId, {
+      view,
+      resolve: (elicitationResponse: AcpElicitationResponse) => {
+        if (elicitationResponse.action === 'accept') {
+          const matchedId = matchSelectedOptionId(elicitationResponse.content)
+          const explicitOtherId =
+            matchedId === undefined
+              ? answerOptions.find(
+                  (opt) =>
+                    EXPLICIT_OTHER_OPTION_RE.test(opt.optionId.trim()) ||
+                    EXPLICIT_OTHER_OPTION_RE.test(opt.name.trim()),
+                )?.optionId
+              : undefined
+          const selectedId = matchedId ?? explicitOtherId
+          resolvePermission(
+            selectedId
+              ? { outcome: { outcome: 'selected', optionId: selectedId } }
+              : { outcome: { outcome: 'cancelled' } },
+          )
+          return
+        }
+        resolvePermission(
+          rejectOption
+            ? { outcome: { outcome: 'selected', optionId: rejectOption.optionId } }
+            : { outcome: { outcome: 'cancelled' } },
+        )
+      },
+      resolved: false,
+    })
+
+    tracked.state = 'waiting_elicitation'
+    if (tracked.origin === 'subagent') {
+      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
+    }
+    this.notifyCatalogSessionState(tracked)
+
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'question_request',
+        sessionId: sessionKey,
+        requestId,
+        mode: 'form',
+        title,
+        message: questionText,
+        prompt: questionText,
+        schema,
+        source: 'acp',
+      },
+      ts,
+    )
+    this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionKey)
+
+    return permissionPromise
+  }
+
   private handleElicitationRequest(
     sessionKey: string,
     req: AcpElicitationRequest,
@@ -10855,6 +11217,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       createdAtMs: ts,
     }
 
+    let resolveElicitation!: (response: AcpElicitationResponse) => void
+    const responsePromise = new Promise<AcpElicitationResponse>((resolve) => {
+      resolveElicitation = resolve
+    })
+
+    // Register pendingElicitations BEFORE notifying eventBus / appending events (Invariant I-6).
+    tracked.pendingElicitations.set(requestId, {
+      view,
+      ...(preferredId ? { elicitationId: preferredId } : {}),
+      resolve: resolveElicitation,
+      resolved: false,
+    })
+
     tracked.state = 'waiting_elicitation'
     if (tracked.origin === 'subagent') {
       tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
@@ -10880,15 +11255,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ts,
     )
     this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionKey)
 
-    return new Promise<AcpElicitationResponse>((resolve) => {
-      tracked.pendingElicitations.set(requestId, {
-        view,
-        ...(preferredId ? { elicitationId: preferredId } : {}),
-        resolve,
-        resolved: false,
-      })
-    })
+    return responsePromise
   }
 
   private restoreTrackedSessionStateAfterAction(tracked: TrackedSession, ts: number): void {
@@ -11490,6 +11859,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         externalBytes: mem.external,
         arrayBuffersBytes: mem.arrayBuffers,
       },
+      concurrency: this.supervisor.getConcurrencyDiagnostics(),
     }
   }
 

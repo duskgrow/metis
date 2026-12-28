@@ -920,10 +920,23 @@ export function normalizeElicitationFormSchema(raw: unknown): AcpElicitationForm
   }
 }
 
+function extractElicitationSessionId(rec: Record<string, unknown>): string | undefined {
+  const meta = isRec(rec._meta) ? rec._meta : undefined
+  return (
+    str(rec.sessionId) ??
+    str(rec.conversationId) ??
+    (meta
+      ? (str(meta.sessionId) ??
+        str(meta['antigravity.google/conversation_id']) ??
+        str(meta['antigravity.google/root_conversation_id']))
+      : undefined)
+  )
+}
+
 export function normalizeElicitationRequest(raw: unknown): AcpElicitationRequest {
   const rec = isRec(raw) ? raw : {}
   const elicitationId = str(rec.elicitationId) ?? str(rec.id)
-  const sessionId = str(rec.sessionId)
+  const sessionId = extractElicitationSessionId(rec)
   const title = str(rec.title)
   const url = str(rec.url)
   const rawMode = str(rec.mode)?.toLowerCase()
@@ -951,7 +964,7 @@ export function normalizeElicitationComplete(
   if (!isRec(raw)) return null
   const elicitationId = str(raw.elicitationId) ?? str(raw.id)
   if (!elicitationId) return null
-  const sessionId = str(raw.sessionId)
+  const sessionId = extractElicitationSessionId(raw)
   return {
     kind: 'elicitation_complete',
     ...(sessionId ? { sessionId } : {}),
@@ -1752,10 +1765,30 @@ export function normalizeSessionUpdate(
           : 'unknown'
       const stopReason = str(rawUpdate.stopReason)
       const rawErr = isRec(rawUpdate.error) ? rawUpdate.error : undefined
-      const error =
-        rawErr && typeof rawErr.code === 'number' && typeof rawErr.message === 'string'
-          ? { code: rawErr.code, message: rawErr.message, ...(rawErr.data !== undefined ? { data: rawErr.data } : {}) }
-          : undefined
+      let error: { readonly code: number; readonly message: string; readonly data?: unknown } | undefined
+      if (rawErr) {
+        const msg = str(rawErr.message)
+        if (typeof rawErr.code === 'number' && msg !== undefined) {
+          error = {
+            code: rawErr.code,
+            message: msg,
+            ...(rawErr.data !== undefined ? { data: rawErr.data } : {}),
+          }
+        } else if (msg !== undefined) {
+          const rawCodeStr = str(rawErr.code)
+          const numericCode =
+            rawCodeStr && /^-?\d+$/.test(rawCodeStr) ? Number(rawCodeStr) : -32603
+          const fullMsg =
+            rawCodeStr && !/^-?\d+$/.test(rawCodeStr) && !msg.includes(rawCodeStr)
+              ? `${rawCodeStr}: ${msg}`
+              : msg
+          error = {
+            code: numericCode,
+            message: fullMsg,
+            ...(rawErr.data !== undefined ? { data: rawErr.data } : {}),
+          }
+        }
+      }
       return [
         {
           kind: 'state_update',

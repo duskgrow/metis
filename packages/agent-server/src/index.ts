@@ -19,6 +19,7 @@ import {
 } from "@metis/dsh-adapter";
 import {
   AgyRoleCompiler,
+  computeAgyToolProfileName,
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
@@ -334,12 +335,14 @@ import {
 } from "./permission-policy.ts";
 import {
   ACP_ROUTES,
+  DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS,
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
   deriveModelCatalogFromConfigOptions,
   normalizeAcpDriverId,
   redactSensitiveElicitationContent,
+  resolveAcpMaxConcurrentTurns,
   resolveWorkMcpRoleForSession,
   toHostEngineCapabilities,
   toPublicAuthMethods,
@@ -1001,6 +1004,7 @@ export {
 };
 export {
   AgyRoleCompiler,
+  computeAgyToolProfileName,
   shouldAttachMetisAgents,
   shouldAttachMetisConfig,
   shouldAttachMetisSearch,
@@ -1333,12 +1337,14 @@ export {
 } from "./engine-contract.ts";
 export {
   ACP_ROUTES,
+  DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS,
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
   deriveModelCatalogFromConfigOptions,
   normalizeAcpDriverId,
   redactSensitiveElicitationContent,
+  resolveAcpMaxConcurrentTurns,
   resolveWorkMcpRoleForSession,
   toHostEngineCapabilities,
   toPublicAuthMethods,

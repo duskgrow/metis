@@ -5,17 +5,23 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import {
+  JsonRpcError,
   makeAcpSubagentSessionId,
   type ManagedChildProcess,
 } from '@metis/acp-runtime'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_ROUTES,
+  DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS,
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
   permissionGrantKeyForRequest,
+  resolveAcpMaxConcurrentTurns,
+  type AcpMemoryDiagnostics,
 } from '../src/acp-service.ts'
+import { MetisRoleRegistry } from '../src/roles.ts'
+import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
 import { resolveHostConfigOptionId } from '../src/engine-contract.ts'
 import { mergePathEntries } from '../src/host-runtime-env.ts'
 
@@ -929,6 +935,7 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
     let nextMode: 'v1-crash' | 'v2-crash' | 'perm-running' = 'v1-crash'
     const service = new MetisAcpService({
       configFile: join(dir, 'acp-engines.json'),
+      agyBrainDir: join(dir, 'brain'),
       now: () => clock,
       idleTimeoutMs: 5_000,
       spawnImpl: () => createCrashingOrPermChild(nextMode),
@@ -3834,6 +3841,456 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
         ['arch-1'],
         'force-archived session must NEVER dispatch queued arch-2',
       )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('closes ask_question race & bridges non-binary ui.ask_user permission options to pendingElicitations, emits TURN_ADMISSION_QUEUED, and exposes concurrency diagnostics', async () => {
+    // 1. resolveAcpMaxConcurrentTurns defaults to 32 and honors explicit/env overrides
+    assert.equal(DEFAULT_METIS_ACP_MAX_CONCURRENT_TURNS, 32)
+    assert.equal(resolveAcpMaxConcurrentTurns(undefined, {}), 32)
+    assert.equal(resolveAcpMaxConcurrentTurns(16, {}), 16)
+    assert.equal(resolveAcpMaxConcurrentTurns(0, {}), Number.POSITIVE_INFINITY)
+    assert.equal(resolveAcpMaxConcurrentTurns(undefined, { METIS_ACP_MAX_CONCURRENT_TURNS: '24' }), 24)
+    assert.equal(
+      resolveAcpMaxConcurrentTurns(undefined, { METIS_ACP_MAX_CONCURRENT_TURNS: 'unlimited' }),
+      Number.POSITIVE_INFINITY,
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-ask-diag-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(dir, 'roles'),
+      hostConfigDir: join(dir, 'host'),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({ metisHome: dir, roleRegistry })
+
+    const permissionResponses = new Map<string, unknown>()
+    const finishPromptByDriverSession = new Map<string, () => void>()
+    let sendFrame!: (frame: Record<string, unknown>) => void
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      sessionsDir: join(dir, 'acp-sessions'),
+      sharedSpawnCwd: join(dir, 'acp-cwd'),
+      agyBrainDir: join(dir, 'brain'),
+      maxConcurrentTurns: 1,
+      roleRegistry,
+      sessionPolicyRegistry,
+      execCommand: async () => ({ ok: false, stdout: '', stderr: '' }),
+      resolveUserShellPath: async () => undefined,
+      spawnImpl: () => {
+        const clientToAgent = new PassThrough()
+        const agentToClient = new PassThrough()
+        let sidSeq = 0
+        sendFrame = (frame) => {
+          agentToClient.write(JSON.stringify(frame) + '\n')
+        }
+        let buf = ''
+        clientToAgent.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8')
+          let idx = buf.indexOf('\n')
+          while (idx !== -1) {
+            const line = buf.slice(0, idx).trim()
+            buf = buf.slice(idx + 1)
+            if (!line) {
+              idx = buf.indexOf('\n')
+              continue
+            }
+            const msg = JSON.parse(line) as Record<string, unknown>
+            if (msg.id !== undefined && msg.method === undefined) {
+              permissionResponses.set(String(msg.id), msg.result)
+            } else if (msg.method === 'initialize') {
+              sendFrame({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 2,
+                  info: { name: 'ask-mock', version: '2.0.0' },
+                  capabilities: { session: { close: {} } },
+                },
+              })
+            } else if (msg.method === 'session/new') {
+              sendFrame({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `drv-ask-${++sidSeq}` } })
+            } else if (msg.method === 'session/close') {
+              sendFrame({ jsonrpc: '2.0', id: msg.id, result: null })
+            } else if (msg.method === 'session/prompt') {
+              const params = msg.params as { sessionId: string }
+              sendFrame({ jsonrpc: '2.0', id: msg.id, result: { messageId: `m-${params.sessionId}` } })
+              finishPromptByDriverSession.set(params.sessionId, () => {
+                sendFrame({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: params.sessionId,
+                    update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                  },
+                })
+              })
+            }
+            idx = buf.indexOf('\n')
+          }
+        })
+        return {
+          stdin: clientToAgent,
+          stdout: agentToClient,
+          kill: () => {
+            agentToClient.end()
+            return true
+          },
+        }
+      },
+    })
+
+    try {
+      const s1 = await service.createSession({ driverId: 'agy', cwd: workDir, roleId: 'planner' })
+      const s2 = await service.createSession({ driverId: 'agy', cwd: workDir, roleId: 'orchestrator' })
+
+      // 2. Race fix: long-poll waiter on s1 wakes up with NON-EMPTY pendingElicitations on the very first response
+      const firstWakePromise = service.getSessionEventsAsync(s1.sessionId, {
+        sinceSeq: 0,
+        waitMs: 5_000,
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'elic-race-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId: 'drv-ask-1',
+          elicitationId: 'el-race-1',
+          mode: 'form',
+          message: 'Which database?',
+        },
+      })
+      const firstWake = await firstWakePromise
+      assert.equal(
+        firstWake.session.pendingElicitations.length,
+        1,
+        'first long-poll wakeup must ALREADY see pendingElicitations populated (zero race)',
+      )
+      assert.equal(firstWake.session.pendingElicitations[0]?.elicitationId, 'el-race-1')
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: firstWake.session.pendingElicitations[0]!.requestId,
+        action: 'accept',
+        content: { db: 'sqlite' },
+      })
+
+      // 3a. planner (ui.ask_user=allow) receiving ask_question with USER ANSWER OPTIONS must NEVER auto-select option 0;
+      //     instead bridges to pendingElicitations and returns user's selected optionId!
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-choices',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: {
+            toolCallId: 'tc-ask-1',
+            name: 'ask_question',
+            title: 'Ask user architecture decision',
+            rawInput: {
+              questions: [
+                {
+                  header: '架构选型',
+                  question: '请选择并发治理方案？',
+                  options: ['方案 A（推荐）', '方案 B'],
+                },
+              ],
+            },
+          },
+          options: [
+            { optionId: 'opt_a', name: '方案 A（推荐）' },
+            { optionId: 'opt_b', name: '方案 B' },
+            { optionId: 'opt_cancel', name: 'Cancel', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal(
+        permissionResponses.has('perm-ask-choices'),
+        false,
+        'ask_question with answer choices MUST NOT be auto-selected',
+      )
+      const afterBridge = service.getSessionEvents(s1.sessionId)
+      assert.equal(afterBridge.session.pendingElicitations.length, 1)
+      assert.equal(afterBridge.session.pendingPermissions.length, 0)
+      const bridgedView = afterBridge.session.pendingElicitations[0]!
+      assert.equal(bridgedView.message, '请选择并发治理方案？')
+      assert.deepEqual(bridgedView.schema?.properties.answer?.enum, ['opt_a', 'opt_b'])
+      assert.deepEqual(bridgedView.schema?.properties.answer?.enumNames, ['方案 A（推荐）', '方案 B'])
+      assert.ok(afterBridge.events.some((e) => e.event.kind === 'question_request' && e.event.requestId === bridgedView.requestId))
+
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: bridgedView.requestId,
+        action: 'accept',
+        content: { answer: 'opt_b' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-choices'), {
+        outcome: { outcome: 'selected', optionId: 'opt_b' },
+      })
+
+      // 3b. Descriptive options tagged reject_once stay visible answer choices; explicit Cancel maps to rejectOption
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-descriptive',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: { toolCallId: 'tc-ask-2b', name: 'ask_question', title: 'Refactor now?' },
+          options: [
+            { optionId: 'yes_refactor', name: 'Yes, refactor', kind: 'allow_once' },
+            { optionId: 'no_keep', name: 'No, keep current', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      const descView = service.getSessionEvents(s1.sessionId).session.pendingElicitations[0]!
+      assert.deepEqual(descView.schema?.properties.answer?.enum, ['yes_refactor', 'no_keep'])
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: descView.requestId,
+        action: 'accept',
+        content: { answer: 'no_keep' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-descriptive'), {
+        outcome: { outcome: 'selected', optionId: 'no_keep' },
+      })
+
+      // 3c. Declining bridged ask_question resolves with reject/cancel optionId
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-decline',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: { toolCallId: 'tc-ask-2', name: 'ask_question', title: 'Confirm?' },
+          options: [
+            { optionId: 'yes_go', name: 'Yes, proceed' },
+            { optionId: 'no_cancel', name: 'Cancel', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      const declineReqId = service.getSessionEvents(s1.sessionId).session.pendingElicitations[0]!.requestId
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: declineReqId,
+        action: 'decline',
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-decline'), {
+        outcome: { outcome: 'selected', optionId: 'no_cancel' },
+      })
+
+      // 3c-2. Descriptive allow/reject phrases & rawInput.questions overlap MUST NOT be auto-selected (Invariant I-6)
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-cn-allow-merge',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: { toolCallId: 'tc-ask-2c', name: 'ask_question', title: '是否允许自动合并 PR？' },
+          options: [
+            { optionId: 'allow_merge', name: '允许自动合并 PR', kind: 'allow_once' },
+            { optionId: 'reject_merge', name: '拒绝自动合并 PR', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(
+        permissionResponses.has('perm-ask-cn-allow-merge'),
+        false,
+        'descriptive Chinese allow/reject answer options MUST NOT be auto-selected',
+      )
+      const cnMergeView = service.getSessionEvents(s1.sessionId).session.pendingElicitations[0]!
+      assert.deepEqual(cnMergeView.schema?.properties.answer?.enum, ['allow_merge', 'reject_merge'])
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: cnMergeView.requestId,
+        action: 'accept',
+        content: { answer: 'reject_merge' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-cn-allow-merge'), {
+        outcome: { outcome: 'selected', optionId: 'reject_merge' },
+      })
+
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-en-approve-migration',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: {
+            toolCallId: 'tc-ask-2d',
+            name: 'ask_question',
+            title: 'Migration decision',
+            rawInput: {
+              questions: [
+                {
+                  question: 'Proceed with migration?',
+                  options: ['Approve migration now', 'Decline and revise'],
+                },
+              ],
+            },
+          },
+          options: [
+            { optionId: 'opt_1', name: 'Approve migration now', kind: 'allow_once' },
+            { optionId: 'opt_2', name: 'Decline and revise', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(
+        permissionResponses.has('perm-ask-en-approve-migration'),
+        false,
+        'descriptive English Approve/Decline answer options MUST NOT be auto-selected',
+      )
+      const enMigView = service.getSessionEvents(s1.sessionId).session.pendingElicitations[0]!
+      // F-6: Custom free-text answer with no matching preset & no explicit Other MUST resolve cancelled, NEVER fabricate answerOptions[0]
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: enMigView.requestId,
+        action: 'accept',
+        content: { answer: 'Run a dry-run migration first' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-en-approve-migration'), {
+        outcome: { outcome: 'cancelled' },
+      })
+
+      // F-3: Even short '允许'/'拒绝' choices matching rawInput.questions MUST bridge instead of auto-selecting;
+      //      and explicit 'Other' option receives unmatched custom text
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-rawinput-overlap',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: {
+            toolCallId: 'tc-ask-2e',
+            name: 'ask_question',
+            title: '是否允许？',
+            rawInput: {
+              questions: [{ question: '是否允许自动部署？', options: ['允许', '拒绝', '其他'] }],
+            },
+          },
+          options: [
+            { optionId: 'allow_once', name: '允许', kind: 'allow_once' },
+            { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
+            { optionId: 'other_opt', name: '其他' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(
+        permissionResponses.has('perm-ask-rawinput-overlap'),
+        false,
+        'rawInput.questions matching option labels MUST bridge instead of auto-selecting',
+      )
+      const overlapView = service.getSessionEvents(s1.sessionId).session.pendingElicitations[0]!
+      service.respondElicitation({
+        sessionId: s1.sessionId,
+        requestId: overlapView.requestId,
+        action: 'accept',
+        content: { answer: '仅部署到 staging' },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-rawinput-overlap'), {
+        outcome: { outcome: 'selected', optionId: 'other_opt' },
+      })
+
+      // 3d. ask_question with STANDARD BINARY permission options (allow_once / reject_once) still auto-allows
+      //     even when rawInput.questions carries distinct non-overlapping user choices (two-step tool gate)
+      sendFrame({
+        jsonrpc: '2.0',
+        id: 'perm-ask-binary',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'drv-ask-1',
+          toolCall: {
+            toolCallId: 'tc-ask-3',
+            name: 'ask_question',
+            title: 'Run ask_question tool',
+            rawInput: {
+              questions: [{ question: 'Pick DB', options: ['Postgres', 'SQLite'] }],
+            },
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(permissionResponses.get('perm-ask-binary'), {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+
+      // 4. TURN_ADMISSION_QUEUED system_notice + GET /api/metis/acp/diagnostics concurrency snapshot +
+      //    F-2: main-session cancelSession & AbortSignal cancel queued turns with zero wire dispatch
+      const p1 = service.sendPrompt({ sessionId: s1.sessionId, text: 'hold-slot' })
+      await new Promise((r) => setTimeout(r, 20))
+      const p2 = service.sendPrompt({ sessionId: s2.sessionId, text: 'queued-turn-cancel-api' })
+      await new Promise((r) => setTimeout(r, 20))
+
+      const s2Events = service.getSessionEvents(s2.sessionId).events
+      const queuedNotice = s2Events.find(
+        (e) => e.event.kind === 'system_notice' && e.event.code === 'TURN_ADMISSION_QUEUED',
+      )
+      assert.ok(queuedNotice, 'expected TURN_ADMISSION_QUEUED system_notice when turn waits in admission queue')
+
+      const handler = createAcpFetchHandler(service)
+      const diagRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.diagnostics}`))
+      assert.equal(diagRes.status, 200)
+      const diagBody = (await diagRes.json()) as AcpMemoryDiagnostics
+      assert.equal(diagBody.concurrency.totalInFlight, 1)
+      assert.equal(diagBody.concurrency.totalExecuting, 1)
+      assert.equal(diagBody.concurrency.totalQueued, 1)
+      assert.equal(diagBody.concurrency.drivers.agy?.ceiling, 1)
+      assert.equal(diagBody.concurrency.drivers.agy?.queued, 1)
+
+      // Cancel main session s2 while queued via service.cancelSession -> immediately rejects -32800 with zero wire prompt
+      service.cancelSession(s2.sessionId)
+      await assert.rejects(
+        () => p2,
+        (err: unknown) => err instanceof JsonRpcError && err.code === -32800,
+      )
+      assert.equal(finishPromptByDriverSession.has('drv-ask-2'), false)
+
+      // Queue again with AbortSignal -> aborting signal rejects -32800 with zero wire prompt
+      const abortCtrl = new AbortController()
+      const p3 = service.sendPrompt({
+        sessionId: s2.sessionId,
+        text: 'queued-turn-cancel-signal',
+        signal: abortCtrl.signal,
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      abortCtrl.abort()
+      await assert.rejects(
+        () => p3,
+        (err: unknown) => err instanceof JsonRpcError && err.code === -32800,
+      )
+      assert.equal(finishPromptByDriverSession.has('drv-ask-2'), false)
+
+      // Finish s1 -> neither cancelled queued turn ever executes on drv-ask-2
+      finishPromptByDriverSession.get('drv-ask-1')?.()
+      await p1
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal(finishPromptByDriverSession.has('drv-ask-2'), false)
+
+      // Fresh turn on s2 succeeds cleanly afterward
+      const p4 = service.sendPrompt({ sessionId: s2.sessionId, text: 'after-cancel-ok' })
+      await new Promise((r) => setTimeout(r, 20))
+      finishPromptByDriverSession.get('drv-ask-2')?.()
+      await p4
     } finally {
       await service.dispose()
       safeRemoveTree(dir)

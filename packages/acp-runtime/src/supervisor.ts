@@ -42,12 +42,36 @@ export interface ManagedChildProcess {
 
 export type AcpSpawnFn = (spec: AcpSpawnCommand) => ManagedChildProcess
 
+export const DEFAULT_ACP_MAX_CONCURRENT_TURNS = 32
+export const DEFAULT_ACP_MIN_TOTAL_IN_FLIGHT = 128
+export const DEFAULT_ACP_ONE_SHOT_SUBAGENT_IDLE_TIMEOUT_MS = 2 * 60 * 1000
+export const DEFAULT_ACP_MAX_IDLE_SHARED_CONNECTIONS_PER_DRIVER = 3
+export const DEFAULT_ACP_IDLE_CONNECTION_MIN_GRACE_MS = 60_000
+export const DEFAULT_ACP_RATE_LIMIT_BASE_BACKOFF_MS = 1_500
+export const DEFAULT_ACP_RATE_LIMIT_MAX_BACKOFF_MS = 15_000
+export const DEFAULT_ACP_AIMD_IDLE_RESET_MS = 60_000
+
+const MIN_RETRY_AFTER_MS = 500
+const MAX_RETRY_AFTER_MS = 30_000
+const RATE_LIMIT_JITTER_RATIO = 0.15
+
 export interface AcpSupervisorOptions {
+  /** Per-driver active executing turn ceiling (default 32; 0 or Infinity = unlimited up to maxTotalInFlightPerDriver). */
   readonly maxConcurrentTurns?: number
+  /** @deprecated Ignored: main and subagent turns share the unified per-driver governor. */
   readonly maxConcurrentDelegatedTurns?: number
+  /** Per-driver hard ceiling on total in-flight turns (executing + parked). Defaults to max(ceiling * 4, 128). */
+  readonly maxTotalInFlightPerDriver?: number
   readonly idleTimeoutMs?: number
+  readonly oneShotSubagentIdleTimeoutMs?: number
+  readonly maxIdleSharedConnectionsPerDriver?: number
+  readonly idleConnectionMinGraceMs?: number
   readonly sharedSpawnCwd?: string
   readonly now?: () => number
+  readonly setTimeoutFn?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>
+  readonly clearTimeoutFn?: (handle: ReturnType<typeof setTimeout>) => void
+  /** Returns a jitter factor in [-1, 1] applied as ±15% on exponential rate-limit backoff. */
+  readonly jitterFn?: () => number
   readonly spawnImpl?: AcpSpawnFn
   readonly sandboxWrapper?: AcpSandboxWrapper
   readonly makeChildSessionKey?: (parentKey: string, childDriverSessionId: string, driverId: string) => string
@@ -72,6 +96,7 @@ export interface ManagedAcpSession {
   readonly client: AcpClient
   readonly parentSessionKey?: string
   readonly isSubagent?: boolean
+  readonly isOneShotSubagent?: boolean
 }
 
 export function makeAcpSubagentSessionId(driverId: string, childDriverSessionId: string): string {
@@ -88,6 +113,7 @@ export interface AcpOpenSessionParams extends AcpCreateSessionParams {
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly sandbox?: AcpSandboxSpec
   readonly preferredProtocolVersion?: 1 | 2
+  readonly isOneShotSubagent?: boolean
 }
 
 export interface AcpResumeSessionParams extends AcpOpenSessionParams {
@@ -120,10 +146,53 @@ export interface AcpAuthCommandOptions {
   readonly preferredProtocolVersion?: 1 | 2
 }
 
+export interface AcpTurnQueuedInfo {
+  readonly driverId: string
+  readonly queuePosition: number
+  readonly reason: 'rate_limit_backoff' | 'concurrency_ceiling' | 'total_in_flight_ceiling'
+  readonly cooldownRemainingMs: number
+  readonly cwnd: number
+  readonly executing: number
+  readonly parked: number
+}
+
 export interface AcpSupervisorSendPromptOptions {
   readonly idempotencyKey?: string
   readonly signal?: AbortSignal
+  /** @deprecated Ignored for concurrency pooling; all turns share the unified per-driver governor. */
   readonly isDelegatedTurn?: boolean
+  readonly onQueued?: (info: AcpTurnQueuedInfo) => void
+  /** Invoked when a previously queued turn is admitted for execution. */
+  readonly onAdmitted?: () => void
+}
+
+export interface AcpDriverConcurrencySnapshot {
+  readonly driverId: string
+  readonly ceiling: number | null
+  readonly maxTotalInFlight: number
+  readonly cwnd: number | null
+  readonly inFlight: number
+  readonly executing: number
+  readonly parked: number
+  readonly queued: number
+  readonly cooldownRemainingMs: number
+  readonly consecutiveRateLimits: number
+  readonly activeConnections: number
+  readonly idleConnections: number
+}
+
+export interface AcpConcurrencyDiagnostics {
+  readonly totalInFlight: number
+  readonly totalExecuting: number
+  readonly totalParked: number
+  readonly totalQueued: number
+  readonly activeConnections: number
+  readonly drivers: Readonly<Record<string, AcpDriverConcurrencySnapshot>>
+}
+
+export interface TransientRateLimitClassification {
+  readonly isRateLimit: boolean
+  readonly retryAfterMs?: number
 }
 
 export interface AcpSupervisorForkSessionParams extends AcpForkSessionParams {
@@ -156,7 +225,9 @@ interface ManagedAcpConnection {
   readonly key: string
   readonly driverId: string
   readonly shared: boolean
-  readonly hasCustomSpawnOverrides: boolean
+  readonly commandOverride: string | null
+  readonly envHash: string | null
+  readonly sandboxActive: boolean
   readonly maxMcpSchemaBytes?: number
   readonly client: AcpClient
   readonly capabilities: AcpAgentCapabilities
@@ -169,6 +240,7 @@ interface ManagedAcpConnection {
   readonly registrationGrace: Map<string, RegistrationGrace>
   readonly ignoredDriverSessions: Set<string>
   readonly elicitationSessionKeys: Map<string, string>
+  lastActivityMs: number
   inFlight: number
   closed: boolean
   clientDisposed: boolean
@@ -179,16 +251,142 @@ function isRec(v: unknown): v is Record<string, unknown> {
 }
 
 interface QueuedTurn {
+  readonly sessionKey: string
   readonly run: () => void
   readonly reject: (reason: unknown) => void
   readonly signal?: AbortSignal
   readonly onAbort?: () => void
 }
 
-interface TurnConcurrencyPool {
-  readonly limit: number
-  active: number
+interface DriverTurnGovernor {
+  readonly driverId: string
+  readonly ceiling: number
+  readonly maxTotalInFlight: number
+  cwnd: number
+  readonly minCwnd: number
+  successStreak: number
+  consecutiveRateLimits: number
+  cooldownUntilMs: number
+  lastRateLimitAtMs?: number
+  cooldownTimer?: ReturnType<typeof setTimeout>
+  inFlight: number
+  parked: number
   readonly queue: QueuedTurn[]
+}
+
+interface ActiveWireTurn {
+  readonly sessionKey: string
+  readonly driverId: string
+  parkDepth: number
+  parked: boolean
+  settled: boolean
+}
+
+const PERMANENT_AUTH_OR_INELIGIBLE_RE =
+  /ineligible|verification\s+required|auth(?:entication|orization)?[\s_-]*(?:required|failed|expired)|unauthenticated|unauthorized|not\s+logged\s+in|please\s+sign\s+in|\b401\b/i
+
+const TRANSIENT_RATE_LIMIT_RE =
+  /\b429\b|rate[\s_-]*limit|too\s+many\s+requests|resource[\s_-]*exhausted|overloaded/i
+
+const RETRY_AFTER_TEXT_RE =
+  /retry[\s_-]*after[:\s]+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/i
+
+function clampRetryAfterMs(rawMs: number): number {
+  return Math.max(MIN_RETRY_AFTER_MS, Math.min(MAX_RETRY_AFTER_MS, Math.round(rawMs)))
+}
+
+function parseFiniteNumeric(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
+  }
+  return undefined
+}
+
+function extractRetryAfterMs(data: unknown, message: string): number | undefined {
+  if (isRec(data)) {
+    const directMs = parseFiniteNumeric(data.retryAfterMs)
+    if (directMs !== undefined) return clampRetryAfterMs(directMs)
+    const retryAfterSec =
+      parseFiniteNumeric(data.retry_after) ??
+      parseFiniteNumeric(data.retryAfter) ??
+      parseFiniteNumeric(data.retryAfterSeconds)
+    if (retryAfterSec !== undefined) return clampRetryAfterMs(retryAfterSec * 1000)
+  }
+  const match = RETRY_AFTER_TEXT_RE.exec(message)
+  if (match && match[1]) {
+    const amount = Number(match[1])
+    if (Number.isFinite(amount) && amount > 0) {
+      const unit = match[2]?.toLowerCase()
+      return clampRetryAfterMs(unit === 'ms' ? amount : amount * 1000)
+    }
+  }
+  return undefined
+}
+
+export function classifyTransientRateLimit(err: unknown): TransientRateLimitClassification {
+  let code: number | undefined
+  let message = ''
+  let data: unknown
+
+  if (err instanceof JsonRpcError) {
+    code = err.code
+    message = err.message
+    data = err.data
+  } else if (err instanceof Error) {
+    message = err.message
+    const rec = err as unknown as Record<string, unknown>
+    if (typeof rec.code === 'number') code = rec.code
+    if ('data' in rec) data = rec.data
+  } else if (typeof err === 'string') {
+    message = err
+  } else if (isRec(err)) {
+    if (typeof err.code === 'number') code = err.code
+    if (typeof err.message === 'string') message = err.message
+    if ('data' in err) data = err.data
+  }
+
+  // Explicitly exclude permanent auth/eligibility failures from transient AIMD backoff.
+  if (code === 401 || code === -32000 || PERMANENT_AUTH_OR_INELIGIBLE_RE.test(message)) {
+    return { isRateLimit: false }
+  }
+
+  const isTransient =
+    code === 429 ||
+    code === -32003 ||
+    TRANSIENT_RATE_LIMIT_RE.test(message)
+
+  if (!isTransient) {
+    return { isRateLimit: false }
+  }
+
+  const retryAfterMs = extractRetryAfterMs(data, message)
+  return {
+    isRateLimit: true,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  }
+}
+
+function normalizeConcurrencyCeiling(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_ACP_MAX_CONCURRENT_TURNS
+  if (value === 0 || value === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value)
+  }
+  return DEFAULT_ACP_MAX_CONCURRENT_TURNS
+}
+
+function hashEnv(env?: Readonly<Record<string, string | undefined>>): string | null {
+  if (env === undefined) return null
+  const envEntries = Object.entries(env)
+    .filter((entry): entry is [string, string] => entry[1] !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  if (envEntries.length === 0) return null
+  return createHash('sha256').update(JSON.stringify(envEntries)).digest('hex')
 }
 
 function normalizeExtraArgs(extraArgs?: readonly string[]): readonly string[] {
@@ -253,15 +451,22 @@ export function buildSpawnSpec(
  * Manages ACP engine child processes with:
  * - driver-selected shared process multiplexing (`supportsSharedProcess`) or per-session isolation
  * - per-session routing for events, permission/elicitation reverse requests, and lifecycle
- * - deterministic concurrency gate (`maxConcurrentTurns` FIFO queue)
- * - idle session reaping (`reapIdleSessions`) and guaranteed child cleanup on close/dispose
+ * - per-driver unified adaptive AIMD turn governor (optimistic direct admission, parked-slot release,
+ *   wave-coalesced 429 backoff, and FIFO admission queueing across main & subagent sessions alike)
+ * - idle session & excess idle shared connection LRU reaping (`reapIdleSessions`) and guaranteed cleanup
  */
 export class AcpSupervisor {
   private readonly maxConcurrentTurns: number
-  private readonly maxConcurrentDelegatedTurns: number
+  private readonly maxTotalInFlightPerDriver: number
   private readonly idleTimeoutMs: number
+  private readonly oneShotSubagentIdleTimeoutMs: number
+  private readonly maxIdleSharedConnectionsPerDriver: number
+  private readonly idleConnectionMinGraceMs: number
   private readonly sharedSpawnCwd?: string
   private readonly now: () => number
+  private readonly setTimeoutFn: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>
+  private readonly clearTimeoutFn: (handle: ReturnType<typeof setTimeout>) => void
+  private readonly jitterFn: () => number
   private readonly spawnImpl: AcpSpawnFn
   private readonly sandboxWrapper?: AcpSandboxWrapper
   private readonly makeChildSessionKey?: AcpSupervisorOptions['makeChildSessionKey']
@@ -276,22 +481,46 @@ export class AcpSupervisor {
   private readonly connecting = new Map<string, Promise<ManagedAcpConnection>>()
   private readonly sessionConnections = new Map<string, ManagedAcpConnection>()
   private readonly turnControllers = new Map<string, Set<AbortController>>()
+  private readonly driverPools = new Map<string, DriverTurnGovernor>()
+  private readonly activeWireTurnsBySession = new Map<string, Set<ActiveWireTurn>>()
   private connectionSeq = 0
   private disposed = false
-  private readonly userTurnPool: TurnConcurrencyPool
-  private readonly delegatedTurnPool: TurnConcurrencyPool
 
   constructor(options: AcpSupervisorOptions = {}) {
-    this.maxConcurrentTurns = Math.max(1, options.maxConcurrentTurns ?? 3)
-    this.maxConcurrentDelegatedTurns = Math.max(
-      1,
-      options.maxConcurrentDelegatedTurns ?? Math.max(6, this.maxConcurrentTurns * 2),
-    )
-    this.userTurnPool = { limit: this.maxConcurrentTurns, active: 0, queue: [] }
-    this.delegatedTurnPool = { limit: this.maxConcurrentDelegatedTurns, active: 0, queue: [] }
+    this.maxConcurrentTurns = normalizeConcurrencyCeiling(options.maxConcurrentTurns)
+    const defaultTotalInFlight = Number.isFinite(this.maxConcurrentTurns)
+      ? Math.max(this.maxConcurrentTurns * 4, DEFAULT_ACP_MIN_TOTAL_IN_FLIGHT)
+      : DEFAULT_ACP_MIN_TOTAL_IN_FLIGHT
+    this.maxTotalInFlightPerDriver =
+      typeof options.maxTotalInFlightPerDriver === 'number' &&
+      Number.isFinite(options.maxTotalInFlightPerDriver) &&
+      options.maxTotalInFlightPerDriver >= 1
+        ? Math.floor(options.maxTotalInFlightPerDriver)
+        : defaultTotalInFlight
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15 * 60 * 1000
+    this.oneShotSubagentIdleTimeoutMs =
+      typeof options.oneShotSubagentIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.oneShotSubagentIdleTimeoutMs) &&
+      options.oneShotSubagentIdleTimeoutMs >= 0
+        ? Math.floor(options.oneShotSubagentIdleTimeoutMs)
+        : DEFAULT_ACP_ONE_SHOT_SUBAGENT_IDLE_TIMEOUT_MS
+    this.maxIdleSharedConnectionsPerDriver =
+      typeof options.maxIdleSharedConnectionsPerDriver === 'number' &&
+      Number.isFinite(options.maxIdleSharedConnectionsPerDriver) &&
+      options.maxIdleSharedConnectionsPerDriver >= 0
+        ? Math.floor(options.maxIdleSharedConnectionsPerDriver)
+        : DEFAULT_ACP_MAX_IDLE_SHARED_CONNECTIONS_PER_DRIVER
+    this.idleConnectionMinGraceMs =
+      typeof options.idleConnectionMinGraceMs === 'number' &&
+      Number.isFinite(options.idleConnectionMinGraceMs) &&
+      options.idleConnectionMinGraceMs >= 0
+        ? Math.floor(options.idleConnectionMinGraceMs)
+        : DEFAULT_ACP_IDLE_CONNECTION_MIN_GRACE_MS
     this.sharedSpawnCwd = options.sharedSpawnCwd
     this.now = options.now ?? (() => Date.now())
+    this.setTimeoutFn = options.setTimeoutFn ?? ((cb, ms) => globalThis.setTimeout(cb, ms))
+    this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => globalThis.clearTimeout(handle))
+    this.jitterFn = options.jitterFn ?? (() => Math.random() * 2 - 1)
     this.spawnImpl = options.spawnImpl ?? defaultSpawn
     this.sandboxWrapper = options.sandboxWrapper
     this.makeChildSessionKey = options.makeChildSessionKey
@@ -353,19 +582,174 @@ export class AcpSupervisor {
   }
 
   get runningTurnCount(): number {
-    return this.userTurnPool.active
+    let total = 0
+    for (const governor of this.driverPools.values()) {
+      total += governor.inFlight
+    }
+    return total
+  }
+
+  get executingTurnCount(): number {
+    let total = 0
+    for (const governor of this.driverPools.values()) {
+      total += Math.max(0, governor.inFlight - governor.parked)
+    }
+    return total
+  }
+
+  get parkedTurnCount(): number {
+    let total = 0
+    for (const governor of this.driverPools.values()) {
+      total += governor.parked
+    }
+    return total
   }
 
   get queuedTurnCount(): number {
-    return this.userTurnPool.queue.length
+    let total = 0
+    for (const governor of this.driverPools.values()) {
+      total += governor.queue.length
+    }
+    return total
   }
 
-  get runningDelegatedTurnCount(): number {
-    return this.delegatedTurnPool.active
+  private isConnectionIdle(conn: ManagedAcpConnection): boolean {
+    if (conn.closed || conn.client.isClosed || conn.inFlight > 0) return false
+    for (const key of conn.sessionKeys) {
+      const sess = this.sessions.get(key)
+      if (sess && (sess.activeTurns > 0 || sess.running || sess.queuedTurns > 0)) {
+        return false
+      }
+    }
+    for (const childKey of conn.childSessionKeys) {
+      const child = this.childSessions.get(childKey)
+      if (child && (child.activeTurns > 0 || child.running || child.queuedTurns > 0)) {
+        return false
+      }
+    }
+    return true
   }
 
-  get queuedDelegatedTurnCount(): number {
-    return this.delegatedTurnPool.queue.length
+  getConcurrencyDiagnostics(): AcpConcurrencyDiagnostics {
+    const nowMs = this.now()
+    const driverIds = new Set<string>(this.driverPools.keys())
+    const activeConnsByDriver = new Map<string, number>()
+    const idleConnsByDriver = new Map<string, number>()
+    let totalActiveConnections = 0
+
+    for (const conn of this.connections.values()) {
+      if (conn.closed || conn.client.isClosed) continue
+      driverIds.add(conn.driverId)
+      totalActiveConnections += 1
+      activeConnsByDriver.set(conn.driverId, (activeConnsByDriver.get(conn.driverId) ?? 0) + 1)
+      if (this.isConnectionIdle(conn)) {
+        idleConnsByDriver.set(conn.driverId, (idleConnsByDriver.get(conn.driverId) ?? 0) + 1)
+      }
+    }
+
+    let totalInFlight = 0
+    let totalExecuting = 0
+    let totalParked = 0
+    let totalQueued = 0
+    const drivers: Record<string, AcpDriverConcurrencySnapshot> = {}
+
+    for (const driverId of driverIds) {
+      const gov = this.driverPools.get(driverId)
+      const ceiling = gov ? gov.ceiling : this.maxConcurrentTurns
+      const maxTotalInFlight = gov ? gov.maxTotalInFlight : this.maxTotalInFlightPerDriver
+      const cwnd = gov ? gov.cwnd : ceiling
+      const inFlight = gov ? gov.inFlight : 0
+      const parked = gov ? gov.parked : 0
+      const executing = Math.max(0, inFlight - parked)
+      const queued = gov ? gov.queue.length : 0
+      const cooldownRemainingMs = gov ? Math.max(0, gov.cooldownUntilMs - nowMs) : 0
+      const consecutiveRateLimits = gov ? gov.consecutiveRateLimits : 0
+
+      totalInFlight += inFlight
+      totalExecuting += executing
+      totalParked += parked
+      totalQueued += queued
+
+      drivers[driverId] = {
+        driverId,
+        ceiling: Number.isFinite(ceiling) ? ceiling : null,
+        maxTotalInFlight,
+        cwnd: Number.isFinite(cwnd) ? cwnd : null,
+        inFlight,
+        executing,
+        parked,
+        queued,
+        cooldownRemainingMs,
+        consecutiveRateLimits,
+        activeConnections: activeConnsByDriver.get(driverId) ?? 0,
+        idleConnections: idleConnsByDriver.get(driverId) ?? 0,
+      }
+    }
+
+    return {
+      totalInFlight,
+      totalExecuting,
+      totalParked,
+      totalQueued,
+      activeConnections: totalActiveConnections,
+      drivers,
+    }
+  }
+
+  private resolveActiveWireTurn(sessionKey: string): ActiveWireTurn | undefined {
+    const visited = new Set<string>()
+    let currentKey: string | undefined = sessionKey
+    while (currentKey && !visited.has(currentKey)) {
+      visited.add(currentKey)
+      const wireTurns = this.activeWireTurnsBySession.get(currentKey)
+      if (wireTurns) {
+        for (const candidate of wireTurns) {
+          if (!candidate.settled) return candidate
+        }
+      }
+      currentKey = this.childSessions.get(currentKey)?.parentSessionKey
+    }
+    return undefined
+  }
+
+  /**
+   * Mark an active wire turn as temporarily parked (waiting on human permission, elicitation,
+   * or synchronous subagent wait), immediately releasing its executing slot to unblock queued
+   * turns on the same driver. Returns an idempotent single-use unpark callback that never blocks.
+   */
+  parkSessionTurn(sessionKey: string): () => void {
+    const targetTurn = this.resolveActiveWireTurn(sessionKey)
+    if (!targetTurn) return () => {}
+    const governor = this.driverPools.get(targetTurn.driverId)
+    if (!governor) return () => {}
+
+    targetTurn.parkDepth += 1
+    if (!targetTurn.parked) {
+      targetTurn.parked = true
+      governor.parked += 1
+      this.drainDriverQueue(governor)
+    }
+
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (targetTurn.settled) return
+      targetTurn.parkDepth = Math.max(0, targetTurn.parkDepth - 1)
+      if (targetTurn.parkDepth === 0 && targetTurn.parked) {
+        targetTurn.parked = false
+        governor.parked = Math.max(0, governor.parked - 1)
+      }
+    }
+  }
+
+  async withParkedSessionTurn<T>(sessionKey: string, fn: () => Promise<T> | T): Promise<T> {
+    const unpark = this.parkSessionTurn(sessionKey)
+    try {
+      return await fn()
+    } finally {
+      unpark()
+    }
   }
 
   getSession(sessionKey: string): ManagedAcpSession | undefined {
@@ -374,7 +758,24 @@ export class AcpSupervisor {
 
   cancelSession(sessionKey: string): boolean {
     const session = this.sessions.get(sessionKey) ?? this.childSessions.get(sessionKey)
-    if (!session || session.client.isClosed) return false
+    const governor = session ? this.driverPools.get(session.driverId) : undefined
+    let cancelledQueued = 0
+    if (governor && governor.queue.length > 0) {
+      for (let i = governor.queue.length - 1; i >= 0; i -= 1) {
+        const entry = governor.queue[i]!
+        if (entry.sessionKey !== sessionKey) continue
+        governor.queue.splice(i, 1)
+        if (entry.onAbort) entry.signal?.removeEventListener('abort', entry.onAbort)
+        entry.reject(new JsonRpcError(-32800, 'Turn cancelled while queued'))
+        cancelledQueued += 1
+      }
+    }
+    if (!session) return cancelledQueued > 0
+    // Queued-only turn cancellation requires zero wire traffic once removed from the admission queue.
+    if (cancelledQueued > 0 && session.activeTurns === 0 && !session.running) {
+      return true
+    }
+    if (session.client.isClosed) return cancelledQueued > 0
     session.client.cancelSession(session.sessionId)
     return true
   }
@@ -454,25 +855,30 @@ export class AcpSupervisor {
     }
 
     const extraArgs = normalizeExtraArgs(options.extraArgs)
-    const hasCustomSpawnOverrides =
-      options.commandOverride !== undefined ||
-      extraArgs.length > 0 ||
-      options.env !== undefined ||
-      (options.sandbox !== undefined && options.sandbox.mode !== 'off') ||
-      options.preferredProtocolVersion !== undefined
-    if (!hasCustomSpawnOverrides) {
+    const requestedSandboxActive =
+      options.sandbox !== undefined && options.sandbox.mode !== 'off'
+    const requestedCommandOverride = options.commandOverride?.trim() || null
+    const requestedEnvHash = hashEnv(options.env)
+    if (!requestedSandboxActive && extraArgs.length === 0) {
       for (const conn of this.connections.values()) {
+        // Security invariant: require exact `envHash` match so default auth calls (no custom env)
+        // never hijack isolated custom-env sessions, while matching-env callers (e.g. MetisAcpService)
+        // reuse live `--agent` connections regardless of extraArgs or preferredProtocolVersion.
         if (
           conn.driverId === driver.id &&
-          !conn.hasCustomSpawnOverrides &&
           !conn.closed &&
-          !conn.client.isClosed
+          !conn.client.isClosed &&
+          !conn.sandboxActive &&
+          conn.commandOverride === requestedCommandOverride &&
+          conn.envHash === requestedEnvHash
         ) {
           conn.inFlight += 1
+          conn.lastActivityMs = this.now()
           try {
             return await fn(conn.client)
           } finally {
             conn.inFlight = Math.max(0, conn.inFlight - 1)
+            conn.lastActivityMs = this.now()
             this.closeConnectionIfEmpty(conn)
           }
         }
@@ -664,6 +1070,7 @@ export class AcpSupervisor {
         params.cwd,
         created.sessionId,
         connection,
+        params.isOneShotSubagent,
       )
       return { session: managed, created }
     } finally {
@@ -746,6 +1153,7 @@ export class AcpSupervisor {
             params.cwd,
             created.sessionId,
             connection,
+            params.isOneShotSubagent,
           )
           return { session: managed, created, resumed: true }
         }
@@ -769,6 +1177,7 @@ export class AcpSupervisor {
         params.cwd,
         created.sessionId,
         connection,
+        params.isOneShotSubagent,
       )
       return { session: managed, created, resumed: false }
     } finally {
@@ -846,21 +1255,13 @@ export class AcpSupervisor {
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
       sandbox: params.sandbox,
     }).args
-    const envEntries = params.env
-      ? Object.entries(params.env)
-          .filter((entry): entry is [string, string] => entry[1] !== undefined)
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      : []
     const material = JSON.stringify({
       driverId: driver.id,
       command: driver.command,
       args: effectiveArgs,
       commandOverride: params.commandOverride?.trim() || null,
       sandbox: sandboxActive ? params.sandbox : null,
-      envHash:
-        params.env === undefined
-          ? null
-          : createHash('sha256').update(JSON.stringify(envEntries)).digest('hex'),
+      envHash: hashEnv(params.env),
     })
     return `shared:${createHash('sha256').update(material).digest('hex')}`
   }
@@ -926,7 +1327,9 @@ export class AcpSupervisor {
             if (!connection) return { outcome: { outcome: 'cancelled' } }
             const sessionKey = this.resolveRequestSessionKey(connection, req.sessionId)
             if (!sessionKey) return { outcome: { outcome: 'cancelled' } }
-            return this.onPermissionRequest!(sessionKey, req)
+            return this.withParkedSessionTurn(sessionKey, () =>
+              this.onPermissionRequest!(sessionKey, req),
+            )
           }
         : undefined,
       onElicitationRequest: this.onElicitationRequest
@@ -942,14 +1345,16 @@ export class AcpSupervisor {
                 connection.elicitationSessionKeys.delete(oldest)
               }
             }
-            const response = this.onElicitationRequest!(sessionKey, req)
-            if (req.elicitationId && req.mode === 'form') {
-              const elicId = req.elicitationId
-              void Promise.resolve(response).finally(() => {
-                connection?.elicitationSessionKeys.delete(elicId)
-              })
-            }
-            return response
+            return this.withParkedSessionTurn(sessionKey, () => {
+              const response = this.onElicitationRequest!(sessionKey, req)
+              if (req.elicitationId && req.mode === 'form') {
+                const elicId = req.elicitationId
+                void Promise.resolve(response).finally(() => {
+                  connection?.elicitationSessionKeys.delete(elicId)
+                })
+              }
+              return response
+            })
           }
         : undefined,
       onClose: () => {
@@ -966,18 +1371,17 @@ export class AcpSupervisor {
       throw new JsonRpcError(-32099, `ACP connection closed during initialization for ${driver.id}`)
     }
 
-    const hasCustomSpawnOverrides =
-      params.commandOverride !== undefined ||
-      extraArgs.length > 0 ||
-      params.env !== undefined ||
-      sandboxActive ||
-      params.preferredProtocolVersion !== undefined
+    const commandOverride = params.commandOverride?.trim() || null
+    const envHash = hashEnv(params.env)
+    const ts = this.now()
 
     connection = {
       key,
       driverId: driver.id,
       shared,
-      hasCustomSpawnOverrides,
+      commandOverride,
+      envHash,
+      sandboxActive,
       ...(driver.maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes } : {}),
       client: result.client,
       capabilities: result.capabilities,
@@ -990,6 +1394,7 @@ export class AcpSupervisor {
       registrationGrace: new Map(),
       ignoredDriverSessions: new Set(),
       elicitationSessionKeys: new Map(),
+      lastActivityMs: ts,
       inFlight: 0,
       closed: false,
       clientDisposed: false,
@@ -1001,16 +1406,30 @@ export class AcpSupervisor {
   private resolveRequestSessionKey(connection: ManagedAcpConnection, sessionId?: string): string | undefined {
     const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined
     if (sid) {
+      if (connection.ignoredDriverSessions.has(sid)) return undefined
       const mapped = connection.driverSessionToKey.get(sid)
       if (mapped) return mapped
-      // Unmapped child or late-announced session: fall back when there is a single unambiguous root session.
-      if (connection.sessionKeys.size === 1) {
-        return connection.sessionKeys.values().next().value
-      }
-      return undefined
     }
     if (connection.sessionKeys.size === 1) {
       return connection.sessionKeys.values().next().value
+    }
+    // Multiple sessions share this connection and the request omitted (or sent an unmapped) sessionId:
+    // fall back only when there is a single unambiguous active turn on this connection.
+    const activeKeys: string[] = []
+    for (const key of connection.sessionKeys) {
+      const sess = this.sessions.get(key)
+      if (sess && (sess.activeTurns > 0 || sess.running)) {
+        activeKeys.push(key)
+      }
+    }
+    for (const key of connection.childSessionKeys) {
+      const child = this.childSessions.get(key)
+      if (child && (child.activeTurns > 0 || child.running)) {
+        activeKeys.push(key)
+      }
+    }
+    if (activeKeys.length === 1) {
+      return activeKeys[0]
     }
     return undefined
   }
@@ -1161,6 +1580,7 @@ export class AcpSupervisor {
     cwd: string,
     driverSessionId: string,
     connection: ManagedAcpConnection,
+    isOneShotSubagent?: boolean,
   ): ManagedAcpSession {
     if (connection.closed || connection.client.isClosed) {
       throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
@@ -1186,7 +1606,9 @@ export class AcpSupervisor {
       running: false,
       queuedTurns: 0,
       client: connection.client,
+      ...(isOneShotSubagent === true ? { isOneShotSubagent: true } : {}),
     }
+    connection.lastActivityMs = ts
     connection.ignoredDriverSessions.delete(driverSessionId)
     connection.sessionKeys.add(sessionKey)
     connection.driverSessionToKey.set(driverSessionId, sessionKey)
@@ -1281,7 +1703,7 @@ export class AcpSupervisor {
       throw new JsonRpcError(-32002, `Unknown ACP session key: ${sessionKey}`)
     }
 
-    const pool = options.isDelegatedTurn ? this.delegatedTurnPool : this.userTurnPool
+    const governor = this.getOrCreateDriverGovernor(session.driverId)
     const controller = new AbortController()
     const externalSignal = options.signal
     const onExternalAbort = (): void => controller.abort()
@@ -1300,26 +1722,68 @@ export class AcpSupervisor {
       session.queuedTurns += 1
       session.lastActivityMs = this.now()
       try {
-        await this.acquireTurnSlot(pool, controller.signal)
+        await this.acquireTurnSlot(governor, sessionKey, controller.signal, options)
       } finally {
         session.queuedTurns = Math.max(0, session.queuedTurns - 1)
       }
 
+      const wireTurn: ActiveWireTurn = {
+        sessionKey,
+        driverId: session.driverId,
+        parkDepth: 0,
+        parked: false,
+        settled: false,
+      }
+      let wireTurns = this.activeWireTurnsBySession.get(sessionKey)
+      if (!wireTurns) {
+        wireTurns = new Set()
+        this.activeWireTurnsBySession.set(sessionKey, wireTurns)
+      }
+      wireTurns.add(wireTurn)
+
+      const startTs = this.now()
+      const connection = this.sessionConnections.get(sessionKey)
       session.activeTurns += 1
       session.running = session.activeTurns > 0
-      session.lastActivityMs = this.now()
+      session.lastActivityMs = startTs
+      if (connection) connection.lastActivityMs = startTs
+
+      let succeeded = false
+      let rateLimitInfo: TransientRateLimitClassification | undefined
       try {
         const result = await session.client.sendPrompt(session.sessionId, prompt, {
           ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
           signal: controller.signal,
         })
-        session.lastActivityMs = this.now()
+        if (result.error) {
+          rateLimitInfo = classifyTransientRateLimit(result.error)
+        }
+        const normalizedStop = result.stopReason?.trim().toLowerCase()
+        const isTerminalFailureOrCancel =
+          rateLimitInfo?.isRateLimit === true ||
+          result.error !== undefined ||
+          result.ineligible !== undefined ||
+          normalizedStop === 'error' ||
+          normalizedStop === 'cancelled' ||
+          normalizedStop === 'canceled'
+        succeeded = !isTerminalFailureOrCancel
         return result
+      } catch (err) {
+        rateLimitInfo = classifyTransientRateLimit(err)
+        throw err
       } finally {
+        const doneAt = this.now()
         session.activeTurns = Math.max(0, session.activeTurns - 1)
         session.running = session.activeTurns > 0
-        session.lastActivityMs = this.now()
-        this.releaseTurnSlot(pool)
+        session.lastActivityMs = doneAt
+        if (connection) connection.lastActivityMs = doneAt
+        this.settleWireTurn(governor, wireTurn)
+        if (succeeded) {
+          this.recordTurnSuccess(governor, doneAt)
+        } else if (rateLimitInfo?.isRateLimit) {
+          this.recordTurnRateLimit(governor, doneAt, rateLimitInfo.retryAfterMs)
+        }
+        this.drainDriverQueue(governor)
       }
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
@@ -1393,28 +1857,158 @@ export class AcpSupervisor {
   }
 
   /**
-   * Close and reap idle non-running sessions older than `idleTimeoutMs`.
+   * Close and reap idle non-running sessions older than `idleTimeoutMs` (or
+   * `oneShotSubagentIdleTimeoutMs` for completed one-shot subagent sessions),
+   * and LRU-evict excess fully-idle shared connections per driver past
+   * `maxIdleSharedConnectionsPerDriver` once older than `idleConnectionMinGraceMs`.
    * Returns the list of reaped session keys.
    */
   async reapIdleSessions(): Promise<string[]> {
-    const cutoff = this.now() - this.idleTimeoutMs
-    const candidates: string[] = []
+    const nowMs = this.now()
+    const candidateSnapshots = new Map<string, number>()
+    const lruOnlyKeys = new Set<string>()
+    const oneShotTimeout = Math.min(this.idleTimeoutMs, this.oneShotSubagentIdleTimeoutMs)
+
     for (const [key, session] of this.sessions.entries()) {
-      if (session.activeTurns === 0 && !session.running && session.queuedTurns === 0 && session.lastActivityMs <= cutoff) {
-        candidates.push(key)
+      if (session.activeTurns !== 0 || session.running || session.queuedTurns !== 0) continue
+      const timeoutMs = session.isOneShotSubagent === true ? oneShotTimeout : this.idleTimeoutMs
+      if (nowMs - session.lastActivityMs >= timeoutMs) {
+        candidateSnapshots.set(key, session.lastActivityMs)
       }
     }
-    for (const key of candidates) {
-      await this.closeSession(key)
+
+    const idleSharedByDriver = new Map<
+      string,
+      Array<{
+        readonly lastActivityMs: number
+        readonly remainingSessionKeys: string[]
+      }>
+    >()
+
+    for (const conn of this.connections.values()) {
+      if (!conn.shared || conn.closed || conn.client.isClosed || conn.inFlight > 0) continue
+      if (conn.sessionKeys.size === 0) continue
+
+      let allIdle = true
+      let connLastActivityMs = 0
+      let sawAnySession = false
+      const remainingSessionKeys: string[] = []
+
+      for (const key of conn.sessionKeys) {
+        const sess = this.sessions.get(key)
+        if (!sess) continue
+        sawAnySession = true
+        if (sess.activeTurns !== 0 || sess.running || sess.queuedTurns !== 0) {
+          allIdle = false
+          break
+        }
+        if (sess.lastActivityMs > connLastActivityMs) {
+          connLastActivityMs = sess.lastActivityMs
+        }
+        if (!candidateSnapshots.has(key)) {
+          remainingSessionKeys.push(key)
+        }
+      }
+      if (!allIdle || remainingSessionKeys.length === 0) continue
+
+      for (const childKey of conn.childSessionKeys) {
+        const child = this.childSessions.get(childKey)
+        if (!child) continue
+        if (child.activeTurns !== 0 || child.running || child.queuedTurns !== 0) {
+          allIdle = false
+          break
+        }
+        if (child.lastActivityMs > connLastActivityMs) {
+          connLastActivityMs = child.lastActivityMs
+        }
+      }
+      if (!allIdle) continue
+
+      const effectiveLastActivity = sawAnySession ? connLastActivityMs : conn.lastActivityMs
+      let list = idleSharedByDriver.get(conn.driverId)
+      if (!list) {
+        list = []
+        idleSharedByDriver.set(conn.driverId, list)
+      }
+      list.push({
+        lastActivityMs: effectiveLastActivity,
+        remainingSessionKeys,
+      })
     }
-    return candidates
+
+    for (const list of idleSharedByDriver.values()) {
+      if (list.length <= this.maxIdleSharedConnectionsPerDriver) continue
+      list.sort((a, b) => b.lastActivityMs - a.lastActivityMs)
+      for (let i = this.maxIdleSharedConnectionsPerDriver; i < list.length; i += 1) {
+        const victim = list[i]!
+        if (nowMs - victim.lastActivityMs >= this.idleConnectionMinGraceMs) {
+          for (const key of victim.remainingSessionKeys) {
+            const sess = this.sessions.get(key)
+            if (sess && !candidateSnapshots.has(key)) {
+              candidateSnapshots.set(key, sess.lastActivityMs)
+              lruOnlyKeys.add(key)
+            }
+          }
+        }
+      }
+    }
+
+    const reaped: string[] = []
+    for (const [key, snapshotActivityMs] of candidateSnapshots.entries()) {
+      const live = this.sessions.get(key)
+      if (!live) continue
+      if (
+        live.activeTurns !== 0 ||
+        live.running ||
+        live.queuedTurns !== 0 ||
+        live.lastActivityMs !== snapshotActivityMs
+      ) {
+        continue
+      }
+      const conn = this.sessionConnections.get(key)
+      if (conn && conn.inFlight > 0) continue
+      if (lruOnlyKeys.has(key) && conn) {
+        let connStillIdleForEviction = true
+        for (const siblingKey of conn.sessionKeys) {
+          const sibling = this.sessions.get(siblingKey)
+          if (!sibling) continue
+          if (
+            sibling.activeTurns !== 0 ||
+            sibling.running ||
+            sibling.queuedTurns !== 0 ||
+            !candidateSnapshots.has(siblingKey)
+          ) {
+            connStillIdleForEviction = false
+            break
+          }
+        }
+        if (connStillIdleForEviction) {
+          for (const childKey of conn.childSessionKeys) {
+            const child = this.childSessions.get(childKey)
+            if (!child) continue
+            if (child.activeTurns !== 0 || child.running || child.queuedTurns !== 0) {
+              connStillIdleForEviction = false
+              break
+            }
+          }
+        }
+        if (!connStillIdleForEviction) continue
+      }
+      await this.closeSession(key)
+      reaped.push(key)
+    }
+    return reaped
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
-    for (const pool of [this.userTurnPool, this.delegatedTurnPool]) {
-      while (pool.queue.length > 0) {
-        const waiter = pool.queue.shift()!
+    for (const governor of this.driverPools.values()) {
+      if (governor.cooldownTimer !== undefined) {
+        this.clearTimeoutFn(governor.cooldownTimer)
+        governor.cooldownTimer = undefined
+      }
+      while (governor.queue.length > 0) {
+        const waiter = governor.queue.shift()!
         if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
         waiter.reject(new JsonRpcError(-32099, 'ACP supervisor disposed'))
       }
@@ -1426,43 +2020,225 @@ export class AcpSupervisor {
     }
   }
 
-  private acquireTurnSlot(pool: TurnConcurrencyPool, signal?: AbortSignal): Promise<void> {
+  private getOrCreateDriverGovernor(driverId: string): DriverTurnGovernor {
+    let governor = this.driverPools.get(driverId)
+    if (!governor) {
+      governor = {
+        driverId,
+        ceiling: this.maxConcurrentTurns,
+        maxTotalInFlight: this.maxTotalInFlightPerDriver,
+        cwnd: this.maxConcurrentTurns,
+        minCwnd: 1,
+        successStreak: 0,
+        consecutiveRateLimits: 0,
+        cooldownUntilMs: 0,
+        inFlight: 0,
+        parked: 0,
+        queue: [],
+      }
+      this.driverPools.set(driverId, governor)
+    }
+    return governor
+  }
+
+  private canAdmit(governor: DriverTurnGovernor, nowMs: number): boolean {
+    const executing = Math.max(0, governor.inFlight - governor.parked)
+    return (
+      nowMs >= governor.cooldownUntilMs &&
+      governor.inFlight < governor.maxTotalInFlight &&
+      executing < governor.cwnd
+    )
+  }
+
+  private acquireTurnSlot(
+    governor: DriverTurnGovernor,
+    sessionKey: string,
+    signal: AbortSignal | undefined,
+    options: AcpSupervisorSendPromptOptions,
+  ): Promise<void> {
     if (this.disposed) {
       return Promise.reject(new JsonRpcError(-32099, 'ACP supervisor disposed'))
     }
     if (signal?.aborted) {
       return Promise.reject(new JsonRpcError(-32800, 'Turn aborted before acquiring slot'))
     }
-    if (pool.active < pool.limit) {
-      pool.active += 1
+    const nowMs = this.now()
+    if (governor.queue.length > 0 && nowMs >= governor.cooldownUntilMs) {
+      this.drainDriverQueue(governor)
+    }
+    if (governor.queue.length === 0 && this.canAdmit(governor, nowMs)) {
+      governor.inFlight += 1
       return Promise.resolve()
     }
+
     return new Promise<void>((resolve, reject) => {
       const entry: QueuedTurn = {
+        sessionKey,
         run: () => {
           if (entry.onAbort) signal?.removeEventListener('abort', entry.onAbort)
-          pool.active += 1
+          governor.inFlight += 1
+          try {
+            options.onAdmitted?.()
+          } catch {
+            // Keep admission alive even if an observer callback throws.
+          }
           resolve()
         },
         reject,
         signal,
         onAbort: signal
           ? () => {
-              const idx = pool.queue.indexOf(entry)
-              if (idx !== -1) pool.queue.splice(idx, 1)
+              const idx = governor.queue.indexOf(entry)
+              if (idx !== -1) governor.queue.splice(idx, 1)
               reject(new JsonRpcError(-32800, 'Turn aborted while queued'))
             }
           : undefined,
       }
       if (entry.onAbort) signal?.addEventListener('abort', entry.onAbort, { once: true })
-      pool.queue.push(entry)
+      governor.queue.push(entry)
+
+      const cooldownRemainingMs = Math.max(0, governor.cooldownUntilMs - nowMs)
+      if (cooldownRemainingMs > 0 && governor.cooldownTimer === undefined) {
+        this.scheduleCooldownDrain(governor, cooldownRemainingMs)
+      }
+
+      if (options.onQueued) {
+        const reason: AcpTurnQueuedInfo['reason'] =
+          cooldownRemainingMs > 0
+            ? 'rate_limit_backoff'
+            : governor.inFlight >= governor.maxTotalInFlight
+              ? 'total_in_flight_ceiling'
+              : 'concurrency_ceiling'
+        try {
+          options.onQueued({
+            driverId: governor.driverId,
+            queuePosition: governor.queue.length,
+            reason,
+            cooldownRemainingMs,
+            cwnd: Number.isFinite(governor.cwnd) ? governor.cwnd : governor.maxTotalInFlight,
+            executing: Math.max(0, governor.inFlight - governor.parked),
+            parked: governor.parked,
+          })
+        } catch {
+          // Keep admission alive even if an observer callback throws.
+        }
+      }
     })
   }
 
-  private releaseTurnSlot(pool: TurnConcurrencyPool): void {
-    pool.active = Math.max(0, pool.active - 1)
-    const next = pool.queue.shift()
-    if (next) {
+  private settleWireTurn(governor: DriverTurnGovernor, wireTurn: ActiveWireTurn): void {
+    if (wireTurn.settled) return
+    wireTurn.settled = true
+    const wireTurns = this.activeWireTurnsBySession.get(wireTurn.sessionKey)
+    if (wireTurns) {
+      wireTurns.delete(wireTurn)
+      if (wireTurns.size === 0) {
+        this.activeWireTurnsBySession.delete(wireTurn.sessionKey)
+      }
+    }
+    if (wireTurn.parked) {
+      wireTurn.parked = false
+      governor.parked = Math.max(0, governor.parked - 1)
+    }
+    governor.inFlight = Math.max(0, governor.inFlight - 1)
+  }
+
+  private recordTurnSuccess(governor: DriverTurnGovernor, nowMs: number): void {
+    governor.consecutiveRateLimits = 0
+    if (governor.cwnd >= governor.ceiling) {
+      governor.successStreak = 0
+      return
+    }
+    if (
+      governor.lastRateLimitAtMs !== undefined &&
+      nowMs - governor.lastRateLimitAtMs >= DEFAULT_ACP_AIMD_IDLE_RESET_MS
+    ) {
+      governor.cwnd = governor.ceiling
+      governor.successStreak = 0
+      return
+    }
+    governor.successStreak += 1
+    if (governor.successStreak >= governor.cwnd) {
+      governor.cwnd = Math.min(governor.ceiling, governor.cwnd + 1)
+      governor.successStreak = 0
+    }
+  }
+
+  private recordTurnRateLimit(
+    governor: DriverTurnGovernor,
+    nowMs: number,
+    retryAfterMs?: number,
+  ): void {
+    const executing = Math.max(0, governor.inFlight - governor.parked)
+    if (nowMs >= governor.cooldownUntilMs) {
+      // New rate-limit wave: single multiplicative decrease + jittered cooldown window.
+      const effectiveBase = Math.max(2, Math.min(governor.cwnd, executing + 1))
+      governor.cwnd = Math.max(governor.minCwnd, Math.floor(effectiveBase / 2))
+      governor.consecutiveRateLimits += 1
+      governor.successStreak = 0
+      governor.lastRateLimitAtMs = nowMs
+
+      let backoffMs: number
+      if (retryAfterMs !== undefined) {
+        backoffMs = retryAfterMs
+      } else {
+        const expMs = Math.min(
+          DEFAULT_ACP_RATE_LIMIT_MAX_BACKOFF_MS,
+          DEFAULT_ACP_RATE_LIMIT_BASE_BACKOFF_MS * Math.pow(2, governor.consecutiveRateLimits - 1),
+        )
+        const rawJitter = this.jitterFn()
+        const clampedJitter = Number.isFinite(rawJitter) ? Math.max(-1, Math.min(1, rawJitter)) : 0
+        backoffMs = Math.max(100, Math.round(expMs * (1 + clampedJitter * RATE_LIMIT_JITTER_RATIO)))
+      }
+      governor.cooldownUntilMs = nowMs + backoffMs
+      this.scheduleCooldownDrain(governor, backoffMs)
+    } else {
+      // Same wave: coalesce without re-halving cwnd; only extend cooldown if explicit Retry-After is longer.
+      governor.lastRateLimitAtMs = Math.max(governor.lastRateLimitAtMs ?? 0, nowMs)
+      if (retryAfterMs !== undefined) {
+        const candidateUntil = nowMs + retryAfterMs
+        if (candidateUntil > governor.cooldownUntilMs) {
+          governor.cooldownUntilMs = candidateUntil
+          this.scheduleCooldownDrain(governor, candidateUntil - nowMs)
+        }
+      }
+    }
+  }
+
+  private scheduleCooldownDrain(governor: DriverTurnGovernor, delayMs: number): void {
+    if (governor.cooldownTimer !== undefined) {
+      this.clearTimeoutFn(governor.cooldownTimer)
+      governor.cooldownTimer = undefined
+    }
+    if (this.disposed) return
+    const handle = this.setTimeoutFn(() => {
+      if (governor.cooldownTimer === handle) {
+        governor.cooldownTimer = undefined
+      }
+      if (this.disposed) return
+      this.drainDriverQueue(governor)
+    }, Math.max(1, Math.ceil(delayMs)))
+    if (typeof handle === 'object' && handle !== null && 'unref' in handle) {
+      ;(handle as { unref?: () => void }).unref?.()
+    }
+    governor.cooldownTimer = handle
+  }
+
+  private drainDriverQueue(governor: DriverTurnGovernor): void {
+    if (this.disposed) return
+    const nowMs = this.now()
+    if (nowMs < governor.cooldownUntilMs) {
+      if (governor.queue.length > 0 && governor.cooldownTimer === undefined) {
+        this.scheduleCooldownDrain(governor, governor.cooldownUntilMs - nowMs)
+      }
+      return
+    }
+    if (governor.cooldownTimer !== undefined) {
+      this.clearTimeoutFn(governor.cooldownTimer)
+      governor.cooldownTimer = undefined
+    }
+    while (governor.queue.length > 0 && this.canAdmit(governor, nowMs)) {
+      const next = governor.queue.shift()!
       next.run()
     }
   }

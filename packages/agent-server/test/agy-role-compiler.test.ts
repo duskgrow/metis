@@ -12,6 +12,7 @@ import {
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   AgyRoleCompiler,
+  computeAgyToolProfileName,
   formatYamlScalarString,
   quoteCommandArg,
   shouldAttachMetisAgents,
@@ -111,8 +112,14 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
         availableRoles: BUILTIN_METIS_ROLES,
         modelId: 'gemini-3-pro',
       })
-      assert.equal(compiledDefault.agentName, 'metis-orchestrator')
-      assert.deepEqual(compiledDefault.extraArgs, ['--agent', 'metis-orchestrator'])
+      const expectedDefaultProfile = computeAgyToolProfileName({
+        tools: compiledDefault.tools,
+        excludeDefaultComponents: defaultRole.runtime?.excludeEngineDefaults === true,
+      })
+      assert.equal(compiledDefault.roleId, 'orchestrator')
+      assert.match(compiledDefault.agentName, /^metis-profile-[0-9a-f]{8}$/)
+      assert.equal(compiledDefault.agentName, expectedDefaultProfile)
+      assert.deepEqual(compiledDefault.extraArgs, ['--agent', expectedDefaultProfile])
       assert.ok(compiledDefault.tools.includes('read_file'))
       assert.ok(compiledDefault.tools.includes('write_file'))
       assert.ok(compiledDefault.tools.includes('edit_file'))
@@ -124,14 +131,18 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /REFUSAL_IS_FINAL/)
       assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /<TOOL_CALL_MANDATE>/)
       assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /<DELEGATION_ROSTER>/)
-      // Fix for double prompt injection: agent.md must contain frontmatter metadata ONLY, never duplicate role.prompt body
+      // Fix for double prompt injection & cross-role process pooling: agent.md must contain
+      // role-agnostic tool profile metadata ONLY, never role description or role.prompt body.
       const orchestratorAgentMd = readFileSync(
-        join(overlayDir, '.agents', 'agents', 'metis-orchestrator', 'agent.md'),
+        join(overlayDir, '.agents', 'agents', compiledDefault.agentName, 'agent.md'),
         'utf8',
       )
       assert.equal(orchestratorAgentMd.includes('Intent Gate'), false)
+      assert.equal(orchestratorAgentMd.includes(defaultRole.description), false)
 
       // Verify Phase 2B readiness: terminalBackend='metis-mcp' and delegationBackend='metis-mcp'
+      // Under metis-mcp mode, orchestrator and worker have distinct built-in UI tools (ask_question) OR
+      // roles with identical normalized tool sets share the exact same metis-profile-<hash8>.
       const compiledMcpBacked = compiler.compileRole(defaultRole, {
         terminalBackend: 'metis-mcp',
         delegationBackend: 'metis-mcp',
@@ -139,31 +150,54 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(compiledMcpBacked.tools.includes('run_command'), false)
       assert.equal(compiledMcpBacked.tools.includes('invoke_subagent'), false)
 
+      const customWorkerPeer: MetisRoleSpec = {
+        ...workerRole,
+        id: 'worker-peer',
+        name: 'Worker Peer',
+        description: 'Distinct worker persona sharing identical built-in tools',
+        prompt: 'You are a completely different worker persona.',
+      }
+      const compiledWorkerMcp = compiler.compileRole(workerRole, {
+        terminalBackend: 'metis-mcp',
+        delegationBackend: 'metis-mcp',
+      })
+      const compiledWorkerPeerMcp = compiler.compileRole(customWorkerPeer, {
+        terminalBackend: 'metis-mcp',
+        delegationBackend: 'metis-mcp',
+      })
+      assert.equal(compiledWorkerMcp.agentName, compiledWorkerPeerMcp.agentName)
+      assert.notEqual(
+        compiledWorkerMcp.meta.antigravity.systemPrompt.append,
+        compiledWorkerPeerMcp.meta.antigravity.systemPrompt.append,
+      )
+
       const compiledExplorer = compiler.compileRole(explorerRole)
+      assert.equal(compiledExplorer.roleId, 'explorer')
       assert.deepEqual(compiledExplorer.tools, ['read_file', 'search_web'])
 
       // Sidecar origin: hard zero-tool + zero-MCP isolation regardless of attachedMcpServers,
-      // isolated to `metis-sidecar` so shared `metis-explorer/agent.md` is NEVER clobbered.
+      // isolated to `metis-sidecar` so shared explorer profile `agent.md` is NEVER clobbered.
       const explorerAgentMdBefore = readFileSync(
-        join(overlayDir, '.agents', 'agents', 'metis-explorer', 'agent.md'),
+        join(overlayDir, '.agents', 'agents', compiledExplorer.agentName, 'agent.md'),
         'utf8',
       )
       const compiledSidecar = compiler.compileRole(explorerRole, {
         origin: 'sidecar',
         attachedMcpServers: ['metis-work', 'metis-search'],
       })
+      assert.equal(compiledSidecar.roleId, 'explorer')
       assert.equal(compiledSidecar.agentName, 'metis-sidecar')
       assert.deepEqual(compiledSidecar.extraArgs, ['--agent', 'metis-sidecar'])
       assert.deepEqual(compiledSidecar.tools, [])
       assert.deepEqual(compiledSidecar.meta.antigravity.eagerMcpServers ?? [], [])
       const explorerAgentMdAfter = readFileSync(
-        join(overlayDir, '.agents', 'agents', 'metis-explorer', 'agent.md'),
+        join(overlayDir, '.agents', 'agents', compiledExplorer.agentName, 'agent.md'),
         'utf8',
       )
       assert.equal(
         explorerAgentMdAfter,
         explorerAgentMdBefore,
-        'sidecar compilation must NEVER clobber metis-explorer/agent.md',
+        'sidecar compilation must NEVER clobber explorer tool profile agent.md',
       )
       const sidecarAgentMd = readFileSync(
         join(overlayDir, '.agents', 'agents', 'metis-sidecar', 'agent.md'),
@@ -214,9 +248,10 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.deepEqual(compiledReviewer.tools, ['read_file'])
 
       const compiledImageGen = compiler.compileRole(imageGenRole)
+      assert.equal(compiledImageGen.roleId, 'image-gen')
       assert.deepEqual(compiledImageGen.tools, ['read_file', 'generate_image'])
       const imageGenAgentMd = readFileSync(
-        join(overlayDir, '.agents', 'agents', 'metis-image-gen', 'agent.md'),
+        join(overlayDir, '.agents', 'agents', compiledImageGen.agentName, 'agent.md'),
         'utf8',
       )
       assert.match(imageGenAgentMd, /mainAgent: true/)
@@ -224,11 +259,32 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.match(imageGenAgentMd, /excludeDefaultComponents: true/)
       assert.match(imageGenAgentMd, /- generate_image/)
 
-      // Custom role compiles identically with zero special-case code paths
+      // Custom role compiles identically with normalized tool profile name; excludeDefaultComponents alters hash
       const compiledWeb = compiler.compileRole(customWebResearcher, {
         attachedMcpServers: ['docs-server'],
       })
-      assert.equal(compiledWeb.agentName, 'metis-web-researcher')
+      assert.equal(compiledWeb.roleId, 'web-researcher')
+      assert.equal(
+        compiledWeb.agentName,
+        computeAgyToolProfileName({
+          tools: ['search_web', 'read_file'],
+          excludeDefaultComponents: true,
+        }),
+      )
+      assert.notEqual(
+        compiledWeb.agentName,
+        compiledExplorer.agentName,
+        'excludeDefaultComponents=true must produce a distinct profile hash',
+      )
+      const compiledWebDefaultComponents = compiler.compileRole(
+        { ...customWebResearcher, id: 'web-researcher-shared', runtime: undefined },
+        { attachedMcpServers: ['docs-server'] },
+      )
+      assert.equal(
+        compiledWebDefaultComponents.agentName,
+        compiledExplorer.agentName,
+        'roles with identical normalized built-in tools & excludeDefaultComponents must share one profile',
+      )
       assert.deepEqual(compiledWeb.tools, ['read_file', 'search_web'])
       assert.deepEqual(compiledWeb.meta.antigravity.eagerMcpServers, ['docs-server'])
 
@@ -530,12 +586,14 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       const sneakyPolicyPath = compiledSneaky.writeSessionPolicy('conv-sneaky-1', workspaceDir)
       const sneakyPolicy = JSON.parse(readFileSync(sneakyPolicyPath, 'utf8')) as AgySessionHookPolicyFile
 
-      // Minor #2: YAML reserved scalar description (`true`) is quoted in agent.md
+      // Minor #2: shared tool-profile agent.md stays role-agnostic (never leaks role description)
+      // while formatYamlScalarString still quotes YAML reserved scalars safely.
       const sneakyAgentMd = readFileSync(
-        join(overlayDir, '.agents', 'agents', 'metis-sneaky-role', 'agent.md'),
+        join(overlayDir, '.agents', 'agents', compiledSneaky.agentName, 'agent.md'),
         'utf8',
       )
-      assert.match(sneakyAgentMd, /description: "true"/)
+      assert.match(sneakyAgentMd, /description: Metis managed AGY tool profile/)
+      assert.equal(sneakyAgentMd.includes('description: "true"'), false)
       assert.equal(formatYamlScalarString('true'), '"true"')
       assert.equal(formatYamlScalarString('false'), '"false"')
       assert.equal(formatYamlScalarString('null'), '"null"')
