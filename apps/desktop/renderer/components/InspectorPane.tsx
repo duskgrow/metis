@@ -17,6 +17,7 @@ import type { MetisSessionArtifact } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import { diffRevisionKey } from "../bridge/dsh-normalizers";
 import {
+  sameWorkspacePath,
   workspaceGitKey,
   type OpenFileReferenceOptions,
   type ParsedFileReference,
@@ -351,6 +352,7 @@ export function InspectorPane({
     effectiveNodeId,
     effectiveWorkspaceId,
     effectiveCwd,
+    isRemoteHost,
     workspaceLabel,
     headerIndicator,
     headerTooltip,
@@ -390,6 +392,14 @@ export function InspectorPane({
     : undefined;
   const effectiveAdditionalDirectories =
     additionalDirectories ?? matchedSession?.additionalDirectories;
+  const isCrossDirectoryContext = Boolean(
+    matchedSession?.cwd &&
+      effectiveCwd &&
+      !sameWorkspacePath(matchedSession.cwd, effectiveCwd),
+  );
+  const showEmbeddedContextTag = Boolean(
+    headerIndicator && (isRemoteHost || isCrossDirectoryContext),
+  );
   const effectiveHost = effectiveNodeId
     ? snapshot?.hosts.find((h) => h.id === effectiveNodeId)
     : undefined;
@@ -792,6 +802,15 @@ export function InspectorPane({
                   }
                 }}
               />
+              {showEmbeddedContextTag && (
+                <span
+                  className="inspector-workspace-tag mono"
+                  title={headerTooltip}
+                  data-testid="inspector-embedded-context-tag"
+                >
+                  {headerIndicator}
+                </span>
+              )}
             </div>
           ) : null
         ) : (

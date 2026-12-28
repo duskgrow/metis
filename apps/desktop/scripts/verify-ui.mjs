@@ -318,17 +318,184 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     const sheet = page.locator('.shortcut-sheet'); await sheet.waitFor({ state: 'visible', timeout: 5000 })
     await page.keyboard.press('Escape'); await sheet.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 5. TopBar Diff/Files unified WorkbenchRightDock + full-width toggle + Terminal dock
+    // 5. TopBar Diff/Files unified WorkbenchRightDock + seam geometry assertions + full-width toggle + Terminal dock
     await page.click('button[aria-label="切换 Diff / 文件面板"]')
     const rightDock = page.locator('[data-testid="workbench-right-dock"]')
     await rightDock.waitFor({ state: 'visible', timeout: 5000 })
     const inspector = page.locator('[data-testid="inspector-pane"]'); await inspector.waitFor({ state: 'visible', timeout: 5000 })
     await rightDock.locator('button[role="tab"][data-testid="inspector-tab-files"]').click()
+    await rightDock.locator('[data-testid="files-view"] .files-tree-header').waitFor({ state: 'visible', timeout: 5000 })
+    const seamMetrics = await page.evaluate(() => {
+      const stage = document.querySelector('.workbench-stage')
+      const main = document.querySelector('[data-testid="main-pane"]')
+      const threadHeader = document.querySelector('.thread-header:not(.is-compact)')
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')
+      const dockBar = document.querySelector('[data-testid="right-dock-tabs-bar"]')
+      const treeHeader = document.querySelector('[data-testid="files-view"] .files-tree-header')
+      const treeScroll = document.querySelector('[data-testid="files-view"] .files-tree-scroll[role="tree"]')
+      const stageStyle = stage ? getComputedStyle(stage) : null
+      const mainStyle = main ? getComputedStyle(main) : null
+      const dockStyle = dock ? getComputedStyle(dock) : null
+      const dockRect = dock?.getBoundingClientRect() ?? null
+      const dockBarRect = dockBar?.getBoundingClientRect() ?? null
+      const threadHeaderRect = threadHeader?.getBoundingClientRect() ?? null
+      const treeHeaderRect = treeHeader?.getBoundingClientRect() ?? null
+      const dockBorderLeft = dockStyle ? parseFloat(dockStyle.borderLeftWidth) || 0 : 0
+      return {
+        stageRadius: stageStyle ? parseFloat(stageStyle.borderTopLeftRadius) : 0,
+        stageBorderWidth: stageStyle ? parseFloat(stageStyle.borderTopWidth) : 0,
+        mainBorderTopWidth: mainStyle?.borderTopWidth ?? null,
+        mainBorderRightWidth: mainStyle?.borderRightWidth ?? null,
+        mainBorderBottomWidth: mainStyle?.borderBottomWidth ?? null,
+        mainBorderLeftWidth: mainStyle?.borderLeftWidth ?? null,
+        mainTopLeftRadius: mainStyle?.borderTopLeftRadius ?? null,
+        mainTopRightRadius: mainStyle?.borderTopRightRadius ?? null,
+        dockBarHeight: dockBarRect?.height ?? 0,
+        headerBottomDelta:
+          threadHeaderRect && dockBarRect
+            ? Math.abs(threadHeaderRect.bottom - dockBarRect.bottom)
+            : null,
+        treeHeaderLeftGap:
+          treeHeaderRect && dockRect
+            ? Math.abs(treeHeaderRect.left - (dockRect.left + dockBorderLeft))
+            : null,
+        treeHeaderRightGap:
+          treeHeaderRect && dockRect
+            ? Math.abs(treeHeaderRect.right - dockRect.right)
+            : null,
+        treeHeaderOutsideScroll: Boolean(
+          treeHeader && treeScroll && !treeScroll.contains(treeHeader),
+        ),
+        hasTreeScrollRoleTree: Boolean(treeScroll),
+        treeHeaderText: treeHeader?.textContent?.trim() ?? '',
+      }
+    })
+    if (
+      seamMetrics.stageRadius < 8 ||
+      seamMetrics.stageBorderWidth < 1 ||
+      seamMetrics.mainBorderTopWidth !== '0px' ||
+      seamMetrics.mainBorderRightWidth !== '0px' ||
+      seamMetrics.mainBorderBottomWidth !== '0px' ||
+      seamMetrics.mainBorderLeftWidth !== '0px' ||
+      seamMetrics.mainTopLeftRadius !== '0px' ||
+      seamMetrics.mainTopRightRadius !== '0px'
+    ) {
+      assertions.push(`unified .workbench-stage frame invariant failed: ${JSON.stringify(seamMetrics)}`)
+    }
+    if (
+      Math.abs(seamMetrics.dockBarHeight - 40) > 1 ||
+      seamMetrics.headerBottomDelta === null ||
+      seamMetrics.headerBottomDelta > 1
+    ) {
+      assertions.push(`40px cross-seam header baseline misaligned: ${JSON.stringify(seamMetrics)}`)
+    }
+    if (
+      seamMetrics.treeHeaderLeftGap === null ||
+      seamMetrics.treeHeaderLeftGap > 1.5 ||
+      seamMetrics.treeHeaderRightGap === null ||
+      seamMetrics.treeHeaderRightGap > 1.5 ||
+      !seamMetrics.treeHeaderOutsideScroll ||
+      !seamMetrics.hasTreeScrollRoleTree ||
+      seamMetrics.treeHeaderText.includes('工作区文件')
+    ) {
+      assertions.push(`FilesView flush header / scroll tree invariant failed: ${JSON.stringify(seamMetrics)}`)
+    }
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-session-files-dark-1440x900.png') })
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+    await page.waitForTimeout(120)
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-session-files-light-1440x900.png') })
+    for (const atm of ['slate', 'dusk']) {
+      for (const th of ['dark', 'light']) {
+        await page.evaluate(([themeVal, atmVal]) => {
+          document.documentElement.dataset.theme = themeVal
+          document.documentElement.dataset.atmosphere = atmVal
+        }, [th, atm])
+        await page.waitForTimeout(120)
+        const atmSeam = await page.evaluate(() => {
+          const st = document.querySelector('.workbench-stage')
+          const mn = document.querySelector('[data-testid="main-pane"]')
+          const stCss = st ? getComputedStyle(st) : null
+          const mnCss = mn ? getComputedStyle(mn) : null
+          return {
+            radius: stCss ? parseFloat(stCss.borderTopLeftRadius) : 0,
+            mainBorderRight: mnCss?.borderRightWidth ?? null,
+          }
+        })
+        if (atmSeam.radius < 8 || atmSeam.mainBorderRight !== '0px') {
+          assertions.push(`atmosphere ${atm}/${th} seam check failed: ${JSON.stringify(atmSeam)}`)
+        }
+        await page.screenshot({ path: join(SNAPSHOT_DIR, `seam-session-files-${atm}-${th}-1440x900.png`) })
+      }
+    }
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark'
+      document.documentElement.dataset.atmosphere = 'stone'
+    })
+    await page.waitForTimeout(120)
+    // Open a file in FilesView to verify split resizer (zero dark gutter) & full-width wide header alignment
+    const fileRow = rightDock.locator('[data-testid="files-view"] button.files-node-btn[data-file-path]').first()
+    await fileRow.waitFor({ state: 'visible', timeout: 5000 })
+    await fileRow.click()
+    await rightDock.locator('[data-testid="files-view"] .files-viewer-head').waitFor({ state: 'visible', timeout: 5000 })
+    const splitResizerBg = await page.evaluate(() => {
+      const resizer = document.querySelector('[data-testid="files-view"] .files-resizer')
+      return resizer ? getComputedStyle(resizer).backgroundColor : null
+    })
+    if (!splitResizerBg || (splitResizerBg !== 'rgba(0, 0, 0, 0)' && splitResizerBg !== 'transparent')) {
+      assertions.push(`FilesView .files-resizer must stay transparent (no dark gutter), got ${splitResizerBg}`)
+    }
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-files-split-dark-1440x900.png') })
     await rightDock.locator('[data-testid="right-dock-fullwidth"]').click()
+    await page.waitForTimeout(40)
+    const fullWidthSeam = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')
+      const dockStyle = dock ? getComputedStyle(dock) : null
+      const treeHead = document.querySelector('[data-testid="files-view"] .files-tree-header')?.getBoundingClientRect()
+      const viewerHead = document.querySelector('[data-testid="files-view"] .files-viewer-head')?.getBoundingClientRect()
+      return {
+        borderLeftWidth: dockStyle?.borderLeftWidth ?? null,
+        boxShadow: dockStyle?.boxShadow ?? null,
+        wideHeaderBottomDelta:
+          treeHead && viewerHead ? Math.abs(treeHead.bottom - viewerHead.bottom) : null,
+      }
+    })
+    if (
+      fullWidthSeam.borderLeftWidth !== '0px' ||
+      fullWidthSeam.boxShadow !== 'none' ||
+      fullWidthSeam.wideHeaderBottomDelta === null ||
+      fullWidthSeam.wideHeaderBottomDelta > 1.5
+    ) {
+      assertions.push(`full-width WorkbenchRightDock seam invariant failed: ${JSON.stringify(fullWidthSeam)}`)
+    }
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-files-fullwidth-dark-1440x900.png') })
     await rightDock.locator('[data-testid="right-dock-close"]').click()
     await rightDock.waitFor({ state: 'hidden', timeout: 5000 })
     await page.click('button[aria-label="切换底部终端"]')
     const termDock = page.locator('.terminal-dock'); await termDock.waitFor({ state: 'visible', timeout: 5000 })
+    const termSeam = await page.evaluate(() => {
+      const el = document.querySelector('.terminal-dock')
+      const st = el ? getComputedStyle(el) : null
+      return st
+        ? {
+            topWidth: st.borderTopWidth,
+            leftWidth: st.borderLeftWidth,
+            rightWidth: st.borderRightWidth,
+            bottomWidth: st.borderBottomWidth,
+            topLeftRadius: st.borderTopLeftRadius,
+          }
+        : null
+    })
+    if (
+      !termSeam ||
+      parseFloat(termSeam.topWidth) < 1 ||
+      termSeam.leftWidth !== '0px' ||
+      termSeam.rightWidth !== '0px' ||
+      termSeam.bottomWidth !== '0px' ||
+      termSeam.topLeftRadius !== '0px'
+    ) {
+      assertions.push(`embedded TerminalDock seam invariant failed: ${JSON.stringify(termSeam)}`)
+    }
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-terminal-dark-1440x900.png') })
     await termDock.locator('button[aria-label="收起底部终端"]').click(); await termDock.waitFor({ state: 'hidden', timeout: 5000 })
 
     // 6. Settings modal: 模型 / 外观 (zoom) / 节点 (hide/unhide)
@@ -741,6 +908,18 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     if (sessionlessArtifactsCount > 0) {
       assertions.push(`sessionless InspectorPane on L2 should hide artifacts tab, got count=${sessionlessArtifactsCount}`)
     }
+    const homeHeaderSeam = await page.evaluate(() => {
+      const workHead = document.querySelector('[data-testid="work-item-home-view"] .work-header')?.getBoundingClientRect()
+      const dockBar = document.querySelector('[data-testid="right-dock-tabs-bar"]')?.getBoundingClientRect()
+      return {
+        workHeadHeight: workHead?.height ?? null,
+        dockBarHeight: dockBar?.height ?? null,
+        bottomDelta: workHead && dockBar ? Math.abs(workHead.bottom - dockBar.bottom) : null,
+      }
+    })
+    if (homeHeaderSeam.bottomDelta === null || homeHeaderSeam.bottomDelta > 1.5) {
+      assertions.push(`L2 WorkItemHomeView 40px header seam misaligned with WorkbenchRightDock: ${JSON.stringify(homeHeaderSeam)}`)
+    }
     const homeInspFile = join(SNAPSHOT_DIR, 'work-home-l2-inspector-dark-1440x900.png')
     await page.screenshot({ path: homeInspFile }); captured.push(homeInspFile)
     await rightDock.locator('[data-testid="right-dock-close"]').click()
@@ -801,7 +980,9 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       const fullBtn = document.querySelector('[data-testid="right-dock-fullwidth"]')?.getBoundingClientRect()
       const closeBtn = document.querySelector('[data-testid="right-dock-close"]')?.getBoundingClientRect()
       const tabBars = document.querySelectorAll('[data-testid="right-dock-tabs-bar"]').length
-      return { dock, fullBtn, closeBtn, tabBars }
+      const stageBar = document.querySelector('[data-testid="work-stage-bar-thread"]')?.getBoundingClientRect()
+      const subbar = document.querySelector('[data-testid="inspector-embedded-subbar"]')?.getBoundingClientRect()
+      return { dock, fullBtn, closeBtn, tabBars, stageBar, subbar }
     })
     const jumpDiffs = [
       Math.abs((workMetrics.dock?.width ?? 0) - (inspMetrics.dock?.width ?? 0)),
@@ -813,20 +994,143 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     if (Math.max(...jumpDiffs) > 1 || inspMetrics.tabBars !== 1) {
       assertions.push(`WorkbenchRightDock width/button jump detected between 事项 & 文件与改动: diffs=${JSON.stringify(jumpDiffs)} tabBars=${inspMetrics.tabBars}`)
     }
+    if (
+      inspMetrics.stageBar &&
+      inspMetrics.subbar &&
+      Math.abs(inspMetrics.stageBar.bottom - inspMetrics.subbar.bottom) > 1.5
+    ) {
+      assertions.push(`35px WorkStageBar and embedded subbar baseline misaligned: stageBar=${JSON.stringify(inspMetrics.stageBar)}, subbar=${JSON.stringify(inspMetrics.subbar)}`)
+    }
 
-    // Switch back to [事项]
+    // Switch back to [事项] and verify right-dock keyboard focus ring in BOTH work & inspector modes across dark & light themes
+    await rightDock.locator('[data-testid="right-dock-tab-work"]').click()
+    await rightDock.locator('[data-testid="right-dock-slot-work"]').waitFor({ state: 'visible', timeout: 5000 })
+    await rightDock.locator('[data-testid="right-dock-tab-work"]').focus()
+    await page.keyboard.press('Tab')
+    await page.waitForTimeout(60)
+    const verifyDockKbFocusRing = async (label) => {
+      const info = await page.evaluate(() => {
+        const dock = document.querySelector('[data-testid="workbench-right-dock"]')
+        const embedded = document.querySelector('[data-testid="inspector-pane"][data-embedded="true"]')
+        const afterStyle = dock ? getComputedStyle(dock, '::after') : null
+        return {
+          kbNav: document.documentElement.dataset.kbNav ?? null,
+          dockRegionActive: dock?.getAttribute('data-region-active') ?? null,
+          embeddedRegionActive: embedded?.getAttribute('data-region-active') ?? null,
+          afterBoxShadow: afterStyle?.boxShadow ?? null,
+          afterZIndex: afterStyle?.zIndex ?? null,
+        }
+      })
+      if (
+        info.kbNav !== 'true' ||
+        info.dockRegionActive !== 'true' ||
+        info.embeddedRegionActive !== null ||
+        !info.afterBoxShadow ||
+        info.afterBoxShadow === 'none' ||
+        !info.afterBoxShadow.includes('inset') ||
+        info.afterZIndex !== '28'
+      ) {
+        assertions.push(`right-dock keyboard focus ring failed (${label}): ${JSON.stringify(info)}`)
+      }
+    }
+    await verifyDockKbFocusRing('work/dark/1440x900')
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+    await page.waitForTimeout(100)
+    await verifyDockKbFocusRing('work/light/1440x900')
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-kb-focus-dock-light-1440x900.png') })
+    // Switch to inspector mode via keyboard-friendly focus retention and check light & dark focus rings
+    await rightDock.locator('[data-testid="right-dock-tab-inspector"]').click()
+    await inspector.waitFor({ state: 'visible', timeout: 5000 })
+    await rightDock.locator('[data-testid="right-dock-tab-inspector"]').focus()
+    await page.keyboard.press('Tab')
+    await page.waitForTimeout(60)
+    await verifyDockKbFocusRing('inspector/light/1440x900')
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+    await page.waitForTimeout(100)
+    await verifyDockKbFocusRing('inspector/dark/1440x900')
     await rightDock.locator('[data-testid="right-dock-tab-work"]').click()
     await rightDock.locator('[data-testid="right-dock-slot-work"]').waitFor({ state: 'visible', timeout: 5000 })
 
-    // Narrow 960x720 overlay verification (zero horizontal overflow + zero vertical stacking)
+    // Narrow 960x720 overlay verification (zero horizontal overflow + zero vertical stacking + overlay contained in .workbench-stage)
     await page.setViewportSize({ width: 960, height: 720 })
     await page.waitForTimeout(80)
     const narrowDockOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
     if (narrowDockOverflow) assertions.push('v2.1 workbench-right-dock horizontal overflow at dark/960x720')
+    // Also focus dock via keyboard in narrow overlay mode to verify popover drop-shadow is preserved alongside focus ring
+    await rightDock.locator('[data-testid="right-dock-tab-work"]').focus()
+    await page.keyboard.press('Tab')
+    await page.waitForTimeout(60)
+    const narrowOverlaySeam = await page.evaluate(() => {
+      const stage = document.querySelector('.workbench-stage')?.getBoundingClientRect()
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')
+      const dockRect = dock?.getBoundingClientRect()
+      const dockStyle = dock ? getComputedStyle(dock) : null
+      const afterStyle = dock ? getComputedStyle(dock, '::after') : null
+      return {
+        position: dockStyle?.position ?? null,
+        borderLeft: dockStyle ? parseFloat(dockStyle.borderLeftWidth) : 0,
+        boxShadow: dockStyle?.boxShadow ?? null,
+        afterBoxShadow: afterStyle?.boxShadow ?? null,
+        containedInStage: Boolean(
+          stage &&
+            dockRect &&
+            dockRect.right <= stage.right + 1.5 &&
+            dockRect.bottom <= stage.bottom + 1.5 &&
+            dockRect.top >= stage.top - 1.5,
+        ),
+      }
+    })
+    if (
+      narrowOverlaySeam.position !== 'absolute' ||
+      narrowOverlaySeam.borderLeft < 1 ||
+      !narrowOverlaySeam.boxShadow ||
+      narrowOverlaySeam.boxShadow === 'none' ||
+      !narrowOverlaySeam.afterBoxShadow ||
+      !narrowOverlaySeam.afterBoxShadow.includes('inset') ||
+      !narrowOverlaySeam.containedInStage
+    ) {
+      assertions.push(`960x720 narrow overlay dock seam check failed: ${JSON.stringify(narrowOverlaySeam)}`)
+    }
     const narrowDockLayoutViolations = await detectVerticalStackingAndOverflow(page)
     if (narrowDockLayoutViolations.length > 0) assertions.push(`960x720 thread+dock layout violations: ${narrowDockLayoutViolations.join('; ')}`)
     const threadDockNarrowSnap = join(SNAPSHOT_DIR, 'work-v21-thread-dock-dark-960x720.png')
     await page.screenshot({ path: threadDockNarrowSnap }); captured.push(threadDockNarrowSnap)
+
+    // Narrow 960x720 full-width review mode: backdrop MUST NOT cover or intercept clicks on full-width right dock!
+    await rightDock.locator('[data-testid="right-dock-tab-inspector"]').click()
+    await inspector.waitFor({ state: 'visible', timeout: 5000 })
+    await rightDock.locator('[data-testid="right-dock-fullwidth"]').click()
+    await page.waitForTimeout(60)
+    const narrowFullWidthHit = await page.evaluate(() => {
+      const dock = document.querySelector('[data-testid="workbench-right-dock"]')
+      const backdropCount = document.querySelectorAll('[data-testid="workbench-right-dock-backdrop"]').length
+      const rect = dock?.getBoundingClientRect()
+      const dockStyle = dock ? getComputedStyle(dock) : null
+      const hitEl = rect
+        ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+        : null
+      return {
+        backdropCount,
+        zIndex: dockStyle?.zIndex ?? null,
+        hitInsideDock: Boolean(dock && hitEl && dock.contains(hitEl)),
+        hitTag: hitEl ? `${hitEl.tagName}.${hitEl.className}` : null,
+      }
+    })
+    if (
+      narrowFullWidthHit.backdropCount !== 0 ||
+      narrowFullWidthHit.zIndex !== '40' ||
+      !narrowFullWidthHit.hitInsideDock
+    ) {
+      assertions.push(`960x720 narrow full-width dock hit-test/backdrop guard failed: ${JSON.stringify(narrowFullWidthHit)}`)
+    }
+    // Clicking inside full-width dock on narrow viewport must switch sub-tab cleanly without closing the dock
+    await rightDock.locator('[data-testid="inspector-tab-files"]').click()
+    await rightDock.locator('[data-testid="files-view"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.screenshot({ path: join(SNAPSHOT_DIR, 'seam-narrow-fullwidth-dark-960x720.png') })
+    await rightDock.locator('[data-testid="right-dock-fullwidth"]').click()
+    await page.waitForTimeout(40)
+    await rightDock.locator('[data-testid="right-dock-tab-work"]').click()
+    await rightDock.locator('[data-testid="right-dock-slot-work"]').waitFor({ state: 'visible', timeout: 5000 })
 
     // Light theme check at 1440x900
     await page.setViewportSize({ width: 1440, height: 900 })
@@ -943,6 +1247,10 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       const bottomDock = document.querySelector('[data-testid="workbench-bottom-dock"]')?.getBoundingClientRect()
       const statusbar = document.querySelector('[data-testid="global-statusbar"]')?.getBoundingClientRect()
       const termEl = document.querySelector('.terminal-dock')
+      const bottomDockEl = document.querySelector('[data-testid="workbench-bottom-dock"]')
+      const sidecarEl = document.querySelector('[data-testid="sidecar-ask-pane"]')
+      const bottomDockBorderTop = bottomDockEl ? parseFloat(getComputedStyle(bottomDockEl).borderTopWidth) : 0
+      const sidecarBorderTop = sidecarEl ? getComputedStyle(sidecarEl).borderTopWidth : null
       return {
         overflow,
         termMounted: Boolean(termEl),
@@ -951,6 +1259,8 @@ async function verifyWorkViewSmoke(page, baseUrl) {
         sidebarInspectorOverlap: Boolean(sidebar && inspector && sidebar.right > inspector.left + 2),
         inspectorDockOverlap: Boolean(inspector && bottomDock && inspector.bottom > bottomDock.top + 2),
         dockStatusbarOverlap: Boolean(bottomDock && statusbar && bottomDock.bottom > statusbar.top + 2),
+        bottomDockBorderTop,
+        sidecarBorderTop,
       }
     })
     if (
@@ -960,7 +1270,9 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       !sidecarGeo.inspectorVisible ||
       sidecarGeo.sidebarInspectorOverlap ||
       sidecarGeo.inspectorDockOverlap ||
-      sidecarGeo.dockStatusbarOverlap
+      sidecarGeo.dockStatusbarOverlap ||
+      sidecarGeo.bottomDockBorderTop < 1 ||
+      sidecarGeo.sidecarBorderTop !== '0px'
     ) {
       assertions.push(`960x720 sidecar+terminal+inspector geometry/preservation check failed: ${JSON.stringify(sidecarGeo)}`)
     }
@@ -976,6 +1288,8 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       const bottomDock = document.querySelector('[data-testid="workbench-bottom-dock"]')?.getBoundingClientRect()
       const statusbar = document.querySelector('[data-testid="global-statusbar"]')?.getBoundingClientRect()
       const sidecarWrap = document.querySelector('[data-testid="stage-sidecar-slot"]')
+      const termEl = document.querySelector('.terminal-dock')
+      const termBorderTop = termEl ? getComputedStyle(termEl).borderTopWidth : null
       return {
         overflow,
         sidecarStillMounted: Boolean(sidecarWrap?.querySelector('[data-testid="sidecar-ask-pane"]')),
@@ -983,6 +1297,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
         inspectorVisible: Boolean(inspector && inspector.width >= 200 && inspector.height >= 120),
         inspectorDockOverlap: Boolean(inspector && bottomDock && inspector.bottom > bottomDock.top + 2),
         dockStatusbarOverlap: Boolean(bottomDock && statusbar && bottomDock.bottom > statusbar.top + 2),
+        termBorderTop,
       }
     })
     if (
@@ -991,7 +1306,8 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       !termGeo.sidecarHidden ||
       !termGeo.inspectorVisible ||
       termGeo.inspectorDockOverlap ||
-      termGeo.dockStatusbarOverlap
+      termGeo.dockStatusbarOverlap ||
+      termGeo.termBorderTop !== '0px'
     ) {
       assertions.push(`960x720 terminal-tabbed geometry check failed: ${JSON.stringify(termGeo)}`)
     }

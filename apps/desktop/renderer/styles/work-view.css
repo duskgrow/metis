@@ -9,10 +9,10 @@
   background: var(--metis-bg-canvas);
 }
 
-/* 44px Header matching ArchiveView rhythm */
+/* 40px single-line header aligned with ThreadHeader & WorkbenchRightDock bar */
 .work-header {
-  min-height: 44px;
-  padding: 6px 20px;
+  min-height: 40px;
+  padding: 5px 20px;
   border-bottom: 1px solid var(--metis-border-hairline);
   display: flex;
   align-items: center;
@@ -25,7 +25,7 @@
 
 @media (max-width: 1080px) {
   .work-header {
-    padding: 6px 12px;
+    padding: 5px 12px;
     gap: 6px 8px;
   }
 }

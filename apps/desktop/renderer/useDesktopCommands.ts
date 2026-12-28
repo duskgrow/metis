@@ -241,7 +241,25 @@ export function useSyncFocusRegions(
       "bottom-dock",
       true,
     );
-    syncEl('[data-testid="inspector-pane"]', "inspector", true);
+    const rightDockEl = document.querySelector<HTMLElement>(
+      '[data-testid="workbench-right-dock"]',
+    );
+    if (rightDockEl) {
+      syncEl('[data-testid="workbench-right-dock"]', "inspector", true);
+      const embeddedInspector = document.querySelector<HTMLElement>(
+        '[data-testid="inspector-pane"][data-embedded="true"]',
+      );
+      if (embeddedInspector) {
+        delete embeddedInspector.dataset.regionActive;
+        delete embeddedInspector.dataset.focusRegion;
+      }
+    } else {
+      syncEl(
+        '[data-testid="inspector-pane"]:not([data-embedded="true"])',
+        "inspector",
+        true,
+      );
+    }
     syncEl('[data-testid="terminal-dock"]', "terminal", true);
     syncEl('[data-testid="quick-summon-bar"]', "quick-summon", true);
     syncEl('[data-testid="sidecar-ask-pane"]', "sidecar-ask", true);

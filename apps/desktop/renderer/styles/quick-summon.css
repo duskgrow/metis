@@ -387,7 +387,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--metis-bg-surface);
+  background: var(--metis-bg-canvas);
   color: var(--metis-text-primary);
   position: relative;
 }
@@ -414,6 +414,7 @@
   z-index: 55;
   width: min(420px, calc(100vw - 32px));
   height: clamp(240px, 44vh, 460px);
+  background: var(--metis-bg-elevated);
   border: 1px solid var(--metis-border-strong);
   border-radius: var(--metis-radius-md);
   box-shadow: var(--metis-shadow-popover);
@@ -421,15 +422,35 @@
 }
 
 .sidecar-resize-handle {
-  height: 4px;
+  height: 6px;
+  margin-top: -3px;
+  margin-bottom: -3px;
   cursor: row-resize;
   background: transparent;
   flex-shrink: 0;
-  transition: background-color 95ms ease;
+  position: relative;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
 }
 
-.sidecar-resize-handle:hover {
-  background: var(--metis-accent-subtle);
+.sidecar-resize-handle::after {
+  content: "";
+  height: 2px;
+  width: 44px;
+  border-radius: 2px;
+  background: transparent;
+  transition:
+    background 120ms ease,
+    width 120ms ease;
+}
+
+.sidecar-resize-handle:hover::after,
+.sidecar-resize-handle:focus-visible::after {
+  background: var(--metis-accent);
+  width: 68px;
 }
 
 .sidecar-header {
@@ -439,7 +460,11 @@
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-chrome);
+  background: color-mix(
+    in oklch,
+    var(--metis-bg-surface) 40%,
+    var(--metis-bg-canvas)
+  );
   flex-shrink: 0;
 }
 
@@ -894,7 +919,11 @@
 
 .workbench-bottom-dock-slot.is-tabbed {
   border-top: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-chrome);
+  background: color-mix(
+    in oklch,
+    var(--metis-bg-surface) 40%,
+    var(--metis-bg-canvas)
+  );
 }
 
 /* ---------------- Shared Input Image Attachments (QuickSummon / Sidecar) ---------------- */
@@ -1042,7 +1071,7 @@
   height: 28px;
   padding: 0 10px;
   border-bottom: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-chrome);
+  background: transparent;
   flex-shrink: 0;
 }
 
@@ -1206,7 +1235,8 @@
   .qs-start-mode-btn,
   [data-testid="quick-summon-start-mode"] [role="radio"],
   .bottom-dock-tab,
-  .sidecar-resize-handle {
+  .sidecar-resize-handle,
+  .sidecar-resize-handle::after {
     transition: none;
   }
   .sidecar-streaming-dot {

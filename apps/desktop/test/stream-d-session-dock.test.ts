@@ -85,6 +85,7 @@ const { WorkbenchRightDock, clampRightDockWidth } = await import(
 const { InspectorPane } = await import(
   "../renderer/components/InspectorPane.tsx"
 );
+const { FilesView } = await import("../renderer/components/FilesView.tsx");
 const { BottomDock } = await import("../renderer/components/BottomDock.tsx");
 
 function makeHost(overrides: Partial<HostNode> = {}): HostNode {
@@ -141,6 +142,8 @@ function wrapProviders(
   const stubBridge = {
     getSnapshot: async () => snapshot,
     subscribe: () => () => {},
+    readHostFile: async () => ({ ok: false, error: "not-found" }),
+    listHostFiles: async () => null,
   } as unknown as RendererBridge;
   return React.createElement(
     MetisBridgeContext.Provider,
@@ -343,11 +346,80 @@ test("WorkbenchRightDock renders unified zero-jump header across Work & Inspecto
     assert.equal(html.includes('data-testid="inspector-workspace-tag"'), false);
     assert.equal(html.includes('class="inspector-header"'), false);
   }
-  // Embedded InspectorPane renders flattened 28px inline sub-bar
+  // Embedded InspectorPane renders flattened 35px inline sub-bar (omits local same-workspace context tag)
   assert.match(inspectorModeHtml, /data-testid="inspector-embedded-subbar"/);
   assert.match(inspectorModeHtml, /data-embedded="true"/);
+  assert.equal(
+    inspectorModeHtml.includes('data-testid="inspector-embedded-context-tag"'),
+    false,
+  );
 
-  // 3. Unbound session renders [变更 | 文件 | 文档] directly in top 36px bar (no sub-bar when hidePrimaryTabs)
+  // Remote host embedded InspectorPane surfaces muted remote context tag inside 35px sub-bar
+  const remoteSnap = buildInitialLiveSnapshot();
+  remoteSnap.hosts = [
+    makeHost({ id: "remote-1", name: "gpu-box", isLocal: false }),
+  ];
+  remoteSnap.sessions = [
+    makeSession("s-remote", { hostId: "remote-1", hostName: "gpu-box", isRemote: true }),
+  ];
+  const remoteEmbeddedHtml = renderToStaticMarkup(
+    wrapProviders(
+      React.createElement(InspectorPane, {
+        visible: true,
+        embeddedInRightDock: true,
+        nodeId: "remote-1",
+        workspaceId: "metis",
+        sessionId: "s-remote",
+        cwd: "/srv/metis",
+        hostName: "gpu-box",
+        activeTab: "diff",
+        onChangeTab: () => {},
+        inlineComments: [],
+        onAddComment: () => {},
+        onRemoveComment: () => {},
+        onSendComments: () => {},
+        fullWidth: false,
+        onToggleFullWidth: () => {},
+        onClose: () => {},
+      }),
+      remoteSnap,
+    ),
+  );
+  assert.match(
+    remoteEmbeddedHtml,
+    /data-testid="inspector-embedded-context-tag"[^>]*>gpu-box\/metis</,
+  );
+
+  // Local cross-directory InspectorPane also surfaces muted directory context tag inside 35px sub-bar
+  const crossDirEmbeddedHtml = renderToStaticMarkup(
+    wrapProviders(
+      React.createElement(InspectorPane, {
+        visible: true,
+        embeddedInRightDock: true,
+        nodeId: "local",
+        workspaceId: "other-repo",
+        sessionId: "s-1",
+        cwd: "/repo/other-repo",
+        hostName: "nixos-desktop",
+        activeTab: "diff",
+        onChangeTab: () => {},
+        inlineComments: [],
+        onAddComment: () => {},
+        onRemoveComment: () => {},
+        onSendComments: () => {},
+        fullWidth: false,
+        onToggleFullWidth: () => {},
+        onClose: () => {},
+      }),
+      snap,
+    ),
+  );
+  assert.match(
+    crossDirEmbeddedHtml,
+    /data-testid="inspector-embedded-context-tag"[^>]*>other-repo</,
+  );
+
+  // 3. Unbound session renders [变更 | 文件 | 文档] directly in top 40px bar (no sub-bar when hidePrimaryTabs)
   const unboundHtml = renderToStaticMarkup(
     wrapProviders(
       React.createElement(WorkbenchRightDock, {
@@ -375,6 +447,134 @@ test("WorkbenchRightDock renders unified zero-jump header across Work & Inspecto
   assert.match(unboundHtml, /data-testid="inspector-tab-files"/);
   assert.match(unboundHtml, /data-testid="inspector-tab-artifacts"/);
   assert.equal(unboundHtml.includes('data-testid="inspector-embedded-subbar"'), false);
+
+  // 3b. Narrow viewport full-width dock must NOT render blocking backdrop and preserves focus-region contract
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    innerWidth: 960,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  let narrowOverlayHtml = "";
+  let narrowFullWidthHtml = "";
+  try {
+    narrowOverlayHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(WorkbenchRightDock, {
+          open: true,
+          hasWork: false,
+          activeMode: "inspector",
+          onChangeMode: () => {},
+          inspectorTab: "files",
+          onChangeInspectorTab: () => {},
+          fullWidth: false,
+          onToggleFullWidth: () => {},
+          onClose: () => {},
+          inspectorContent: React.cloneElement(inspectorNode, {
+            hidePrimaryTabs: true,
+          }),
+        }),
+        snap,
+      ),
+    );
+    narrowFullWidthHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(WorkbenchRightDock, {
+          open: true,
+          hasWork: false,
+          activeMode: "inspector",
+          onChangeMode: () => {},
+          inspectorTab: "files",
+          onChangeInspectorTab: () => {},
+          fullWidth: true,
+          onToggleFullWidth: () => {},
+          onClose: () => {},
+          inspectorContent: React.cloneElement(inspectorNode, {
+            hidePrimaryTabs: true,
+          }),
+        }),
+        snap,
+      ),
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+  assert.match(narrowOverlayHtml, /data-testid="workbench-right-dock-backdrop"/);
+  assert.equal(
+    narrowFullWidthHtml.includes('data-testid="workbench-right-dock-backdrop"'),
+    false,
+  );
+  assert.match(
+    narrowFullWidthHtml,
+    /class="workbench-right-dock is-full-width is-overlay"/,
+  );
+  assert.match(narrowFullWidthHtml, /data-focus-region="inspector"/);
+
+  // 4. FilesView splits fixed flush .files-tree-header from scrollable .files-tree-scroll[role="tree"]
+  //    and shows workspace directory name instead of redundant "工作区文件" copy
+  const filesHtml = renderToStaticMarkup(
+    wrapProviders(
+      React.createElement(FilesView, {
+        nodeId: "local",
+        workspaceId: "metis",
+        cwd: "/repo/metis",
+        workspaceLabel: "metis",
+        active: true,
+      }),
+      snap,
+    ),
+  );
+  assert.match(
+    filesHtml,
+    /class="files-tree"[^>]*role="region"[^>]*data-focus-primary="true"/,
+  );
+  assert.equal(/class="files-tree"[^>]*role="tree"/.test(filesHtml), false);
+  assert.match(filesHtml, /class="files-tree-header"/);
+  assert.match(filesHtml, /class="files-tree-header-title mono">metis</);
+  assert.equal(filesHtml.includes(">工作区文件<"), false);
+  assert.match(
+    filesHtml,
+    /class="files-open-path-btn inspector-quiet-btn"[^>]*data-testid="files-open-path-trigger"/,
+  );
+  assert.match(filesHtml, /class="files-tree-scroll"/);
+
+  // FilesView header title falls back to pathBaseName(cwd) when workspaceLabel is absent
+  const cwdFallbackFilesHtml = renderToStaticMarkup(
+    wrapProviders(
+      React.createElement(FilesView, {
+        nodeId: "local",
+        workspaceId: "ws-2",
+        cwd: "/srv/workspace/alpha-repo",
+        active: true,
+      }),
+      snap,
+    ),
+  );
+  assert.match(
+    cwdFallbackFilesHtml,
+    /class="files-tree-header-title mono">alpha-repo</,
+  );
+
+  // FilesView header title falls back to "当前目录" when neither label nor cwd is available
+  const noCwdSnap = buildInitialLiveSnapshot();
+  noCwdSnap.hosts = [makeHost()];
+  noCwdSnap.sessions = [makeSession("s-no-cwd", { cwd: "" })];
+  const defaultFallbackFilesHtml = renderToStaticMarkup(
+    wrapProviders(
+      React.createElement(FilesView, {
+        nodeId: "local",
+        workspaceId: "ws-3",
+        sessionId: "s-no-cwd",
+        active: true,
+      }),
+      noCwdSnap,
+    ),
+  );
+  assert.match(
+    defaultFallbackFilesHtml,
+    /class="files-tree-header-title mono">当前目录</,
+  );
 });
 
 test("Stream D components contain zero raw <select> or <input type=\"checkbox\"> elements and BottomDock uses MetisSelect for enum > 4 forms", () => {

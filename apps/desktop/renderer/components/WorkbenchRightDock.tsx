@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import type { WorkStatus } from "../bridge/types";
+import { useOptionalKeyboard } from "../keyboard/context";
 import type { InspectorTab } from "./InspectorPane";
 import {
   SegmentedControl,
@@ -123,6 +124,8 @@ export function WorkbenchRightDock({
   keepInspectorMounted = true,
   ariaLabel = "右侧工作台停靠栏",
 }: WorkbenchRightDockProps) {
+  const kb = useOptionalKeyboard();
+  const isRegionActive = kb?.activeRegion === "inspector";
   const [width, setWidth] = useState<number>(() => loadRightDockWidth());
   const [dragging, setDragging] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
@@ -355,7 +358,7 @@ export function WorkbenchRightDock({
 
   return (
     <>
-      {isNarrowViewport && (
+      {isNarrowViewport && !effectiveFullWidth && (
         <div
           className="workbench-right-dock-backdrop"
           aria-hidden="true"
@@ -396,6 +399,7 @@ export function WorkbenchRightDock({
         data-dock-mode={effectiveMode}
         data-full-width={effectiveFullWidth ? "true" : "false"}
         data-focus-region="inspector"
+        data-region-active={isRegionActive ? "true" : undefined}
         tabIndex={-1}
       >
         <header

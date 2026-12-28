@@ -5036,6 +5036,14 @@ export function FilesView({
     ? loadingExternalTree
     : loadingTree;
   const hasAnyExpandedDir = Object.values(activeExpanded).some(Boolean);
+  const workspaceRootName =
+    workspaceLabel?.trim() ||
+    (effectiveCwd ? pathBaseName(effectiveCwd) : "") ||
+    "当前目录";
+  const hasTreeRows =
+    !(isTreeLoadingNow && activeTreeNodes.length === 0) &&
+    !(!isBrowsingExternalDir && missingWorkspaceContext) &&
+    activeTreeNodes.length > 0;
 
   return (
     <div
@@ -5048,31 +5056,38 @@ export function FilesView({
         ref={treeRef}
         className="files-tree"
         style={treeStyle}
-        role="tree"
-        aria-label={isBrowsingExternalDir ? "外部目录文件树" : "工作区文件树"}
+        role="region"
+        aria-label={isBrowsingExternalDir ? "外部目录文件面板" : "工作区文件面板"}
         data-focus-primary={active && !isTreeHidden ? "true" : undefined}
         tabIndex={-1}
       >
         <div className="files-tree-header">
           <span
-            className="files-tree-header-title"
+            className="files-tree-header-brand"
             title={
               isBrowsingExternalDir
                 ? browseRoot.dir
-                : effectiveCwd || workspaceLabel || "工作区文件"
+                : effectiveCwd || workspaceRootName
             }
           >
-            {isBrowsingExternalDir
-              ? browseRoot.source === "additional"
-                ? `附加目录 · ${pathBaseName(browseRoot.dir)}`
-                : "外部目录"
-              : "工作区文件"}
+            <Folder
+              size={12}
+              className="files-tree-header-icon"
+              aria-hidden="true"
+            />
+            <span className="files-tree-header-title mono">
+              {isBrowsingExternalDir
+                ? browseRoot.source === "additional"
+                  ? `附加目录 · ${pathBaseName(browseRoot.dir) || browseRoot.dir}`
+                  : `外部目录 · ${pathBaseName(browseRoot.dir) || browseRoot.dir}`
+                : workspaceRootName}
+            </span>
           </span>
           <div className="files-tree-header-actions">
             {canOpenExternalPath && (
               <button
                 type="button"
-                className={`files-open-path-btn${pathBarOpen ? " active" : ""}`}
+                className={`files-open-path-btn inspector-quiet-btn${pathBarOpen ? " active" : ""}`}
                 onClick={() => {
                   setPathBarOpen((open) => {
                     const next = !open;
@@ -5115,7 +5130,7 @@ export function FilesView({
               title="刷新文件树"
               data-testid="files-tree-refresh"
             >
-              <RefreshCw size={12} />
+              <RefreshCw size={12} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -5286,65 +5301,80 @@ export function FilesView({
 
         {activeTreeError && (
           <div
+            role="alert"
             style={{
-              padding: "6px 8px",
+              padding: "6px 10px",
               fontSize: 11.5,
               color: "var(--metis-status-danger, var(--metis-text-muted))",
+              borderBottom: "1px solid var(--metis-border-hairline)",
+              flexShrink: 0,
             }}
           >
             {activeTreeError}
           </div>
         )}
 
-        {isTreeLoadingNow && activeTreeNodes.length === 0 ? (
-          <div
-            className="empty-state"
-            style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
-          >
-            加载文件树…
-          </div>
-        ) : !isBrowsingExternalDir && missingWorkspaceContext ? (
-          <div
-            className="empty-state"
-            style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
-          >
-            未绑定工作区，可在上方输入外部路径浏览
-          </div>
-        ) : activeTreeNodes.length === 0 ? (
-          <div
-            className="empty-state"
-            style={{
-              color: "var(--metis-text-muted)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-              alignItems: "center",
-              padding: "18px 8px",
-            }}
-          >
-            <span>{isBrowsingExternalDir ? "目录为空" : "工作区为空"}</span>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={handleRefreshTree}
+        <div
+          className="files-tree-scroll"
+          role={hasTreeRows ? "tree" : undefined}
+          aria-label={
+            hasTreeRows
+              ? isBrowsingExternalDir
+                ? "外部目录文件树"
+                : "工作区文件树"
+              : undefined
+          }
+        >
+          {isTreeLoadingNow && activeTreeNodes.length === 0 ? (
+            <div
+              className="empty-state"
+              style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
             >
-              <RefreshCw size={12} />
-              <span>刷新</span>
-            </button>
-          </div>
-        ) : (
-          <TreeRows
-            nodes={activeTreeNodes}
-            depth={0}
-            expanded={activeExpanded}
-            loadingDirs={activeLoadingDirs}
-            selectedPath={activeViewerPath}
-            focusedPath={focusedPath}
-            onFocusNode={setFocusedPath}
-            onToggleDir={handleToggleDir}
-            onSelectFile={handleSelectTreeFileNode}
-          />
-        )}
+              加载文件树…
+            </div>
+          ) : !isBrowsingExternalDir && missingWorkspaceContext ? (
+            <div
+              className="empty-state"
+              style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
+            >
+              未绑定工作区，可在上方输入外部路径浏览
+            </div>
+          ) : activeTreeNodes.length === 0 ? (
+            <div
+              className="empty-state"
+              style={{
+                color: "var(--metis-text-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                alignItems: "center",
+                padding: "18px 8px",
+              }}
+            >
+              <span>{isBrowsingExternalDir ? "目录为空" : "工作区为空"}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleRefreshTree}
+              >
+                <RefreshCw size={12} />
+                <span>刷新</span>
+              </button>
+            </div>
+          ) : (
+            <TreeRows
+              nodes={activeTreeNodes}
+              depth={0}
+              expanded={activeExpanded}
+              loadingDirs={activeLoadingDirs}
+              selectedPath={activeViewerPath}
+              focusedPath={focusedPath}
+              onFocusNode={setFocusedPath}
+              onToggleDir={handleToggleDir}
+              onSelectFile={handleSelectTreeFileNode}
+            />
+          )}
+        </div>
       </div>
       {activeViewerPath !== null && (
         <>

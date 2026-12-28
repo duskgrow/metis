@@ -139,6 +139,88 @@ textarea:focus-visible {
 html[data-kb-nav="true"] [data-region-active="true"] {
   box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
 }
+html[data-kb-nav="true"] .main-pane[data-region-active="true"],
+html[data-kb-nav="true"]
+  .workbench-right-dock:not(.is-overlay)[data-region-active="true"],
+html[data-kb-nav="true"]
+  .workbench-right-dock.is-full-width[data-region-active="true"],
+html[data-kb-nav="true"] .terminal-dock[data-region-active="true"],
+html[data-kb-nav="true"]
+  .sidecar-ask-pane[data-dock-position="bottom"][data-region-active="true"] {
+  box-shadow: none;
+}
+html[data-kb-nav="true"]
+  .workbench-right-dock.is-overlay:not(.is-full-width)[data-region-active="true"] {
+  box-shadow: var(--metis-shadow-popover);
+}
+@media (max-width: 1080px) {
+  html[data-kb-nav="true"]
+    .workbench-right-dock:not(.is-full-width)[data-region-active="true"] {
+    box-shadow: var(--metis-shadow-popover);
+  }
+}
+html[data-kb-nav="true"] .main-pane[data-region-active="true"]::after,
+html[data-kb-nav="true"] .workbench-right-dock[data-region-active="true"]::after,
+html[data-kb-nav="true"] .terminal-dock[data-region-active="true"]::after,
+html[data-kb-nav="true"]
+  .sidecar-ask-pane[data-dock-position="bottom"][data-region-active="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 28;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
+html[data-kb-nav="true"] .main-pane[data-region-active="true"] {
+  border-top-left-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-stage:not(:has(.workbench-right-dock))
+  .main-pane[data-region-active="true"] {
+  border-top-right-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-stage:not(
+    :has(.workbench-bottom-dock-slot > :not(.hidden):not(.is-hidden))
+  )
+  .main-pane[data-region-active="true"] {
+  border-bottom-left-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-stage:not(:has(.workbench-right-dock)):not(
+    :has(.workbench-bottom-dock-slot > :not(.hidden):not(.is-hidden))
+  )
+  .main-pane[data-region-active="true"] {
+  border-bottom-right-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"] .workbench-right-dock[data-region-active="true"] {
+  border-top-right-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-stage:not(
+    :has(.workbench-bottom-dock-slot > :not(.hidden):not(.is-hidden))
+  )
+  .workbench-right-dock[data-region-active="true"] {
+  border-bottom-right-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-right-dock.is-full-width[data-region-active="true"] {
+  border-top-left-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"]
+  .workbench-stage:not(
+    :has(.workbench-bottom-dock-slot > :not(.hidden):not(.is-hidden))
+  )
+  .workbench-right-dock.is-full-width[data-region-active="true"] {
+  border-bottom-left-radius: calc(var(--metis-radius-md) - 1px);
+}
+html[data-kb-nav="true"] .terminal-dock[data-region-active="true"],
+html[data-kb-nav="true"]
+  .sidecar-ask-pane[data-dock-position="bottom"][data-region-active="true"] {
+  border-bottom-left-radius: calc(var(--metis-radius-md) - 1px);
+  border-bottom-right-radius: calc(var(--metis-radius-md) - 1px);
+}
 
 .mono {
   font-family: var(--metis-font-mono);
@@ -815,16 +897,11 @@ html[data-platform="darwin"] .topbar {
   display: flex;
   flex-direction: column;
   background: var(--metis-bg-canvas);
-  border: 1px solid var(--metis-border-subtle);
-  border-radius: var(--metis-radius-md);
-  box-shadow:
-    0 1px 3px oklch(0 0 0 / 0.18),
-    var(--metis-surface-highlight);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   overflow: hidden;
   position: relative;
-}
-[data-theme="light"] .main-pane {
-  box-shadow: 0 1px 3px oklch(0.2 0.01 85 / 0.05);
 }
 
 /* Linear 2026 Hairline Surface Refinements for ThreadHeader & HostScopeHeader */
