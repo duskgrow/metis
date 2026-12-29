@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 export const SCHEMA_V1_SQL = `
 -- ============================================================================
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS works (
   living_spec        TEXT NOT NULL DEFAULT '',
   status             TEXT NOT NULL DEFAULT 'shaping'
                      CHECK (status IN (
-                       'shaping','ready','active','blocked',
+                       'shaping','plan_review','ready','active','blocked',
                        'review','done','superseded','composted'
                      )),
   cadence            TEXT NOT NULL DEFAULT 'once'
@@ -368,6 +368,97 @@ ALTER TABLE runs ADD COLUMN stage TEXT;
 ALTER TABLE works ADD COLUMN expected_outputs_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE works ADD COLUMN sizing_tier TEXT;
 ALTER TABLE work_edges ADD COLUMN source TEXT NOT NULL DEFAULT 'human';
+`
+
+export const SCHEMA_V5_WORKS_REBUILD_SQL = `
+-- ============================================================================
+-- Metis Work OS Kernel Ledger Schema v5
+-- Safe rebuild of works table to add 'plan_review' to status CHECK constraint.
+-- MUST be executed with PRAGMA foreign_keys = OFF set OUTSIDE BEGIN IMMEDIATE
+-- so the 6 referencing child tables (ON DELETE CASCADE / SET NULL) are never
+-- mutated during DROP TABLE works.
+-- ============================================================================
+
+DROP TRIGGER IF EXISTS trg_works_fts_ai;
+DROP TRIGGER IF EXISTS trg_works_fts_ad;
+DROP TRIGGER IF EXISTS trg_works_fts_au;
+DROP TABLE IF EXISTS works_fts;
+
+CREATE TABLE works_v5 (
+  id                    TEXT PRIMARY KEY,
+  title                 TEXT NOT NULL,
+  summary               TEXT NOT NULL DEFAULT '',
+  living_spec           TEXT NOT NULL DEFAULT '',
+  status                TEXT NOT NULL DEFAULT 'shaping'
+                        CHECK (status IN (
+                          'shaping','plan_review','ready','active','blocked',
+                          'review','done','superseded','composted'
+                        )),
+  cadence               TEXT NOT NULL DEFAULT 'once'
+                        CHECK (cadence IN ('once','recurring','decaying')),
+  cadence_state_json    TEXT NOT NULL DEFAULT '{}',
+  autonomy              TEXT NOT NULL DEFAULT 'observe'
+                        CHECK (autonomy IN ('off','observe','auto')),
+  prototype_mode        INTEGER NOT NULL DEFAULT 0 CHECK (prototype_mode IN (0, 1)),
+  workspace_mount_id    TEXT REFERENCES workspace_mounts(id) ON DELETE SET NULL,
+  project_key           TEXT,
+  acceptance_json       TEXT NOT NULL DEFAULT '[]',
+  anchors_json          TEXT NOT NULL DEFAULT '[]',
+  traits_json           TEXT NOT NULL DEFAULT '{}',
+  priority_score        REAL NOT NULL DEFAULT 50.0,
+  ttl_at                TEXT,
+  revision              INTEGER NOT NULL DEFAULT 1,
+  expected_outputs_json TEXT NOT NULL DEFAULT '[]',
+  sizing_tier           TEXT,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
+
+INSERT INTO works_v5 (
+  id, title, summary, living_spec, status, cadence, cadence_state_json,
+  autonomy, prototype_mode, workspace_mount_id, project_key,
+  acceptance_json, anchors_json, traits_json, priority_score, ttl_at,
+  revision, expected_outputs_json, sizing_tier, created_at, updated_at
+)
+SELECT
+  id, title, summary, living_spec, status, cadence, cadence_state_json,
+  autonomy, prototype_mode, workspace_mount_id, project_key,
+  acceptance_json, anchors_json, traits_json, priority_score, ttl_at,
+  revision, expected_outputs_json, sizing_tier, created_at, updated_at
+FROM works;
+
+DROP TABLE works;
+ALTER TABLE works_v5 RENAME TO works;
+
+CREATE INDEX IF NOT EXISTS idx_works_status_prio ON works(status, priority_score DESC);
+CREATE INDEX IF NOT EXISTS idx_works_project     ON works(project_key, status);
+CREATE INDEX IF NOT EXISTS idx_works_cadence     ON works(cadence, status);
+CREATE INDEX IF NOT EXISTS idx_works_ttl         ON works(ttl_at) WHERE ttl_at IS NOT NULL;
+
+CREATE VIRTUAL TABLE works_fts USING fts5(
+  title, summary, living_spec,
+  content='works', content_rowid='rowid',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER trg_works_fts_ai AFTER INSERT ON works BEGIN
+  INSERT INTO works_fts(rowid, title, summary, living_spec)
+  VALUES (new.rowid, new.title, new.summary, new.living_spec);
+END;
+
+CREATE TRIGGER trg_works_fts_ad AFTER DELETE ON works BEGIN
+  INSERT INTO works_fts(works_fts, rowid, title, summary, living_spec)
+  VALUES ('delete', old.rowid, old.title, old.summary, old.living_spec);
+END;
+
+CREATE TRIGGER trg_works_fts_au AFTER UPDATE OF title, summary, living_spec ON works BEGIN
+  INSERT INTO works_fts(works_fts, rowid, title, summary, living_spec)
+  VALUES ('delete', old.rowid, old.title, old.summary, old.living_spec);
+  INSERT INTO works_fts(rowid, title, summary, living_spec)
+  VALUES (new.rowid, new.title, new.summary, new.living_spec);
+END;
+
+INSERT INTO works_fts(works_fts) VALUES('rebuild');
 `
 
 export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${SCHEMA_V3_SQL}\n${SCHEMA_V4_SQL}\n${SCHEMA_V4_ADDITIVE_COLUMNS_SQL}\n${SCHEMA_V4_ARTIFACTS_REBUILD_SQL}`

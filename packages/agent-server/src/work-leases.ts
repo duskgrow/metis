@@ -678,7 +678,7 @@ export class WorkLeaseCoordinator {
         ? 'isolated'
         : input.createWorktree === false
           ? 'in_place'
-          : 'in_place')
+          : 'auto')
 
     const wantsIsolated =
       effectiveIsolation === 'isolated' ||

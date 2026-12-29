@@ -1036,6 +1036,7 @@ export class WorkRepo {
   countWorksByStatus(): Readonly<Record<WorkStatus, number>> {
     const counts: Record<WorkStatus, number> = {
       shaping: 0,
+      plan_review: 0,
       ready: 0,
       active: 0,
       blocked: 0,
@@ -2519,7 +2520,7 @@ export class WorkRepo {
 }
 
 /**
- * Resolve the canonical mainline stage (`shaping | ready | active | review | done`)
+ * Resolve the canonical mainline stage (`shaping | plan_review | ready | active | review | done`)
  * for a Work at artifact write time:
  * - Mainline status -> use directly.
  * - `blocked` -> inspect `work.traits.blockedFromStage`, else most recent `work.status_changed`

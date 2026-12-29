@@ -74,6 +74,7 @@ import {
   requiresApproveFriction,
   resolvePrimaryTopLevelSession,
   resolveWorkStagePrimaryAction,
+  type WorkApproveUiOptions,
   type WorkHandoffDispatchOptions,
   type WorkSendBackResult,
   type WorkSendBackSubmitPayload,
@@ -97,6 +98,7 @@ import {
   isReadOnlyWorkSession,
   isWorkTerminal,
   listSelectableWorkRoles,
+  resolveDefaultIsolateChecked,
   resolveRecommendedRoleIdForWork,
   resolveWorkInPlaceAwaitingState,
   resolveWorkWorktreeContext,
@@ -282,7 +284,9 @@ export function WorkItemHomeView({
   const newSessionRoleMenuRef = useRef<HTMLDivElement | null>(null);
   const [handoffCwdPicker, setHandoffCwdPicker] = useState<{
     readonly open: boolean;
+    readonly mode?: "dispatch" | "approve";
     readonly pendingOpts?: WorkHandoffDispatchOptions;
+    readonly pendingApproveOpts?: WorkApproveUiOptions;
   }>({ open: false });
 
   useRegisterOverlay(newSessionRoleMenuOpen);
@@ -734,12 +738,21 @@ export function WorkItemHomeView({
           });
         }
       }
+      const isReviewer = live?.roleId === "reviewer";
+      const reviewerRoleLabel = isReviewer
+        ? /方案|规格/.test(live?.title ?? summary?.title ?? "")
+          ? "对抗审查 · 规格评审"
+          : /交付|验收/.test(live?.title ?? summary?.title ?? "")
+            ? "对抗审查 · 交付验收"
+            : "对抗审查"
+        : null;
       topList.push({
         sessionId: sid,
         title: live?.title ?? summary?.title ?? "主控对话",
         status: live?.status ?? summary?.state ?? "idle",
         roleId: live?.roleId,
         roleLabel:
+          reviewerRoleLabel ||
           live?.roleName?.trim() ||
           formatWorkRoleLabel(live?.roleId, effectiveRolesCatalog) ||
           "顶层主会话",
@@ -801,6 +814,7 @@ export function WorkItemHomeView({
         !s.isDraft &&
         s.origin !== "subagent" &&
         s.origin !== "sidecar" &&
+        s.roleId !== "reviewer" &&
         s.hostId === nodeId &&
         !boundSet.has(s.id),
     );
@@ -995,6 +1009,26 @@ export function WorkItemHomeView({
           });
           return null;
         }
+        if (
+          res.code === "WORKSPACE_MOUNT_REQUIRED" &&
+          req.action === "approve" &&
+          work?.status === "plan_review"
+        ) {
+          if (hostWorkspaces.length > 0) {
+            setHandoffCwdPicker({
+              open: true,
+              mode: "approve",
+              pendingApproveOpts: {
+                ...(req.isolation ? { isolation: req.isolation } : {}),
+              },
+            });
+            setError(null);
+          } else {
+            setError(res.error ?? "请先关联一个工作目录后再批准定稿并入列");
+            setMountPickerOpen(true);
+          }
+          return null;
+        }
         setError(res.error ?? "执行操作失败");
         return null;
       }
@@ -1042,8 +1076,50 @@ export function WorkItemHomeView({
     }
   };
 
-  const handleApproveWork = () => {
+  const handleApproveWork = (opts?: WorkApproveUiOptions) => {
     if (!work || busyAction) return;
+    if (work.status === "plan_review" || work.status === "shaping") {
+      const explicitIsolation =
+        opts?.isolation ??
+        (supportsIsolatedCheckout
+          ? resolveDefaultIsolateChecked(work, supportsIsolatedCheckout)
+            ? "isolated"
+            : "in_place"
+          : undefined);
+      const chosenCwd = (opts?.cwd?.trim() || effectiveWorkCwd || "").trim();
+      const needsWorkspace =
+        !work.workspaceMountId &&
+        !chosenCwd &&
+        work.cadence === "once" &&
+        work.traits?.researchOnly !== true;
+      if (needsWorkspace) {
+        if (hostWorkspaces.length > 0) {
+          setHandoffCwdPicker({
+            open: true,
+            mode: "approve",
+            pendingApproveOpts: explicitIsolation
+              ? { isolation: explicitIsolation }
+              : undefined,
+          });
+          setError(null);
+        } else {
+          setError("请先关联一个工作目录后再批准定稿并入列");
+          setMountPickerOpen(true);
+        }
+        return;
+      }
+      setHandoffCwdPicker({ open: false });
+      void performHomeWorkAction(
+        {
+          workId: work.id,
+          action: "approve",
+          ...(explicitIsolation ? { isolation: explicitIsolation } : {}),
+          ...(chosenCwd && !work.workspaceMountId ? { cwd: chosenCwd } : {}),
+        },
+        "方案已批准定稿，进入就绪缓冲池排队执行",
+      );
+      return;
+    }
     const isConflict = card?.kind === "conflict";
     const commitOpts = commitInPlace
       ? {
@@ -1356,11 +1432,21 @@ export function WorkItemHomeView({
     }
     setHandoffCwdPicker({ open: false });
     const targetRoleId = opts?.roleId ?? "orchestrator";
-    const useIsolated =
-      opts?.isolation === "isolated" || opts?.createWorktree === true;
     const matchedDispatchWs = hostWorkspaces.find((ws) =>
       sameWorkspacePath(ws.cwd, targetCwd),
     );
+    const targetSupportsIso =
+      matchedDispatchWs?.isGitRepo !== undefined
+        ? matchedDispatchWs.isGitRepo === true
+        : supportsIsolatedCheckout;
+    const hasExplicitIsolation =
+      opts?.isolation !== undefined || opts?.createWorktree !== undefined;
+    const useIsolated =
+      targetRoleId === "orchestrator"
+        ? hasExplicitIsolation
+          ? opts?.isolation === "isolated" || opts?.createWorktree === true
+          : resolveDefaultIsolateChecked(work, targetSupportsIso)
+        : false;
     const dispatchProjectKey =
       work.projectKey?.trim() || matchedDispatchWs?.project || undefined;
     setBusyAction("dispatch");
@@ -1778,6 +1864,7 @@ export function WorkItemHomeView({
           focusedArtifactNonce={focusedArt?.nonce ?? 0}
           onOpenInspector={openInspectorTarget}
           onOpenFile={handleOpenWorkFile}
+          onSelectSession={(sid) => openSession(sid)}
           onSendBackFinding={(reason) =>
             setSendBackModal({ open: true, mode: "active", criterion: reason })
           }
@@ -1933,6 +2020,45 @@ export function WorkItemHomeView({
                 );
               }
 
+              if (headerAction.kind === "submit_review") {
+                const targetSt = headerAction.targetStatus ?? "plan_review";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="work-btn work-btn-sm work-btn-primary"
+                      disabled={isBusy}
+                      onClick={() =>
+                        void performHomeWorkAction(
+                          {
+                            workId: work.id,
+                            action: "transition",
+                            toStatus: targetSt,
+                          },
+                          `已流转至「${WORK_STATUS_LABEL[targetSt]}」`,
+                        )
+                      }
+                      data-testid="work-home-submit-review-btn"
+                    >
+                      <span>{headerAction.label}</span>
+                    </button>
+                    {headerAction.secondaryKind === "enter_session" &&
+                      headerAction.secondarySessionId && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-sm work-btn-secondary"
+                          onClick={() =>
+                            openSession(headerAction.secondarySessionId!)
+                          }
+                          data-testid="work-home-enter-main-session"
+                        >
+                          <span>{headerAction.secondaryLabel}</span>
+                        </button>
+                      )}
+                  </>
+                );
+              }
+
               if (headerAction.kind === "approve") {
                 return (
                   <>
@@ -1941,11 +2067,11 @@ export function WorkItemHomeView({
                         type="button"
                         className="work-btn work-btn-sm work-btn-primary"
                         disabled={isBusy}
-                        onClick={handleApproveWork}
+                        onClick={() => handleApproveWork()}
                         data-testid="work-home-approve-btn"
                       >
                         <Check size={12} aria-hidden="true" />
-                        <span>确认通过</span>
+                        <span>{headerAction.label || "确认通过"}</span>
                       </button>
                     )}
                     {headerAction.secondaryKind === "enter_session" &&
@@ -1963,6 +2089,20 @@ export function WorkItemHomeView({
                       )}
                   </>
                 );
+              }
+
+              if (headerAction.kind === "auditing_status") {
+                return headerAction.secondaryKind === "enter_session" &&
+                  headerAction.secondarySessionId ? (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-sm work-btn-secondary"
+                    onClick={() => openSession(headerAction.secondarySessionId!)}
+                    data-testid="work-home-enter-audit-session"
+                  >
+                    <span>{headerAction.secondaryLabel}</span>
+                  </button>
+                ) : null;
               }
 
               if (primaryTopLevelSession) {
@@ -2269,11 +2409,19 @@ export function WorkItemHomeView({
         <div
           className="wk-handoff-cwd-bar"
           role="region"
-          aria-label="选择移交执行工作目录"
+          aria-label={
+            handoffCwdPicker.mode === "approve"
+              ? "选择批准执行工作目录"
+              : "选择移交执行工作目录"
+          }
           data-testid="work-home-handoff-cwd-picker"
         >
           <div className="wk-handoff-cwd-head">
-            <span>该事项尚未绑定目录，请选择要移交执行的工作区：</span>
+            <span>
+              {handoffCwdPicker.mode === "approve"
+                ? "该事项尚未绑定目录，请选择要批准定稿并进入执行的工作区："
+                : "该事项尚未绑定目录，请选择要移交执行的工作区："}
+            </span>
             <button
               type="button"
               className="work-icon-btn"
@@ -2290,12 +2438,29 @@ export function WorkItemHomeView({
                 type="button"
                 className="work-btn work-btn-xs work-btn-secondary"
                 disabled={isBusy}
-                onClick={() =>
-                  void handleDispatchWork({
-                    ...handoffCwdPicker.pendingOpts,
-                    cwd: ws.cwd,
-                  })
-                }
+                onClick={() => {
+                  if (handoffCwdPicker.mode === "approve") {
+                    const selectedIsolation =
+                      handoffCwdPicker.pendingApproveOpts?.isolation ??
+                      (ws.isGitRepo
+                        ? resolveDefaultIsolateChecked(work, true)
+                          ? "isolated"
+                          : "in_place"
+                        : undefined);
+                    handleApproveWork({
+                      ...handoffCwdPicker.pendingApproveOpts,
+                      ...(selectedIsolation
+                        ? { isolation: selectedIsolation }
+                        : {}),
+                      cwd: ws.cwd,
+                    });
+                  } else {
+                    void handleDispatchWork({
+                      ...handoffCwdPicker.pendingOpts,
+                      cwd: ws.cwd,
+                    });
+                  }
+                }}
                 data-testid={`work-home-handoff-ws-${ws.id}`}
               >
                 <FolderGit2 size={11} aria-hidden="true" />

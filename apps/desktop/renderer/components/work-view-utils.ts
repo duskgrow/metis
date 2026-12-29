@@ -111,6 +111,7 @@ export function formatEvolutionResultBanner(
 
 export const WORK_STATUS_VALUES: readonly WorkStatus[] = [
   "shaping",
+  "plan_review",
   "ready",
   "active",
   "blocked",
@@ -120,9 +121,10 @@ export const WORK_STATUS_VALUES: readonly WorkStatus[] = [
   "composted",
 ];
 
-/** Canonical 5-step mainline stages matching the 8-state machine. */
+/** Canonical 6-step mainline stages matching the 9-state machine. */
 export const WORK_MAINLINE_STAGES = [
   "shaping",
+  "plan_review",
   "ready",
   "active",
   "review",
@@ -133,6 +135,7 @@ export type WorkMainlineStage = (typeof WORK_MAINLINE_STAGES)[number];
 
 export const WORK_STAGE_SHORT_LABEL: Readonly<Record<WorkMainlineStage, string>> = {
   shaping: "立项",
+  plan_review: "评审",
   ready: "就绪",
   active: "执行",
   review: "验收",
@@ -142,6 +145,7 @@ export const WORK_STAGE_SHORT_LABEL: Readonly<Record<WorkMainlineStage, string>>
 /** Canonical Chinese Work status labels (single source of truth across Desktop). */
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
   shaping: "立项",
+  plan_review: "方案评审",
   ready: "待开始",
   active: "进行中",
   blocked: "阻塞",
@@ -474,7 +478,7 @@ export function resolveRecommendedRoleIdForWork(
   work: Pick<WorkRecordDto, "status" | "traits"> | null | undefined,
   rolesCatalog?: readonly WorkRoleCatalogItem[] | null,
 ): string {
-  if (work?.status === "shaping") {
+  if (work?.status === "shaping" || work?.status === "plan_review") {
     return "planner";
   }
   if (work?.status === "active" && work.traits?.researchOnly === true) {
@@ -599,19 +603,34 @@ export function resolveMainlineStageIndex(status: WorkStatus): number {
   switch (status) {
     case "shaping":
       return 0;
-    case "ready":
+    case "plan_review":
       return 1;
+    case "ready":
+      return 2;
     case "active":
     case "blocked":
-      return 2;
-    case "review":
       return 3;
-    case "done":
+    case "review":
       return 4;
+    case "done":
+      return 5;
     case "superseded":
     case "composted":
       return -1;
   }
+}
+
+/**
+ * Default isolation toggle state for Git repos (D3):
+ * enabled (`true`, isolated managed Git Worktree) unless explicitly opted out via
+ * `traits.preferredIsolation === 'in_place'` or workspace lacks isolated checkout.
+ */
+export function resolveDefaultIsolateChecked(
+  work: Pick<WorkRecordDto, "traits"> | null | undefined,
+  supportsIsolatedCheckout: boolean,
+): boolean {
+  if (!supportsIsolatedCheckout) return false;
+  return work?.traits?.preferredIsolation !== "in_place";
 }
 
 export function computeWorkAttentionBadge(

@@ -2761,6 +2761,7 @@ export function convertLegacyAcpSessionEventsResponse(
 
 export const EMPTY_WORK_STATUS_COUNTS: Readonly<Record<WorkStatus, number>> = {
   shaping: 0,
+  plan_review: 0,
   ready: 0,
   active: 0,
   blocked: 0,

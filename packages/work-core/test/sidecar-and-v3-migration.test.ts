@@ -115,13 +115,13 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     })
     cleanup.add(() => kernel.close())
 
-    assert.equal(SCHEMA_VERSION, 4)
-    assert.equal(kernel.getSchemaVersion(), 4)
+    assert.equal(SCHEMA_VERSION, 5)
+    assert.equal(kernel.getSchemaVersion(), 5)
 
     const versions = kernel.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 3, 4])
+    assert.deepEqual(versions, [1, 3, 4, 5])
 
     const tables = kernel.store
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
@@ -168,11 +168,11 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     })
     cleanup.add(() => kernel.close())
 
-    assert.equal(kernel.getSchemaVersion(), 4)
+    assert.equal(kernel.getSchemaVersion(), 5)
     const versions = kernel.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 3, 4])
+    assert.deepEqual(versions, [1, 3, 4, 5])
 
     const preserved = kernel.getWork('wrk_legacy_v1')
     assert.ok(preserved)
@@ -230,11 +230,11 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
       idGen: createSequentialIdGen(),
     })
 
-    assert.equal(kernel1.getSchemaVersion(), 4)
+    assert.equal(kernel1.getSchemaVersion(), 5)
     const versions = kernel1.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 2, 3, 4])
+    assert.deepEqual(versions, [1, 2, 3, 4, 5])
 
     // Zero chief_* objects anywhere in sqlite_master (tables, triggers, indexes, FTS5 shadows)
     const chiefObjects = kernel1.store.all<{ type: string; name: string }>(
@@ -258,22 +258,22 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
       idGen: createSequentialIdGen(),
     })
     cleanup.add(() => kernel2.close())
-    assert.equal(kernel2.getSchemaVersion(), 4)
+    assert.equal(kernel2.getSchemaVersion(), 5)
     assert.equal(kernel2.listSidecarThreads().length, 1)
     assert.equal(kernel2.listSidecarThreads()[0]?.id, thread.id)
   })
 
-  it('rejects future schema v5 DB in read-only preflight (both checkpointed and uncheckpointed WAL) without mutating disk', (t) => {
+  it('rejects future schema v6 DB in read-only preflight (both checkpointed and uncheckpointed WAL) without mutating disk', (t) => {
     const cleanup = createLifoCleanup(t)
 
-    // Case 1: Checkpointed WAL-mode DB at MAX(version) = 5
+    // Case 1: Checkpointed WAL-mode DB at MAX(version) = 6
     const dataDir1 = createTempDir(cleanup)
     const dbPath1 = join(dataDir1, 'ledger.sqlite')
     const seed1 = new DatabaseSync(dbPath1)
     seed1.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2030-01-01T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (6, '2030-01-01T00:00:00.000Z');
     `)
     seed1.close()
 
@@ -294,7 +294,7 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
     assert.equal(existsSync(`${dbPath1}-shm`), false)
     assert.equal(statSync(dbPath1).mtimeMs, beforeMtimeMs)
 
-    // Case 2: Main DB at v4 with uncheckpointed v5 residing in active non-empty -wal
+    // Case 2: Main DB at v5 with uncheckpointed v6 residing in active non-empty -wal
     const dataDir2 = createTempDir(cleanup)
     const dbPath2 = join(dataDir2, 'ledger.sqlite')
     const writer = new DatabaseSync(dbPath2)
@@ -303,9 +303,9 @@ describe('Sidecar Ask & Single-Jump Schema v3 Migration', () => {
       PRAGMA journal_mode = WAL;
       PRAGMA wal_autocheckpoint = 0;
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-12-26T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2026-12-26T00:00:00.000Z');
       PRAGMA wal_checkpoint(TRUNCATE);
-      INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2030-01-01T00:00:00.000Z');
+      INSERT INTO schema_migrations (version, applied_at) VALUES (6, '2030-01-01T00:00:00.000Z');
     `)
     assert.ok(existsSync(`${dbPath2}-wal`) && statSync(`${dbPath2}-wal`).size > 0)
 

@@ -1685,6 +1685,9 @@ export function Sidebar({
   const [workSessionsOverrides, setWorkSessionsOverrides] = useState<
     Readonly<Record<string, { readonly open: boolean; readonly sig: string }>>
   >({});
+  const [workReviewsOverrides, setWorkReviewsOverrides] = useState<
+    Readonly<Record<string, { readonly open: boolean; readonly sig: string }>>
+  >({});
   const [unmountedExpandOverride, setUnmountedExpandOverride] = useState<{
     readonly open: boolean;
     readonly sig: string;
@@ -2400,11 +2403,12 @@ export function Sidebar({
     const needle = trimmedFilterQuery;
     const statusOrder: Readonly<Record<string, number>> = {
       blocked: 0,
-      review: 1,
-      active: 2,
-      ready: 3,
-      shaping: 4,
-      done: 5,
+      plan_review: 1,
+      review: 2,
+      active: 3,
+      ready: 4,
+      shaping: 5,
+      done: 6,
     };
 
     const sessionMatchesSpecific = (s: SessionItem, q: string): boolean =>
@@ -2561,8 +2565,23 @@ export function Sidebar({
       }
       const hostBoundSessionIds = new Set<string>();
       for (const [sid, wid] of Object.entries(bindings)) {
-        if (renderedWorkIds.has(wid)) {
+        if (workMap.has(wid)) {
           hostBoundSessionIds.add(sid);
+        }
+      }
+      for (const s of hostSessions) {
+        const effWorkId = effectiveWorkBinding(s, bindings);
+        if (effWorkId && workMap.has(effWorkId)) {
+          hostBoundSessionIds.add(s.id);
+          continue;
+        }
+        if (
+          s.roleId === "reviewer" &&
+          (Boolean(effWorkId) ||
+            Boolean(s.workId) ||
+            s.title.trim().startsWith("[审查]"))
+        ) {
+          hostBoundSessionIds.add(s.id);
         }
       }
       if (
@@ -2687,6 +2706,40 @@ export function Sidebar({
     ],
   );
 
+  const resolveWorkReviewsState = useCallback(
+    (
+      reviewsKey: string,
+      completedReviews: readonly SessionItem[],
+    ): { readonly autoSig: string; readonly isExpanded: boolean } => {
+      if (completedReviews.length === 0) {
+        return { autoSig: "", isExpanded: false };
+      }
+      const hasSearchHit =
+        hasFilterQuery &&
+        completedReviews.some((s) => matchesSessionQuery(s, trimmedFilterQuery));
+      const hasActiveReview =
+        isSessionCanvasActive &&
+        completedReviews.some((s) => activeSessionAncestorIds.has(s.id));
+      const autoSig = hasSearchHit
+        ? `search:${trimmedFilterQuery}`
+        : hasActiveReview
+          ? `sel:${snapshot.activeSessionId ?? ""}`
+          : "";
+      const override = workReviewsOverrides[reviewsKey];
+      const isExpanded =
+        override && override.sig === autoSig ? override.open : Boolean(autoSig);
+      return { autoSig, isExpanded };
+    },
+    [
+      activeSessionAncestorIds,
+      hasFilterQuery,
+      isSessionCanvasActive,
+      snapshot.activeSessionId,
+      trimmedFilterQuery,
+      workReviewsOverrides,
+    ],
+  );
+
   const resolveOlderSessionsState = useCallback(
     (
       groupKey: string,
@@ -2744,10 +2797,16 @@ export function Sidebar({
     };
   }, [activeSessions]);
 
+  const isOwnedAuditReviewerSession = (s: SessionItem): boolean =>
+    s.roleId === "reviewer" &&
+    (Boolean(s.workId) || s.title.trim().startsWith("[审查]"));
+
   const unmatchedSessions = useMemo(
     () =>
       projectTreeResult.unmatchedSessions.filter(
-        (s) => !workTreeIndex.allBoundSessionIdsByHost.get(s.hostId)?.has(s.id),
+        (s) =>
+          !workTreeIndex.allBoundSessionIdsByHost.get(s.hostId)?.has(s.id) &&
+          !isOwnedAuditReviewerSession(s),
       ),
     [
       projectTreeResult.unmatchedSessions,
@@ -2869,7 +2928,9 @@ export function Sidebar({
           ? ws.pendingWorktreeDraft
           : null;
       const unboundFlatSessions = ws.flatSessions.filter(
-        (s) => !claimedBoundSessionIds.has(s.id),
+        (s) =>
+          !claimedBoundSessionIds.has(s.id) &&
+          !isOwnedAuditReviewerSession(s),
       );
       const unboundFlatPartition = partitionIndependentSessions(
         unboundFlatSessions,
@@ -2884,7 +2945,11 @@ export function Sidebar({
       const threeLevelUnboundSessions = ws.isThreeLevel
         ? sortSessionsByPriority(
             ws.worktrees.flatMap((wt) =>
-              wt.sessions.filter((s) => !claimedBoundSessionIds.has(s.id)),
+              wt.sessions.filter(
+                (s) =>
+                  !claimedBoundSessionIds.has(s.id) &&
+                  !isOwnedAuditReviewerSession(s),
+              ),
             ),
             activeForest,
           )
@@ -3360,17 +3425,41 @@ export function Sidebar({
       for (const entry of visibleWorks) {
         const workNodeId = `work::${ws.hostId}::${entry.work.id}`;
         const workSessionsKey = `work-sessions::${ws.hostId}::${entry.work.id}`;
+        const workReviewsKey = `work-reviews::${ws.hostId}::${entry.work.id}`;
         const sessState = resolveWorkSessionsState(
           workSessionsKey,
           entry.work,
           entry.boundSessions,
         );
+        const primaryAndActive = entry.boundSessions.filter(
+          (s) =>
+            s.isDraft ||
+            s.roleId !== "reviewer" ||
+            s.status === "running" ||
+            s.status === "approval" ||
+            s.status === "question",
+        );
+        const completedReviews = entry.boundSessions.filter(
+          (s) =>
+            !s.isDraft &&
+            s.roleId === "reviewer" &&
+            s.status !== "running" &&
+            s.status !== "approval" &&
+            s.status !== "question",
+        );
+        const reviewsState = resolveWorkReviewsState(
+          workReviewsKey,
+          completedReviews,
+        );
+        const visibleChildSessions = reviewsState.isExpanded
+          ? [...primaryAndActive, ...completedReviews]
+          : primaryAndActive;
         nodes.push({
           kind: "work",
           id: workNodeId,
           parentId: ws.nodeId,
           firstChildId: sessState.isExpanded
-            ? (entry.boundSessions[0]?.id ?? null)
+            ? (visibleChildSessions[0]?.id ?? null)
             : null,
           isCollapsed: !sessState.isExpanded,
           workSessionsKey,
@@ -3386,7 +3475,7 @@ export function Sidebar({
           isGitRepo: ws.isGitRepo,
         });
         if (sessState.isExpanded) {
-          for (const s of entry.boundSessions) {
+          for (const s of visibleChildSessions) {
             pushSessionAndSubagents(s, workNodeId, {
               ...wsMeta,
               isDraft: Boolean(s.isDraft),
@@ -3561,17 +3650,41 @@ export function Sidebar({
         for (const entry of visibleUnmounted) {
           const workNodeId = `work::${entry.hostId}::${entry.work.id}`;
           const workSessionsKey = `work-sessions::${entry.hostId}::${entry.work.id}`;
+          const workReviewsKey = `work-reviews::${entry.hostId}::${entry.work.id}`;
           const sessState = resolveWorkSessionsState(
             workSessionsKey,
             entry.work,
             entry.boundSessions,
           );
+          const primaryAndActive = entry.boundSessions.filter(
+            (s) =>
+              s.isDraft ||
+              s.roleId !== "reviewer" ||
+              s.status === "running" ||
+              s.status === "approval" ||
+              s.status === "question",
+          );
+          const completedReviews = entry.boundSessions.filter(
+            (s) =>
+              !s.isDraft &&
+              s.roleId === "reviewer" &&
+              s.status !== "running" &&
+              s.status !== "approval" &&
+              s.status !== "question",
+          );
+          const reviewsState = resolveWorkReviewsState(
+            workReviewsKey,
+            completedReviews,
+          );
+          const visibleChildSessions = reviewsState.isExpanded
+            ? [...primaryAndActive, ...completedReviews]
+            : primaryAndActive;
           nodes.push({
             kind: "work",
             id: workNodeId,
             parentId: "unmounted::works",
             firstChildId: sessState.isExpanded
-              ? (entry.boundSessions[0]?.id ?? null)
+              ? (visibleChildSessions[0]?.id ?? null)
               : null,
             isCollapsed: !sessState.isExpanded,
             workSessionsKey,
@@ -3586,7 +3699,7 @@ export function Sidebar({
             isGitRepo: false,
           });
           if (sessState.isExpanded) {
-            for (const s of entry.boundSessions) {
+            for (const s of visibleChildSessions) {
               pushSessionAndSubagents(s, workNodeId, {
                 hostId: entry.hostId,
                 hostName: entry.hostName,
@@ -3627,6 +3740,7 @@ export function Sidebar({
     offlineHosts,
     resolveDoneWorkGroupState,
     resolveOlderSessionsState,
+    resolveWorkReviewsState,
     resolveWorkSessionsState,
     subagentExpandOpts,
     unmatchedGroupState.isExpanded,
@@ -5411,9 +5525,28 @@ export function Sidebar({
     const accessibleLabel = formatWorkAccessibleLabel(work.title, work.status);
     const workNodeId = `work::${hostId}::${work.id}`;
     const workSessionsKey = `work-sessions::${hostId}::${work.id}`;
+    const workReviewsKey = `work-reviews::${hostId}::${work.id}`;
     const hasBoundSessions = boundSessions.length > 0;
     const { autoSig: workAutoSig, isExpanded: isSessionsExpanded } =
       resolveWorkSessionsState(workSessionsKey, work, boundSessions);
+    const primaryAndActiveSessions = boundSessions.filter(
+      (s) =>
+        s.isDraft ||
+        s.roleId !== "reviewer" ||
+        s.status === "running" ||
+        s.status === "approval" ||
+        s.status === "question",
+    );
+    const completedReviewSessions = boundSessions.filter(
+      (s) =>
+        !s.isDraft &&
+        s.roleId === "reviewer" &&
+        s.status !== "running" &&
+        s.status !== "approval" &&
+        s.status !== "question",
+    );
+    const { autoSig: workReviewsAutoSig, isExpanded: isReviewsExpanded } =
+      resolveWorkReviewsState(workReviewsKey, completedReviewSessions);
     const isWorkCursor = activeTreeFocusId === workNodeId;
     const boundUrgent = hasBoundSessions
       ? computeSubtreeUrgentStatus(boundSessions, activeForest)
@@ -5550,10 +5683,54 @@ export function Sidebar({
             role="group"
             data-testid={`sidebar-work-sessions-${work.id}`}
           >
-            {boundSessions.map((s) =>
+            {primaryAndActiveSessions.map((s) =>
               s.isDraft
                 ? renderRow(s, false, false)
                 : renderSessionWithSubagents(s, true, false),
+            )}
+            {completedReviewSessions.length > 0 && (
+              <div
+                className="sidebar-work-reviews-group"
+                data-testid={`sidebar-work-reviews-group-${work.id}`}
+              >
+                <button
+                  type="button"
+                  className="sidebar-work-reviews-toggle"
+                  aria-expanded={isReviewsExpanded}
+                  data-testid={`sidebar-work-reviews-toggle-${work.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dismissPeek();
+                    setWorkReviewsOverrides((prev) => ({
+                      ...prev,
+                      [workReviewsKey]: {
+                        open: !isReviewsExpanded,
+                        sig: workReviewsAutoSig,
+                      },
+                    }));
+                  }}
+                >
+                  {isReviewsExpanded ? (
+                    <ChevronDown size={10} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={10} aria-hidden="true" />
+                  )}
+                  <span className="sidebar-work-reviews-label">
+                    审查记录 ({completedReviewSessions.length})
+                  </span>
+                </button>
+                {isReviewsExpanded && (
+                  <div
+                    className="sidebar-work-reviews-list"
+                    role="group"
+                    data-testid={`sidebar-work-reviews-list-${work.id}`}
+                  >
+                    {completedReviewSessions.map((s) =>
+                      renderSessionWithSubagents(s, true, false),
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}

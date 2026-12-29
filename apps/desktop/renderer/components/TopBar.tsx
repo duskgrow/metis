@@ -639,11 +639,12 @@ export function TopBar({
     }
     const statusOrder: Readonly<Record<string, number>> = {
       blocked: 0,
-      review: 1,
-      active: 2,
-      ready: 3,
-      shaping: 4,
-      done: 5,
+      plan_review: 1,
+      review: 2,
+      active: 3,
+      ready: 4,
+      shaping: 5,
+      done: 6,
     };
     const sortByWorkStatus = (a: WorkRecordDto, b: WorkRecordDto) => {
       const ra = statusOrder[a.status] ?? 9;

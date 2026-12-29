@@ -827,13 +827,13 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.keyboard.press('Escape')
     await stageDrawer.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // Board tab -> 6 columns + cold column collapse + zero overflow
+    // Board tab -> 7 columns (incl. plan_review) + cold column collapse + zero overflow
     await page.locator('[data-testid="ledger-tab-board"]').click()
     const boardView = page.locator('[data-testid="ledger-board-view"]')
     await boardView.waitFor({ state: 'visible', timeout: 5000 })
     const boardColCount = await boardView.locator('.ledger-board-col').count()
-    if (boardColCount !== 6) {
-      assertions.push(`expected 6 board columns, got ${boardColCount}`)
+    if (boardColCount !== 7) {
+      assertions.push(`expected 7 board columns, got ${boardColCount}`)
     }
     const terminalToggle = boardView.locator('[data-testid="board-col-toggle-terminal"]')
     await terminalToggle.waitFor({ state: 'visible', timeout: 5000 })

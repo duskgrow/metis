@@ -3,6 +3,7 @@ import { WORK_STATUS_LABEL } from "./work-view-utils";
 
 export type WorkStatusGlyphKind =
   | "dashed-circle"
+  | "doc-check"
   | "hollow-circle"
   | "half-ring"
   | "eye"
@@ -15,6 +16,7 @@ export const WORK_STATUS_GLYPH: Readonly<
   Record<WorkStatus, WorkStatusGlyphKind>
 > = {
   shaping: "dashed-circle",
+  plan_review: "doc-check",
   ready: "hollow-circle",
   active: "half-ring",
   review: "eye",
@@ -57,6 +59,39 @@ function renderStatusSvgBody(status: WorkStatus) {
           strokeDasharray="1.8 3.96"
           strokeLinecap="round"
         />
+      );
+    case "plan_review":
+      return (
+        <>
+          <rect
+            x="2.75"
+            y="2.25"
+            width="10.5"
+            height="11.5"
+            rx="2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.45"
+            strokeLinejoin="round"
+          />
+          <line
+            x1="5.2"
+            y1="5.5"
+            x2="10.8"
+            y2="5.5"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinecap="round"
+          />
+          <path
+            d="M5.1 9.5 L7.0 11.2 L10.9 7.6"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.45"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
       );
     case "ready":
       return (

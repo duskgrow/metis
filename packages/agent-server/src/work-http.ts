@@ -1258,6 +1258,8 @@ export interface ResolvePrimaryTopLevelSessionOptions {
     | undefined
   /** Optional role archetype resolver for scoring custom roles cleanly. */
   readonly resolveRoleArchetype?: (roleId: string | undefined) => MetisRoleArchetype | null
+  /** Exclude independent `reviewer` audit sessions (e.g. for human redirect follow-ups or planner alignment). */
+  readonly excludeReviewer?: boolean
 }
 
 function isNonTopLevelOrigin(origin: string | undefined): boolean {
@@ -1301,17 +1303,23 @@ export function resolvePrimaryTopLevelSessionId(
     const existsInLiveDir = sess !== undefined
     return { sess, origin, parentSessionId, archived, roleId, existsInLiveDir }
   }
+  const isExcludedReviewer = (roleId: string | undefined): boolean => {
+    if (!opts.excludeReviewer) return false
+    const archetype = opts.resolveRoleArchetype?.(roleId) ?? null
+    return archetype === 'reviewer' || roleId === 'reviewer'
+  }
   const scoreRole = (roleId: string | undefined): number => {
     const archetype = opts.resolveRoleArchetype?.(roleId) ?? null
-    if (archetype === 'orchestrator' || roleId === 'orchestrator') return 3
+    if (archetype === 'orchestrator' || roleId === 'orchestrator') return 4
     if (
       archetype !== 'reviewer' &&
       archetype !== 'explorer' &&
       roleId !== 'reviewer' &&
       roleId !== 'explorer'
     ) {
-      return 2
+      return 3
     }
+    if (archetype === 'explorer' || roleId === 'explorer') return 2
     return 1
   }
 
@@ -1322,6 +1330,7 @@ export function resolvePrimaryTopLevelSessionId(
     const info = inspect(sid)
     if (info.archived || isNonTopLevelOrigin(info.origin)) continue
     if (knownInLiveDir && !info.existsInLiveDir) continue
+    if (isExcludedReviewer(info.roleId)) continue
     const score = scoreRole(info.roleId)
     if (score > bestDirectScore) {
       bestDirectScore = score
@@ -1347,6 +1356,7 @@ export function resolvePrimaryTopLevelSessionId(
       }
       if (parent.archived || parent.origin === 'sidecar') break
       if (knownInLiveDir && !parent.existsInLiveDir) break
+      if (isExcludedReviewer(parent.roleId)) break
       const score = scoreRole(parent.roleId)
       if (score > bestParentScore) {
         bestParentScore = score
@@ -1369,7 +1379,9 @@ function resolveNonDestructiveTargetStatus(
         reqToStatus ??
         (currentStatus === 'review'
           ? 'done'
-          : currentStatus === 'shaping' || currentStatus === 'blocked'
+          : currentStatus === 'shaping' ||
+              currentStatus === 'plan_review' ||
+              currentStatus === 'blocked'
             ? 'ready'
             : currentStatus)
       )
@@ -1690,20 +1702,23 @@ export class MetisWorkService {
       dispatchWorkForAutopilot: async (work) => {
         const kernel = this.ensureOpen().kernel
         const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
-        const targetCwd =
-          (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0
-            ? mount.rootPath
-            : undefined) ??
-          this.options.listRegisteredWorkspaces?.()[0] ??
-          this.cwd
+        if (!mount || mount.driver === 'null' || mount.rootPath.trim().length === 0) {
+          throw new WorkKernelError(
+            'ERR_WORKSPACE_INVALID',
+            `Work ${work.id} requires a mounted workspace directory before automatic execution dispatch`,
+            { workId: work.id },
+          )
+        }
+        const preferredIsolation: WorkDispatchIsolationMode =
+          work.traits.preferredIsolation === 'in_place' ? 'in_place' : 'auto'
         await this.dispatchWork({
           workId: work.id,
           title: work.title,
           summary: work.summary,
           livingSpec: work.livingSpec,
-          cwd: targetCwd,
+          cwd: mount.rootPath,
           roleId: 'orchestrator',
-          isolation: 'auto',
+          isolation: preferredIsolation,
           actor: 'system:autopilot',
         })
       },
@@ -1733,6 +1748,7 @@ export class MetisWorkService {
           allSessionsById,
           getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
           resolveRoleArchetype: resolveArchetypeForRoleId,
+          excludeReviewer: true,
         }),
       timers: options.reactorTimers,
     })
@@ -2016,12 +2032,13 @@ export class MetisWorkService {
       typeof raw.fromStage === 'string' ? parseWorkStatus(raw.fromStage) ?? null : null
     const targetStage =
       typeof raw.targetStage === 'string' ? parseWorkStatus(raw.targetStage) ?? null : null
-    const isShapingReadyCarryover =
-      work.status === 'ready' && (fromStage === null || fromStage === 'shaping')
-    if (fromStage && fromStage !== work.status && !isShapingReadyCarryover) {
+    const isShapingCarryover =
+      (work.status === 'plan_review' || work.status === 'ready') &&
+      (fromStage === null || fromStage === 'shaping')
+    if (fromStage && fromStage !== work.status && !isShapingCarryover) {
       return null
     }
-    if (targetStage && targetStage === work.status && !isShapingReadyCarryover) {
+    if (targetStage && targetStage === work.status && !isShapingCarryover) {
       return null
     }
     const originRoleId = optStr(raw.originRoleId) ?? null
@@ -2510,11 +2527,69 @@ export class MetisWorkService {
         isDisposed: () => this.disposed,
       })
 
+      // D2 · Self-heal historical orphan reviewer sessions (`audit:reviewer:*`) that were
+      // unbound on audit completion by older versions while still holding persisted `session.workId`.
+      if (!this.disposed && typeof this.options.hostRuntime?.listSessions === 'function') {
+        const auditRows = kernel.store.all<{
+          readonly id: RunId
+          readonly work_id: WorkId
+          readonly executor_id: string
+        }>(
+          `SELECT id, work_id, executor_id
+           FROM runs
+           WHERE executor_id LIKE 'audit:reviewer:%' AND work_id IS NOT NULL
+           ORDER BY started_at DESC
+           LIMIT 500`,
+        )
+        if (auditRows.length > 0) {
+          const liveMap = await loadLiveSessionMap()
+          const seenSids = new Set<string>()
+          for (const row of auditRows) {
+            if (this.disposed) break
+            const sid = row.executor_id.slice('audit:reviewer:'.length).trim()
+            if (!sid || seenSids.has(sid)) continue
+            seenSids.add(sid)
+            const sess = liveMap.get(sid)
+            if (!sess || sess.archived) continue
+            const targetWork = kernel.getWork(row.work_id)
+            if (!targetWork) continue
+            const existingSub = kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sid)
+            if (existingSub?.active) continue
+            try {
+              kernel.bindSessionToWork(sid, row.work_id, {
+                runId: row.id,
+                mode: 'ask_only',
+                actor: 'system:reconcile',
+              })
+              this.syncSessionWorkBinding(sid, row.work_id)
+            } catch {
+              // Best-effort historical orphan self-heal.
+            }
+          }
+        }
+      }
+
       const result = await this.reactor.executeBootRecovery(kernel, {
         candidates,
         delegationOutcomes,
       })
       this.bootRecoveryCompleted = true
+
+      // D3 · Kick ready buffer scheduler after restart for pending mounted ready items.
+      if (!this.disposed && this.options.hostRuntime && !this.isDrainPaused()) {
+        const hasPendingReady = kernel
+          .listWorks({ statuses: ['ready'], limit: 20 })
+          .some(
+            (w) =>
+              w.autonomy !== 'off' &&
+              w.traits.discussing !== true &&
+              w.workspaceMountId !== null,
+          )
+        if (hasPendingReady) {
+          this.reactor.scheduleFrontierTick()
+        }
+      }
+
       return result
     })().finally(() => {
       if (this.bootRecoveryInFlight === task) {
@@ -3100,6 +3175,8 @@ export class MetisWorkService {
       switch (stage?.trim().toLowerCase()) {
         case 'shaping':
           return '立项'
+        case 'plan_review':
+          return '评审'
         case 'ready':
           return '就绪'
         case 'active':
@@ -3202,6 +3279,12 @@ export class MetisWorkService {
         } catch {
           // Best-effort cleanup.
         }
+      },
+
+      onHumanPromptInWorkSession: async ({ sessionId, workId, roleId }) => {
+        const resolved = resolveEffectiveWorkIdPassive(sessionId, workId)
+        if (!resolved) return
+        await this.reactor.onHumanPromptInWorkSession(sessionId, resolved.workId, roleId)
       },
 
       resolveSessionWorkContextMeta: ({ sessionId, workId, roleId, cursor }) => {
@@ -3917,7 +4000,9 @@ export class MetisWorkService {
           const requireSpecEnvelope =
             parsedKind === 'spec' &&
             Boolean(targetWork) &&
-            (targetWork!.status === 'shaping' || targetWork!.status === 'ready') &&
+            (targetWork!.status === 'shaping' ||
+              targetWork!.status === 'plan_review' ||
+              targetWork!.status === 'ready') &&
             targetWork!.sizingTier !== 'atomic'
 
           // Pre-check path/URI/L2/inline content before resolving any external file.
@@ -4683,19 +4768,42 @@ export class MetisWorkService {
       }
     }
 
+    const humanEditedSpecInPlanReview =
+      current.status === 'plan_review' &&
+      req.status === undefined &&
+      req.livingSpec !== undefined &&
+      req.livingSpec !== current.livingSpec
+    if (
+      current.status === 'plan_review' &&
+      (humanEditedSpecInPlanReview || (req.status !== undefined && req.status !== 'plan_review'))
+    ) {
+      await this.reactor.cancelRunningAuditRunsForWork(
+        kernel,
+        workId,
+        humanEditedSpecInPlanReview ? 'human_edited_spec' : 'status_updated',
+      )
+    }
+    const effectiveUpdateStatus = humanEditedSpecInPlanReview ? 'shaping' : req.status
+
     const leavingReviewLanding =
-      req.status !== undefined &&
-      req.status !== 'review' &&
+      effectiveUpdateStatus !== undefined &&
+      effectiveUpdateStatus !== 'review' &&
       (current.traits.awaitingLanding != null ||
         current.traits.integrationConflict != null ||
         current.traits.inPlaceApprovedReviewCarryover != null ||
         current.traits.autoPassedByReview != null)
     const reenteringReviewWithStaleAwaiting =
-      req.status === 'review' &&
+      effectiveUpdateStatus === 'review' &&
       current.status !== 'review' &&
       (current.traits.awaitingLanding != null || current.traits.autoPassedByReview != null)
+    const returningFromPlanReviewToShaping =
+      current.status === 'plan_review' && effectiveUpdateStatus === 'shaping'
     const mergeTraits: Record<string, unknown> | undefined =
-      req.workspaces !== undefined || leavingReviewLanding || reenteringReviewWithStaleAwaiting
+      req.workspaces !== undefined ||
+      leavingReviewLanding ||
+      reenteringReviewWithStaleAwaiting ||
+      humanEditedSpecInPlanReview ||
+      returningFromPlanReviewToShaping
         ? {
             ...(leavingReviewLanding
               ? {
@@ -4707,6 +4815,9 @@ export class MetisWorkService {
               : {}),
             ...(reenteringReviewWithStaleAwaiting
               ? { awaitingLanding: null, autoPassedByReview: null }
+              : {}),
+            ...(humanEditedSpecInPlanReview || returningFromPlanReviewToShaping
+              ? { specAutoReworkCount: 0 }
               : {}),
             ...(req.workspaces !== undefined
               ? { workspaces: [...new Set(req.workspaces)] }
@@ -4725,7 +4836,7 @@ export class MetisWorkService {
       title: req.title,
       summary: req.summary,
       livingSpec: req.livingSpec,
-      status: req.status,
+      status: effectiveUpdateStatus,
       cadence: req.cadence,
       cadenceState: req.cadenceState,
       autonomy: req.autonomy,
@@ -4782,19 +4893,24 @@ export class MetisWorkService {
         enrichWork: (w) => this.enrichWorkRecord(kernel, w),
       })
     } else if (
-      (current.status === 'review' || current.status === 'done') &&
-      work.status !== 'review' &&
-      work.status !== 'done'
+      ((current.status === 'review' || current.status === 'done') &&
+        work.status !== 'review' &&
+        work.status !== 'done') ||
+      (current.status === 'plan_review' && work.status !== 'plan_review')
     ) {
       this.reactor.clearWorkLiveState(work.id)
       this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
     }
 
+    if (work.status === 'plan_review' && current.status !== 'plan_review') {
+      void this.reactor.evaluateWorkInPlanReview(kernel, work.id).catch(() => {})
+    }
+
     if (
       unlockedCount > 0 ||
       (work.status === 'ready' &&
-        work.autonomy === 'auto' &&
-        (current.status !== 'ready' || current.autonomy !== 'auto'))
+        work.autonomy !== 'off' &&
+        (current.status !== 'ready' || current.autonomy === 'off'))
     ) {
       this.reactor.scheduleFrontierTick()
     }
@@ -5207,7 +5323,9 @@ export class MetisWorkService {
           req.toStatus ??
           (current.status === 'review'
             ? 'done'
-            : current.status === 'shaping' || current.status === 'blocked'
+            : current.status === 'shaping' ||
+                current.status === 'plan_review' ||
+                current.status === 'blocked'
               ? 'ready'
               : current.status)
 
@@ -5341,7 +5459,7 @@ export class MetisWorkService {
             }
             if (
               landing.unlockedWorks.length > 0 ||
-              (finalized.work.status === 'ready' && finalized.work.autonomy === 'auto')
+              (finalized.work.status === 'ready' && finalized.work.autonomy !== 'off')
             ) {
               this.reactor.scheduleFrontierTick()
             }
@@ -5359,21 +5477,87 @@ export class MetisWorkService {
           }
         }
 
+        // D1 & D3: Approving a plan (`plan_review` or `shaping`) -> `ready` buffer pool:
+        // optionally bind target workspace `cwd` atomically, enforce workspace mount on
+        // `plan_review` code/spec works, persist `preferredIsolation` (default `'isolated'`),
+        // cancel any running spec audit, and immediately wake the ready buffer scheduler!
+        const isPlanApprovalToReady =
+          (current.status === 'plan_review' || current.status === 'shaping') &&
+          nextStatus === 'ready'
+        let revisionAdjustedForMount = false
+        if (isPlanApprovalToReady) {
+          await this.reactor.cancelRunningAuditRunsForWork(kernel, workId, 'plan_approved')
+          const approveCwd = optStr(req.cwd)
+          if (approveCwd && !current.workspaceMountId) {
+            const safeRoot = this.assertSafeMountPath(approveCwd, kernel)
+            const logicalWs = await this.leaseCoordinator.resolveLogicalWorkspace(safeRoot)
+            const canonicalRoot =
+              logicalWs.driver === 'git'
+                ? this.assertSafeMountPath(logicalWs.rootPath, kernel)
+                : safeRoot
+            const driver: WorkWorkspaceDriverKind = logicalWs.driver === 'git' ? 'git' : 'folder'
+            const explicitProjectKey =
+              current.projectKey && current.projectKey.trim().length > 0
+                ? current.projectKey
+                : deriveWorkspaceLabelFromCwd(canonicalRoot)
+            await kernel.mountWorkspace(workId, {
+              driver,
+              rootPath: canonicalRoot,
+              actor,
+              projectKey: explicitProjectKey,
+            })
+            revisionAdjustedForMount = true
+          }
+
+          if (current.status === 'plan_review') {
+            const latestBeforeApprove = kernel.requireWork(workId)
+            const activeMount = latestBeforeApprove.workspaceMountId
+              ? kernel.repo.getMount(latestBeforeApprove.workspaceMountId)
+              : null
+            const hasValidMount =
+              activeMount !== null &&
+              activeMount.driver !== 'null' &&
+              activeMount.rootPath.trim().length > 0
+            const isExemptPureNoteOrCadence =
+              latestBeforeApprove.cadence !== 'once' ||
+              latestBeforeApprove.traits.researchOnly === true ||
+              latestBeforeApprove.traits.pureNote === true
+            if (!hasValidMount && !isExemptPureNoteOrCadence) {
+              throw new WorkHttpError(
+                409,
+                'WORKSPACE_MOUNT_REQUIRED',
+                '批准方案进入就绪缓冲池前，请先绑定目标工作区目录',
+                { workId, requiresWorkspaceMount: true },
+              )
+            }
+          }
+        }
+
         const { work, unlockedWorks, eventSeq } = kernel.store.transaction(() => {
+          const latestCurrent = kernel.requireWork(workId)
           const transitioned =
-            nextStatus !== current.status
+            nextStatus !== latestCurrent.status
               ? kernel.transitionWork(workId, nextStatus, {
                   reason: effectiveReason ?? 'Approved via Work OS',
                   actor,
-                  expectedRevision: req.expectedRevision,
+                  expectedRevision: revisionAdjustedForMount ? undefined : req.expectedRevision,
                   override: req.override,
                 })
-              : { work: current, unlockedWorks: [] as readonly Work[] }
+              : { work: latestCurrent, unlockedWorks: [] as readonly Work[] }
 
+          const approveTraits: Record<string, unknown> = {}
+          if (transitioned.work.traits.discussing === true && transitioned.work.status !== 'shaping') {
+            approveTraits.discussing = false
+          }
+          if (isPlanApprovalToReady) {
+            approveTraits.preferredIsolation =
+              req.isolation === 'in_place' ? 'in_place' : 'isolated'
+            approveTraits.specAutoReworkCount = 0
+          }
           const settledWork =
-            transitioned.work.traits.discussing === true && transitioned.work.status !== 'shaping'
+            Object.keys(approveTraits).length > 0
               ? kernel.updateWork(workId, {
-                  mergeTraits: { discussing: false },
+                  mergeTraits: approveTraits,
                   actor,
                 })
               : transitioned.work
@@ -5391,6 +5575,9 @@ export class MetisWorkService {
               checkedItems: frictionAudit.checkedItems,
               commitInPlaceRequested: req.commitInPlace === true,
               commitInPlaceCommitted: false,
+              ...(isPlanApprovalToReady
+                ? { preferredIsolation: approveTraits.preferredIsolation }
+                : {}),
             },
           })
 
@@ -5411,9 +5598,11 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        } else if (isPlanApprovalToReady) {
+          this.reactor.clearWorkLiveState(work.id)
         }
-        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
-          this.reactor.scheduleFrontierTick()
+        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy !== 'off')) {
+          this.reactor.scheduleFrontierTick(isPlanApprovalToReady ? 0 : undefined)
         }
 
         return {
@@ -5447,11 +5636,26 @@ export class MetisWorkService {
 
         let primarySidForFollowup: string | null = null
         if (req.dispatchFollowup !== false && explicitNote) {
-          const boundSids = kernel.getWorkSessions(workId)
+          const auditSids = new Set(
+            kernel
+              .listRuns({ workId, kind: 'audit', limit: 50 })
+              .map((r) =>
+                r.executorId.startsWith('audit:reviewer:')
+                  ? r.executorId.slice('audit:reviewer:'.length).trim()
+                  : '',
+              )
+              .filter((sid) => sid.length > 0),
+          )
+          const boundSids = kernel.getWorkSessions(workId).filter((sid) => !auditSids.has(sid))
           const { liveSessionById, allSessionsById } = await this.loadLiveSessionMaps()
           primarySidForFollowup = resolvePrimaryTopLevelSessionId(boundSids, liveSessionById, {
             allSessionsById,
             getSessionPolicy: (sid) => this.options.sessionPolicyRegistry?.getSessionBinding(sid),
+            resolveRoleArchetype: (rid) => {
+              const spec = rid ? this.options.roleRegistry?.getRole(rid) : undefined
+              return spec ? resolveMetisRoleArchetype(spec) : null
+            },
+            excludeReviewer: true,
           })
         }
         const willDeliverLiveFollowup =
@@ -5462,13 +5666,19 @@ export class MetisWorkService {
 
         const targetStatus: WorkStatus =
           req.toStatus ??
-          (current.status === 'review' && willDeliverLiveFollowup
-            ? 'active'
-            : current.status === 'review' ||
-                current.status === 'active' ||
-                current.status === 'blocked'
-              ? 'ready'
-              : current.status)
+          (current.status === 'plan_review'
+            ? 'shaping'
+            : current.status === 'review' && willDeliverLiveFollowup
+              ? 'active'
+              : current.status === 'review' ||
+                  current.status === 'active' ||
+                  current.status === 'blocked'
+                ? 'ready'
+                : current.status)
+
+        if (current.status === 'plan_review' && targetStatus !== 'plan_review') {
+          await this.reactor.cancelRunningAuditRunsForWork(kernel, workId, 'human_redirect')
+        }
 
         const { work, unlockedWorks, eventSeq } = kernel.store.transaction(() => {
           const transitioned =
@@ -5490,6 +5700,9 @@ export class MetisWorkService {
             autoPassedByReview: null,
             shapingPreGateNudgeCount: 0,
             shapingMermaidFixCount: 0,
+            ...(current.status === 'plan_review' || targetStatus === 'shaping'
+              ? { specAutoReworkCount: 0 }
+              : {}),
             ...(criterion !== undefined
               ? { redirectCriterion: criterion }
               : { redirectCriterion: null }),
@@ -5550,6 +5763,9 @@ export class MetisWorkService {
         ) {
           this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
+        if (work.status === 'ready' && work.autonomy !== 'off') {
+          this.reactor.scheduleFrontierTick()
+        }
 
         let deliveredToSessionId: string | null = null
         let followupError: string | null = null
@@ -5605,25 +5821,40 @@ export class MetisWorkService {
       case 'defer': {
         const reason = effectiveReason ?? 'Deferred by human'
         const targetStatus: WorkStatus = req.toStatus ?? 'shaping'
+        const leavingPlanReview = current.status === 'plan_review' && targetStatus !== 'plan_review'
+        if (leavingPlanReview) {
+          await this.reactor.cancelRunningAuditRunsForWork(kernel, workId, 'human_defer')
+        }
         const hasStaleReviewTraits =
           targetStatus !== 'review' &&
           (current.traits.awaitingLanding != null ||
             current.traits.integrationConflict != null ||
             current.traits.inPlaceApprovedReviewCarryover != null ||
             current.traits.autoPassedByReview != null)
+        const deferTraitPatch: Record<string, unknown> = {
+          ...(hasStaleReviewTraits
+            ? {
+                awaitingLanding: null,
+                integrationConflict: null,
+                inPlaceApprovedReviewCarryover: null,
+                autoPassedByReview: null,
+              }
+            : {}),
+          ...(leavingPlanReview
+            ? {
+                specAutoReworkCount: 0,
+                shapingPreGateNudgeCount: 0,
+                shapingMermaidFixCount: 0,
+                ...(targetStatus === 'shaping' ? { discussing: true } : {}),
+              }
+            : {}),
+        }
 
         const { work, eventSeq } = kernel.store.transaction(() => {
           const updated = kernel.updateWork(workId, {
             status: targetStatus,
-            ...(hasStaleReviewTraits
-              ? {
-                  mergeTraits: {
-                    awaitingLanding: null,
-                    integrationConflict: null,
-                    inPlaceApprovedReviewCarryover: null,
-                    autoPassedByReview: null,
-                  },
-                }
+            ...(Object.keys(deferTraitPatch).length > 0
+              ? { mergeTraits: deferTraitPatch }
               : {}),
             ...(req.ttlAt !== undefined ? { ttlAt: req.ttlAt } : {}),
             ...(req.priorityScore !== undefined ? { priorityScore: req.priorityScore } : {}),
@@ -5676,6 +5907,11 @@ export class MetisWorkService {
         ) {
           this.reactor.clearWorkLiveState(work.id)
           this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
+        } else if (leavingPlanReview) {
+          this.reactor.clearWorkLiveState(work.id)
+        }
+        if (work.status === 'ready') {
+          this.reactor.scheduleFrontierTick()
         }
 
         return {
@@ -5830,7 +6066,7 @@ export class MetisWorkService {
           this.reactor.clearWorkLiveState(work.id)
           this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
-        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
+        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy !== 'off')) {
           this.reactor.scheduleFrontierTick()
         }
 
@@ -5847,6 +6083,9 @@ export class MetisWorkService {
       case 'transition': {
         if (!req.toStatus) {
           throw new WorkKernelError('ERR_INVALID_INPUT', "Action 'transition' requires 'toStatus'")
+        }
+        if (current.status === 'plan_review' && req.toStatus !== 'plan_review') {
+          await this.reactor.cancelRunningAuditRunsForWork(kernel, workId, 'manual_transition')
         }
         const { work, unlockedWorks, eventSeq } = kernel.store.transaction(() => {
           const transitioned = kernel.transitionWork(workId, req.toStatus!, {
@@ -5874,9 +6113,18 @@ export class MetisWorkService {
                     transitioned.work.traits.autoPassedByReview != null)
                 ? { awaitingLanding: null, autoPassedByReview: null }
                 : null
-          const clearedWork = clearLandingPatch
+          const returningFromPlanReviewToShaping =
+            current.status === 'plan_review' && req.toStatus === 'shaping'
+          const mergedTransitionTraits: Record<string, unknown> | null =
+            clearLandingPatch || returningFromPlanReviewToShaping
+              ? {
+                  ...(clearLandingPatch ?? {}),
+                  ...(returningFromPlanReviewToShaping ? { specAutoReworkCount: 0 } : {}),
+                }
+              : null
+          const clearedWork = mergedTransitionTraits
             ? kernel.updateWork(workId, {
-                mergeTraits: clearLandingPatch,
+                mergeTraits: mergedTransitionTraits,
                 actor,
               })
             : transitioned.work
@@ -5909,13 +6157,17 @@ export class MetisWorkService {
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
         } else if (
-          (current.status === 'review' || current.status === 'done') &&
-          work.status !== 'review'
+          ((current.status === 'review' || current.status === 'done') &&
+            work.status !== 'review') ||
+          (current.status === 'plan_review' && work.status !== 'plan_review')
         ) {
           this.reactor.clearWorkLiveState(work.id)
           this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
-        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
+        if (work.status === 'plan_review' && current.status !== 'plan_review') {
+          void this.reactor.evaluateWorkInPlanReview(kernel, work.id).catch(() => {})
+        }
+        if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy !== 'off')) {
           this.reactor.scheduleFrontierTick()
         }
 
@@ -6274,6 +6526,13 @@ export class MetisWorkService {
           })
         }
 
+        if (
+          outcome.unlockedWorks.some((w) => w.status === 'ready' && w.autonomy !== 'off') ||
+          (outcome.work.status === 'ready' && outcome.work.autonomy !== 'off')
+        ) {
+          this.reactor.scheduleFrontierTick()
+        }
+
         return {
           ok: true,
           action: 'resolve_conflict',
@@ -6410,7 +6669,7 @@ export class MetisWorkService {
           }
         })
 
-        if (work.autonomy === 'auto') {
+        if (work.autonomy !== 'off') {
           this.reactor.scheduleFrontierTick()
         }
 
@@ -7270,6 +7529,11 @@ export class MetisWorkService {
       ...(driver !== 'null' ? { projectKey: explicitProjectKey } : {}),
     })
 
+    if (driver !== 'null' && res.work.status === 'ready' && res.work.autonomy !== 'off') {
+      this.reactor.clearWorkLiveState(res.work.id)
+      this.reactor.scheduleFrontierTick(0)
+    }
+
     const enriched = this.enrichWorkRecord(kernel, res.work)
     this.eventBus.publish({
       kind: 'work_upserted',
@@ -7534,7 +7798,10 @@ export class MetisWorkService {
       }
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSids = workSessionIdsMap.get(work.id) ?? []
-      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, resolvePrimaryOpts)
+      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, {
+        ...resolvePrimaryOpts,
+        excludeReviewer: true,
+      })
       const primarySession = primarySid ? sessionById.get(primarySid) : undefined
       const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
 
@@ -7616,7 +7883,10 @@ export class MetisWorkService {
       }
       const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
       const boundSids = workSessionIdsMap.get(work.id) ?? []
-      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, resolvePrimaryOpts)
+      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, {
+        ...resolvePrimaryOpts,
+        excludeReviewer: true,
+      })
       const primarySession = primarySid ? sessionById.get(primarySid) : undefined
       const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
       const downstreamTitles = getDownstreamBlockedTitles(kernel, worksById, work.id)
@@ -7630,8 +7900,9 @@ export class MetisWorkService {
           : {}),
       }))
 
+      const isPlanReviewCard = work.status === 'plan_review'
       pendingInteractions.push({
-        id: `work:review:${work.id}`,
+        id: isPlanReviewCard ? `work:plan_review:${work.id}` : `work:review:${work.id}`,
         kind: 'work_review',
         source: {
           ...(workspaceLabel ? { workspaceLabel } : {}),
@@ -7641,9 +7912,14 @@ export class MetisWorkService {
           ...(primarySession?.title ? { sessionTitle: primarySession.title } : {}),
         },
         blocking: false,
-        prompt: `「${work.title}」已完成阶段成果，等待你验收确认`,
-        impact:
-          downstreamTitles.length > 0
+        prompt: isPlanReviewCard
+          ? `方案待批准：「${work.title}」规格审查已完成，等待你批准定稿进入就绪`
+          : `「${work.title}」已完成阶段成果，等待你验收确认`,
+        impact: isPlanReviewCard
+          ? downstreamTitles.length > 0
+            ? `批准入列后将自动调度执行，完成后解锁 ${downstreamTitles.length} 个下游事项：${downstreamTitles.slice(0, 3).join('、')}`
+            : '批准定稿后将自动进入就绪缓冲池，并在 Git 仓库默认新建隔离 Worktree 排队执行'
+          : downstreamTitles.length > 0
             ? `验收通过后将解锁 ${downstreamTitles.length} 个下游事项：${downstreamTitles.slice(0, 3).join('、')}`
             : '可按你的节奏随时验收，不阻塞当前运行中的对话',
         payload: {
@@ -7652,6 +7928,45 @@ export class MetisWorkService {
         },
         actions: reviewActions,
         createdAt: card.createdAt,
+      })
+    }
+
+    // Surface shaping works that returned from plan_review due to consensus/ambiguous disambiguation
+    for (const work of worksById.values()) {
+      if (work.status !== 'shaping') continue
+      if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
+        continue
+      }
+      const liveExec = this.reactor.computeLiveExecution(kernel, work, sessionById, allSessionsById)
+      if (liveExec.state !== 'needs_input') continue
+      const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+      const boundSids = workSessionIdsMap.get(work.id) ?? []
+      const primarySid = resolvePrimaryTopLevelSessionId(boundSids, sessionById, {
+        ...resolvePrimaryOpts,
+        excludeReviewer: true,
+      })
+      const primarySession = primarySid ? sessionById.get(primarySid) : undefined
+      const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
+      const card = localizeCardChecklists(kernel.buildWorkCard(work.id))
+      pendingInteractions.push({
+        id: `work:spec_clarify:${work.id}`,
+        kind: 'work_review',
+        source: {
+          ...(workspaceLabel ? { workspaceLabel } : {}),
+          workId: work.id,
+          workTitle: work.title,
+          ...(primarySid ? { sessionId: primarySid } : {}),
+          ...(primarySession?.title ? { sessionTitle: primarySession.title } : {}),
+        },
+        blocking: false,
+        prompt: `规格分歧待确认：「${work.title}」${liveExec.summary ? ` — ${liveExec.summary}` : ''}`,
+        impact: '请与规划师对齐需求取舍后重新提交方案评审',
+        payload: {
+          kind: 'review',
+          card,
+        },
+        actions: [{ id: 'open_session', label: '进入规划对齐', style: 'primary' }],
+        createdAt: liveExec.updatedAt ?? work.updatedAt,
       })
     }
 
@@ -8611,6 +8926,10 @@ export class MetisWorkService {
       )
     }
 
+    if (existingForDispatch && existingForDispatch.status === 'plan_review' && roleId === 'orchestrator') {
+      await this.reactor.cancelRunningAuditRunsForWork(kernel, existingForDispatch.id, 'dispatched')
+    }
+
     let committedWork!: Work
     let committedRun!: ReturnType<WorkKernel['startRun']>
     let committedMount!: WorkspaceMount
@@ -8688,7 +9007,9 @@ export class MetisWorkService {
         }
         if (
           roleId === 'orchestrator' &&
-          (existing.status === 'shaping' || existing.status === 'ready')
+          (existing.status === 'shaping' ||
+            existing.status === 'plan_review' ||
+            existing.status === 'ready')
         ) {
           kernel.appendEvent({
             workId: committedWork.id,
@@ -8760,6 +9081,13 @@ export class MetisWorkService {
     })
 
     let acquiredLease: Awaited<ReturnType<WorkLeaseCoordinator['acquireLeaseForRun']>>
+    const effectiveDispatchIsolation =
+      parsedIsolation ??
+      (req.createWorktree === undefined &&
+      !isReadOnlyRole &&
+      committedWork.traits.preferredIsolation === 'in_place'
+        ? 'in_place'
+        : undefined)
     try {
       acquiredLease = await this.leaseCoordinator.acquireLeaseForRun({
         kernel,
@@ -8767,7 +9095,7 @@ export class MetisWorkService {
         mount: committedMount,
         runId: committedRun.id,
         access: leaseAccess,
-        isolation: parsedIsolation,
+        isolation: effectiveDispatchIsolation,
         createWorktree: req.createWorktree,
         branchName: optStr(req.worktreeBranch),
         baseRef: optStr(req.baseBranch),
@@ -10097,6 +10425,8 @@ function localizeWorkStatusZh(status: string): string {
   switch (status) {
     case 'shaping':
       return '构思中'
+    case 'plan_review':
+      return '方案评审'
     case 'ready':
       return '待开始'
     case 'active':
@@ -11024,6 +11354,17 @@ export function createWorkFetchHandler(
           sessionArtifactId: sessionArtifactIdField,
           targetPath: optStr(body.targetPath),
           overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : undefined,
+          isolation:
+            body.isolation !== undefined
+              ? (parseWorkDispatchIsolationMode(body.isolation) ??
+                (() => {
+                  throw new WorkKernelError(
+                    'ERR_INVALID_INPUT',
+                    `Invalid action isolation '${String(body.isolation)}'. Allowed: ${WORK_DISPATCH_ISOLATION_MODES.join(', ')}`,
+                  )
+                })())
+              : undefined,
+          cwd: optStr(body.cwd),
         }
 
         const isOwnerAuthenticated = request.headers.get('x-metis-internal-capability') === null

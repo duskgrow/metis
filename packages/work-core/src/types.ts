@@ -32,6 +32,7 @@ export type IdPrefix =
 
 export const WORK_STATUSES = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'blocked',
@@ -44,6 +45,7 @@ export type WorkStatus = (typeof WORK_STATUSES)[number]
 
 export const ACTIVE_WORK_STATUSES: readonly WorkStatus[] = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'blocked',
@@ -58,6 +60,7 @@ export const TERMINAL_WORK_STATUSES: readonly WorkStatus[] = [
 
 export const MAINLINE_WORK_STATUSES = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'review',
@@ -68,6 +71,7 @@ export type MainlineWorkStatus = (typeof MAINLINE_WORK_STATUSES)[number]
 export function isMainlineWorkStatus(value: unknown): value is MainlineWorkStatus {
   return (
     value === 'shaping' ||
+    value === 'plan_review' ||
     value === 'ready' ||
     value === 'active' ||
     value === 'review' ||
@@ -624,6 +628,7 @@ export interface ParentProgressRollup {
   readonly ready: number
   readonly blocked: number
   readonly shaping: number
+  readonly plan_review?: number
   readonly superseded: number
   readonly composted: number
   readonly completionRatio: number

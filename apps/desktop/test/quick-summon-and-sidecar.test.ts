@@ -5357,7 +5357,11 @@ test('Stream C: ConversationPane renders WorkStageBar on draft pendingWorkId and
     const isolateChip = container.querySelector(
       '[data-testid="thread-stage-ready-isolate-toggle"]',
     )!
-    assert.ok(isolateChip, 'git workspace must expose optional 隔离分支 toggle on stage-ready banner')
+    assert.ok(isolateChip, 'git workspace must expose default-checked 隔离分支 toggle on stage-ready banner')
+    assert.equal(isolateChip.getAttribute('aria-pressed'), 'true')
+    await act(async () => {
+      isolateChip.click()
+    })
     assert.equal(isolateChip.getAttribute('aria-pressed'), 'false')
     await act(async () => {
       isolateChip.click()

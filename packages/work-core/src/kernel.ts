@@ -390,6 +390,26 @@ export class WorkKernel {
     actor: string,
     override?: GuardOverride,
   ): void {
+    // Hard human sign-off gate (D1): non-human actors (planner, reviewer, orchestrator,
+    // system:reactor, MCP tools) are strictly forbidden from promoting shaping/plan_review
+    // directly into ready or active. Only authenticated human actors may cross this gate.
+    if (
+      !isHumanActor(actor) &&
+      (prev.status === 'shaping' || prev.status === 'plan_review') &&
+      (nextStatus === 'ready' || nextStatus === 'active')
+    ) {
+      throw new WorkKernelError(
+        'ERR_GUARD_OVERRIDE_FORBIDDEN',
+        'Transition from shaping/plan_review to ready/active requires explicit human approval',
+        {
+          workId: prev.id,
+          from: prev.status,
+          to: nextStatus,
+          actor,
+        },
+      )
+    }
+
     const reactivating =
       prev.status !== nextStatus && isTerminalWorkStatus(prev.status) && isActiveWorkStatus(nextStatus)
     const enteringReady = prev.status !== 'ready' && nextStatus === 'ready'
@@ -591,7 +611,7 @@ export class WorkKernel {
             : undefined
         const preserveShapingReadyHint =
           current.status === 'shaping' &&
-          nextStatus === 'ready' &&
+          nextStatus === 'plan_review' &&
           (hintFromStage === undefined || hintFromStage === null || hintFromStage === 'shaping')
         if (!preserveShapingReadyHint) {
           nextTraits = {

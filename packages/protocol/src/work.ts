@@ -70,6 +70,7 @@ export type WorkLeaseId = `lse_${string}`
 
 export const WORK_STATUSES = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'blocked',
@@ -83,11 +84,35 @@ export type WorkStatus = (typeof WORK_STATUSES)[number]
 
 export const ACTIVE_WORK_STATUSES: readonly WorkStatus[] = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'blocked',
   'review',
 ]
+
+export const MAINLINE_WORK_STATUSES = [
+  'shaping',
+  'plan_review',
+  'ready',
+  'active',
+  'review',
+  'done',
+] as const
+export type MainlineWorkStatus = (typeof MAINLINE_WORK_STATUSES)[number]
+
+export type WorkPreferredIsolation = 'isolated' | 'in_place'
+
+export type WorkReviewVerdict = 'approved' | 'changes_requested' | 'ambiguous'
+
+export interface WorkSpecReviewTrait {
+  readonly round?: number
+  readonly maxRounds?: number
+  readonly lastSnapshotKey?: string
+  readonly lastVerdict?: WorkReviewVerdict
+  readonly lastReviewArtifactId?: WorkArtifactId
+  readonly updatedAt?: string
+}
 
 export const TERMINAL_WORK_STATUSES: readonly WorkStatus[] = [
   'done',
@@ -2544,6 +2569,7 @@ export interface WorkParentProgressDto {
   readonly ready: number
   readonly blocked: number
   readonly shaping: number
+  readonly plan_review?: number
   readonly superseded: number
   readonly composted: number
   readonly completionRatio: number
@@ -2974,7 +3000,13 @@ export interface WorkActionRequest {
   readonly targetPath?: string
   /** When `true` on `promote_artifact`, overwrite an existing target file instead of returning `409 ERR_CONFLICT`. */
   readonly overwrite?: boolean
+  /** Optional isolation preference persisted on `plan_review`/`shaping` `approve` (`'auto' | 'isolated' | 'in_place'`). */
+  readonly isolation?: WorkDispatchIsolationMode
+  /** Optional target workspace path bound atomically on `approve` when Work has no mount yet. */
+  readonly cwd?: string
 }
+
+export type WorkApproveActionInput = WorkActionRequest & { readonly action: 'approve' }
 
 export const WORK_IN_PLACE_DISPUTE_REASONS = [
   'pre_existing_dirty',

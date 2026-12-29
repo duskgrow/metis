@@ -346,7 +346,11 @@ export class IntakeFunnel {
 
           // Freeze unstarted/active target work & park active runs to prevent conflicting execution
           let updatedTarget = target
-          if (target.status === 'shaping' || target.status === 'ready') {
+          if (
+            target.status === 'shaping' ||
+            target.status === 'plan_review' ||
+            target.status === 'ready'
+          ) {
             updatedTarget = this.repo.updateWork(target.id, { status: 'blocked' })
           } else if (target.status === 'active') {
             const runningRuns = this.repo.listRuns({ workId: target.id, statuses: ['running'] })

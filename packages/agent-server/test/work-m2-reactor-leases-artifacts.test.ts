@@ -1021,7 +1021,7 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
       assert.equal(pauseBody.autopilot.paused, true)
       assert.equal(pauseBody.autopilot.pausedReason, 'focus mode')
 
-      // 3. Create auto ready work while paused -> tick dispatches 0
+      // 3. Create auto ready work (explicitly mounted; D3 forbids blind-guessing workspaces) while paused -> tick dispatches 0
       const wAuto = (
         await service.createItem({
           title: 'Auto frontier task',
@@ -1037,6 +1037,12 @@ describe('Work OS v2 Milestone M2: Leases, Artifact Bridge, Reactor, Review, Aut
           },
         })
       ).body.work
+      await service.mutateMount({
+        op: 'mount',
+        workId: wAuto.id,
+        driver: 'folder',
+        rootPath: workspace,
+      })
 
       // Verify execution context preview compiler includes stage, expectedOutputs, tri-state acceptance, and stage/signal guidance
       const preview = service.getItem(wAuto.id, {

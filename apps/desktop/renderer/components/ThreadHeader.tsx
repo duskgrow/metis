@@ -285,13 +285,14 @@ export function ThreadHeader({
   const bindableWorks = useMemo(() => {
     const rank: Readonly<Record<WorkStatus, number>> = {
       active: 0,
-      review: 1,
-      ready: 2,
-      blocked: 3,
-      shaping: 4,
-      done: 5,
-      superseded: 6,
-      composted: 7,
+      plan_review: 1,
+      review: 2,
+      ready: 3,
+      blocked: 4,
+      shaping: 5,
+      done: 6,
+      superseded: 7,
+      composted: 8,
     };
     return (availableWorks ?? [])
       .filter((w) => w.status !== "superseded" && w.status !== "composted")

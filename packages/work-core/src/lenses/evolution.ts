@@ -563,7 +563,7 @@ export function synthesizeFrictionClusters(
 
 function listOpenWorks(repo: WorkRepo): Work[] {
   return repo.listWorks({
-    statuses: ['shaping', 'ready', 'active', 'blocked', 'review'],
+    statuses: ['shaping', 'plan_review', 'ready', 'active', 'blocked', 'review'],
   })
 }
 

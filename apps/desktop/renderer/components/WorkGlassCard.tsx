@@ -74,6 +74,7 @@ import {
   requiresApproveFriction,
   resolvePrimaryTopLevelSession,
   resolveWorkStagePrimaryAction,
+  type WorkApproveUiOptions,
   type WorkHandoffDispatchOptions,
   type WorkSendBackResult,
   type WorkSendBackSubmitPayload,
@@ -89,6 +90,7 @@ import {
   buildDefaultInPlaceCommitMessage,
   formatWorkRoleLabel,
   isWorkTerminal,
+  resolveDefaultIsolateChecked,
   resolveWorkInPlaceAwaitingState,
   resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
@@ -683,10 +685,12 @@ export function WorkStageDrawer({
   ]);
 
   useEffect(() => {
-    setFooterIsolateChecked(false);
+    setFooterIsolateChecked(
+      resolveDefaultIsolateChecked(work, supportsIsolatedCheckout),
+    );
     setCommitInPlace(false);
     setCommitMessage(buildDefaultInPlaceCommitMessage(work));
-  }, [work.id, work.status]);
+  }, [work.id, work.status, supportsIsolatedCheckout, work.traits?.preferredIsolation]);
 
   const isConflict = card.kind === "conflict";
   const terminal = isWorkTerminal(work.status);
@@ -883,8 +887,25 @@ export function WorkStageDrawer({
     setInheritOpen(false);
   };
 
-  const handleApproveReview = () => {
+  const handleApproveReview = (opts?: WorkApproveUiOptions) => {
     if (isBusy) return;
+    if (work.status === "plan_review" || work.status === "shaping") {
+      const isolation =
+        opts?.isolation ??
+        (supportsIsolatedCheckout
+          ? footerIsolateChecked
+            ? "isolated"
+            : "in_place"
+          : undefined);
+      const chosenCwd = (opts?.cwd?.trim() || effectiveCwd || "").trim();
+      void onQuickAction({
+        workId: work.id,
+        action: "approve",
+        ...(isolation ? { isolation } : {}),
+        ...(chosenCwd && !work.workspaceMountId ? { cwd: chosenCwd } : {}),
+      });
+      return;
+    }
     const commitOpts = commitInPlace
       ? {
           commitInPlace: true as const,
@@ -990,6 +1011,9 @@ export function WorkStageDrawer({
             effectiveCwd && onOpenWorkInspector ? openInspectorTarget : undefined
           }
           onOpenFile={onOpenFile}
+          onSelectSession={
+            onSelectSession ? (sid) => onSelectSession(sid, nodeId) : undefined
+          }
           onSendBackFinding={(reason) =>
             setSendBackModal({ open: true, mode: "active", criterion: reason })
           }
@@ -1817,19 +1841,22 @@ export function WorkStageDrawer({
                   void onQuickAction({
                     workId: work.id,
                     action: "transition",
-                    toStatus: work.status === "shaping" ? "ready" : "active",
+                    toStatus: work.status === "shaping" ? "plan_review" : "active",
                   });
                 }
                 return;
               }
-              const useIso =
-                supportsIsolatedCheckout &&
-                footerIsolateChecked &&
-                roleId === "orchestrator";
+              const includeExplicitIsolation =
+                roleId === "orchestrator" && supportsIsolatedCheckout;
+              const useIso = includeExplicitIsolation && footerIsolateChecked;
               void onDispatchWork(work, effectiveCwd, {
                 roleId,
-                isolation: useIso ? "isolated" : "in_place",
-                createWorktree: useIso,
+                ...(includeExplicitIsolation
+                  ? {
+                      isolation: useIso ? "isolated" : "in_place",
+                      createWorktree: useIso,
+                    }
+                  : {}),
                 ...(primaryTakeoverSession
                   ? { handoffFromSessionId: primaryTakeoverSession.id }
                   : {}),
@@ -1907,12 +1934,12 @@ export function WorkStageDrawer({
                             void onQuickAction({
                               workId: work.id,
                               action: "transition",
-                              toStatus: "review",
+                              toStatus: drawerAction.targetStatus ?? "review",
                             })
                           }
                           data-testid="work-stage-action-submit-review"
                         >
-                          提交验收
+                          {drawerAction.secondaryLabel ?? "提交验收"}
                         </button>
                       )}
                     </>
@@ -1929,15 +1956,33 @@ export function WorkStageDrawer({
                           <Play size={11} aria-hidden="true" />
                           <span>{drawerAction.label}</span>
                         </button>
-                        <button
-                          type="button"
-                          className="work-btn work-btn-xs work-btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => triggerDrawerHandoff("orchestrator")}
-                          data-testid="work-stage-direct-handoff"
-                        >
-                          <span>{drawerAction.secondaryLabel ?? "直接移交执行"}</span>
-                        </button>
+                        {drawerAction.secondaryKind === "submit_review" ? (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void onQuickAction({
+                                workId: work.id,
+                                action: "transition",
+                                toStatus: drawerAction.targetStatus ?? "plan_review",
+                              })
+                            }
+                            data-testid="work-stage-action-submit-review"
+                          >
+                            <span>{drawerAction.secondaryLabel ?? "提交方案评审"}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            disabled={isBusy}
+                            onClick={() => triggerDrawerHandoff("orchestrator")}
+                            data-testid="work-stage-direct-handoff"
+                          >
+                            <span>{drawerAction.secondaryLabel ?? "直接移交执行"}</span>
+                          </button>
+                        )}
                       </>
                     ) : (
                       <button
@@ -1948,12 +1993,12 @@ export function WorkStageDrawer({
                           void onQuickAction({
                             workId: work.id,
                             action: "transition",
-                            toStatus: "ready",
+                            toStatus: drawerAction.targetStatus ?? "plan_review",
                           })
                         }
                         data-testid={`work-card-primary-${work.id}`}
                       >
-                        <span>标记就绪</span>
+                        <span>{drawerAction.secondaryLabel ?? "提交方案评审"}</span>
                       </button>
                     )
                   ) : drawerAction.kind === "enter_session" &&
@@ -2004,28 +2049,97 @@ export function WorkStageDrawer({
                           </button>
                         )}
                     </>
+                  ) : drawerAction.kind === "submit_review" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="work-btn work-btn-sm work-btn-primary"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void onQuickAction({
+                            workId: work.id,
+                            action: "transition",
+                            toStatus: drawerAction.targetStatus ?? "plan_review",
+                          })
+                        }
+                        data-testid={`work-card-primary-${work.id}`}
+                      >
+                        <span>{drawerAction.label}</span>
+                      </button>
+                      {drawerAction.secondaryKind === "enter_session" &&
+                        drawerAction.secondarySessionId &&
+                        onSelectSession && (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            onClick={() =>
+                              onSelectSession(drawerAction.secondarySessionId!, nodeId)
+                            }
+                            data-testid="work-stage-enter-main-session"
+                          >
+                            <span>{drawerAction.secondaryLabel}</span>
+                          </button>
+                        )}
+                    </>
                   ) : drawerAction.kind === "resolve_conflict" ? (
                     <button
                       type="button"
                       className="work-btn work-btn-sm work-btn-danger-soft"
                       disabled={isBusy}
-                      onClick={handleApproveReview}
+                      onClick={() => handleApproveReview()}
                       data-testid={`work-card-primary-${work.id}`}
                     >
                       解决分歧
                     </button>
                   ) : drawerAction.kind === "approve" ? (
                     <>
+                      {work.status === "plan_review" &&
+                        drawerAction.supportsIsolationToggle && (
+                          <label
+                            className={`wk-inline-iso-chip${
+                              footerIsolateChecked ? " is-checked" : ""
+                            }${hasConcurrentInPlaceWritePeer ? " is-recommended" : ""}`}
+                            title="默认新建隔离 Git Worktree 执行，互不干扰；取消则原地共享工作树"
+                            data-testid="work-stage-footer-isolation-toggle"
+                          >
+                            <MetisCheckbox
+                              checked={footerIsolateChecked}
+                              onChange={(checked) =>
+                                setFooterIsolateChecked(checked)
+                              }
+                              ariaLabel="新建隔离分支"
+                            />
+                            <GitBranch size={10} aria-hidden="true" />
+                            <span>新建隔离分支</span>
+                          </label>
+                        )}
                       {!resolveWorkInPlaceAwaitingState(work) && (
                         <button
                           type="button"
                           className="work-btn work-btn-sm work-btn-primary"
                           disabled={isBusy}
-                          onClick={handleApproveReview}
+                          onClick={() => handleApproveReview()}
                           data-testid={`work-card-primary-${work.id}`}
                         >
                           <Check size={12} aria-hidden="true" />
-                          <span>确认通过</span>
+                          <span>{drawerAction.label || "确认通过"}</span>
+                        </button>
+                      )}
+                      {drawerAction.secondaryKind === "send_back" && (
+                        <button
+                          type="button"
+                          className="work-btn work-btn-xs work-btn-secondary"
+                          disabled={isBusy}
+                          onClick={() =>
+                            setSendBackModal({
+                              open: true,
+                              mode: "shaping",
+                              criterion: null,
+                            })
+                          }
+                          data-testid="work-stage-footer-send-back"
+                        >
+                          <span>{drawerAction.secondaryLabel ?? "退回重议"}</span>
                         </button>
                       )}
                       {drawerAction.secondaryKind === "enter_session" &&
@@ -2044,12 +2158,28 @@ export function WorkStageDrawer({
                         )}
                     </>
                   ) : drawerAction.kind === "auditing_status" ? (
-                    <span
-                      className="wk-tag tone-accent wk-auditing-badge"
-                      data-testid="work-stage-footer-auditing"
-                    >
-                      {drawerAction.label}
-                    </span>
+                    <>
+                      <span
+                        className="wk-tag tone-accent wk-auditing-badge"
+                        data-testid="work-stage-footer-auditing"
+                      >
+                        {drawerAction.label}
+                      </span>
+                      {drawerAction.secondaryKind === "enter_session" &&
+                        drawerAction.secondarySessionId &&
+                        onSelectSession && (
+                          <button
+                            type="button"
+                            className="work-btn work-btn-xs work-btn-secondary"
+                            onClick={() =>
+                              onSelectSession(drawerAction.secondarySessionId!, nodeId)
+                            }
+                            data-testid="work-stage-footer-open-audit"
+                          >
+                            <span>{drawerAction.secondaryLabel}</span>
+                          </button>
+                        )}
+                    </>
                   ) : drawerAction.kind === "override_block" ? (
                     <button
                       type="button"

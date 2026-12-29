@@ -1358,7 +1358,7 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
   },
   {
     name: 'work_mutate',
-    description: 'Create/update/transition work or edges.',
+    description: 'Mutate work/edges.',
     parameters: {
       type: 'object',
       properties: {
@@ -1367,7 +1367,7 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
         title: { type: 'string' },
         summary: { type: 'string' },
         livingSpec: { type: 'string' },
-        status: { type: 'string', enum: ['shaping', 'ready', 'active', 'blocked', 'review'] },
+        status: { type: 'string', enum: ['shaping', 'plan_review', 'ready', 'active', 'blocked', 'review'] },
         acceptance: { type: 'array', items: { type: 'string' } },
         parentId: { type: 'string' },
         toWorkId: { type: 'string' },
@@ -1393,7 +1393,7 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
   },
   {
     name: 'work_recall',
-    description: 'Recall memory, artifact, events, or run.',
+    description: 'Recall memory/artifact/events/run.',
     parameters: {
       type: 'object',
       properties: {
@@ -1438,7 +1438,7 @@ export const METIS_WORK_TOOL_SPECS: readonly NativeToolSpec<MetisWorkToolName>[]
         },
         workId: { type: 'string' },
         summary: { type: 'string' },
-        targetStage: { type: 'string', enum: ['ready', 'active', 'review'] },
+        targetStage: { type: 'string', enum: ['plan_review', 'ready', 'active', 'review'] },
         // Matches work-core `orchestrator` policy byte-for-byte; `review` / `verdict`
         // are dynamically injected only for independent reviewer/audit roles via
         // `workService.getToolDefinitionsForSession`.

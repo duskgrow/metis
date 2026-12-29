@@ -83,16 +83,20 @@ const { buildFixtureSnapshot } = await import(
 );
 const {
   WORK_AUTONOMY_LABEL,
+  WORK_MAINLINE_STAGES,
   WORK_ROLE_LABEL,
   formatWorkRoleLabel,
   isReadOnlyRoleSpec,
   isReadOnlyWorkSession,
   isWriteCapableWorkSession,
   listSelectableWorkRoles,
+  resolveDefaultIsolateChecked,
   resolveRecommendedRoleIdForWork,
 } = await import("../renderer/components/work-view-utils.ts");
 const {
+  WorkStageArtifactsSection,
   WorkStageBar,
+  resolvePrimaryTopLevelSession,
   resolveWorkContextCapsulePresentation,
   resolveWorkStagePrimaryAction,
 } = await import("../renderer/components/WorkSharedSections.tsx");
@@ -102,7 +106,7 @@ const { WorkStageDrawer } = await import(
 const { WorkItemHomeView } = await import(
   "../renderer/components/WorkItemHomeView.tsx"
 );
-const { resolveAutopilotPillState } = await import(
+const { WorkLedgerView, resolveAutopilotPillState } = await import(
   "../renderer/components/WorkLedgerView.tsx"
 );
 const {
@@ -665,7 +669,7 @@ test("resolveWorkStagePrimaryAction covers all §4.3.A stage handoff & non-maski
   });
   const explorerSession = makeSession({ id: "ses_exp", roleId: "explorer" });
 
-  // shaping with 0 sessions -> start_planning + secondary handoff
+  // shaping with 0 sessions -> start_planning + secondary submit_review
   const shapingEmpty = resolveWorkStagePrimaryAction({
     work: makeWork({ status: "shaping" }),
     boundTopLevelSessions: [],
@@ -673,15 +677,15 @@ test("resolveWorkStagePrimaryAction covers all §4.3.A stage handoff & non-maski
   });
   assert.equal(shapingEmpty.kind, "start_planning");
   assert.equal(shapingEmpty.label, "开始立项规划");
-  assert.equal(shapingEmpty.secondaryLabel, "直接移交执行");
+  assert.equal(shapingEmpty.secondaryLabel, "提交方案评审");
 
-  // shaping with planner & stageReady -> highlighted 定稿并移交执行 → + 查看规划对话
+  // shaping with planner & stageReady -> highlighted 提交方案评审 → + 查看规划对话
   const shapingReady = resolveWorkStagePrimaryAction({
     work: makeWork({
       status: "shaping",
       stageReady: {
         fromStage: "shaping",
-        targetStage: "ready",
+        targetStage: "plan_review",
         summary: "方案与验收标准已定稿",
         originRoleId: "planner",
         sessionId: "ses_plan",
@@ -692,12 +696,31 @@ test("resolveWorkStagePrimaryAction covers all §4.3.A stage handoff & non-maski
     supportsIsolatedCheckout: true,
     surface: "surface",
   });
-  assert.equal(shapingReady.kind, "handoff_execute");
-  assert.equal(shapingReady.label, "定稿并移交执行 →");
+  assert.equal(shapingReady.kind, "submit_review");
+  assert.equal(shapingReady.label, "提交方案评审 →");
+  assert.equal(shapingReady.targetStatus, "plan_review");
   assert.equal(shapingReady.highlight, true);
-  assert.equal(shapingReady.supportsIsolationToggle, true);
   assert.equal(shapingReady.secondaryLabel, "查看规划对话");
   assert.equal(shapingReady.secondarySessionId, "ses_plan");
+
+  // plan_review awaiting_human -> approve into ready buffer with isolation toggle
+  const planReviewAwaiting = resolveWorkStagePrimaryAction({
+    work: makeWork({
+      status: "plan_review",
+      liveExecution: {
+        state: "awaiting_human",
+        stage: "plan_review",
+        updatedAt: "2026-12-27T09:12:00.000Z",
+      },
+    }),
+    boundTopLevelSessions: [plannerSession],
+    supportsIsolatedCheckout: true,
+    surface: "surface",
+  });
+  assert.equal(planReviewAwaiting.kind, "approve");
+  assert.equal(planReviewAwaiting.targetStatus, "ready");
+  assert.equal(planReviewAwaiting.supportsIsolationToggle, true);
+  assert.equal(planReviewAwaiting.secondaryKind, "send_back");
 
   // ready with ONLY read-only planner session -> MUST NOT mask execution handoff!
   const readyOnlyPlanner = resolveWorkStagePrimaryAction({
@@ -707,7 +730,7 @@ test("resolveWorkStagePrimaryAction covers all §4.3.A stage handoff & non-maski
     surface: "surface",
   });
   assert.equal(readyOnlyPlanner.kind, "handoff_execute");
-  assert.equal(readyOnlyPlanner.label, "移交编排执行 →");
+  assert.equal(readyOnlyPlanner.label, "立即优先执行 →");
   assert.equal(readyOnlyPlanner.secondaryKind, "enter_session");
   assert.equal(readyOnlyPlanner.secondaryLabel, "查看规划对话");
 
@@ -1049,8 +1072,8 @@ test("WorkStageDrawer keeps handoff CTA visible when only a read-only planner se
     )!;
     assert.ok(primaryBtn, "handoff primary CTA must be rendered");
     assert.ok(
-      primaryBtn.getAllText().includes("移交编排执行"),
-      `expected 移交编排执行, got: ${primaryBtn.getAllText()}`,
+      primaryBtn.getAllText().includes("立即优先执行"),
+      `expected 立即优先执行, got: ${primaryBtn.getAllText()}`,
     );
     const secondaryBtn = container.querySelector(
       '[data-testid="work-stage-secondary-session"]',
@@ -1064,7 +1087,7 @@ test("WorkStageDrawer keeps handoff CTA visible when only a read-only planner se
       primaryBtn.click();
     });
     assert.deepEqual(dispatched, [
-      { workId: work.id, roleId: "orchestrator", isolation: "in_place" },
+      { workId: work.id, roleId: "orchestrator", isolation: "isolated" },
     ]);
   } finally {
     await act(async () => {
@@ -1920,6 +1943,971 @@ test("S4 MetisWorkCard: preserves metis:// URIs with Chinese managed labels and 
       "metis://work/wrk_s4flow/artifact/art_s4specv2",
       "metis://session/artifacts/research/uri-audit.md",
     ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Plan Review 6-step WorkStageBar, default-checked Git Worktree isolation, and review artifact session jump", async () => {
+  assert.deepEqual(WORK_MAINLINE_STAGES, [
+    "shaping",
+    "plan_review",
+    "ready",
+    "active",
+    "review",
+    "done",
+  ]);
+  assert.equal(resolveDefaultIsolateChecked(makeWork(), true), true);
+  assert.equal(
+    resolveDefaultIsolateChecked(
+      makeWork({ traits: { preferredIsolation: "in_place" } }),
+      true,
+    ),
+    false,
+  );
+  assert.equal(resolveDefaultIsolateChecked(makeWork(), false), false);
+
+  // resolvePrimaryTopLevelSession must NEVER let a reviewer session hijack primary session
+  const plannerSess = makeSession({ id: "ses_plan_pri", roleId: "planner" });
+  const runningReviewer = makeSession({
+    id: "ses_rev_pri",
+    roleId: "reviewer",
+    status: "running",
+  });
+  const primary = resolvePrimaryTopLevelSession({
+    boundSessions: [runningReviewer, plannerSess],
+    allSessions: [runningReviewer, plannerSess],
+    preferredSessionId: runningReviewer.id,
+  });
+  assert.equal(primary?.id, plannerSess.id);
+
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const approvals: Array<{ isolation?: string }> = [];
+  const openedSessions: string[] = [];
+
+  const planWork = makeWork({
+    status: "plan_review",
+    liveExecution: {
+      state: "awaiting_human",
+      stage: "plan_review",
+      updatedAt: "2026-12-28T00:06:00.000Z",
+    },
+  });
+  const specReviewArt = {
+    id: "art_spec_rev_1",
+    workId: planWork.id,
+    kind: "review" as const,
+    title: "规格盲审报告",
+    contentHash: "hash_spec_1",
+    l1Summary: "规格通过",
+    l2Detail: {
+      envelopeKind: "review_brief_v1",
+      reviewPhase: "plan_review",
+      verdict: "approved",
+      summary: "规格完整无硬伤",
+      findings: [],
+      reviewerSessionId: "ses_rev_spec_99",
+    },
+    stage: "plan_review" as const,
+    originRoleId: "reviewer",
+    freshness: "fresh" as const,
+    createdAt: "2026-12-28T00:05:00.000Z",
+  };
+  const deliveryReviewArt = {
+    id: "art_deliv_rev_1",
+    workId: planWork.id,
+    kind: "review" as const,
+    title: "交付代码审查",
+    contentHash: "hash_deliv_1",
+    l1Summary: "代码通过",
+    l2Detail: {
+      envelopeKind: "review_brief_v1",
+      reviewPhase: "delivery_review",
+      verdict: "approved",
+      summary: "代码通过",
+      findings: [],
+      reviewerSessionId: "ses_rev_deliv_99",
+    },
+    stage: "review" as const,
+    originRoleId: "reviewer",
+    freshness: "fresh" as const,
+    createdAt: "2026-12-28T00:06:00.000Z",
+  };
+
+  const baseSnap = buildFixtureSnapshot("normal");
+  const snap = {
+    ...baseSnap,
+    sessions: [
+      ...baseSnap.sessions,
+      makeSession({
+        id: "ses_rev_spec_99",
+        roleId: "reviewer",
+        title: "[审查] 规格盲审报告",
+        status: "idle",
+      }),
+    ],
+  };
+  const bridge = createMockBridge("normal");
+
+  try {
+    // 0. Live DOM check for plan_review auditing state & 6-step rail
+    await act(async () => {
+      root.render(
+        React.createElement(WorkStageBar, {
+          work: makeWork({
+            status: "plan_review",
+            liveExecution: {
+              state: "auditing",
+              stage: "plan_review",
+              sessionId: runningReviewer.id,
+              updatedAt: "2026-12-28T00:05:00.000Z",
+            },
+          }),
+          variant: "page",
+          supportsIsolatedCheckout: true,
+        }),
+      );
+      await Promise.resolve();
+    });
+    const auditingText = container.getAllText();
+    assert.ok(auditingText.includes("评审"));
+    assert.ok(auditingText.includes("盲审规格"));
+
+    // 1. Clicking approve on plan_review defaults to isolated worktree on Git repo
+    await act(async () => {
+      root.render(
+        React.createElement(WorkStageBar, {
+          work: planWork,
+          variant: "page",
+          supportsIsolatedCheckout: true,
+          onApprove: (opts) => {
+            approvals.push({ isolation: opts?.isolation });
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+    const approveBtn = container.querySelector(
+      '[data-testid="work-stage-bar-approve-plan-page"]',
+    );
+    assert.ok(approveBtn, "expected approve CTA in plan_review awaiting_human");
+    await act(async () => {
+      approveBtn!.click();
+    });
+    assert.deepEqual(approvals, [{ isolation: "isolated" }]);
+
+    // 2. WorkStageArtifactsSection isolates plan_review vs review accordions and opens reviewer session
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkStageArtifactsSection, {
+            nodeId: "local",
+            work: planWork,
+            card: makeCard(planWork),
+            artifacts: [specReviewArt, deliveryReviewArt],
+            onSelectSession: (sid) => openedSessions.push(sid),
+          }),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    assert.ok(
+      container.querySelector('[data-testid="work-artifact-stage-group-plan_review"]'),
+      "plan_review artifacts must appear in their own stage accordion",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="work-artifact-stage-group-review"]'),
+      "delivery review artifacts must appear in separate review stage accordion",
+    );
+    const openReviewBtn = container.querySelector(
+      '[data-testid="review-artifact-open-session"]',
+    );
+    assert.ok(openReviewBtn, "expected 查看审查过程 → button on review artifact card");
+    await act(async () => {
+      openReviewBtn!.click();
+    });
+    assert.deepEqual(openedSessions, ["ses_rev_spec_99"]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Review regressions: WorkLedgerView open_session never approves, WorkItemHomeView unmounted plan_review picker defaults Git to isolated, and WorkStageDrawer submit_review transitions to plan_review", async () => {
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    // 1. WorkStageDrawer on unstarted shaping work: clicking「提交方案评审」transitions to plan_review, NEVER dispatches orchestrator
+    const shapingWork = makeWork({
+      id: "wrk_drawer_shaping_guard" as WorkId,
+      status: "shaping",
+      livingSpec: "## Spec\nReady for plan review.",
+    });
+    const drawerQuickActions: Array<{ action: string; toStatus?: string }> = [];
+    const drawerDispatches: Array<{ roleId?: string }> = [];
+    const snapBase = buildFixtureSnapshot("normal");
+    const bridgeBase = createMockBridge("normal");
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: bridgeBase, snapshot: snapBase, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkStageDrawer, {
+              nodeId: "local",
+              work: shapingWork,
+              card: makeCard(shapingWork),
+              allWorks: [shapingWork],
+              hostWorkspaces: [
+                { id: "ws_1", project: "metis", cwd: "/repo/metis", isGitRepo: true },
+              ],
+              boundSessions: [],
+              allSessions: [],
+              effectiveCwd: "/repo/metis",
+              onSelectSession: () => {},
+              onQuickAction: async (req) => {
+                drawerQuickActions.push({
+                  action: req.action,
+                  toStatus: "toStatus" in req ? req.toStatus : undefined,
+                });
+              },
+              onDispatchWork: async (_w, _cwd, opts) => {
+                drawerDispatches.push({ roleId: opts?.roleId });
+              },
+              onRequestFriction: () => {},
+              onMountWorkspace: async () => {},
+              onInheritHeritage: async () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    const submitPlanBtn = container.querySelector(
+      '[data-testid="work-stage-action-submit-review"]',
+    );
+    assert.ok(submitPlanBtn, "expected「提交方案评审」button in WorkStageDrawer for shaping work");
+    await act(async () => {
+      submitPlanBtn!.click();
+    });
+    assert.deepEqual(
+      drawerDispatches,
+      [],
+      "clicking「提交方案评审」must NEVER dispatch orchestrator directly",
+    );
+    assert.deepEqual(drawerQuickActions, [
+      { action: "transition", toStatus: "plan_review" },
+    ]);
+
+    // 2. WorkItemHomeView unmounted plan_review work: approving & choosing a Git repo MUST send isolation='isolated' (NEVER 'in_place')
+    const unmountedPlanWork = makeWork({
+      id: "wrk_home_unmounted_plan" as WorkId,
+      status: "plan_review",
+      workspaceMountId: null,
+      liveExecution: {
+        state: "awaiting_human",
+        stage: "plan_review",
+        updatedAt: "2026-12-28T00:08:00.000Z",
+      },
+    });
+    const homeActions: Array<{
+      action: string;
+      isolation?: string;
+      cwd?: string;
+    }> = [];
+    const homeBridge = {
+      ...bridgeBase,
+      getWorkItem: async () => ({
+        ok: true as const,
+        work: unmountedPlanWork,
+        card: makeCard(unmountedPlanWork),
+        runs: [],
+        artifacts: [],
+        edges: [],
+        leases: [],
+        mount: null,
+        sessionIds: [],
+        events: [],
+        pendingInteractions: [],
+      }),
+      performWorkAction: async (_hostId: string, req: { action: string; isolation?: string; cwd?: string }) => {
+        homeActions.push({
+          action: req.action,
+          isolation: req.isolation,
+          cwd: req.cwd,
+        });
+        return {
+          ok: true as const,
+          result: {
+            work: { ...unmountedPlanWork, status: "ready" as const },
+            card: makeCard({ ...unmountedPlanWork, status: "ready" as const }),
+            unlockedWorks: [],
+            eventSeq: 1,
+          },
+        };
+      },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: homeBridge, snapshot: snapBase, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: unmountedPlanWork.id,
+              bridgeData: null,
+              allWorks: [unmountedPlanWork],
+              sessions: [],
+              hostWorkspaces: [
+                { id: "ws_git", project: "metis-git", cwd: "/repo/metis", isGitRepo: true },
+                { id: "ws_dir", project: "plain-dir", cwd: "/tmp/plain", isGitRepo: false },
+              ],
+              installedPacks: [],
+              rolesCatalog: [],
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const stageApproveBtn = container.querySelector(
+      '[data-testid="work-stage-bar-approve-plan-page"]',
+    );
+    assert.ok(stageApproveBtn, "expected approve CTA on unmounted plan_review WorkItemHomeView");
+    await act(async () => {
+      stageApproveBtn!.click();
+      await Promise.resolve();
+    });
+    const gitWsBtn = container.querySelector('[data-testid="work-home-handoff-ws-ws_git"]');
+    assert.ok(gitWsBtn, "expected workspace picker to open for unmounted plan_review approval");
+    await act(async () => {
+      gitWsBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(homeActions, [
+      { action: "approve", isolation: "isolated", cwd: "/repo/metis" },
+    ]);
+
+    // Re-open picker and choose non-Git folder -> isolation must be omitted (never forced)
+    await act(async () => {
+      stageApproveBtn!.click();
+      await Promise.resolve();
+    });
+    const dirWsBtn = container.querySelector('[data-testid="work-home-handoff-ws-ws_dir"]');
+    assert.ok(dirWsBtn, "expected plain folder option in workspace picker");
+    await act(async () => {
+      dirWsBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(homeActions[1], {
+      action: "approve",
+      isolation: undefined,
+      cwd: "/tmp/plain",
+    });
+
+    // 3. WorkLedgerView pending spec_clarify card: clicking「进入规划对齐」(open_session) MUST select planner session and NEVER call approve!
+    const clarifyWork = makeWork({
+      id: "wrk_clarify_open_session" as WorkId,
+      status: "shaping",
+      title: "需要对齐取舍的事项",
+      liveExecution: {
+        state: "needs_input",
+        stage: "shaping",
+        sessionId: "ses_planner_clarify",
+        summary: "存在产品取舍分歧",
+        updatedAt: "2026-12-28T00:09:00.000Z",
+      },
+    });
+    const ledgerPerformedActions: Array<{ workId: string; action: string }> = [];
+    const ledgerOpenedSessions: Array<{ sid: string; hostId?: string }> = [];
+    const clarifyHostId = snapBase.hosts[0]!.id;
+    const clarifyPendingItem = {
+      id: `work:spec_clarify:${clarifyWork.id}`,
+      kind: "work_review" as const,
+      source: {
+        workId: clarifyWork.id,
+        workTitle: clarifyWork.title,
+        sessionId: "ses_planner_clarify",
+        sessionTitle: "规划会话",
+      },
+      blocking: false,
+      prompt: `规格分歧待确认：「${clarifyWork.title}」`,
+      impact: "请与规划师对齐需求取舍后重新提交方案评审",
+      payload: { kind: "review" as const, card: makeCard(clarifyWork) },
+      actions: [{ id: "open_session", label: "进入规划对齐", style: "primary" as const }],
+      createdAt: "2026-12-28T00:09:00.000Z",
+    };
+    const baseNodeBridge = snapBase.workByNode![clarifyHostId]!.bridge!;
+    const clarifyBridgeData = {
+      ...baseNodeBridge,
+      connectedClusters: [],
+      standaloneWorks: [],
+      pendingInteractions: [clarifyPendingItem],
+      sessionBindings: { ses_planner_clarify: clarifyWork.id },
+      cards: { [clarifyWork.id]: makeCard(clarifyWork) },
+    };
+    const clarifySnap = {
+      ...snapBase,
+      workByNode: {
+        ...(snapBase.workByNode ?? {}),
+        [clarifyHostId]: {
+          ...(snapBase.workByNode?.[clarifyHostId] ?? {
+            supported: true,
+            loading: false,
+            error: null,
+            bridge: null,
+            digest: null,
+          }),
+          supported: true,
+          loading: false,
+          error: null,
+          works: [],
+          bridge: clarifyBridgeData,
+        },
+      },
+    };
+    const clarifyBridge = {
+      ...bridgeBase,
+      loadWorkBridge: async () => ({
+        ok: true as const,
+        supported: true as const,
+        bridge: clarifyBridgeData,
+      }),
+      loadWorkDigest: async () => ({
+        ok: true as const,
+        supported: true as const,
+        digest: snapBase.workByNode![clarifyHostId]!.digest,
+      }),
+      getWorkStream: async () => ({
+        ok: true as const,
+        supported: false as const,
+      }),
+      performWorkAction: async (_hostId: string, req: { workId: string; action: string }) => {
+        ledgerPerformedActions.push({ workId: req.workId, action: req.action });
+        return { ok: true as const };
+      },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: clarifyBridge, snapshot: clarifySnap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkLedgerView, {
+              snapshot: clarifySnap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: (sid, hostId) => {
+                ledgerOpenedSessions.push({ sid, hostId });
+              },
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const openSessionBtn = container
+      .querySelectorAll("button")
+      .find((b) => b.getAllText().includes("进入规划对齐"));
+    assert.ok(openSessionBtn, "expected「进入规划对齐」button on spec_clarify pending card");
+    await act(async () => {
+      openSessionBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(
+      ledgerPerformedActions,
+      [],
+      "clicking「进入规划对齐」(open_session) must NEVER invoke performWorkAction(approve)",
+    );
+    assert.deepEqual(ledgerOpenedSessions, [
+      { sid: "ses_planner_clarify", hostId: clarifyHostId },
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Round 3 regression: WorkItemHomeView work-home-dispatch-btn and unmounted handoffCwdPicker preserve D3 default Git Worktree isolation", async () => {
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const snapBase = buildFixtureSnapshot("normal");
+    const bridgeBase = createMockBridge("normal");
+    const dispatched: Array<{
+      workId: string;
+      roleId?: string;
+      isolation?: string;
+      createWorktree?: boolean;
+      cwd?: string;
+    }> = [];
+
+    const mountedGitReadyWork = makeWork({
+      id: "wrk_home_git_ready_iso" as WorkId,
+      status: "ready",
+      workspaceMountId: "mnt_git_ready",
+      traits: { preferredIsolation: "isolated" },
+    });
+    const gitMount = {
+      id: "mnt_git_ready",
+      projectKey: "metis",
+      driver: "git" as const,
+      rootPath: "/repo/metis",
+      defaultBranch: "main",
+      createdAt: "2026-12-28T00:00:00.000Z",
+    };
+
+    const makeHomeBridge = (w: WorkRecordDto, mount: typeof gitMount | null) => ({
+      ...bridgeBase,
+      getWorkItem: async () => ({
+        ok: true as const,
+        work: w,
+        card: makeCard(w),
+        runs: [],
+        artifacts: [],
+        edges: [],
+        leases: [],
+        mount,
+        sessionIds: [],
+        events: [],
+        pendingInteractions: [],
+      }),
+      dispatchWork: async (
+        _hostId: string,
+        req: {
+          workId: string;
+          roleId?: string;
+          isolation?: string;
+          createWorktree?: boolean;
+          cwd?: string;
+        },
+      ) => {
+        dispatched.push({
+          workId: req.workId,
+          roleId: req.roleId,
+          isolation: req.isolation,
+          createWorktree: req.createWorktree,
+          cwd: req.cwd,
+        });
+        return { ok: true as const, data: { sessionId: "ses_dispatched_iso" } };
+      },
+    });
+
+    // 1. Mounted Git ready work clicking header work-home-dispatch-btn -> MUST send isolation='isolated', createWorktree=true
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: makeHomeBridge(mountedGitReadyWork, gitMount),
+                snapshot: snapBase,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkItemHomeView, {
+              nodeId: "local",
+              workId: mountedGitReadyWork.id,
+              bridgeData: null,
+              allWorks: [mountedGitReadyWork],
+              sessions: [],
+              hostWorkspaces: [
+                { id: "ws_git", project: "metis", cwd: "/repo/metis", isGitRepo: true },
+                { id: "ws_dir", project: "plain-dir", cwd: "/tmp/plain", isGitRepo: false },
+              ],
+              installedPacks: [],
+              rolesCatalog: [],
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const headerDispatchBtn = container.querySelector(
+      '[data-testid="work-home-dispatch-btn"]',
+    );
+    assert.ok(headerDispatchBtn, "expected work-home-dispatch-btn on mounted ready WorkItemHomeView");
+    await act(async () => {
+      headerDispatchBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(dispatched[0], {
+      workId: mountedGitReadyWork.id,
+      roleId: "orchestrator",
+      isolation: "isolated",
+      createWorktree: true,
+      cwd: "/repo/metis",
+    });
+
+    // 2. Unmounted ready work clicking WorkStageBar dispatch -> handoffCwdPicker -> Git repo MUST send isolated, plain folder MUST send in_place
+    const unmountedReadyWork = makeWork({
+      id: "wrk_home_unmounted_ready_iso" as WorkId,
+      status: "ready",
+      projectKey: null,
+      workspaceMountId: null,
+    });
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: makeHomeBridge(unmountedReadyWork, null),
+                snapshot: snapBase,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkItemHomeView, {
+              key: unmountedReadyWork.id,
+              nodeId: "local",
+              workId: unmountedReadyWork.id,
+              bridgeData: null,
+              allWorks: [unmountedReadyWork],
+              sessions: [],
+              hostWorkspaces: [
+                { id: "ws_git", project: "metis", cwd: "/repo/metis", isGitRepo: true },
+                { id: "ws_dir", project: "plain-dir", cwd: "/tmp/plain", isGitRepo: false },
+              ],
+              installedPacks: [],
+              rolesCatalog: [],
+              onBack: () => {},
+              onSelectWork: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const stageDispatchBtn = container.querySelector(
+      '[data-testid="work-stage-bar-dispatch-page"]',
+    );
+    assert.ok(stageDispatchBtn, "expected WorkStageBar dispatch CTA on unmounted ready work");
+    await act(async () => {
+      stageDispatchBtn!.click();
+      await Promise.resolve();
+    });
+    const pickGitBtn = container.querySelector('[data-testid="work-home-handoff-ws-ws_git"]');
+    assert.ok(pickGitBtn, "expected handoffCwdPicker Git workspace button");
+    await act(async () => {
+      pickGitBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(dispatched[1], {
+      workId: unmountedReadyWork.id,
+      roleId: "orchestrator",
+      isolation: "isolated",
+      createWorktree: true,
+      cwd: "/repo/metis",
+    });
+
+    // Re-open picker and select plain folder -> degrades cleanly to in_place
+    await act(async () => {
+      stageDispatchBtn!.click();
+      await Promise.resolve();
+    });
+    const pickDirBtn = container.querySelector('[data-testid="work-home-handoff-ws-ws_dir"]');
+    assert.ok(pickDirBtn, "expected handoffCwdPicker plain folder button");
+    await act(async () => {
+      pickDirBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(dispatched[2], {
+      workId: unmountedReadyWork.id,
+      roleId: "orchestrator",
+      isolation: "in_place",
+      createWorktree: false,
+      cwd: "/tmp/plain",
+    });
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Round 4 regression: WorkLedgerView quick dispatch respects D3 default Git Worktree isolation and MicroStageRail highlights blocked at 6-step stageIdx", async () => {
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const snapBase = buildFixtureSnapshot("normal");
+    const bridgeBase = createMockBridge("normal");
+    const hostId = snapBase.hosts[0]!.id;
+    const baseNodeBridge = snapBase.workByNode![hostId]!.bridge!;
+
+    const gitMount = {
+      id: "mnt_ledger_git",
+      projectKey: "metis",
+      driver: "git" as const,
+      rootPath: "/repo/metis",
+      defaultBranch: "main",
+      createdAt: "2026-12-28T00:00:00.000Z",
+    };
+    const defaultIsoReady = makeWork({
+      id: "wrk_ledger_ready_default_iso" as WorkId,
+      title: "默认隔离就绪事项",
+      status: "ready",
+      workspaceMountId: gitMount.id,
+      traits: { preferredIsolation: "isolated" },
+    });
+    const optedOutReady = makeWork({
+      id: "wrk_ledger_ready_in_place" as WorkId,
+      title: "显式原地就绪事项",
+      status: "ready",
+      workspaceMountId: gitMount.id,
+      traits: { preferredIsolation: "in_place" },
+    });
+    const blockedWork = makeWork({
+      id: "wrk_ledger_blocked_rail" as WorkId,
+      title: "阻塞态六步进度点核对",
+      status: "blocked",
+      workspaceMountId: gitMount.id,
+    });
+
+    const templateNode =
+      baseNodeBridge.standaloneWorks[0] ??
+      baseNodeBridge.connectedClusters[0]?.nodes[0];
+    const toBridgeNode = (w: WorkRecordDto) => ({
+      ...(templateNode ?? {
+        activeSubagents: [],
+        pendingInteractions: [],
+        leases: [],
+        sessionIds: [],
+        downstreamCount: 0,
+        upstreamCount: 0,
+      }),
+      work: w,
+      card: makeCard(w),
+      mount: gitMount,
+      sessionIds: [],
+      activeSubagents: [],
+      pendingCount: 0,
+      blockingPendingCount: 0,
+      downstreamCount: 0,
+      upstreamCount: 0,
+      hasActiveRun: false,
+      leases: [],
+    });
+
+    const ledgerBridgeData = {
+      ...baseNodeBridge,
+      connectedClusters: [],
+      standaloneWorks: [
+        toBridgeNode(defaultIsoReady),
+        toBridgeNode(optedOutReady),
+        toBridgeNode(blockedWork),
+      ],
+      pendingInteractions: [],
+      sessionBindings: {},
+      cards: {
+        [defaultIsoReady.id]: makeCard(defaultIsoReady),
+        [optedOutReady.id]: makeCard(optedOutReady),
+        [blockedWork.id]: makeCard(blockedWork),
+      },
+    };
+    const ledgerSnap = {
+      ...snapBase,
+      hosts: snapBase.hosts.map((h, i) =>
+        i === 0
+          ? {
+              ...h,
+              workspaceEntries: [
+                { id: "ws_git", project: "metis", cwd: "/repo/metis", isGitRepo: true },
+              ],
+            }
+          : h,
+      ),
+      workByNode: {
+        ...(snapBase.workByNode ?? {}),
+        [hostId]: {
+          ...(snapBase.workByNode?.[hostId] ?? {
+            supported: true,
+            loading: false,
+            error: null,
+            bridge: null,
+            digest: null,
+          }),
+          supported: true,
+          loading: false,
+          error: null,
+          works: [defaultIsoReady, optedOutReady, blockedWork],
+          bridge: ledgerBridgeData,
+        },
+      },
+    };
+
+    const dispatched: Array<{
+      workId: string;
+      roleId?: string;
+      isolation?: string;
+      createWorktree?: boolean;
+      cwd?: string;
+    }> = [];
+    const ledgerBridge = {
+      ...bridgeBase,
+      loadWorkBridge: async () => ({
+        ok: true as const,
+        supported: true as const,
+        bridge: ledgerBridgeData,
+      }),
+      loadWorkDigest: async () => ({
+        ok: true as const,
+        supported: true as const,
+        digest: snapBase.workByNode![hostId]!.digest,
+      }),
+      getWorkStream: async () => ({
+        ok: true as const,
+        supported: false as const,
+      }),
+      dispatchWork: async (
+        _nodeId: string,
+        req: {
+          workId: string;
+          roleId?: string;
+          isolation?: string;
+          createWorktree?: boolean;
+          cwd?: string;
+        },
+      ) => {
+        dispatched.push({
+          workId: req.workId,
+          roleId: req.roleId,
+          isolation: req.isolation,
+          createWorktree: req.createWorktree,
+          cwd: req.cwd,
+        });
+        return { ok: true as const, data: { sessionId: `ses_${req.workId}` } };
+      },
+    };
+
+    // Render WorkLedgerView WITHOUT onDispatchWork (mirroring App.tsx:3301-3340)
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: ledgerBridge, snapshot: ledgerSnap, theme: "dark", setTheme: () => {} } },
+            React.createElement(WorkLedgerView, {
+              snapshot: ledgerSnap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Default isolated ready work clicking ledger-quick-dispatch -> MUST send isolated + createWorktree:true
+    const isoDispatchBtn = container.querySelector(
+      `[data-testid="ledger-quick-dispatch-${defaultIsoReady.id}"]`,
+    );
+    assert.ok(isoDispatchBtn, "expected quick dispatch button for ready Git work");
+    await act(async () => {
+      isoDispatchBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(dispatched[0], {
+      workId: defaultIsoReady.id,
+      roleId: "orchestrator",
+      isolation: "isolated",
+      createWorktree: true,
+      cwd: "/repo/metis",
+    });
+
+    // 2. Opted-out preferredIsolation='in_place' ready work -> MUST respect in_place + createWorktree:false
+    const inPlaceDispatchBtn = container.querySelector(
+      `[data-testid="ledger-quick-dispatch-${optedOutReady.id}"]`,
+    );
+    assert.ok(inPlaceDispatchBtn, "expected quick dispatch button for opted-out in_place work");
+    await act(async () => {
+      inPlaceDispatchBtn!.click();
+      await Promise.resolve();
+    });
+    assert.deepEqual(dispatched[1], {
+      workId: optedOutReady.id,
+      roleId: "orchestrator",
+      isolation: "in_place",
+      createWorktree: false,
+      cwd: "/repo/metis",
+    });
+
+    // 3. MicroStageRail for blocked work in 6-step mainline: idx 2 (ready) must be is-done, idx 3 (active/blocked) must be is-blocked!
+    const blockedRow = container.querySelector(
+      `[data-testid="ledger-list-row-${blockedWork.id}"]`,
+    );
+    assert.ok(blockedRow, "expected list row for blocked work");
+    const railDots = blockedRow!.querySelectorAll(".ledger-micro-dot");
+    assert.equal(railDots.length, 6, "MicroStageRail must render 6 mainline dots");
+    assert.ok(
+      railDots[2]!.getAttribute("class")?.includes("is-done"),
+      `index 2 (ready) dot must be is-done, got: ${railDots[2]!.getAttribute("class")}`,
+    );
+    assert.equal(
+      railDots[2]!.getAttribute("class")?.includes("is-blocked"),
+      false,
+      "index 2 (ready) dot must NOT be highlighted as is-blocked",
+    );
+    assert.ok(
+      railDots[3]!.getAttribute("class")?.includes("is-blocked"),
+      `index 3 (active/blocked) dot must be is-blocked, got: ${railDots[3]!.getAttribute("class")}`,
+    );
   } finally {
     await act(async () => {
       root.unmount();

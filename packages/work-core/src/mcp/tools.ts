@@ -24,6 +24,7 @@ export type WorkMutateV2Op = (typeof WORK_MUTATE_V2_OPS)[number]
 
 export const WORK_MUTATE_AGENT_STATUSES = [
   'shaping',
+  'plan_review',
   'ready',
   'active',
   'blocked',
@@ -31,7 +32,7 @@ export const WORK_MUTATE_AGENT_STATUSES = [
 ] as const
 export type WorkMutateAgentStatus = (typeof WORK_MUTATE_AGENT_STATUSES)[number]
 
-export const WORK_SIGNAL_TARGET_STAGES = ['ready', 'active', 'review'] as const
+export const WORK_SIGNAL_TARGET_STAGES = ['plan_review', 'ready', 'active', 'review'] as const
 export type WorkSignalTargetStage = (typeof WORK_SIGNAL_TARGET_STAGES)[number]
 
 export const WORK_REVIEW_VERDICTS = ['approved', 'changes_requested', 'ambiguous'] as const
@@ -494,7 +495,7 @@ function buildWorkQueryTool(): McpToolDefinition {
 function buildWorkMutateTool(): McpToolDefinition {
   return {
     name: 'work_mutate',
-    description: 'Create/update/transition work or edges.',
+    description: 'Mutate work/edges.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -520,7 +521,7 @@ function buildWorkMutateTool(): McpToolDefinition {
 function buildWorkRecallTool(): McpToolDefinition {
   return {
     name: 'work_recall',
-    description: 'Recall memory, artifact, events, or run.',
+    description: 'Recall memory/artifact/events/run.',
     inputSchema: {
       type: 'object',
       properties: {

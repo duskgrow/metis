@@ -27,6 +27,7 @@ export const BRIDGE_STATUS_LABEL: Readonly<Record<WorkStatus, string>> =
 
 export const BRIDGE_EDITABLE_STATUSES: readonly WorkStatus[] = [
   "shaping",
+  "plan_review",
   "ready",
   "active",
   "blocked",

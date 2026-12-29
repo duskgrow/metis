@@ -827,7 +827,7 @@ function compileHygieneContext(
   const bp = isReviewBackpressured(repo, req.attentionPolicy ?? DEFAULT_ATTENTION_POLICY)
   const counts = repo.countWorksByStatus()
   const active = repo.listWorks({
-    statuses: ['shaping', 'ready', 'active', 'blocked', 'review'],
+    statuses: ['shaping', 'plan_review', 'ready', 'active', 'blocked', 'review'],
     limit: 20,
   })
   const staleWorks = active.filter((w) => w.traits.stale === true)
@@ -842,7 +842,7 @@ function compileHygieneContext(
     },
     {
       heading: 'STATE',
-      body: `counts: shaping=${counts.shaping} ready=${counts.ready} active=${counts.active} blocked=${counts.blocked} review=${counts.review} done=${counts.done} | backpressured=${bp.backpressured}`,
+      body: `counts: shaping=${counts.shaping} plan_review=${counts.plan_review} ready=${counts.ready} active=${counts.active} blocked=${counts.blocked} review=${counts.review} done=${counts.done} | backpressured=${bp.backpressured}`,
       maxBytes: 320,
       essential: true,
     },
@@ -1241,7 +1241,7 @@ export interface SessionWorkRestartRecoverySubagentOutcome {
 
 export interface SessionWorkRestartRecoveryInput {
   readonly cause: 'planned_drain' | 'crash'
-  readonly interruptedStage: 'shaping' | 'active' | 'review'
+  readonly interruptedStage: 'shaping' | 'plan_review' | 'active' | 'review'
   readonly previousRunId: string
   readonly attempt: number
   readonly maxAttempts: number
@@ -1302,7 +1302,7 @@ function buildSizingCeremonySuffix(work: Work, isReviewer: boolean): string {
   if (work.sizingTier === 'atomic') {
     return ' Sizing `atomic`: skip heavyweight planning prose, make the minimal surgical change, and verify directly with targeted tests.'
   }
-  if (work.sizingTier === 'epic' && (work.status === 'shaping' || work.status === 'ready')) {
+  if (work.sizingTier === 'epic' && (work.status === 'shaping' || work.status === 'plan_review' || work.status === 'ready')) {
     return ' Sizing `epic`: compare distinct architectural directions before locking and decompose into parallelizable milestone children via `propose_split` when appropriate.'
   }
   return ''
@@ -1331,12 +1331,20 @@ function buildStageDirective(
 
   if (kind === 'review_feedback') {
     const fb = opts.reviewFeedback
-    const roundLabel = fb ? `${fb.round}/${fb.maxRounds}` : '1/3'
+    const isSpecPolish =
+      isPlanner || work.status === 'plan_review' || work.status === 'shaping'
+    const roundLabel = fb ? `${fb.round}/${fb.maxRounds}` : isSpecPolish ? '1/2' : '1/3'
     const artRef = fb?.reviewArtifactId ? ` (review ${fb.reviewArtifactId})` : ''
+    if (isSpecPolish) {
+      return `Spec review polish round ${roundLabel}${artRef}: for purely objective technical/architectural gaps preserving agreed user requirements, persist the revised spec via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}) + work_signal(op="update_spec"), then call work_signal(op="stage_ready", targetStage="plan_review"). If fixing a finding changes or revisits agreed requirements/UX/scope, NEVER alter consensus silently — call work_signal(op="needs_input", summary=...) to realign in shaping.`
+    }
     return `Auto-rework round ${roundLabel}${artRef}: fix the blocking defects in the review report, re-run verification, then call work_signal(op="stage_ready", targetStage="review").`
   }
 
   if (kind === 'missing_outputs_nudge') {
+    if (isPlanner || work.status === 'shaping' || work.status === 'plan_review') {
+      return 'Required planning specification is still missing. Persist the executable spec via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}) + work_signal(op="update_spec"), then call work_signal(op="stage_ready", targetStage="plan_review").'
+    }
     return 'Required expectedOutputs are still missing. Produce and verify all missing deliverables, then call work_signal(op="stage_ready", targetStage="review").'
   }
 
@@ -1349,9 +1357,9 @@ function buildStageDirective(
         ? ` (${truncateUtf8(violations.join('; '), 120)})`
         : ''
     if (opts.shapingNudgeMode === 'mermaid_repair') {
-      return `Conversational Mermaid syntax check failed${violationHint}. Fix the Mermaid diagram syntax (no HTML tags like <br>, valid Mermaid header/edges), re-output the corrected diagram cleanly, and pause for human confirmation via work_signal(op="needs_input", summary=...) — DO NOT call work_signal(op="stage_ready", targetStage="ready") until the user confirms.`
+      return `Conversational Mermaid syntax check failed${violationHint}. Fix the Mermaid diagram syntax (no HTML tags like <br>, valid Mermaid header/edges), re-output the corrected diagram cleanly, and pause for human confirmation via work_signal(op="needs_input", summary=...) — DO NOT call work_signal(op="stage_ready", targetStage="plan_review") until the user confirms.`
     }
-    return `Shaping contract pre-gate failed${violationHint}. Fix all violations and re-submit via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}) + work_signal(op="update_spec", ...), then call work_signal(op="stage_ready", targetStage="ready").`
+    return `Shaping contract pre-gate failed${violationHint}. Fix all violations and re-submit via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}) + work_signal(op="update_spec", ...), then call work_signal(op="stage_ready", targetStage="plan_review").`
   }
 
   if (kind === 'integration_rebase') {
@@ -1374,7 +1382,7 @@ function buildStageDirective(
     const stageLabel = rec?.interruptedStage ?? work.status
     const shapingGuard =
       stageLabel === 'shaping' && rec?.preserveShapingBeat1Guard
-        ? ' IMPORTANT: This work is in shaping alignment; do NOT skip human confirmation or emit stage_ready(targetStage="ready") until the human has confirmed the design/decisions.'
+        ? ' IMPORTANT: This work is in shaping alignment; do NOT skip human confirmation or emit stage_ready(targetStage="plan_review") until the human has confirmed the design/decisions.'
         : ''
     return `Host restart recovery (${causeLabel}, interruptedStage=${stageLabel}, attempt ${attemptLabel}): FIRST verify real workspace state via git status / git diff or checking target files before taking further actions; NEVER blindly re-run destructive commands or duplicate already-completed side effects.${shapingGuard}`
   }
@@ -1383,8 +1391,15 @@ function buildStageDirective(
   switch (work.status) {
     case 'shaping':
       baseDirective = isPlanner
-        ? 'Clarify requirements and design, persist spec via work_signal(op="update_spec") and work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}), then call work_signal(op="stage_ready", targetStage="ready").'
+        ? 'Clarify requirements and design with the user, persist spec via work_signal(op="update_spec") and work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}), then call work_signal(op="stage_ready", targetStage="plan_review").'
         : 'Work is in shaping: clarify scope, acceptance criteria, and deliverables before implementation.'
+      break
+    case 'plan_review':
+      baseDirective = isReviewer
+        ? 'Blind independent read-only spec audit (author handoff prose stripped): recall the full L3 spec via work_recall(op="artifact", targetId=..., layer="l3"), verify referenced file paths/symbols against real files, check ADR boundaries, schema/migration/concurrency safety, failure modes, and verification commands. Submit verdict="changes_requested" for technical defects, verdict="ambiguous" for unresolved product/UX tradeoffs, or verdict="approved" if ready for human sign-off via work_signal(op="report_artifact", artifactKind="review", verdict=..., summary=..., l2={envelopeKind:"review_brief_v2",...}).'
+        : isPlanner
+          ? 'Work is in plan_review awaiting independent spec audit or human sign-off; only modify the spec when addressing review_feedback or if human resumes discussion.'
+          : 'Work is in plan_review awaiting spec audit and explicit human approval before entering ready.'
       break
     case 'ready':
       baseDirective =
@@ -1947,7 +1962,7 @@ export function compileSessionWorkContext(
     {
       heading: 'STAGE_DIRECTIVE',
       body: directiveBody,
-      maxBytes: 480,
+      maxBytes: 720,
       essential: true,
     },
   ]

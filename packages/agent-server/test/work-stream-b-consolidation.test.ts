@@ -1084,7 +1084,7 @@ describe('Stream B: Work OS Flow, Execution Context Injection, D2/D3 & Automated
       })
       assert.equal(sigRes.isError, false)
       const detailWithHint = service.getItem(existingShaping.id)
-      assert.equal(detailWithHint.work.stageReady?.targetStage, 'active')
+      assert.equal(detailWithHint.work.stageReady?.targetStage, 'plan_review')
       assert.equal(detailWithHint.work.stageReady?.summary, '方案与验收标准已定稿')
 
       const sysTurnsBefore = systemTurns.length
@@ -2075,23 +2075,56 @@ describe('Stream B: Work OS Flow, Execution Context Injection, D2/D3 & Automated
       })
       const planWorkId = planDisp.work.id
       const planSid = planDisp.sessionId
+      const specArtRes = await workService.callTool({ sessionId: planSid, cwd: workspace }, 'work_signal', {
+        op: 'report_artifact',
+        workId: planWorkId,
+        artifactKind: 'spec',
+        path: 'specs/planner-ready-guard.md',
+        title: 'Planner Ready Guard Spec',
+        content: 'A detailed executable planning specification covering invariants and verification steps.',
+        l2: {
+          envelopeKind: 'spec_brief_v2',
+          goal: 'Ensure read-only planner stays in ready',
+          mermaidDiagram: 'flowchart LR\n  Shaping --> PlanReview\n  PlanReview --> Ready',
+          keyDecisions: [{ topic: 'Guard', decision: 'Read-only sessions never flip ready to active' }],
+          invariants: ['Planner remains read-only in ready'],
+          slices: [
+            {
+              id: 'S1',
+              title: 'Ready guard',
+              paths: ['packages/agent-server/src/work-reactor.ts'],
+              intent: 'Keep ready status intact on planner chat',
+            },
+          ],
+        },
+      })
+      assert.notEqual(specArtRes.isError, true, `spec_brief_v2 artifact must succeed: ${JSON.stringify(specArtRes)}`)
       await workService.callTool({ sessionId: planSid, cwd: workspace }, 'work_signal', {
         op: 'stage_ready',
         workId: planWorkId,
         targetStage: 'ready',
         summary: 'Spec finalized for handoff',
       })
-      // Settle initial shaping turn, then mark ready (keeps shaping stageReady hint)
+      // Settle initial shaping turn (passes L0 shaping pre-gate -> transitions to plan_review preserving stageReady),
+      // then human marks ready (clears stale shaping stageReady hint).
+      kernel.updateWork(planWorkId, {
+        livingSpec: 'A detailed executable planning specification covering invariants and verification steps.',
+        acceptance: ['Planner remains read-only in ready'],
+        actor: 'human',
+      })
       fakeSessions.get(planSid)!.state = 'idle'
       await workService.getReactor().processSessionChange(planSid)
+      const planReviewItem = workService.getItem(planWorkId).work
+      assert.equal(planReviewItem.status, 'plan_review')
+      assert.equal(
+        planReviewItem.stageReady?.summary,
+        'Spec finalized for handoff',
+        'shaping -> plan_review preserves planner handoff stageReady summary',
+      )
       kernel.transitionWork(planWorkId, 'ready', { reason: 'human_mark_ready', actor: 'human' })
       const readyItem = workService.getItem(planWorkId).work
       assert.equal(readyItem.status, 'ready')
-      assert.equal(
-        readyItem.stageReady?.summary,
-        'Spec finalized for handoff',
-        'shaping -> ready preserves planner handoff stageReady summary',
-      )
+      assert.equal(readyItem.stageReady, null, 'plan_review -> ready clears stale shaping stageReady hint')
 
       // User continues chatting in the read-only planner session while Work is `ready`
       fakeSessions.get(planSid)!.state = 'running'

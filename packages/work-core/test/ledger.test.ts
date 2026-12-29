@@ -24,7 +24,7 @@ describe('Ledger: SQLite WAL, read-only preflight, immutability, CAS & CJK searc
     const store = new WorkStore({ dataDir, clock })
     cleanup.add(() => store.close())
 
-    assert.equal(SCHEMA_VERSION, 4)
+    assert.equal(SCHEMA_VERSION, 5)
     assert.equal(store.getSchemaVersion(), SCHEMA_VERSION)
     const modeRow = store.get<{ journal_mode: string }>('PRAGMA journal_mode;')
     assert.equal(modeRow?.journal_mode?.toLowerCase(), 'wal')

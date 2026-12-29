@@ -634,7 +634,13 @@ export {
 export {
   ACTIVE_WORK_STATUSES,
   BRIDGE_PENDING_KINDS,
+  MAINLINE_WORK_STATUSES,
   METIS_WORKSPACE_FILE_ROUTE,
+  type MainlineWorkStatus,
+  type WorkApproveActionInput,
+  type WorkPreferredIsolation,
+  type WorkReviewVerdict,
+  type WorkSpecReviewTrait,
   METIS_WORK_ROUTES,
   SIDECAR_EVENT_KINDS,
   SIDECAR_MESSAGE_ROLES,

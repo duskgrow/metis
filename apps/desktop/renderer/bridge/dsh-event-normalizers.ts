@@ -1221,6 +1221,7 @@ export function applyToolResultToMessages(
 
 const WORK_STAGE_CN_LABELS: Readonly<Record<string, string>> = {
   shaping: "立项",
+  plan_review: "方案评审",
   ready: "就绪",
   active: "执行",
   review: "验收",

@@ -75,12 +75,12 @@ describe('Work OS v2 M1: Schema v4, ExecutionLeases, Binary CAS, Bidirectional G
     })
     cleanup.add(() => kernel.close())
 
-    assert.equal(SCHEMA_VERSION, 4)
-    assert.equal(kernel.getSchemaVersion(), 4)
+    assert.equal(SCHEMA_VERSION, 5)
+    assert.equal(kernel.getSchemaVersion(), 5)
     const versions = kernel.store
       .all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version ASC')
       .map((r) => Number(r.version))
-    assert.deepEqual(versions, [1, 3, 4])
+    assert.deepEqual(versions, [1, 3, 4, 5])
 
     // 3. Pre-migration rows survived intact with safe defaults for new v4 columns
     const work = kernel.getWork('wrk_v3_keep')
@@ -779,7 +779,7 @@ describe('Work OS v2 M1: Schema v4, ExecutionLeases, Binary CAS, Bidirectional G
       targetStage: 'ready',
     })) as { event: { type: string; payload: Record<string, unknown> } }
     assert.equal(stageReady.event.type, 'signal.stage_ready')
-    assert.equal(stageReady.event.payload.targetStage, 'ready')
+    assert.equal(stageReady.event.payload.targetStage, 'plan_review')
 
     const needsInput = (await plannerServer.callTool('work_signal', {
       op: 'needs_input',

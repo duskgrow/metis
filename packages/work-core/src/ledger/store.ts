@@ -18,6 +18,7 @@ import {
   SCHEMA_V3_SQL,
   SCHEMA_V4_ARTIFACTS_REBUILD_SQL,
   SCHEMA_V4_SQL,
+  SCHEMA_V5_WORKS_REBUILD_SQL,
   SCHEMA_VERSION,
 } from './schema.ts'
 import {
@@ -213,10 +214,23 @@ export class WorkStore {
         this.db.exec('PRAGMA synchronous = NORMAL;')
       }
 
-      // 4. Run sequential schema migrations atomically (v0 -> v1 -> v3 -> v4)
-      this.transaction(() => {
-        this.runMigrations()
-      })
+      // 4. Run sequential schema migrations atomically (v0 -> v1 -> v3 -> v4 -> v5).
+      // SQLite ignores PRAGMA foreign_keys inside a transaction; toggle OFF strictly
+      // outside BEGIN IMMEDIATE whenever an existing works table needs v5 rebuild so
+      // ON DELETE CASCADE / SET NULL on the 6 referencing child tables is never triggered.
+      const needsV5Rebuild = this.needsWorksV5Rebuild()
+      if (needsV5Rebuild) {
+        this.db.exec('PRAGMA foreign_keys = OFF;')
+      }
+      try {
+        this.transaction(() => {
+          this.runMigrations()
+        })
+      } finally {
+        if (needsV5Rebuild) {
+          this.db.exec('PRAGMA foreign_keys = ON;')
+        }
+      }
     } catch (error) {
       this.db.close()
       this.closed = true
@@ -251,6 +265,14 @@ export class WorkStore {
       !this.hasTableColumn('artifacts', 'encoding') ||
       !this.hasTableColumn('artifacts', 'source_ref')
     )
+  }
+
+  private needsWorksV5Rebuild(): boolean {
+    const row = this.get<{ sql?: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'works'",
+    )
+    if (!row?.sql) return false
+    return !row.sql.includes("'plan_review'")
   }
 
   private runMigrations(): void {
@@ -299,6 +321,32 @@ export class WorkStore {
       this.run(
         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
         [4, this.clock.nowIso()],
+      )
+    }
+
+    if (currentVersion < 5) {
+      if (this.needsWorksV5Rebuild()) {
+        const fkRow = this.get<{ foreign_keys: number }>('PRAGMA foreign_keys')
+        if (Number(fkRow?.foreign_keys ?? 1) !== 0) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            'Cannot rebuild works table for Schema v5 while PRAGMA foreign_keys is ON',
+          )
+        }
+        this.db.exec(SCHEMA_V5_WORKS_REBUILD_SQL)
+        const fkViolations = this.all<Record<string, unknown>>('PRAGMA foreign_key_check')
+        if (fkViolations.length > 0) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            `Schema v5 migration failed PRAGMA foreign_key_check (${fkViolations.length} violation(s))`,
+            { violationCount: fkViolations.length, sample: fkViolations.slice(0, 5) },
+          )
+        }
+      }
+
+      this.run(
+        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+        [5, this.clock.nowIso()],
       )
     }
 

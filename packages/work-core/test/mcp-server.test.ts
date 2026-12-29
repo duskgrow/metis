@@ -1341,7 +1341,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
       'denied signal must write zero dirty events',
     )
 
-    // stage_ready stamps traits.lastStageReady in the same transaction
+    // stage_ready in shaping normalizes targetStage to 'plan_review' and stamps traits.lastStageReady
     await plannerServer.callTool('work_signal', {
       op: 'stage_ready',
       targetStage: 'ready',
@@ -1350,7 +1350,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     const stampedWork = kernel.requireWork(hugeWork.id)
     const lsr = stampedWork.traits.lastStageReady as Record<string, unknown>
     assert.equal(lsr.fromStage, 'shaping')
-    assert.equal(lsr.targetStage, 'ready')
+    assert.equal(lsr.targetStage, 'plan_review')
     assert.equal(lsr.summary, 'Design finalized and ready for handoff')
     assert.equal(lsr.sessionId, 'sess_plan_1')
 
@@ -2003,7 +2003,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     assert.ok(nudgeCtx.text.includes('Missing Mermaid architecture diagram'))
     assert.ok(nudgeCtx.text.includes('Missing keyDecisions tradeoffs'))
     assert.ok(nudgeCtx.text.includes('envelopeKind:"spec_brief_v2"'))
-    assert.ok(nudgeCtx.text.includes('targetStage="ready").'))
+    assert.ok(nudgeCtx.text.includes('targetStage="plan_review").'))
     assert.ok(nudgeCtx.byteLength <= DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES)
 
     const wrappedNudge = formatExecutionContextEnvelope({
@@ -2203,7 +2203,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     })
     assert.ok(beat1Ctx.text.includes('[SHAPING_VIOLATIONS]'))
     assert.ok(beat1Ctx.text.includes('* Mermaid block #1 contains forbidden HTML tag "<br>"'))
-    assert.ok(beat1Ctx.text.includes('DO NOT call work_signal(op="stage_ready", targetStage="ready")'))
+    assert.ok(beat1Ctx.text.includes('DO NOT call work_signal(op="stage_ready", targetStage="plan_review")'))
     assert.ok(beat1Ctx.text.includes('work_signal(op="needs_input"'))
   })
 })

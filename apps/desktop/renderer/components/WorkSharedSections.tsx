@@ -81,6 +81,7 @@ import {
   formatWorkRoleLabel,
   isReadOnlyWorkSession,
   isWriteCapableWorkSession,
+  resolveDefaultIsolateChecked,
   resolveMainlineStageIndex,
   resolveWorkInPlaceAwaitingState,
   resolveWorkIntegrationConflictInfo,
@@ -104,7 +105,7 @@ export type ArtifactStageGroupKey = WorkStatus | typeof UNLABELED_ARTIFACT_STAGE
 export function getStageSectionOrder(
   status: WorkStatus,
 ): readonly WorkSectionKey[] {
-  if (status === "shaping") {
+  if (status === "shaping" || status === "plan_review") {
     return ["spec", "artifacts", "acceptance", "subitems"];
   }
   if (status === "active" || status === "blocked" || status === "ready") {
@@ -122,6 +123,7 @@ export function isMainlineStage(
 ): status is WorkMainlineStage {
   return (
     status === "shaping" ||
+    status === "plan_review" ||
     status === "ready" ||
     status === "active" ||
     status === "review" ||
@@ -239,19 +241,21 @@ export function resolvePrimaryTopLevelSession(opts: {
   }
 
   // 1. Explicit preferred session ID (e.g., liveExecution.sessionId) walked to top-level
-  if (preferredSessionId) {
-    const preferred = walkToTopLevelSession(
-      sessionById.get(preferredSessionId),
-      sessionById,
-    );
-    if (preferred && !preferred.archived) return preferred;
+  // Never let an independent `reviewer` audit session hijack the primary work session!
+  const preferredTop = preferredSessionId
+    ? walkToTopLevelSession(sessionById.get(preferredSessionId), sessionById)
+    : null;
+  if (preferredTop && !preferredTop.archived && preferredTop.roleId !== "reviewer") {
+    return preferredTop;
   }
 
-  // 2. Active session walked to top-level
+  // 2. Active session walked to top-level (prefer non-reviewer)
   const activeTop = walkToTopLevelSession(activeSession, sessionById);
-  if (activeTop && !activeTop.archived) return activeTop;
+  if (activeTop && !activeTop.archived && activeTop.roleId !== "reviewer") {
+    return activeTop;
+  }
 
-  // 3. Bound sessions — prefer non-archived top-level sessions (orchestrator / running first)
+  // 3. Bound sessions — prefer non-archived top-level non-reviewer sessions (orchestrator / running first)
   const resolvedBound: SessionItem[] = [];
   const seenIds = new Set<string>();
   for (const s of boundSessions) {
@@ -263,6 +267,7 @@ export function resolvePrimaryTopLevelSession(opts: {
 
   if (resolvedBound.length > 0) {
     const rank = (s: SessionItem): number => {
+      if (s.roleId === "reviewer") return 99;
       if (s.roleId === "orchestrator" && s.status === "running") return 0;
       if (s.roleId === "orchestrator") return 1;
       if (s.status === "approval" || s.status === "question") return 2;
@@ -272,8 +277,15 @@ export function resolvePrimaryTopLevelSession(opts: {
     resolvedBound.sort(
       (a, b) => rank(a) - rank(b) || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0),
     );
-    return resolvedBound[0] ?? null;
+    const best = resolvedBound[0] ?? null;
+    if (best && best.roleId !== "reviewer") return best;
+    if (preferredTop && !preferredTop.archived) return preferredTop;
+    if (activeTop && !activeTop.archived) return activeTop;
+    return best;
   }
+
+  if (preferredTop && !preferredTop.archived) return preferredTop;
+  if (activeTop && !activeTop.archived) return activeTop;
 
   // Aligned with server resolvePrimaryTopLevelSessionId:
   // NEVER fall back to archived, subagent, or sidecar sessions.
@@ -540,7 +552,11 @@ export function resolveWorkStagePrimaryAction(
   } = input;
 
   const topSessions = boundTopLevelSessions.filter(
-    (s) => !s.archived && s.origin !== "subagent" && s.origin !== "sidecar",
+    (s) =>
+      !s.archived &&
+      s.origin !== "subagent" &&
+      s.origin !== "sidecar" &&
+      s.roleId !== "reviewer",
   );
   const writeSessions = topSessions.filter((s) =>
     isWriteCapableWorkSession(s, rolesCatalog),
@@ -593,10 +609,10 @@ export function resolveWorkStagePrimaryAction(
 
   switch (work.status) {
     case "shaping": {
-      const markReadyOption = {
+      const skipToReadyOption = {
         kind: "mark_ready" as const,
-        label: "仅标记就绪（稍后执行）",
-        description: "方案定稿后先流转至「就绪」，稍后再移交任务编排",
+        label: "跳过评审直接批准就绪",
+        description: "紧急特例：跳过独立规格审查，直接批准进入就绪缓冲池",
         targetStatus: "ready" as const,
       };
       if (topSessions.length === 0) {
@@ -604,24 +620,23 @@ export function resolveWorkStagePrimaryAction(
           kind: "start_planning",
           label: "开始立项规划",
           targetRoleId: "planner",
-          secondaryKind: "handoff_execute",
-          secondaryLabel: "直接移交执行",
-          secondaryTargetRoleId: "orchestrator",
+          secondaryKind: "submit_review",
+          secondaryLabel: "提交方案评审",
+          targetStatus: "plan_review",
           supportsIsolationToggle: supportsIsolatedCheckout,
           showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
-          splitOption: markReadyOption,
+          splitOption: skipToReadyOption,
         };
       }
       if (hasStageReady) {
         return {
-          kind: "handoff_execute",
-          label: "定稿并移交执行 →",
-          targetRoleId: "orchestrator",
-          targetStatus: "active",
+          kind: "submit_review",
+          label: "提交方案评审 →",
+          targetStatus: "plan_review",
           highlight: true,
           supportsIsolationToggle: supportsIsolatedCheckout,
           showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
-          splitOption: markReadyOption,
+          splitOption: skipToReadyOption,
           ...(surface === "surface" && primaryAnySession
             ? {
                 secondaryKind: "enter_session" as const,
@@ -636,22 +651,70 @@ export function resolveWorkStagePrimaryAction(
           kind: "enter_session",
           label: "进入规划对话 →",
           sessionId: primaryAnySession.id,
-          secondaryKind: "handoff_execute",
-          secondaryLabel: "定稿并移交执行",
-          secondaryTargetRoleId: "orchestrator",
+          secondaryKind: "submit_review",
+          secondaryLabel: "提交方案评审",
+          targetStatus: "plan_review",
           supportsIsolationToggle: supportsIsolatedCheckout,
           showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
-          splitOption: markReadyOption,
+          splitOption: skipToReadyOption,
         };
       }
       return {
-        kind: "handoff_execute",
-        label: "定稿并移交执行",
-        targetRoleId: "orchestrator",
-        targetStatus: "active",
+        kind: "submit_review",
+        label: "提交方案评审",
+        targetStatus: "plan_review",
         supportsIsolationToggle: supportsIsolatedCheckout,
         showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
-        splitOption: markReadyOption,
+        splitOption: skipToReadyOption,
+      };
+    }
+
+    case "plan_review": {
+      const liveState = work.liveExecution?.state;
+      const specRound =
+        typeof work.traits?.specAutoReworkCount === "number" &&
+        Number.isFinite(work.traits.specAutoReworkCount)
+          ? work.traits.specAutoReworkCount
+          : 0;
+      if (liveState === "auditing") {
+        return {
+          kind: "auditing_status",
+          label: "独立 reviewer 正在盲审规格…",
+          statusBadge: { label: "盲审规格中…", tone: "accent" },
+          ...(work.liveExecution?.sessionId
+            ? {
+                secondaryKind: "enter_session" as const,
+                secondaryLabel: "查看审查实时过程",
+                secondarySessionId: work.liveExecution.sessionId,
+              }
+            : {}),
+        };
+      }
+      if (liveState === "running") {
+        const roundTag = specRound > 0 ? ` (${specRound}/2)` : "";
+        return {
+          kind: "auditing_status",
+          label: `规划师正在按审修补规格${roundTag}…`,
+          statusBadge: { label: `规格修补中${roundTag}`, tone: "accent" },
+          ...(primaryAnySession
+            ? {
+                secondaryKind: "enter_session" as const,
+                secondaryLabel: "查看规划对话",
+                secondarySessionId: primaryAnySession.id,
+              }
+            : {}),
+        };
+      }
+      return {
+        kind: "approve",
+        label: "批准定稿 · 进入就绪 →",
+        targetStatus: "ready",
+        highlight: true,
+        supportsIsolationToggle: supportsIsolatedCheckout,
+        showConcurrentInPlaceWarning: hasConcurrentInPlaceWritePeer,
+        secondaryKind: "send_back",
+        secondaryLabel: "退回重议",
+        statusBadge: { label: "待你批准定稿", tone: "accent" },
       };
     }
 
@@ -663,19 +726,19 @@ export function resolveWorkStagePrimaryAction(
             label: "进入编排对话 →",
             sessionId: primaryWriteSession.id,
             secondaryKind: "transition_active",
-            secondaryLabel: "开始执行 →",
+            secondaryLabel: "立即优先执行 →",
           };
         }
         return {
           kind: "transition_active",
-          label: "开始执行 →",
+          label: "立即优先执行 →",
           targetStatus: "active",
         };
       }
       // 0 sessions OR only read-only (planner/explorer) sessions -> never mask handoff CTA!
       return {
         kind: "handoff_execute",
-        label: "移交编排执行 →",
+        label: "立即优先执行 →",
         targetRoleId: "orchestrator",
         targetStatus: "active",
         highlight: true,
@@ -1295,6 +1358,11 @@ export function WorkContextCapsule({
 // SHARED COMPONENT 1: WorkStageBar (Calm 5-step progress + signal chip + actions)
 // ---------------------------------------------------------------------------
 
+export interface WorkApproveUiOptions {
+  readonly isolation?: "auto" | "isolated" | "in_place";
+  readonly cwd?: string;
+}
+
 export interface WorkStageBarProps {
   readonly work: WorkRecordDto;
   readonly variant: "thread" | "drawer" | "page";
@@ -1314,7 +1382,7 @@ export interface WorkStageBarProps {
   readonly hasConcurrentInPlaceWritePeer?: boolean;
   readonly workDockOpen?: boolean;
   readonly onOpenWorkDock?: () => void;
-  readonly onApprove?: () => void;
+  readonly onApprove?: (opts?: WorkApproveUiOptions) => void;
   readonly onOpenSendBack?: (mode: "active" | "shaping") => void;
   readonly onTransition?: (nextStatus: WorkStatus) => void;
   readonly onDispatch?: () => void;
@@ -1356,7 +1424,9 @@ export function WorkStageBar({
   const [sendBackMenuOpen, setSendBackMenuOpen] = useState(false);
   const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
   const [auditingMenuOpen, setAuditingMenuOpen] = useState(false);
-  const [isolateChecked, setIsolateChecked] = useState(false);
+  const [isolateChecked, setIsolateChecked] = useState(() =>
+    resolveDefaultIsolateChecked(work, supportsIsolatedCheckout),
+  );
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const handoffMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const auditingMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1365,8 +1435,10 @@ export function WorkStageBar({
     setSendBackMenuOpen(false);
     setHandoffMenuOpen(false);
     setAuditingMenuOpen(false);
-    setIsolateChecked(false);
-  }, [work.id, work.status]);
+    setIsolateChecked(
+      resolveDefaultIsolateChecked(work, supportsIsolatedCheckout),
+    );
+  }, [work.id, work.status, work.traits?.preferredIsolation, supportsIsolatedCheckout]);
 
   const anyMenuOpen = sendBackMenuOpen || handoffMenuOpen || auditingMenuOpen;
 
@@ -1454,11 +1526,17 @@ export function WorkStageBar({
   const triggerHandoff = (
     roleId: "orchestrator" | "planner" | "explorer" = "orchestrator",
   ) => {
-    const useIsolated = supportsIsolatedCheckout && isolateChecked && roleId === "orchestrator";
+    const includeExplicitIsolation =
+      roleId === "orchestrator" && supportsIsolatedCheckout;
+    const useIsolated = includeExplicitIsolation && isolateChecked;
     const opts: WorkHandoffDispatchOptions = {
       roleId,
-      isolation: useIsolated ? "isolated" : "in_place",
-      createWorktree: useIsolated,
+      ...(includeExplicitIsolation
+        ? {
+            isolation: useIsolated ? "isolated" : "in_place",
+            createWorktree: useIsolated,
+          }
+        : {}),
       ...(stageReadyHint?.sessionId
         ? { handoffFromSessionId: stageReadyHint.sessionId }
         : {}),
@@ -1503,16 +1581,38 @@ export function WorkStageBar({
       }
       return work.liveExecution?.state === "running" ? "执行推进中" : "执行中";
     }
+    if (work.status === "plan_review") {
+      if (work.liveExecution?.state === "auditing") {
+        return "独立 reviewer 正在盲审规格…";
+      }
+      if (work.liveExecution?.state === "running") {
+        const specRound =
+          typeof work.traits?.specAutoReworkCount === "number" &&
+          Number.isFinite(work.traits.specAutoReworkCount)
+            ? work.traits.specAutoReworkCount
+            : 0;
+        return specRound > 0
+          ? `规划师正在按审修补规格 (${specRound}/2)…`
+          : "规划师正在修补规格…";
+      }
+      return "方案评审待定稿 · 待你批准入列";
+    }
     if (work.status === "ready") {
-      return "已就绪 · 待移交执行";
+      if (work.liveExecution?.state === "waiting_human") {
+        return "待绑定目标工作区";
+      }
+      if (work.autonomy === "off") {
+        return "已就绪 · 纯手动模式";
+      }
+      return "已批准入列 · 等待空闲槽自动拉起";
     }
     if (work.status === "shaping") {
       if (stageReadyHint) {
-        return "方案已就绪 · 可移交执行";
+        return "方案已定稿 · 可提交方案评审";
       }
       return work.liveExecution?.state === "discussing"
         ? "立项规划中"
-        : "立项中 · 待定稿方案";
+        : "立项中 · 待对齐方案";
     }
     if (work.status === "done") {
       if (autoPassed) {
@@ -1617,7 +1717,8 @@ export function WorkStageBar({
         <div className="wk-stage-actions">
           {resolvedAction.statusBadge &&
             (work.status !== "review" ||
-              work.liveExecution?.state !== "auditing") && (
+              work.liveExecution?.state !== "auditing") &&
+            work.status !== "plan_review" && (
               <span
                 className={`wk-tag tone-${resolvedAction.statusBadge.tone}`}
                 data-testid={`work-stage-bar-badge-${variant}`}
@@ -1733,7 +1834,7 @@ export function WorkStageBar({
                       type="button"
                       className="work-btn work-btn-xs work-btn-primary"
                       disabled={busy}
-                      onClick={onApprove}
+                      onClick={() => onApprove()}
                       data-testid={`work-stage-bar-approve-${variant}`}
                     >
                       <Check size={11} aria-hidden="true" />
@@ -1800,6 +1901,96 @@ export function WorkStageBar({
               </>
             ))}
 
+          {work.status === "plan_review" && (
+            work.liveExecution?.state === "auditing" ? (
+              <>
+                <span
+                  className="wk-tag tone-accent wk-auditing-badge"
+                  data-testid={`work-stage-bar-plan-auditing-${variant}`}
+                >
+                  独立 reviewer 正在盲审规格…
+                </span>
+                {work.liveExecution.sessionId && onEnterSession && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-secondary"
+                    onClick={() => onEnterSession(work.liveExecution!.sessionId!)}
+                    data-testid={`work-stage-bar-open-spec-audit-${variant}`}
+                  >
+                    <span>查看审查实时过程</span>
+                  </button>
+                )}
+              </>
+            ) : work.liveExecution?.state === "running" ? (
+              <>
+                <span
+                  className="wk-tag tone-accent wk-auditing-badge"
+                  data-testid={`work-stage-bar-plan-polishing-${variant}`}
+                >
+                  {resolvedAction.label}
+                </span>
+                {resolvedAction.secondarySessionId && onEnterSession && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-secondary"
+                    onClick={() => onEnterSession(resolvedAction.secondarySessionId!)}
+                  >
+                    <span>查看规划对话</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {supportsIsolatedCheckout && (
+                  <label
+                    className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                      hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                    }`}
+                    title="批准入列后默认在全新隔离 Git Worktree 分支执行"
+                    data-testid={`work-stage-bar-isolation-toggle-${variant}`}
+                  >
+                    <MetisCheckbox
+                      checked={isolateChecked}
+                      onChange={(checked) => setIsolateChecked(checked)}
+                      ariaLabel="新建隔离分支"
+                    />
+                    <GitBranch size={10} aria-hidden="true" />
+                    <span>隔离分支</span>
+                  </label>
+                )}
+                {onApprove && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-primary is-highlighted"
+                    disabled={busy}
+                    onClick={() =>
+                      onApprove(
+                        supportsIsolatedCheckout
+                          ? { isolation: isolateChecked ? "isolated" : "in_place" }
+                          : undefined,
+                      )
+                    }
+                    data-testid={`work-stage-bar-approve-plan-${variant}`}
+                  >
+                    <Check size={11} aria-hidden="true" />
+                    <span>批准定稿 · 进入就绪 →</span>
+                  </button>
+                )}
+                {onOpenSendBack && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-secondary"
+                    disabled={busy}
+                    onClick={() => onOpenSendBack("shaping")}
+                    data-testid={`work-stage-bar-plan-sendback-${variant}`}
+                  >
+                    <span>退回重议</span>
+                  </button>
+                )}
+              </>
+            )
+          )}
+
           {work.status === "shaping" && canHandoff && (
             <>
               {resolvedAction.kind === "start_planning" &&
@@ -1814,15 +2005,17 @@ export function WorkStageBar({
                   >
                     <span>开始立项规划</span>
                   </button>
-                  <button
-                    type="button"
-                    className="work-btn work-btn-xs work-btn-secondary"
-                    disabled={busy}
-                    onClick={() => triggerHandoff("orchestrator")}
-                    data-testid={`work-stage-bar-advance-${variant}`}
-                  >
-                    <span>直接移交执行</span>
-                  </button>
+                  {onTransition && (
+                    <button
+                      type="button"
+                      className="work-btn work-btn-xs work-btn-secondary"
+                      disabled={busy}
+                      onClick={() => onTransition("plan_review")}
+                      data-testid={`work-stage-bar-advance-${variant}`}
+                    >
+                      <span>提交方案评审</span>
+                    </button>
+                  )}
                 </>
               ) : (
                 <div className="wk-split-btn-group" ref={handoffMenuWrapRef}>
@@ -1832,12 +2025,18 @@ export function WorkStageBar({
                       resolvedAction.highlight ? " is-highlighted" : ""
                     }`}
                     disabled={busy}
-                    onClick={() => triggerHandoff("orchestrator")}
+                    onClick={() => {
+                      if (onTransition) {
+                        onTransition("plan_review");
+                      } else {
+                        triggerHandoff("orchestrator");
+                      }
+                    }}
                     data-testid={`work-stage-bar-advance-${variant}`}
                   >
                     <span>{resolvedAction.label}</span>
                   </button>
-                  {(onTransition || supportsIsolatedCheckout) && (
+                  {(onTransition || onHandoffDispatch || supportsIsolatedCheckout) && (
                     <>
                       <button
                         type="button"
@@ -1865,37 +2064,63 @@ export function WorkStageBar({
                               <MetisCheckbox
                                 checked={isolateChecked}
                                 onChange={(checked) => setIsolateChecked(checked)}
-                                ariaLabel="隔离分支"
+                                ariaLabel="新建隔离分支"
                               />
                               <span className="wk-handoff-iso-copy">
                                 <strong>
                                   <GitBranch size={11} aria-hidden="true" />
-                                  <span>隔离分支</span>
+                                  <span>新建隔离分支 (Worktree)</span>
                                 </strong>
                                 <span>
                                   {hasConcurrentInPlaceWritePeer
                                     ? "同仓有运行中写任务，建议在独立 Worktree 执行"
-                                    : "新建独立 Git Worktree 隔离改动（默认原地目录）"}
+                                    : "默认新建独立 Git Worktree 隔离改动，不污染主仓工作树"}
                                 </span>
                               </span>
                             </label>
                           )}
-                          {onTransition && (
+                          {onApprove && (
                             <button
                               type="button"
                               role="menuitem"
                               className="wk-split-menu-item"
                               onClick={() => {
                                 setHandoffMenuOpen(false);
-                                onTransition("ready");
+                                onApprove(
+                                  supportsIsolatedCheckout
+                                    ? {
+                                        isolation: isolateChecked
+                                          ? "isolated"
+                                          : "in_place",
+                                      }
+                                    : undefined,
+                                );
                               }}
                               data-testid={`work-stage-bar-mark-ready-${variant}`}
                             >
                               <strong>
                                 <span className="wk-st-dot st-ready" aria-hidden="true" />
-                                <span>仅标记就绪（稍后执行）</span>
+                                <span>跳过评审直接批准就绪</span>
                               </strong>
-                              <span>先流转至「就绪」，不立即启动任务编排</span>
+                              <span>紧急特例：直接批准进入就绪缓冲池排队执行</span>
+                            </button>
+                          )}
+                          {onHandoffDispatch && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="wk-split-menu-item"
+                              onClick={() => {
+                                setHandoffMenuOpen(false);
+                                triggerHandoff("orchestrator");
+                              }}
+                              data-testid={`work-stage-bar-direct-execute-${variant}`}
+                            >
+                              <strong>
+                                <span className="wk-st-dot st-active" aria-hidden="true" />
+                                <span>跳过评审直接执行</span>
+                              </strong>
+                              <span>立即派发任务编排执行</span>
                             </button>
                           )}
                         </div>
@@ -2321,7 +2546,7 @@ export interface WorkInlineDecisionStripProps {
   readonly busy?: boolean;
   readonly fsrsMeta?: string;
   readonly lifeMeta?: string;
-  readonly onApprove?: () => void;
+  readonly onApprove?: (opts?: WorkApproveUiOptions) => void;
   readonly onOpenSendBack?: (mode: "active" | "shaping") => void;
   readonly onTransition?: (nextStatus: WorkStatus) => void;
   readonly onHandoffDispatch?: (
@@ -2363,13 +2588,17 @@ export function WorkInlineDecisionStrip({
   onResolveConflict,
 }: WorkInlineDecisionStripProps) {
   const [sendBackMenuOpen, setSendBackMenuOpen] = useState(false);
-  const [isolateChecked, setIsolateChecked] = useState(false);
+  const [isolateChecked, setIsolateChecked] = useState(() =>
+    resolveDefaultIsolateChecked(work, supportsIsolatedCheckout),
+  );
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSendBackMenuOpen(false);
-    setIsolateChecked(false);
-  }, [work.id, work.status]);
+    setIsolateChecked(
+      resolveDefaultIsolateChecked(work, supportsIsolatedCheckout),
+    );
+  }, [work.id, work.status, work.traits?.preferredIsolation, supportsIsolatedCheckout]);
 
   useEffect(() => {
     if (!sendBackMenuOpen) return;
@@ -2522,7 +2751,7 @@ export function WorkInlineDecisionStrip({
                   type="button"
                   className="work-btn work-btn-xs work-btn-secondary"
                   disabled={busy}
-                  onClick={onApprove}
+                  onClick={() => onApprove()}
                   data-testid="work-decision-approve"
                 >
                   <Check size={11} aria-hidden="true" />
@@ -2568,7 +2797,7 @@ export function WorkInlineDecisionStrip({
                   type="button"
                   className="work-btn work-btn-xs work-btn-primary"
                   disabled={busy}
-                  onClick={onApprove}
+                  onClick={() => onApprove()}
                   data-testid="work-decision-approve"
                 >
                   <Check size={11} aria-hidden="true" />
@@ -2721,6 +2950,114 @@ export function WorkInlineDecisionStrip({
         )}
       </div>,
     );
+  } else if (work.status === "plan_review") {
+    const liveState = work.liveExecution?.state;
+    const specRound =
+      typeof work.traits?.specAutoReworkCount === "number" &&
+      Number.isFinite(work.traits.specAutoReworkCount)
+        ? work.traits.specAutoReworkCount
+        : 0;
+    const isAuditingSpec = liveState === "auditing";
+    const isPolishingSpec = liveState === "running";
+    strips.push(
+      <div
+        key="plan_review"
+        className="wk-inline-decision-strip st-plan_review"
+        data-testid="work-inline-decision-plan-review"
+      >
+        <div className="wk-inline-decision-text">
+          <span className="wk-inline-decision-title">
+            {isAuditingSpec
+              ? "独立 reviewer 正在盲审规格…"
+              : isPolishingSpec
+                ? `规划师正在按审修补规格${specRound > 0 ? ` (${specRound}/2)` : ""}…`
+                : "方案评审待定稿 · 等待你批准进入就绪"}
+          </span>
+          <span className="wk-inline-decision-sub">
+            {work.liveExecution?.summary ||
+              card?.l1.deltaLine ||
+              "请并排核对下方方案说明与独立审查报告，批准后将自动进入就绪缓冲池"}
+          </span>
+        </div>
+        {showActions && (
+          <div className="wk-inline-decision-btns">
+            {isAuditingSpec ? (
+              work.liveExecution?.sessionId &&
+              onSelectSession && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  onClick={() => onSelectSession(work.liveExecution!.sessionId!)}
+                  data-testid="work-decision-open-spec-audit"
+                >
+                  <span>查看审查实时过程 →</span>
+                </button>
+              )
+            ) : isPolishingSpec ? (
+              work.liveExecution?.sessionId &&
+              onSelectSession && (
+                <button
+                  type="button"
+                  className="work-btn work-btn-xs work-btn-secondary"
+                  onClick={() => onSelectSession(work.liveExecution!.sessionId!)}
+                >
+                  <span>查看规划对话 →</span>
+                </button>
+              )
+            ) : (
+              <>
+                {supportsIsolatedCheckout && (
+                  <label
+                    className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
+                      hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
+                    }`}
+                    title="批准入列后默认新建独立 Git Worktree 分支执行"
+                    data-testid="work-decision-plan-review-isolation"
+                  >
+                    <MetisCheckbox
+                      checked={isolateChecked}
+                      onChange={(checked) => setIsolateChecked(checked)}
+                      ariaLabel="新建隔离分支"
+                    />
+                    <GitBranch size={10} aria-hidden="true" />
+                    <span>隔离分支</span>
+                  </label>
+                )}
+                {onApprove && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-primary"
+                    disabled={busy}
+                    onClick={() =>
+                      onApprove(
+                        supportsIsolatedCheckout
+                          ? { isolation: isolateChecked ? "isolated" : "in_place" }
+                          : undefined,
+                      )
+                    }
+                    data-testid="work-decision-approve-plan"
+                  >
+                    <Check size={11} aria-hidden="true" />
+                    <span>批准定稿 · 进入就绪 →</span>
+                  </button>
+                )}
+                {onOpenSendBack && (
+                  <button
+                    type="button"
+                    className="work-btn work-btn-xs work-btn-secondary"
+                    disabled={busy}
+                    onClick={() => onOpenSendBack("shaping")}
+                    data-testid="work-decision-plan-sendback"
+                  >
+                    <span>退回重议</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>,
+    );
   } else if (work.status === "ready") {
     const stageReadyHint = readWorkStageReadyHint(work);
     const resolvedReady = resolveWorkStagePrimaryAction({
@@ -2732,6 +3069,7 @@ export function WorkInlineDecisionStrip({
       surface: "bar",
     });
     const useIso = supportsIsolatedCheckout && isolateChecked;
+    const isWaitingMount = work.liveExecution?.state === "waiting_human";
     strips.push(
       <div
         key="ready"
@@ -2740,12 +3078,16 @@ export function WorkInlineDecisionStrip({
       >
         <div className="wk-inline-decision-text">
           <span className="wk-inline-decision-title">
-            {stageReadyHint ? "方案已就绪 · 待移交编排执行" : "已就绪 · 待移交编排执行"}
+            {isWaitingMount
+              ? "已批准入列 · 待绑定目标工作区"
+              : work.autonomy === "off"
+                ? "已就绪 · 纯手动模式待派发"
+                : "已批准入列 · 等待空闲并发槽自动拉起"}
           </span>
           <span className="wk-inline-decision-sub">
-            {stageReadyHint?.summary ||
-              work.liveExecution?.summary ||
-              "方案与验收标准已准备就绪，可一键移交任务编排开始实施"}
+            {work.liveExecution?.summary ||
+              stageReadyHint?.summary ||
+              "方案已定稿入列，空闲并发槽与前置依赖满足后将默认新建隔离 Worktree 自动执行"}
           </span>
         </div>
         {showActions && (onHandoffDispatch || onTransition) && (
@@ -2782,8 +3124,12 @@ export function WorkInlineDecisionStrip({
                 } else if (onHandoffDispatch) {
                   void onHandoffDispatch({
                     roleId: "orchestrator",
-                    isolation: useIso ? "isolated" : "in_place",
-                    createWorktree: useIso,
+                    ...(supportsIsolatedCheckout
+                      ? {
+                          isolation: useIso ? "isolated" : "in_place",
+                          createWorktree: useIso,
+                        }
+                      : {}),
                     ...(stageReadyHint?.sessionId
                       ? { handoffFromSessionId: stageReadyHint.sessionId }
                       : {}),
@@ -2818,50 +3164,44 @@ export function WorkInlineDecisionStrip({
         <div className="wk-inline-decision-text">
           <span className="wk-inline-decision-title">
             {stageReadyHint
-              ? "✦ 阶段成果已就绪 · 待移交编排执行"
+              ? "✦ 规格已就绪 · 可提交方案评审"
               : isDiscussing
-                ? "立项规划中 · 等待方案定稿"
-                : "立项阶段 · 待定稿方案"}
+                ? "立项规划中 · 需求对齐与方案细化"
+                : "立项阶段 · 待与规划师对齐方案"}
           </span>
           <span className="wk-inline-decision-sub">
             {stageReadyHint?.summary ||
               work.liveExecution?.summary ||
-              "请先确认下方「方案说明」，定稿后一键移交任务编排执行"}
+              "在规划对话中聊透需求与边界并落盘规格后，提交方案评审由独立 reviewer 盲审"}
           </span>
         </div>
-        {showActions && (onHandoffDispatch || onTransition) && (
+        {showActions && (onTransition || onHandoffDispatch) && (
           <div className="wk-inline-decision-btns">
-            {supportsIsolatedCheckout && onHandoffDispatch && (
-              <label
-                className={`wk-inline-iso-chip${isolateChecked ? " is-checked" : ""}${
-                  hasConcurrentInPlaceWritePeer ? " is-recommended" : ""
-                }`}
-                title={
-                  hasConcurrentInPlaceWritePeer
-                    ? "同仓已有运行中的写任务，建议开启隔离分支"
-                    : "在独立 Git Worktree 中执行"
-                }
-                data-testid="work-decision-shaping-isolation"
+            {onTransition && (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-primary"
+                disabled={busy}
+                onClick={() => onTransition("plan_review")}
+                data-testid="work-stage-action-ready"
               >
-                <MetisCheckbox
-                  checked={isolateChecked}
-                  onChange={(checked) => setIsolateChecked(checked)}
-                  ariaLabel="隔离分支"
-                />
-                <GitBranch size={10} aria-hidden="true" />
-                <span>隔离分支</span>
-              </label>
+                提交方案评审 →
+              </button>
             )}
-            <button
-              type="button"
-              className="work-btn work-btn-xs work-btn-primary"
-              disabled={busy}
-              onClick={() => {
-                if (onHandoffDispatch) {
+            {onHandoffDispatch && (
+              <button
+                type="button"
+                className="work-btn work-btn-xs work-btn-secondary"
+                disabled={busy}
+                onClick={() =>
                   void onHandoffDispatch({
                     roleId: "orchestrator",
-                    isolation: useIso ? "isolated" : "in_place",
-                    createWorktree: useIso,
+                    ...(supportsIsolatedCheckout
+                      ? {
+                          isolation: useIso ? "isolated" : "in_place",
+                          createWorktree: useIso,
+                        }
+                      : {}),
                     ...(stageReadyHint?.sessionId
                       ? { handoffFromSessionId: stageReadyHint.sessionId }
                       : {}),
@@ -2869,24 +3209,11 @@ export function WorkInlineDecisionStrip({
                       ? { handoffSummary: stageReadyHint.summary }
                       : {}),
                     openSessionAfterDispatch: true,
-                  });
-                } else {
-                  onTransition?.(isDiscussing || stageReadyHint ? "active" : "ready");
+                  })
                 }
-              }}
-              data-testid="work-stage-action-ready"
-            >
-              {stageReadyHint ? "定稿并移交执行 →" : "定稿并移交执行"}
-            </button>
-            {onTransition && (
-              <button
-                type="button"
-                className="work-btn work-btn-xs work-btn-secondary"
-                disabled={busy}
-                onClick={() => onTransition("ready")}
                 data-testid="work-stage-action-mark-ready"
               >
-                仅标记就绪
+                直接移交执行
               </button>
             )}
           </div>
@@ -3170,6 +3497,7 @@ export interface WorkStageArtifactsSectionProps {
   readonly onOpenInspector?: () => void;
   readonly onOpenFile?: (target: ParsedFileReference) => void;
   readonly onSendBackFinding?: (reason: string) => void;
+  readonly onSelectSession?: (sessionId: string) => void;
   readonly resolveImageSrc?: (src: string) => Promise<string | null>;
 }
 
@@ -3178,6 +3506,7 @@ const STAGE_REVERSE_ORDER: readonly ArtifactStageGroupKey[] = [
   "review",
   "active",
   "ready",
+  "plan_review",
   "shaping",
   "blocked",
   "superseded",
@@ -3232,6 +3561,7 @@ export function WorkStageArtifactsSection({
   onOpenInspector,
   onOpenFile,
   onSendBackFinding,
+  onSelectSession,
   resolveImageSrc,
 }: WorkStageArtifactsSectionProps) {
   const { bridge, snapshot } = useMetisBridge();
@@ -3546,50 +3876,79 @@ export function WorkStageArtifactsSection({
                             )
                           : null;
 
+                      const reviewerSessionId =
+                        art.kind === "review" &&
+                        typeof art.l2Detail?.reviewerSessionId === "string"
+                          ? art.l2Detail.reviewerSessionId.trim()
+                          : "";
+                      const hasReviewerSession =
+                        Boolean(reviewerSessionId) &&
+                        Boolean(onSelectSession) &&
+                        (snapshot?.sessions ?? []).some(
+                          (s) => s.id === reviewerSessionId && !s.archived,
+                        );
+
                       return (
                         <div
                           key={art.id}
                           className={`wk-art-item${artOpen ? " is-open" : ""}`}
                           data-testid={`work-stage-artifact-${art.id}`}
                         >
-                          <button
-                            type="button"
-                            className="wk-art-head work-stage-artifact-head"
-                            aria-expanded={artOpen}
-                            onClick={() => handleToggleArtifact(art.id, art.kind)}
-                          >
-                            {artOpen ? (
-                              <ChevronDown size={11} aria-hidden="true" />
-                            ) : (
-                              <ChevronRight size={11} aria-hidden="true" />
-                            )}
-                            <span className="wk-tag">
-                              {WORK_ARTIFACT_KIND_LABEL[art.kind]}
-                            </span>
-                            <span className="wk-art-title">{art.title}</span>
-                            {isProjectedSpec && (
-                              <span
-                                className="wk-tag tone-muted"
-                                data-testid="work-artifact-projected-badge"
-                                title="该方案架构摘要已在上方「方案说明」区直接呈现"
+                          <div className="wk-art-head-row">
+                            <button
+                              type="button"
+                              className="wk-art-head work-stage-artifact-head"
+                              aria-expanded={artOpen}
+                              onClick={() => handleToggleArtifact(art.id, art.kind)}
+                            >
+                              {artOpen ? (
+                                <ChevronDown size={11} aria-hidden="true" />
+                              ) : (
+                                <ChevronRight size={11} aria-hidden="true" />
+                              )}
+                              <span className="wk-tag">
+                                {WORK_ARTIFACT_KIND_LABEL[art.kind]}
+                              </span>
+                              <span className="wk-art-title">{art.title}</span>
+                              {isProjectedSpec && (
+                                <span
+                                  className="wk-tag tone-muted"
+                                  data-testid="work-artifact-projected-badge"
+                                  title="该方案架构摘要已在上方「方案说明」区直接呈现"
+                                >
+                                  已投影至方案说明
+                                </span>
+                              )}
+                              {art.originRoleId && (
+                                <span
+                                  className="wk-tag tone-muted"
+                                  title={art.originRoleId}
+                                >
+                                  {formatWorkRoleLabel(art.originRoleId, nodeRolesCatalog)}
+                                </span>
+                              )}
+                              {art.createdAt && (
+                                <span className="wk-art-time mono tnum">
+                                  {formatRelativeIso(art.createdAt)}
+                                </span>
+                              )}
+                            </button>
+                            {hasReviewerSession && (
+                              <button
+                                type="button"
+                                className="work-link-btn wk-art-open-review-session"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectSession!(reviewerSessionId);
+                                }}
+                                data-testid="review-artifact-open-session"
+                                data-reviewer-session-id={reviewerSessionId}
+                                title="打开独立 reviewer 完整审查对话"
                               >
-                                已投影至方案说明
-                              </span>
+                                查看审查过程 →
+                              </button>
                             )}
-                            {art.originRoleId && (
-                              <span
-                                className="wk-tag tone-muted"
-                                title={art.originRoleId}
-                              >
-                                {formatWorkRoleLabel(art.originRoleId, nodeRolesCatalog)}
-                              </span>
-                            )}
-                            {art.createdAt && (
-                              <span className="wk-art-time mono tnum">
-                                {formatRelativeIso(art.createdAt)}
-                              </span>
-                            )}
-                          </button>
+                          </div>
 
                           {structuredEnvelope && !isProjectedSpec && (
                             <WorkStructuredBriefCard

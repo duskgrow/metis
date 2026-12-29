@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
@@ -80,6 +80,7 @@ import {
 import { commitScopedChanges, resolveDefaultTargetBranch } from './workspace-git.ts'
 
 export const DEFAULT_MAX_AUTO_REWORK = 3
+export const DEFAULT_MAX_SPEC_AUTO_REWORK = 2
 export const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3
 export const DEFAULT_MAX_AUTO_NUDGES = 1
 export const DEFAULT_MAX_AUTO_CONCURRENCY = 2
@@ -171,6 +172,7 @@ export interface WorkLifecycleReactorOptions {
   readonly fallbackCwd?: string
   readonly clock?: Clock
   readonly maxAutoRework?: number
+  readonly maxSpecAutoRework?: number
   readonly maxConsecutiveErrors?: number
   readonly maxAutoNudges?: number
   readonly maxAutoConcurrency?: number
@@ -204,6 +206,7 @@ interface PendingAuditMeta {
   readonly snapshotKey: string
   readonly leaseId: string | null
   readonly sessionId: string
+  readonly reviewStage: 'plan_review' | 'review'
 }
 
 interface SessionEventCursor {
@@ -608,10 +611,19 @@ function isValidIndependentMachineReview(
     readonly resolvedExecRunId: RunId | null
     readonly workerSessionId: string | null
     readonly snapshotKey: string
+    readonly expectedStage?: 'plan_review' | 'review'
     readonly resolveRoleArchetype?: (roleId: string | null | undefined) => MetisRoleArchetype | null
   },
 ): boolean {
   if (art.kind !== 'review' || art.freshness !== 'fresh') return false
+  const expectedStage = opts.expectedStage ?? 'review'
+  const isSpecReviewArtifact =
+    art.stage === 'plan_review' || art.l2Detail.reviewPhase === 'plan_review'
+  if (expectedStage === 'plan_review') {
+    if (!isSpecReviewArtifact) return false
+  } else if (isSpecReviewArtifact) {
+    return false
+  }
   const originArchetype = opts.resolveRoleArchetype
     ? opts.resolveRoleArchetype(art.originRoleId)
     : null
@@ -777,6 +789,7 @@ export class WorkLifecycleReactor {
   private readonly options: WorkLifecycleReactorOptions
   private readonly clock: Clock
   private readonly maxAutoRework: number
+  private readonly maxSpecAutoRework: number
   private readonly maxConsecutiveErrors: number
   private readonly maxAutoNudges: number
   private readonly maxAutoConcurrency: number
@@ -821,6 +834,10 @@ export class WorkLifecycleReactor {
     this.options = options
     this.clock = options.clock ?? createSystemClock()
     this.maxAutoRework = Math.max(0, options.maxAutoRework ?? DEFAULT_MAX_AUTO_REWORK)
+    this.maxSpecAutoRework = Math.max(
+      0,
+      options.maxSpecAutoRework ?? DEFAULT_MAX_SPEC_AUTO_REWORK,
+    )
     this.maxConsecutiveErrors = Math.max(
       1,
       options.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS,
@@ -951,8 +968,14 @@ export class WorkLifecycleReactor {
       const autoWorkIds = new Set<WorkId>(this.inFlightAutopilotWorkIds)
       for (const run of runningRuns) {
         if (!run.workId || run.kind !== 'execute') continue
+        if (run.stage === 'shaping' || run.stage === 'plan_review') continue
         const work = kernel.getWork(run.workId)
-        if (work && work.autonomy === 'auto') {
+        if (
+          work &&
+          work.autonomy !== 'off' &&
+          work.status !== 'shaping' &&
+          work.status !== 'plan_review'
+        ) {
           autoWorkIds.add(work.id)
         }
       }
@@ -1152,7 +1175,7 @@ export class WorkLifecycleReactor {
       if (statusNow.activeAutoRuns >= this.maxAutoConcurrency) break
 
       const work = kernel.getWork(entry.work.id)
-      if (!work || work.status !== 'ready' || work.autonomy !== 'auto') continue
+      if (!work || work.status !== 'ready' || work.autonomy === 'off') continue
       if (work.traits.discussing === true) continue
       if (this.inFlightAutopilotWorkIds.has(work.id)) continue
       const existingRunning = kernel.listRuns({
@@ -1162,31 +1185,57 @@ export class WorkLifecycleReactor {
       })
       if (existingRunning.length > 0) continue
 
+      const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
+      if (!mount || mount.driver === 'null' || mount.rootPath.trim().length === 0) {
+        const waitingSummary = '请先绑定目标工作区目录，绑定后将自动排队新建 Worktree 执行'
+        const prevTracked = this.liveExecutionByWorkId.get(work.id)
+        const waitingLive: WorkLiveExecutionDto = {
+          state: 'waiting_human',
+          runId: null,
+          sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
+          roleId: null,
+          stage: 'ready',
+          stopReason: 'waiting_approval',
+          summary: waitingSummary,
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(work.id, waitingLive)
+        if (
+          prevTracked?.state !== 'waiting_human' ||
+          prevTracked?.stage !== 'ready' ||
+          prevTracked?.summary !== waitingSummary
+        ) {
+          this.options.eventBus.publish({
+            kind: 'work_upserted',
+            workId: work.id,
+            projectKey: work.projectKey,
+            work,
+            payload: { reason: 'ready_workspace_mount_required', liveExecution: waitingLive },
+          })
+        }
+        continue
+      }
+
       // Reserve slot BEFORE any async overlap detection so concurrent ticks/probes never double-dispatch.
       this.inFlightAutopilotWorkIds.add(work.id)
       try {
         // S3 · 0-Token Workspace File-Overlap Serialization before launching concurrent writes.
-        if (work.workspaceMountId) {
-          const mount = kernel.repo.getMount(work.workspaceMountId)
-          if (mount && mount.driver !== 'null') {
-            const checkoutFileLister =
-              this.options.listActiveCheckoutFiles ??
-              (mount.driver === 'git'
-                ? (_w: Work, checkoutPath: string) => listGitCheckoutModifiedFiles(checkoutPath)
-                : undefined)
-            const overlap = await detectAndSerializeFileOverlap({
-              kernel,
-              candidateWork: work,
-              mountId: work.workspaceMountId,
-              workspaceRoot: mount.rootPath,
-              eventBus: this.options.eventBus,
-              listActiveCheckoutFiles: checkoutFileLister,
-              actor: 'system:autopilot',
-            }).catch(() => ({ serialized: false as const, overlappingPaths: [] as const }))
-            if (overlap.serialized) {
-              continue
-            }
-          }
+        const checkoutFileLister =
+          this.options.listActiveCheckoutFiles ??
+          (mount.driver === 'git'
+            ? (_w: Work, checkoutPath: string) => listGitCheckoutModifiedFiles(checkoutPath)
+            : undefined)
+        const overlap = await detectAndSerializeFileOverlap({
+          kernel,
+          candidateWork: work,
+          mountId: mount.id,
+          workspaceRoot: mount.rootPath,
+          eventBus: this.options.eventBus,
+          listActiveCheckoutFiles: checkoutFileLister,
+          actor: 'system:autopilot',
+        }).catch(() => ({ serialized: false as const, overlappingPaths: [] as const }))
+        if (overlap.serialized) {
+          continue
         }
 
         if (this.disposed || this.autopilotPaused || this.drainPaused) {
@@ -1224,7 +1273,7 @@ export class WorkLifecycleReactor {
         work: reawakened,
         payload: { reason: 'cadence_reawakened' },
       })
-      if (reawakened.autonomy === 'auto' && reawakened.status === 'ready') {
+      if (reawakened.autonomy !== 'off' && reawakened.status === 'ready') {
         shouldScheduleAutopilot = true
       }
     }
@@ -1263,16 +1312,35 @@ export class WorkLifecycleReactor {
     const latestRun = runs[0] ?? null
     const runningRun = runs.find((r) => r.status === 'running') ?? null
     const boundSessions = kernel.getWorkSessions(work.id)
-    const resolvePrimary = (candidates: readonly string[]): string | null => {
-      if (this.options.resolvePrimarySessionId) {
-        return this.options.resolvePrimarySessionId(candidates, liveSessionById, allSessionsById)
+    const auditSessionIds = new Set<string>()
+    for (const r of kernel.listRuns({ workId: work.id, kind: 'audit', limit: 30 })) {
+      if (r.executorId.startsWith('audit:reviewer:')) {
+        const auditSid = r.executorId.slice('audit:reviewer:'.length).trim()
+        if (auditSid) auditSessionIds.add(auditSid)
       }
-      for (const sid of candidates) {
+    }
+    const resolvePrimary = (candidates: readonly string[]): string | null => {
+      const nonAuditCandidates = candidates.filter((sid) => !auditSessionIds.has(sid))
+      if (this.options.resolvePrimarySessionId) {
+        return this.options.resolvePrimarySessionId(
+          nonAuditCandidates,
+          liveSessionById,
+          allSessionsById,
+        )
+      }
+      for (const sid of nonAuditCandidates) {
         const sess = liveSessionById?.get(sid) ?? allSessionsById?.get(sid)
         const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
         const origin = sess?.origin ?? policy?.origin
+        const effectiveRoleId = policy?.roleId ?? sess?.roleId ?? null
         if (sess?.archived) continue
         if (origin === 'subagent' || origin === 'sidecar') continue
+        if (
+          effectiveRoleId === 'reviewer' ||
+          this.resolveRoleArchetype(effectiveRoleId) === 'reviewer'
+        ) {
+          continue
+        }
         return sid
       }
       return null
@@ -1341,17 +1409,20 @@ export class WorkLifecycleReactor {
           ? { ...tracked, sessionId: primarySessionId }
           : tracked
       }
-      const state: WorkLiveExecutionState =
-        runningRun.kind === 'audit'
-          ? 'auditing'
-          : work.status === 'shaping'
-            ? 'discussing'
-            : 'running'
+      const isAuditRunning = runningRun.kind === 'audit'
+      const auditSessionId = isAuditRunning && runningRun.executorId.startsWith('audit:reviewer:')
+        ? runningRun.executorId.slice('audit:reviewer:'.length).trim() || null
+        : null
+      const state: WorkLiveExecutionState = isAuditRunning
+        ? 'auditing'
+        : work.status === 'shaping'
+          ? 'discussing'
+          : 'running'
       return {
         state,
         runId: runningRun.id,
-        sessionId: primarySessionId,
-        roleId,
+        sessionId: isAuditRunning ? (auditSessionId ?? primarySessionId) : primarySessionId,
+        roleId: isAuditRunning ? 'reviewer' : roleId,
         stage: runningRun.stage ?? work.status,
         stopReason: null,
         summary: runningRun.summary || tracked?.summary || null,
@@ -1360,9 +1431,25 @@ export class WorkLifecycleReactor {
     }
 
     if (tracked && tracked.stage === work.status) {
+      if (tracked.state === 'auditing') {
+        return tracked
+      }
       return tracked.sessionId !== primarySessionId
         ? { ...tracked, sessionId: primarySessionId }
         : tracked
+    }
+
+    if (work.status === 'plan_review') {
+      return {
+        state: 'awaiting_human',
+        runId: latestRun?.id ?? null,
+        sessionId: primarySessionId,
+        roleId,
+        stage: 'plan_review',
+        stopReason: latestRun?.stopReason ?? 'ready_for_review',
+        summary: latestRun?.summary || '方案评审待定稿，等待你批准进入就绪',
+        updatedAt: latestRun?.endedAt ?? work.updatedAt,
+      }
     }
 
     if (work.status === 'review') {
@@ -1891,7 +1978,8 @@ export class WorkLifecycleReactor {
     const isAudit = run?.kind === 'audit' || archetype === 'reviewer'
     const isAsk = run?.kind === 'ask' || archetype === 'explorer'
     const isReadOnlyRole = this.isReadOnlyRoleId(roleId)
-    const isNonExecutionReadOnly = isReadOnlyRole && work.status !== 'shaping'
+    const isNonExecutionReadOnly =
+      isReadOnlyRole && work.status !== 'shaping' && work.status !== 'plan_review'
 
     // If a human/manual prompt starts a fresh non-recovery turn, clear any prior crash-loop state.
     const isRecoveryRun =
@@ -2020,7 +2108,7 @@ export class WorkLifecycleReactor {
 
     const liveState: WorkLiveExecutionState = isAudit
       ? 'auditing'
-      : updatedWork.status === 'shaping' || (isReadOnlyRole && archetype === 'planner')
+      : updatedWork.status === 'shaping'
         ? 'discussing'
         : 'running'
 
@@ -2197,9 +2285,10 @@ export class WorkLifecycleReactor {
     if (failedRun.kind === 'audit') {
       const auditMeta = this.auditMetaByRunId.get(failedRun.id)
       this.auditMetaByRunId.delete(failedRun.id)
-      if (auditMeta?.leaseId) {
+      const leaseToRelease = auditMeta?.leaseId ?? failedRun.leaseId
+      if (leaseToRelease) {
         try {
-          kernel.releaseLease(auditMeta.leaseId as never, {
+          kernel.releaseLease(leaseToRelease as never, {
             actor: 'system:reviewer',
             metadata: { reason: 'audit_run_failed' },
           })
@@ -2619,10 +2708,24 @@ export class WorkLifecycleReactor {
       const question =
         (typeof needsInputSignal.payload.summary === 'string' && needsInputSignal.payload.summary) ||
         '需要你补充信息'
+      let updatedWork = activeWork
+      if (activeWork.status === 'plan_review') {
+        await this.cancelRunningAuditRunsForWork(kernel, activeWork.id, 'consensus_realignment_needed')
+        updatedWork = kernel.store.transaction(() => {
+          kernel.updateWork(activeWork.id, {
+            mergeTraits: { discussing: true, specAutoReworkCount: 0 },
+            actor: 'system:reactor',
+          })
+          return kernel.transitionWork(activeWork.id, 'shaping', {
+            reason: 'consensus_realignment_needed',
+            actor: 'system:reactor',
+          }).work
+        })
+      }
       kernel.updateRun(activeRun.id, {
         status: 'paused',
         stopReason: 'needs_input',
-        stage: work.status,
+        stage: updatedWork.status,
         summary: question,
       })
       const live: WorkLiveExecutionDto = {
@@ -2630,13 +2733,13 @@ export class WorkLifecycleReactor {
         runId: activeRun.id,
         sessionId,
         roleId,
-        stage: work.status,
+        stage: updatedWork.status,
         stopReason: 'needs_input',
         summary: question,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(activeWork.id, live)
-      this.publishRunAndWork(activeWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      this.setLiveExecution(updatedWork.id, live)
+      this.publishRunAndWork(updatedWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
       return
     }
 
@@ -2668,10 +2771,24 @@ export class WorkLifecycleReactor {
     if (!stageReadySignal && lastAssistantText.length > 0 && QUESTION_CUE_RE.test(lastAssistantText)) {
       advanceTurnWatermarks(allSessionEvents)
       const summaryText = lastAssistantText.slice(0, 240)
+      let updatedWork = activeWork
+      if (activeWork.status === 'plan_review') {
+        await this.cancelRunningAuditRunsForWork(kernel, activeWork.id, 'consensus_realignment_needed')
+        updatedWork = kernel.store.transaction(() => {
+          kernel.updateWork(activeWork.id, {
+            mergeTraits: { discussing: true, specAutoReworkCount: 0 },
+            actor: 'system:reactor',
+          })
+          return kernel.transitionWork(activeWork.id, 'shaping', {
+            reason: 'consensus_realignment_needed',
+            actor: 'system:reactor',
+          }).work
+        })
+      }
       kernel.updateRun(activeRun.id, {
         status: 'paused',
         stopReason: 'needs_input',
-        stage: work.status,
+        stage: updatedWork.status,
         summary: summaryText,
       })
       const live: WorkLiveExecutionDto = {
@@ -2679,24 +2796,31 @@ export class WorkLifecycleReactor {
         runId: activeRun.id,
         sessionId,
         roleId,
-        stage: work.status,
+        stage: updatedWork.status,
         stopReason: 'needs_input',
         summary: summaryText,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(activeWork.id, live)
-      this.publishRunAndWork(activeWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      this.setLiveExecution(updatedWork.id, live)
+      this.publishRunAndWork(updatedWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
       return
     }
 
-    // 5. Shaping stage handling (T=1 deterministic shaping pre-gate)
+    // 5. Shaping stage handling (T=1 deterministic shaping pre-gate + D1 plan_review gate)
     if (activeWork.status === 'shaping') {
-      advanceTurnWatermarks(allSessionEvents)
-      this.pruneSettledRunTracking(activeRun.id)
-
       const shapingWork = activeWork
+      const isPlannerOrigin =
+        this.resolveRoleArchetype(roleId) === 'planner' ||
+        stageReadySignal?.payload.originRoleId === 'planner'
+      const signalTarget =
+        typeof stageReadySignal?.payload.targetStage === 'string'
+          ? stageReadySignal.payload.targetStage.trim().toLowerCase()
+          : ''
+      const canAdvanceFromShaping =
+        Boolean(stageReadySignal) &&
+        (shapingWork.traits.discussing !== true || (isPlannerOrigin && signalTarget === 'plan_review'))
 
-      if (stageReadySignal && shapingWork.traits.discussing !== true) {
+      if (canAdvanceFromShaping) {
         const freshArtifacts = kernel.listArtifacts({
           workId: shapingWork.id,
           freshness: 'fresh',
@@ -2704,10 +2828,13 @@ export class WorkLifecycleReactor {
         })
         const preGate = runDeterministicShapingPreGate(shapingWork, freshArtifacts)
         if (!preGate.ok) {
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
           const prevNudgeCount = Number(shapingWork.traits.shapingPreGateNudgeCount) || 0
           if (
             !this.drainPaused &&
             prevNudgeCount < 1 &&
+            shapingWork.autonomy !== 'off' &&
             typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
           ) {
             const nudgedWork = kernel.updateWork(shapingWork.id, {
@@ -2797,43 +2924,59 @@ export class WorkLifecycleReactor {
           return
         }
 
-        const requestedStage =
-          typeof stageReadySignal.payload.targetStage === 'string'
-            ? stageReadySignal.payload.targetStage.trim().toLowerCase()
-            : 'ready'
-        const targetStatus: WorkStatus =
-          requestedStage === 'active' || requestedStage === 'ready' ? requestedStage : 'ready'
+        advanceTurnWatermarks(allSessionEvents)
+        this.pruneSettledRunTracking(activeRun.id)
+        const stageSummary =
+          (typeof stageReadySignal?.payload.summary === 'string' &&
+            stageReadySignal.payload.summary) ||
+          '规格已提交，进入方案评审'
         kernel.updateRun(activeRun.id, {
           status: 'completed',
-          stopReason: 'completed',
-          stage: targetStatus,
-          summary:
-            (typeof stageReadySignal.payload.summary === 'string' &&
-              stageReadySignal.payload.summary) ||
-            'Shaping ready',
+          stopReason: 'ready_for_review',
+          stage: 'plan_review',
+          summary: stageSummary,
         })
-        const updatedWork = kernel.transitionWork(shapingWork.id, targetStatus, {
-          reason: 'stage_ready',
-          actor: 'system:reactor',
-        }).work
+        const updatedWork = kernel.store.transaction(() => {
+          kernel.updateWork(shapingWork.id, {
+            mergeTraits: {
+              discussing: false,
+              specAutoReworkCount: 0,
+              shapingPreGateNudgeCount: 0,
+              shapingMermaidFixCount: 0,
+            },
+            actor: 'system:reactor',
+          })
+          return kernel.transitionWork(shapingWork.id, 'plan_review', {
+            reason: 'spec_stage_ready',
+            actor: 'system:reactor',
+          }).work
+        })
         const live: WorkLiveExecutionDto = {
-          state: 'idle',
+          state: 'awaiting_human',
           runId: activeRun.id,
           sessionId,
           roleId,
-          stage: updatedWork.status,
-          stopReason: 'completed',
-          summary: '规划已完成，等待执行',
+          stage: 'plan_review',
+          stopReason: 'ready_for_review',
+          summary: '规格已提交，准备启动独立方案评审',
           updatedAt: this.clock.nowIso(),
         }
         this.setLiveExecution(updatedWork.id, live)
-        this.publishRunAndWork(updatedWork, activeRun.id, sessionId, 'completed', 'completed', live, false)
-        if (updatedWork.status === 'ready' && updatedWork.autonomy === 'auto') {
-          this.scheduleFrontierTick()
-        }
+        this.publishRunAndWork(
+          updatedWork,
+          activeRun.id,
+          sessionId,
+          'completed',
+          'ready_for_review',
+          live,
+          false,
+        )
+        await this.evaluateWorkInPlanReview(kernel, updatedWork.id, activeRun.id)
         return
       }
 
+      advanceTurnWatermarks(allSessionEvents)
+      this.pruneSettledRunTracking(activeRun.id)
       kernel.updateRun(activeRun.id, {
         status: 'completed',
         stopReason: 'completed',
@@ -2852,6 +2995,147 @@ export class WorkLifecycleReactor {
       }
       this.setLiveExecution(shapingWork.id, live)
       this.publishRunAndWork(shapingWork, activeRun.id, sessionId, 'completed', 'completed', live, false)
+      return
+    }
+
+    // 5b. Plan-review stage handling (planner technical spec polish turn completed -> T=1 pre-gate + re-audit in place)
+    if (activeWork.status === 'plan_review') {
+      const freshArtifacts = kernel.listArtifacts({
+        workId: activeWork.id,
+        freshness: 'fresh',
+        limit: 200,
+      })
+      const preGate = runDeterministicShapingPreGate(activeWork, freshArtifacts)
+      if (!preGate.ok) {
+        advanceTurnWatermarks(allSessionEvents)
+        this.pruneSettledRunTracking(activeRun.id)
+        const prevNudgeCount = Number(activeWork.traits.shapingPreGateNudgeCount) || 0
+        if (
+          !this.drainPaused &&
+          prevNudgeCount < 1 &&
+          activeWork.autonomy !== 'off' &&
+          typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
+        ) {
+          const nudgedWork = kernel.updateWork(activeWork.id, {
+            mergeTraits: { shapingPreGateNudgeCount: prevNudgeCount + 1 },
+            actor: 'system:reactor',
+          })
+          kernel.appendEvent({
+            workId: nudgedWork.id,
+            runId: activeRun.id,
+            actor: 'system:reactor',
+            type: 'run.shaping_pregate_nudged',
+            payload: {
+              stage: 'plan_review',
+              nudgeCount: prevNudgeCount + 1,
+              violations: preGate.violations,
+            },
+          })
+          try {
+            await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+              kind: 'shaping_contract_nudge',
+              workId: nudgedWork.id,
+              shapingViolations: preGate.violations,
+            })
+            return
+          } catch (nudgeErr) {
+            const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
+            const failSummary = `方案修补预检提示发送失败：${errMsg.slice(0, 180)}`
+            kernel.updateRun(activeRun.id, {
+              status: 'paused',
+              stopReason: 'needs_input',
+              stage: 'plan_review',
+              summary: failSummary,
+            })
+            const live: WorkLiveExecutionDto = {
+              state: 'needs_input',
+              runId: activeRun.id,
+              sessionId,
+              roleId,
+              stage: 'plan_review',
+              stopReason: 'needs_input',
+              summary: failSummary,
+              updatedAt: this.clock.nowIso(),
+            }
+            this.setLiveExecution(nudgedWork.id, live)
+            this.publishRunAndWork(
+              nudgedWork,
+              activeRun.id,
+              sessionId,
+              'paused',
+              'needs_input',
+              live,
+              true,
+            )
+            return
+          }
+        }
+
+        const gateSummary = `方案修补未通过规格契约预检，已阻断复审：${preGate.violations.slice(0, 2).join('；')}`.slice(
+          0,
+          240,
+        )
+        kernel.updateRun(activeRun.id, {
+          status: 'paused',
+          stopReason: 'needs_input',
+          stage: 'plan_review',
+          summary: gateSummary,
+        })
+        const live: WorkLiveExecutionDto = {
+          state: 'needs_input',
+          runId: activeRun.id,
+          sessionId,
+          roleId,
+          stage: 'plan_review',
+          stopReason: 'needs_input',
+          summary: gateSummary,
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(activeWork.id, live)
+        this.publishRunAndWork(
+          activeWork,
+          activeRun.id,
+          sessionId,
+          'paused',
+          'needs_input',
+          live,
+          true,
+        )
+        return
+      }
+
+      advanceTurnWatermarks(allSessionEvents)
+      this.pruneSettledRunTracking(activeRun.id)
+      const stageSummary =
+        (typeof stageReadySignal?.payload.summary === 'string' && stageReadySignal.payload.summary) ||
+        lastAssistantText.slice(0, 240) ||
+        '规格修补完成，等待复审'
+      let settledWork = activeWork
+      if ((Number(activeWork.traits.shapingPreGateNudgeCount) || 0) > 0) {
+        settledWork = kernel.updateWork(activeWork.id, {
+          mergeTraits: { shapingPreGateNudgeCount: 0 },
+          actor: 'system:reactor',
+        })
+      }
+      kernel.updateRun(activeRun.id, {
+        status: 'completed',
+        stopReason: 'ready_for_review',
+        stage: 'plan_review',
+        summary: stageSummary,
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: activeRun.id,
+        sessionId,
+        roleId,
+        stage: 'plan_review',
+        stopReason: 'ready_for_review',
+        summary: '规格已修补，准备重新评审',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(settledWork.id, live)
+      this.publishRunAndWork(settledWork, activeRun.id, sessionId, 'completed', 'ready_for_review', live, false)
+      await this.evaluateWorkInPlanReview(kernel, settledWork.id, activeRun.id)
       return
     }
 
@@ -4089,7 +4373,12 @@ export class WorkLifecycleReactor {
     if (!reviewArtifactId || !isRecord(rawCarryover.preTier1DirtyFingerprints)) return null
 
     const carried = existingReviews.find(
-      (art) => art.id === reviewArtifactId && art.kind === 'review' && art.freshness === 'fresh',
+      (art) =>
+        art.id === reviewArtifactId &&
+        art.kind === 'review' &&
+        art.freshness === 'fresh' &&
+        art.stage !== 'plan_review' &&
+        art.l2Detail.reviewPhase !== 'plan_review',
     )
     if (!carried) return null
     const originArchetype = this.resolveRoleArchetype(carried.originRoleId)
@@ -4158,6 +4447,710 @@ export class WorkLifecycleReactor {
       }
     }
     return carried
+  }
+
+  /**
+   * Resolve the primary non-audit top-level session bound to a Work, strictly
+   * excluding independent `reviewer` / `audit:reviewer:*` sessions so permanent
+   * review session bindings never hijack the primary execution/planning session.
+   */
+  resolvePrimaryNonAuditWorkSessionId(kernel: WorkKernel, workId: WorkId): string | null {
+    const boundSids = kernel.getWorkSessions(workId)
+    if (boundSids.length === 0) return null
+    const auditRuns = kernel.listRuns({ workId, kind: 'audit', limit: 50 })
+    const auditSessionIds = new Set<string>()
+    for (const run of auditRuns) {
+      if (run.executorId.startsWith('audit:reviewer:')) {
+        const sid = run.executorId.slice('audit:reviewer:'.length).trim()
+        if (sid) auditSessionIds.add(sid)
+      }
+    }
+    const nonAuditSids = boundSids.filter((sid) => {
+      if (auditSessionIds.has(sid)) return false
+      const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+      if (policy?.origin === 'subagent' || policy?.origin === 'sidecar') return false
+      const arch = this.resolveRoleArchetype(policy?.roleId)
+      if (policy?.roleId === 'reviewer' || arch === 'reviewer') return false
+      return true
+    })
+    if (nonAuditSids.length === 0) return null
+    if (this.options.resolvePrimarySessionId) {
+      const resolved = this.options.resolvePrimarySessionId(nonAuditSids)
+      if (resolved) return resolved
+    }
+    return nonAuditSids[0] ?? null
+  }
+
+  /**
+   * Compute a deterministic SHA-256 snapshot key for a Work's planning spec
+   * (`livingSpec` + `acceptance` + `expectedOutputs` + fresh `spec` artifact hashes).
+   */
+  computeSpecSnapshotKey(kernel: WorkKernel, work: Work): string {
+    const freshSpecArts = kernel.listArtifacts({
+      workId: work.id,
+      kinds: ['spec'],
+      freshness: 'fresh',
+      limit: 50,
+    })
+    const payload = JSON.stringify({
+      livingSpec: work.livingSpec,
+      acceptance: work.acceptance,
+      expectedOutputs: work.expectedOutputs,
+      specs: freshSpecArts.map((a) => `${a.id}:${a.contentHash}`).sort(),
+    })
+    return `spec:${createHash('sha256').update(payload, 'utf8').digest('hex')}`
+  }
+
+  private async selectPlannerSessionForSpecRework(
+    kernel: WorkKernel,
+    work: Work,
+  ): Promise<string | null> {
+    const activeSubs = kernel.listSubscriptions({
+      workId: work.id,
+      channelId: METIS_SESSION_CHANNEL_ID,
+      activeOnly: true,
+    })
+    const latestPlanRun =
+      kernel
+        .listRuns({ workId: work.id, kind: 'execute', limit: 20 })
+        .find(
+          (r) =>
+            !r.executorId.startsWith('delegation:') &&
+            !r.executorId.startsWith('audit:reviewer:') &&
+            (r.stage === 'shaping' || r.stage === 'plan_review'),
+        ) ?? null
+    const preferredSessionId = resolveWorkerSessionIdForRun(latestPlanRun)
+    const rankSub = (sid: string): number => {
+      if (preferredSessionId && sid === preferredSessionId) return 0
+      const roleId = this.options.sessionPolicyRegistry?.getSessionBinding(sid)?.roleId
+      const arch = this.resolveRoleArchetype(roleId)
+      if (roleId === 'planner' || arch === 'planner') return 1
+      return 2
+    }
+    const orderedSubs = [...activeSubs].sort(
+      (a, b) => rankSub(a.threadKey.trim()) - rankSub(b.threadKey.trim()),
+    )
+    for (const sub of orderedSubs) {
+      const sid = sub.threadKey.trim()
+      if (!sid) continue
+      const binding = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+      if (
+        binding?.origin === 'subagent' ||
+        binding?.origin === 'sidecar' ||
+        Boolean(binding?.parentSessionId) ||
+        binding?.subagentMode === 'one-shot'
+      ) {
+        continue
+      }
+      const arch = this.resolveRoleArchetype(binding?.roleId)
+      if (binding?.roleId === 'reviewer' || arch === 'reviewer') continue
+      if (sub.runId) {
+        const subRun = kernel.getRun(sub.runId)
+        if (subRun && (subRun.kind === 'audit' || subRun.executorId.startsWith('delegation:'))) {
+          continue
+        }
+      }
+      const summary = await this.inspectSessionSummary(sid)
+      if (
+        summary?.archived ||
+        summary?.origin === 'subagent' ||
+        summary?.origin === 'sidecar' ||
+        Boolean(summary?.parentSessionId) ||
+        summary?.subagentMode === 'one-shot'
+      ) {
+        continue
+      }
+      if (summary?.roleId === 'reviewer' || this.resolveRoleArchetype(summary?.roleId) === 'reviewer') {
+        continue
+      }
+      return sid
+    }
+    return null
+  }
+
+  /**
+   * Cancel any in-flight `audit` Runs for `workId` (releasing read-only leases and
+   * signalling `hostRuntime.cancelSession` best-effort).
+   */
+  async cancelRunningAuditRunsForWork(
+    kernel: WorkKernel,
+    workId: WorkId,
+    reason: string,
+  ): Promise<number> {
+    const runningAudits = kernel.listRuns({
+      workId,
+      kind: 'audit',
+      statuses: ['running', 'queued'],
+      limit: 10,
+    })
+    let cancelled = 0
+    for (const auditRun of runningAudits) {
+      const meta = this.auditMetaByRunId.get(auditRun.id)
+      this.auditMetaByRunId.delete(auditRun.id)
+      this.pruneSettledRunTracking(auditRun.id)
+      const auditSid =
+        meta?.sessionId ??
+        (auditRun.executorId.startsWith('audit:reviewer:')
+          ? auditRun.executorId.slice('audit:reviewer:'.length).trim()
+          : '')
+      if (auditSid && typeof this.options.hostRuntime?.cancelSession === 'function') {
+        await this.options.hostRuntime.cancelSession({ sessionId: auditSid }).catch(() => {})
+      }
+      try {
+        kernel.updateRun(auditRun.id, {
+          status: 'cancelled',
+          stopReason: 'user_paused',
+          stage: auditRun.stage ?? 'plan_review',
+          summary: `Cancelled (${reason})`,
+        })
+        cancelled += 1
+      } catch {
+        // Best-effort run cancel.
+      }
+      const leaseToRelease = meta?.leaseId ?? auditRun.leaseId
+      if (leaseToRelease) {
+        try {
+          kernel.releaseLease(leaseToRelease as never, {
+            actor: 'system:reactor',
+            metadata: { reason },
+          })
+        } catch {
+          // Best-effort lease release.
+        }
+      }
+      if (auditSid) {
+        this.pruneSessionTracking(auditSid)
+      }
+    }
+    return cancelled
+  }
+
+  /**
+   * Human preemption hook (D1 / Hard Invariant 4): when the human sends a prompt
+   * into a bound non-reviewer session while the Work is in `plan_review`, cancel
+   * any running spec audit and atomically return the Work to `shaping` with
+   * `specAutoReworkCount: 0` so the human & planner realign before re-submitting.
+   */
+  async onHumanPromptInWorkSession(
+    sessionId: string,
+    workId: WorkId,
+    roleId?: string | null,
+  ): Promise<void> {
+    if (this.disposed) return
+    const kernel = this.resolveOpenKernelPassive()
+    if (!kernel) return
+    const work = kernel.getWork(workId)
+    if (!work || work.status !== 'plan_review') return
+
+    const effectiveRoleId =
+      roleId ?? this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)?.roleId ?? null
+    const archetype = this.resolveRoleArchetype(effectiveRoleId)
+    if (effectiveRoleId === 'reviewer' || archetype === 'reviewer') return
+    const isAuditSession = kernel
+      .listRuns({ workId, kind: 'audit', limit: 30 })
+      .some((r) => r.executorId === `audit:reviewer:${sessionId}`)
+    if (isAuditSession) return
+
+    await this.cancelRunningAuditRunsForWork(kernel, work.id, 'human_resumed_shaping')
+
+    const updatedWork = kernel.store.transaction(() => {
+      const latest = kernel.getWork(work.id)
+      if (!latest || latest.status !== 'plan_review') return latest
+      kernel.updateWork(latest.id, {
+        mergeTraits: {
+          specAutoReworkCount: 0,
+          discussing: false,
+        },
+        actor: 'human',
+      })
+      return kernel.transitionWork(latest.id, 'shaping', {
+        reason: 'human_resumed_shaping',
+        actor: 'human',
+      }).work
+    })
+    if (!updatedWork) return
+
+    const live: WorkLiveExecutionDto = {
+      state: 'discussing',
+      runId: null,
+      sessionId,
+      roleId: effectiveRoleId,
+      stage: 'shaping',
+      stopReason: null,
+      summary: '你已重新介入规划讨论，待重新对齐后再次提交方案评审',
+      updatedAt: this.clock.nowIso(),
+    }
+    this.setLiveExecution(updatedWork.id, live)
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      workId: updatedWork.id,
+      sessionId,
+      projectKey: updatedWork.projectKey,
+      work: updatedWork,
+      payload: { reason: 'human_resumed_shaping', liveExecution: live },
+    })
+    this.options.eventBus.publish({
+      kind: 'decision_queue_updated',
+      workId: updatedWork.id,
+      sessionId,
+      projectKey: updatedWork.projectKey,
+      payload: { reason: 'human_resumed_shaping', liveExecution: live },
+    })
+  }
+
+  /**
+   * Evaluate a Work that has entered `'plan_review'` (D1 three-party loop):
+   * 1. Reuses matching fresh `stage === 'plan_review'` review artifact for the current spec snapshot.
+   * 2. Launches independent read-only `reviewer` spec audit if none matches (`state: 'auditing'`).
+   * 3. On `approved`: parks in `plan_review (awaiting_human)` for explicit human sign-off (NEVER auto-enters `ready`).
+   * 4. On `ambiguous`: returns immediately to `shaping (needs_input)` with `specAutoReworkCount: 0`.
+   * 5. On `changes_requested`: triggers up to `maxSpecAutoRework` (2) in-place `planner` spec polish rounds in `plan_review`, else parks in `plan_review (awaiting_human)`.
+   */
+  async evaluateWorkInPlanReview(
+    kernel: WorkKernel,
+    workId: WorkId,
+    latestPlannerRunId: RunId | null = null,
+  ): Promise<void> {
+    if (this.disposed) return
+    const work = kernel.getWork(workId)
+    if (!work || work.status !== 'plan_review') return
+
+    const resolvedPlannerRun =
+      (latestPlannerRunId ? kernel.getRun(latestPlannerRunId) : null) ??
+      kernel
+        .listRuns({ workId, kind: 'execute', limit: 20 })
+        .find((r) => !r.executorId.startsWith('delegation:')) ??
+      null
+    const resolvedPlannerRunId = resolvedPlannerRun?.id ?? latestPlannerRunId ?? null
+    const plannerSessionId =
+      resolveWorkerSessionIdForRun(resolvedPlannerRun) ??
+      this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id)
+    const specSnapshotKey = this.computeSpecSnapshotKey(kernel, work)
+
+    const existingReviews = kernel.listArtifacts({
+      workId,
+      kinds: ['review'],
+      freshness: 'fresh',
+      limit: 20,
+    })
+    const matchingReview =
+      existingReviews.find((art) =>
+        isValidIndependentMachineReview(art, {
+          resolvedExecRunId: resolvedPlannerRunId,
+          workerSessionId: plannerSessionId,
+          snapshotKey: specSnapshotKey,
+          expectedStage: 'plan_review',
+          resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
+        }),
+      ) ?? null
+
+    if (matchingReview) {
+      const rawStoredVerdict =
+        typeof matchingReview.l2Detail.verdict === 'string'
+          ? matchingReview.l2Detail.verdict.trim().toLowerCase()
+          : ''
+      const verdict: ParsedReviewVerdict =
+        rawStoredVerdict === 'approved' || rawStoredVerdict === 'okay'
+          ? 'approved'
+          : rawStoredVerdict === 'changes_requested' || rawStoredVerdict === 'rejected'
+            ? 'changes_requested'
+            : rawStoredVerdict === 'ambiguous'
+              ? 'ambiguous'
+              : parseReviewVerdict(matchingReview.l1Summary)
+
+      const specReworkCount =
+        typeof work.traits.specAutoReworkCount === 'number' &&
+        Number.isFinite(work.traits.specAutoReworkCount)
+          ? work.traits.specAutoReworkCount
+          : 0
+      const updatedWithTrait = kernel.updateWork(work.id, {
+        mergeTraits: {
+          specReview: {
+            round: specReworkCount,
+            maxRounds: this.maxSpecAutoRework,
+            lastSnapshotKey: specSnapshotKey,
+            lastVerdict: verdict,
+            lastReviewArtifactId: matchingReview.id,
+            updatedAt: this.clock.nowIso(),
+          },
+        },
+        actor: 'system:reviewer',
+      })
+
+      if (verdict === 'changes_requested') {
+        await this.handleSpecReviewChangesRequested(
+          kernel,
+          updatedWithTrait,
+          matchingReview,
+          specSnapshotKey,
+        )
+        return
+      }
+
+      if (verdict === 'ambiguous') {
+        const returnedWork = kernel.store.transaction(() => {
+          kernel.updateWork(updatedWithTrait.id, {
+            mergeTraits: { specAutoReworkCount: 0, discussing: true },
+            actor: 'system:reviewer',
+          })
+          return kernel.transitionWork(updatedWithTrait.id, 'shaping', {
+            reason: 'spec_review_ambiguous',
+            actor: 'system:reviewer',
+          }).work
+        })
+        const live: WorkLiveExecutionDto = {
+          state: 'needs_input',
+          runId: matchingReview.runId ?? resolvedPlannerRunId,
+          sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, returnedWork.id),
+          roleId: 'reviewer',
+          stage: 'shaping',
+          stopReason: 'needs_input',
+          summary: matchingReview.l1Summary || '规格存在设计取舍分歧，请与规划师确认',
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(returnedWork.id, live)
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: returnedWork.id,
+          projectKey: returnedWork.projectKey,
+          work: returnedWork,
+          payload: {
+            reason: 'spec_review_ambiguous',
+            reviewArtifactId: matchingReview.id,
+            liveExecution: live,
+          },
+        })
+        this.options.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: returnedWork.id,
+          projectKey: returnedWork.projectKey,
+          payload: {
+            reason: 'spec_review_ambiguous',
+            reviewArtifactId: matchingReview.id,
+            liveExecution: live,
+          },
+        })
+        return
+      }
+
+      // verdict === 'approved' -> park in plan_review (awaiting_human); NEVER auto-enter ready!
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: matchingReview.runId ?? resolvedPlannerRunId,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, updatedWithTrait.id),
+        roleId: 'reviewer',
+        stage: 'plan_review',
+        stopReason: 'ready_for_review',
+        summary: '规格审查已通过，等待你批准定稿进入就绪',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWithTrait.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: updatedWithTrait.id,
+        projectKey: updatedWithTrait.projectKey,
+        work: updatedWithTrait,
+        payload: {
+          reason: 'spec_review_approved_awaiting_human',
+          reviewArtifactId: matchingReview.id,
+          liveExecution: live,
+        },
+      })
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: updatedWithTrait.id,
+        projectKey: updatedWithTrait.projectKey,
+        payload: {
+          reason: 'spec_review_approved_awaiting_human',
+          reviewArtifactId: matchingReview.id,
+          liveExecution: live,
+        },
+      })
+      return
+    }
+
+    if (!this.autoReviewEnabled || !this.options.hostRuntime || this.drainPaused) {
+      if (this.drainPaused && this.autoReviewEnabled && this.options.hostRuntime) {
+        this.markDeferredReviewEvalForDrain(kernel, work)
+        return
+      }
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: resolvedPlannerRunId,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
+        roleId: null,
+        stage: 'plan_review',
+        stopReason: 'ready_for_review',
+        summary: '方案已提交评审，等待你审阅批准进入就绪',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: work.id,
+        projectKey: work.projectKey,
+        work,
+        payload: { reason: 'plan_review_awaiting_human', liveExecution: live },
+      })
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: work.id,
+        projectKey: work.projectKey,
+        payload: { reason: 'plan_review_awaiting_human', liveExecution: live },
+      })
+      return
+    }
+
+    if (this.auditLaunchInFlight.has(workId)) return
+    const runningAudit = kernel.listRuns({
+      workId,
+      kind: 'audit',
+      statuses: ['running', 'queued'],
+      limit: 5,
+    })
+    if (runningAudit.length > 0) return
+
+    this.auditLaunchInFlight.add(workId)
+    try {
+      await this.launchIndependentReviewerAudit(kernel, work, resolvedPlannerRunId, specSnapshotKey, {
+        reviewStage: 'plan_review',
+      })
+    } finally {
+      this.auditLaunchInFlight.delete(workId)
+    }
+  }
+
+  private async handleSpecReviewChangesRequested(
+    kernel: WorkKernel,
+    work: Work,
+    reviewArtifact: Artifact,
+    specSnapshotKey: string,
+  ): Promise<void> {
+    const specReworkCount =
+      typeof work.traits.specAutoReworkCount === 'number' &&
+      Number.isFinite(work.traits.specAutoReworkCount)
+        ? work.traits.specAutoReworkCount
+        : 0
+
+    const plannerSessionId =
+      specReworkCount < this.maxSpecAutoRework && work.autonomy !== 'off' && this.options.hostRuntime
+        ? await this.selectPlannerSessionForSpecRework(kernel, work)
+        : null
+
+    if (
+      specReworkCount >= this.maxSpecAutoRework ||
+      work.autonomy === 'off' ||
+      !plannerSessionId ||
+      !this.options.hostRuntime
+    ) {
+      const hitCap = specReworkCount >= this.maxSpecAutoRework
+      kernel.appendEvent({
+        workId: work.id,
+        actor: 'system:reviewer',
+        type: 'friction.recorded',
+        payload: {
+          category: hitCap ? 'spec_auto_rework_limit_reached' : 'spec_auto_rework_awaiting_human',
+          reason: hitCap
+            ? `规格自动修补已达上限 (${this.maxSpecAutoRework})，停留在方案评审等待人类裁决`
+            : '规格审查发现修改项，等待人类裁决',
+          specAutoReworkCount: specReworkCount,
+          reviewArtifactId: reviewArtifact.id,
+        },
+      })
+      const live: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: reviewArtifact.runId,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
+        roleId: 'reviewer',
+        stage: 'plan_review',
+        stopReason: 'ready_for_review',
+        summary: hitCap
+          ? `规格修补已达上限 (${this.maxSpecAutoRework}/${this.maxSpecAutoRework})，请审阅分歧后裁决`
+          : reviewArtifact.l1Summary || '规格审查发现需修改项，请人工处理',
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(work.id, live)
+      this.options.eventBus.publish({
+        kind: 'work_upserted',
+        workId: work.id,
+        projectKey: work.projectKey,
+        work,
+        payload: {
+          reason: hitCap ? 'spec_auto_rework_limit_reached' : 'spec_review_changes_awaiting_human',
+          reviewArtifactId: reviewArtifact.id,
+          liveExecution: live,
+        },
+      })
+      this.options.eventBus.publish({
+        kind: 'decision_queue_updated',
+        workId: work.id,
+        projectKey: work.projectKey,
+        payload: {
+          reason: hitCap ? 'spec_auto_rework_limit_reached' : 'spec_review_changes_awaiting_human',
+          reviewArtifactId: reviewArtifact.id,
+          liveExecution: live,
+        },
+      })
+      return
+    }
+
+    if (this.drainPaused) {
+      this.markDeferredReviewEvalForDrain(kernel, work)
+      return
+    }
+
+    const parsedBrief = parseWorkArtifactL2Envelope(reviewArtifact.l2Detail)
+    const findings =
+      isReviewBriefEnvelope(parsedBrief) && parsedBrief.findings.length > 0
+        ? parsedBrief.findings
+            .map((f) => {
+              const loc = f.location ? ` (${f.location})` : ''
+              const violated = f.violatedRef ? ` [${f.violatedRef}]` : ''
+              const fix = f.fix ? ` -> ${f.fix}` : ''
+              return `[${f.severity.toUpperCase()}]${violated}${loc} ${f.title}: ${f.scenario}${fix}`
+            })
+            .join('\n')
+        : typeof reviewArtifact.l2Detail.findings === 'string' &&
+            reviewArtifact.l2Detail.findings.trim()
+          ? reviewArtifact.l2Detail.findings.trim()
+          : reviewArtifact.l1Summary
+
+    const nextRound = specReworkCount + 1
+    // Stay in `plan_review` (NO bouncing back to `shaping` for pure technical fixes!)
+    const updatedWork = kernel.updateWork(work.id, {
+      mergeTraits: {
+        specAutoReworkCount: nextRound,
+        shapingPreGateNudgeCount: 0,
+        specReview: {
+          round: nextRound,
+          maxRounds: this.maxSpecAutoRework,
+          lastSnapshotKey: specSnapshotKey,
+          lastVerdict: 'changes_requested',
+          lastReviewArtifactId: reviewArtifact.id,
+          updatedAt: this.clock.nowIso(),
+        },
+      },
+      actor: 'system:reviewer',
+    })
+
+    const polishRun = kernel.startRun({
+      workId: updatedWork.id,
+      kind: 'execute',
+      executorId: `session:${plannerSessionId}`,
+      status: 'running',
+      leaseId: null,
+      stage: 'plan_review',
+      summary: `spec_auto_rework:${nextRound}/${this.maxSpecAutoRework}`,
+    })
+    kernel.bindSessionToWork(plannerSessionId, updatedWork.id, {
+      runId: polishRun.id,
+      mode: 'direct',
+      actor: 'system:reviewer',
+    })
+
+    const findingLines = findings
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .slice(0, 6)
+
+    try {
+      if (typeof this.options.hostRuntime.sendSystemExecutionTurn === 'function') {
+        await this.options.hostRuntime.sendSystemExecutionTurn(plannerSessionId, {
+          kind: 'review_feedback',
+          workId: updatedWork.id,
+          fromStage: 'plan_review',
+          transitionReason: `spec_auto_rework:${nextRound}/${this.maxSpecAutoRework}`,
+          reviewFeedback: {
+            round: nextRound,
+            maxRounds: this.maxSpecAutoRework,
+            reviewArtifactId: reviewArtifact.id,
+            verdict: 'changes_requested',
+            summary: reviewArtifact.l1Summary || findings.slice(0, 180),
+            findings: findingLines,
+          },
+          noticeLabel: `规格审查反馈 (${nextRound}/${this.maxSpecAutoRework})`,
+          noticeDetail: reviewArtifact.l1Summary || '独立审查发现规格需修补项',
+        })
+      } else {
+        await this.options.hostRuntime.sendPrompt({
+          sessionId: plannerSessionId,
+          text: `独立 reviewer 对架构规格提出了修改意见（第 ${nextRound}/${this.maxSpecAutoRework} 轮技术修补）。若为纯客观技术硬伤且不改变已与用户谈妥的需求共识，请原地更新规格并再次调用 work_signal(op="stage_ready", targetStage="plan_review")；若触及已谈妥的需求/交互共识，严禁私自改共识，请调用 work_signal(op="needs_input", summary=...) 拉回用户讨论：\n\n${findings}`,
+          mode: 'send',
+        })
+      }
+    } catch (polishErr) {
+      const errMsg = polishErr instanceof Error ? polishErr.message : String(polishErr)
+      const failSummary = `规格自动修补派发失败，转为人工评审：${errMsg.slice(0, 200)}`
+      kernel.store.transaction(() => {
+        kernel.updateRun(polishRun.id, {
+          status: 'failed',
+          stopReason: 'error',
+          stage: 'plan_review',
+          summary: failSummary,
+        })
+        kernel.updateWork(updatedWork.id, {
+          mergeTraits: { specAutoReworkCount: specReworkCount },
+          actor: 'system:reviewer',
+        })
+      })
+      this.pruneSettledRunTracking(polishRun.id)
+      const failLive: WorkLiveExecutionDto = {
+        state: 'awaiting_human',
+        runId: polishRun.id,
+        sessionId: plannerSessionId,
+        roleId: 'reviewer',
+        stage: 'plan_review',
+        stopReason: 'error',
+        summary: failSummary,
+        updatedAt: this.clock.nowIso(),
+      }
+      this.setLiveExecution(updatedWork.id, failLive)
+      this.publishRunAndWork(
+        kernel.requireWork(updatedWork.id),
+        polishRun.id,
+        plannerSessionId,
+        'failed',
+        'error',
+        failLive,
+        true,
+      )
+      return
+    }
+
+    const live: WorkLiveExecutionDto = {
+      state: 'running',
+      runId: polishRun.id,
+      sessionId: plannerSessionId,
+      roleId: 'planner',
+      stage: 'plan_review',
+      stopReason: null,
+      summary: `planner 正在根据审查意见修补规格 (${nextRound}/${this.maxSpecAutoRework})`,
+      updatedAt: this.clock.nowIso(),
+    }
+    this.setLiveExecution(updatedWork.id, live)
+    this.options.eventBus.publish({
+      kind: 'run_updated',
+      workId: updatedWork.id,
+      runId: polishRun.id,
+      sessionId: plannerSessionId,
+      projectKey: updatedWork.projectKey,
+      payload: { status: 'running', liveExecution: live },
+    })
+    this.options.eventBus.publish({
+      kind: 'work_upserted',
+      workId: updatedWork.id,
+      runId: polishRun.id,
+      sessionId: plannerSessionId,
+      projectKey: updatedWork.projectKey,
+      work: updatedWork,
+      payload: {
+        reason: 'spec_auto_rework_triggered',
+        specAutoReworkCount: nextRound,
+        reviewArtifactId: reviewArtifact.id,
+        liveExecution: live,
+      },
+    })
   }
 
   /**
@@ -4243,7 +5236,7 @@ export class WorkLifecycleReactor {
         const live: WorkLiveExecutionDto = {
           state: 'awaiting_human',
           runId: resolvedExecRunId,
-          sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+          sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
           roleId: 'reviewer',
           stage: 'review',
           stopReason: 'ready_for_review',
@@ -4280,7 +5273,7 @@ export class WorkLifecycleReactor {
         const live: WorkLiveExecutionDto = {
           state: 'awaiting_human',
           runId: resolvedExecRunId,
-          sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+          sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
           roleId: 'reviewer',
           stage: 'review',
           stopReason: 'ready_for_review',
@@ -4455,7 +5448,7 @@ export class WorkLifecycleReactor {
       const live: WorkLiveExecutionDto = {
         state: 'awaiting_human',
         runId: resolvedExecRunId,
-        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
         roleId: null,
         stage: 'review',
         stopReason: 'ready_for_review',
@@ -4520,14 +5513,16 @@ export class WorkLifecycleReactor {
     work: Work,
     reviewedRunId: RunId | null,
     snapshotKey: string,
+    opts: { readonly reviewStage?: 'plan_review' | 'review' } = {},
   ): Promise<boolean> {
     const hostRuntime = this.options.hostRuntime
     if (!hostRuntime) return false
 
+    const reviewStage: 'plan_review' | 'review' = opts.reviewStage ?? 'review'
+    const isPlanReview = reviewStage === 'plan_review'
     const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
     let leaseId: string | null = null
-    let auditCwd = this.options.fallbackCwd ?? process.cwd()
-
+    let auditCwd: string
     if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
       const acquired = await this.options.leaseCoordinator.acquireLeaseForRun({
         kernel,
@@ -4538,6 +5533,12 @@ export class WorkLifecycleReactor {
       })
       leaseId = acquired.lease.id
       auditCwd = acquired.lease.checkoutPath || mount.rootPath
+    } else if (kernel.store.dataDir !== ':memory:') {
+      const scratchDir = join(kernel.store.dataDir, 'scratch')
+      mkdirSync(scratchDir, { recursive: true })
+      auditCwd = scratchDir
+    } else {
+      auditCwd = this.options.fallbackCwd ?? process.cwd()
     }
 
     let createdSessionId: string | null = null
@@ -4546,20 +5547,39 @@ export class WorkLifecycleReactor {
       const created = await hostRuntime.createSession({
         cwd: auditCwd,
         roleId: 'reviewer',
-        title: `[审查] ${work.title}`,
+        title: isPlanReview ? `[审查] 规格评审 · ${work.title}` : `[审查] ${work.title}`,
         workId: work.id,
       })
       createdSessionId = created.sessionId
 
+      let supersededReason: string | null = null
       auditRun = kernel.store.transaction(() => {
+        const latestWork = kernel.getWork(work.id)
+        if (!latestWork || latestWork.status !== reviewStage) {
+          supersededReason = `status_drifted:${latestWork?.status ?? 'missing'}`
+          return null
+        }
+        if (isPlanReview && this.computeSpecSnapshotKey(kernel, latestWork) !== snapshotKey) {
+          supersededReason = 'spec_snapshot_drifted'
+          return null
+        }
+        const concurrentAudit = kernel
+          .listRuns({ workId: work.id, kind: 'audit', statuses: ['running'], limit: 5 })
+          .some((r) => (r.stage ?? 'review') === reviewStage)
+        if (concurrentAudit) {
+          supersededReason = 'concurrent_audit_exists'
+          return null
+        }
         const started = kernel.startRun({
           workId: work.id,
           kind: 'audit',
           executorId: `audit:reviewer:${createdSessionId!}`,
           status: 'running',
           leaseId: leaseId as never,
-          stage: 'review',
-          summary: 'Independent read-only machine review',
+          stage: reviewStage,
+          summary: isPlanReview
+            ? 'Independent read-only spec review'
+            : 'Independent read-only machine review',
         })
         kernel.bindSessionToWork(createdSessionId!, work.id, {
           runId: started.id,
@@ -4569,12 +5589,43 @@ export class WorkLifecycleReactor {
         return started
       })
 
+      if (!auditRun) {
+        if (leaseId) {
+          try {
+            kernel.releaseLease(leaseId as never, {
+              actor: 'system:reviewer',
+              metadata: { reason: supersededReason ?? 'audit_launch_superseded' },
+            })
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+        if (createdSessionId) {
+          try {
+            kernel.unbindSessionFromWork(createdSessionId, { actor: 'system:reviewer' })
+          } catch {
+            // Best-effort cleanup of session subscription created during createSession.
+          }
+          if (typeof hostRuntime.cancelSession === 'function') {
+            await hostRuntime.cancelSession({ sessionId: createdSessionId }).catch(() => {})
+          }
+          if (typeof hostRuntime.archiveSession === 'function') {
+            await hostRuntime
+              .archiveSession({ sessionId: createdSessionId, stopActivity: true })
+              .catch(() => {})
+          }
+          this.pruneSessionTracking(createdSessionId)
+        }
+        return false
+      }
+
       this.auditMetaByRunId.set(auditRun.id, {
         workId: work.id,
         reviewedRunId,
         snapshotKey,
         leaseId,
         sessionId: createdSessionId,
+        reviewStage,
       })
 
       const live: WorkLiveExecutionDto = {
@@ -4582,9 +5633,11 @@ export class WorkLifecycleReactor {
         runId: auditRun.id,
         sessionId: createdSessionId,
         roleId: 'reviewer',
-        stage: 'review',
+        stage: reviewStage,
         stopReason: null,
-        summary: '独立只读 reviewer 正在审查产出',
+        summary: isPlanReview
+          ? '独立 reviewer 正在审查架构规格'
+          : '独立只读 reviewer 正在审查产出',
         updatedAt: this.clock.nowIso(),
       }
       this.setLiveExecution(work.id, live)
@@ -4594,22 +5647,30 @@ export class WorkLifecycleReactor {
         runId: auditRun.id,
         sessionId: createdSessionId,
         projectKey: work.projectKey,
-        payload: { status: 'running', kind: 'audit', liveExecution: live },
+        payload: { status: 'running', kind: 'audit', reviewStage, liveExecution: live },
       })
 
       if (typeof hostRuntime.sendSystemExecutionTurn === 'function') {
         await hostRuntime.sendSystemExecutionTurn(createdSessionId, {
           kind: 'work_snapshot',
           workId: work.id,
-          noticeLabel: '独立验收',
-          noticeDetail: `独立只读审查事项 ${work.id}`,
+          noticeLabel: isPlanReview ? '独立规格审查' : '独立验收',
+          noticeDetail: isPlanReview
+            ? `独立只读审查事项 ${work.id} 架构规格`
+            : `独立只读审查事项 ${work.id}`,
         })
       } else {
-        const prompt = [
-          `请以独立只读审查者（reviewer）身份审查事项 ${work.id}「${work.title}」的当前产出与变更。`,
-          '检查正确性、边界条件、验收标准与证据完整性。',
-          '请调用 work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...) 提交结构化结论。',
-        ].join('\n')
+        const prompt = isPlanReview
+          ? [
+              `请以独立只读审查者（reviewer）身份盲审事项 ${work.id}「${work.title}」的架构规格。`,
+              '调用 work_recall 读取完整 L3 规格，核对真实代码文件路径/符号、ADR 边界、数据库迁移与并发安全性、故障模式及验证命令可执行性。',
+              '客观技术硬伤请提交 verdict="changes_requested"，涉及产品取舍分歧请提交 verdict="ambiguous"，可执行定稿请提交 verdict="approved"，统一调用 work_signal(op="report_artifact", artifactKind="review", verdict=..., summary=..., l2={envelopeKind:"review_brief_v2",...})。',
+            ].join('\n')
+          : [
+              `请以独立只读审查者（reviewer）身份审查事项 ${work.id}「${work.title}」的当前产出与变更。`,
+              '检查正确性、边界条件、验收标准与证据完整性。',
+              '请调用 work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=...) 提交结构化结论。',
+            ].join('\n')
         await hostRuntime.sendPrompt({
           sessionId: createdSessionId,
           text: prompt,
@@ -4626,7 +5687,7 @@ export class WorkLifecycleReactor {
           kernel.updateRun(auditRun.id, {
             status: 'failed',
             stopReason: 'error',
-            stage: 'review',
+            stage: reviewStage,
             summary: `audit_launch_failed: ${errMsg.slice(0, 240)}`,
           })
         } catch {
@@ -4656,17 +5717,22 @@ export class WorkLifecycleReactor {
         }
         this.pruneSessionTracking(createdSessionId)
       }
+      const latestAfterError = kernel.getWork(work.id)
       const live: WorkLiveExecutionDto = {
         state: 'awaiting_human',
         runId: auditRun?.id ?? reviewedRunId,
-        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
         roleId: 'reviewer',
-        stage: 'review',
+        stage: reviewStage,
         stopReason: 'error',
-        summary: `自动审查启动失败，已转为人工验收：${errMsg.slice(0, 200)}`,
+        summary: isPlanReview
+          ? `自动规格审查启动失败，已转为人工评审定稿：${errMsg.slice(0, 200)}`
+          : `自动审查启动失败，已转为人工验收：${errMsg.slice(0, 200)}`,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(work.id, live)
+      if (latestAfterError && latestAfterError.status === reviewStage) {
+        this.setLiveExecution(work.id, live)
+      }
       if (auditRun) {
         this.options.eventBus.publish({
           kind: 'run_updated',
@@ -4674,7 +5740,21 @@ export class WorkLifecycleReactor {
           runId: auditRun.id,
           sessionId: createdSessionId,
           projectKey: work.projectKey,
-          payload: { status: 'failed', kind: 'audit', stopReason: 'error', liveExecution: live },
+          payload: {
+            status: 'failed',
+            kind: 'audit',
+            reviewStage,
+            stopReason: 'error',
+            liveExecution: live,
+          },
+        })
+      }
+      if (isPlanReview) {
+        this.options.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: work.id,
+          projectKey: work.projectKey,
+          payload: { reason: 'spec_audit_launch_failed', liveExecution: live },
         })
       }
       return false
@@ -4760,6 +5840,14 @@ export class WorkLifecycleReactor {
           ? '独立机器审查发现需修改项'
           : '独立机器审查结论待人工复核')
 
+    const reviewStage: 'plan_review' | 'review' =
+      meta?.reviewStage ??
+      (auditRun.stage === 'plan_review' || work.status === 'plan_review'
+        ? 'plan_review'
+        : 'review')
+    const isPlanReview = reviewStage === 'plan_review'
+    const reviewPhase = isPlanReview ? 'plan_review' : 'delivery_review'
+
     const reviewedRunId =
       meta?.reviewedRunId ??
       kernel
@@ -4774,12 +5862,16 @@ export class WorkLifecycleReactor {
         : null) ??
       null
     const snapshotKey =
-      meta?.snapshotKey ?? this.computeReviewSnapshotKey(kernel, work.id, reviewedRunId)
+      meta?.snapshotKey ??
+      (isPlanReview
+        ? this.computeSpecSnapshotKey(kernel, work)
+        : this.computeReviewSnapshotKey(kernel, work.id, reviewedRunId))
 
     const mergedL2Detail: Record<string, unknown> = reportedReviewBrief
       ? {
           ...reportedArtifact!.l2Detail,
           envelopeKind: reportedReviewBrief.envelopeKind,
+          reviewPhase,
           verdict,
           snapshotKey,
           reviewedRunId,
@@ -4787,6 +5879,7 @@ export class WorkLifecycleReactor {
         }
       : {
           ...(reportedArtifact?.l2Detail ?? {}),
+          reviewPhase,
           verdict,
           snapshotKey,
           reviewedRunId,
@@ -4800,15 +5893,21 @@ export class WorkLifecycleReactor {
       kind: 'review',
       title:
         reportedArtifact?.title?.trim() ||
-        (verdict === 'approved'
-          ? '机器审查报告：通过'
-          : verdict === 'changes_requested'
-            ? '机器审查报告：需返工'
-            : '机器审查报告：需人工复核'),
+        (isPlanReview
+          ? verdict === 'approved'
+            ? '规格审查报告：通过'
+            : verdict === 'changes_requested'
+              ? '规格审查报告：需修补'
+              : '规格审查报告：需人工澄清'
+          : verdict === 'approved'
+            ? '机器审查报告：通过'
+            : verdict === 'changes_requested'
+              ? '机器审查报告：需返工'
+              : '机器审查报告：需人工复核'),
       content: reportedContent || assistantText || rawSummaryText,
       l1Summary: normalizedL1Summary,
       l2Detail: mergedL2Detail,
-      stage: 'review',
+      stage: reviewStage,
       originRoleId: 'reviewer',
       mimeType: 'text/markdown',
       encoding: 'utf8',
@@ -4826,8 +5925,8 @@ export class WorkLifecycleReactor {
     kernel.updateRun(auditRun.id, {
       status: 'completed',
       stopReason: 'completed',
-      stage: 'review',
-      summary: `review:${verdict}`,
+      stage: reviewStage,
+      summary: `${reviewStage}:${verdict}`,
     })
 
     const leaseToRelease = meta?.leaseId ?? auditRun.leaseId
@@ -4842,12 +5941,8 @@ export class WorkLifecycleReactor {
       }
     }
 
-    // Unbind ephemeral audit session so primary bound session remains primary, and prune tracking maps.
-    try {
-      kernel.unbindSessionFromWork(sessionId, { actor: 'system:reviewer' })
-    } catch {
-      // Best-effort unbind.
-    }
+    // D2: Keep reviewer session permanently bound to its Work (`mode: 'ask_only'`) so it
+    // never leaks into standalone/unmatched sidebar buckets; only prune transient cursor state.
     this.pruneSessionTracking(sessionId)
 
     this.options.eventBus.publish({
@@ -4856,10 +5951,23 @@ export class WorkLifecycleReactor {
       runId: auditRun.id,
       sessionId,
       projectKey: work.projectKey,
-      payload: { status: 'completed', kind: 'audit', verdict, reviewArtifactId: reviewArtifact.id },
+      payload: {
+        status: 'completed',
+        kind: 'audit',
+        reviewStage,
+        verdict,
+        reviewArtifactId: reviewArtifact.id,
+      },
     })
 
-    await this.evaluateWorkInReview(kernel, work.id, reviewedRunId)
+    const freshWork = kernel.getWork(work.id)
+    if (isPlanReview) {
+      if (freshWork?.status === 'plan_review') {
+        await this.evaluateWorkInPlanReview(kernel, work.id, reviewedRunId)
+      }
+    } else if (freshWork?.status === 'review') {
+      await this.evaluateWorkInReview(kernel, work.id, reviewedRunId)
+    }
   }
 
   private async selectExecutionSessionForRework(
@@ -4961,7 +6069,7 @@ export class WorkLifecycleReactor {
       const live: WorkLiveExecutionDto = {
         state: 'awaiting_human',
         runId: reviewArtifact.runId,
-        sessionId: kernel.getWorkSessions(work.id)[0] ?? null,
+        sessionId: this.resolvePrimaryNonAuditWorkSessionId(kernel, work.id),
         roleId: 'reviewer',
         stage: 'review',
         stopReason: 'ready_for_review',
@@ -5205,7 +6313,7 @@ export class WorkLifecycleReactor {
     try {
       await this.options.dispatchWorkForAutopilot(updatedWork)
       updatedWork = kernel.requireWork(work.id)
-      const latestSessionId = kernel.getWorkSessions(updatedWork.id)[0] ?? null
+      const latestSessionId = this.resolvePrimaryNonAuditWorkSessionId(kernel, updatedWork.id)
       const live: WorkLiveExecutionDto = {
         state: 'running',
         runId: kernel.listRuns({ workId: updatedWork.id, kind: 'execute', limit: 1 })[0]?.id ?? null,
@@ -5633,12 +6741,33 @@ export class WorkLifecycleReactor {
     delegations: readonly BootRecoveryDelegationOutcome[],
     liveSessionById: ReadonlyMap<string, HostSessionSummary>,
   ): Promise<string | null> {
+    const auditSessionIds = new Set<string>()
+    for (const auditRun of kernel.listRuns({ workId: work.id, kind: 'audit', limit: 50 })) {
+      if (auditRun.executorId.startsWith('audit:reviewer:')) {
+        const auditSid = auditRun.executorId.slice('audit:reviewer:'.length).trim()
+        if (auditSid) auditSessionIds.add(auditSid)
+      }
+    }
+
     const isUsable = async (sid: string | null | undefined): Promise<boolean> => {
       if (!sid) return false
+      if (auditSessionIds.has(sid)) return false
+      const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
       const cached = liveSessionById.get(sid)
-      if (cached) return !cached.archived
-      const inspected = await this.inspectSessionSummary(sid)
-      return Boolean(inspected && !inspected.archived)
+      const inspected = cached ?? (await this.inspectSessionSummary(sid))
+      if (!inspected || inspected.archived) return false
+      const origin = inspected.origin ?? policy?.origin
+      if (origin === 'subagent' || origin === 'sidecar' || Boolean(inspected.parentSessionId)) {
+        return false
+      }
+      const effectiveRoleId = policy?.roleId ?? inspected.roleId ?? null
+      if (
+        effectiveRoleId === 'reviewer' ||
+        this.resolveRoleArchetype(effectiveRoleId) === 'reviewer'
+      ) {
+        return false
+      }
+      return true
     }
 
     for (const candidate of candidates) {
@@ -5657,16 +6786,36 @@ export class WorkLifecycleReactor {
       channelId: METIS_SESSION_CHANNEL_ID,
       activeOnly: true,
     })
-    const boundSids = subs.map((s) => s.threadKey.trim()).filter((sid) => sid.length > 0)
-    if (boundSids.length > 0 && typeof this.options.resolvePrimarySessionId === 'function') {
+    const eligibleBoundSids: string[] = []
+    for (const sub of subs) {
+      const sid = sub.threadKey.trim()
+      if (!sid) continue
+      if (auditSessionIds.has(sid)) continue
+      if (work.traits.researchOnly !== true && sub.mode === 'ask_only') continue
+      const policy = this.options.sessionPolicyRegistry?.getSessionBinding(sid)
+      const sess = liveSessionById.get(sid)
+      const origin = sess?.origin ?? policy?.origin
+      if (origin === 'subagent' || origin === 'sidecar' || Boolean(sess?.parentSessionId)) {
+        continue
+      }
+      const effectiveRoleId = policy?.roleId ?? sess?.roleId ?? null
+      if (
+        effectiveRoleId === 'reviewer' ||
+        this.resolveRoleArchetype(effectiveRoleId) === 'reviewer'
+      ) {
+        continue
+      }
+      eligibleBoundSids.push(sid)
+    }
+    if (eligibleBoundSids.length > 0 && typeof this.options.resolvePrimarySessionId === 'function') {
       const primary = this.options.resolvePrimarySessionId(
-        boundSids,
+        eligibleBoundSids,
         liveSessionById,
         liveSessionById,
       )
       if (await isUsable(primary)) return primary!
     }
-    for (const sid of boundSids) {
+    for (const sid of eligibleBoundSids) {
       if (await isUsable(sid)) return sid
     }
     return null
@@ -5840,6 +6989,34 @@ export class WorkLifecycleReactor {
       }
     }
 
+    // Step 1b: Resume drain-deferred `plan_review` evaluations (F20 parity for D1).
+    const planReviewWorks = kernel.listWorks({ statuses: ['plan_review'], limit: 200 })
+    for (const planWork of planReviewWorks) {
+      if (this.disposed) break
+      if (planWork.traits.deferredReviewEvalForDrain !== true) continue
+      if (candidatesByWorkId.has(planWork.id) || delegationsByWorkId.has(planWork.id)) {
+        continue
+      }
+      const restartTrait = this.parseHostRestartRecoveryTrait(planWork)
+      if (restartTrait?.circuitTripped === true) continue
+      const hasLiveRunningRun = kernel
+        .listRuns({ workId: planWork.id, statuses: ['running'], limit: 10 })
+        .some((r) => !r.executorId.startsWith('delegation:'))
+      if (hasLiveRunningRun) continue
+
+      this.clearDeferredReviewEvalForDrain(kernel, planWork, 'system:boot_recovery')
+      const beforeRunCount = kernel.listRuns({ workId: planWork.id, limit: 50 }).length
+      const beforeStatus = kernel.getWork(planWork.id)?.status
+      await this.evaluateWorkInPlanReview(kernel, planWork.id).catch(() => {})
+      const afterRunCount = kernel.listRuns({ workId: planWork.id, limit: 50 }).length
+      const afterStatus = kernel.getWork(planWork.id)?.status
+      if (afterRunCount > beforeRunCount || afterStatus !== beforeStatus) {
+        r1Relaunched += 1
+        recoveredWorks += 1
+        r0HandledWorkIds.add(planWork.id)
+      }
+    }
+
     // Step 2–4: Process all Works that have interrupted main runs or interrupted delegation children.
     const affectedWorkIds = new Set<WorkId>([
       ...candidatesByWorkId.keys(),
@@ -5875,6 +7052,19 @@ export class WorkLifecycleReactor {
               stopReason,
               summary,
             })
+            if (locked.leaseId) {
+              try {
+                const lease = kernel.repo.getLease(locked.leaseId)
+                if (lease && lease.status === 'active' && lease.access === 'read_only') {
+                  kernel.releaseLease(locked.leaseId, {
+                    actor: 'system:boot_recovery',
+                    metadata: { reason: stopReason },
+                  })
+                }
+              } catch {
+                // Best-effort read-only audit lease release on boot recovery (never releases read_write leases).
+              }
+            }
             kernel.appendEvent({
               workId: candidate.workId,
               runId: candidate.run.id,
@@ -5921,7 +7111,10 @@ export class WorkLifecycleReactor {
         null
 
       if (
-        (work.status !== 'review' && work.status !== 'active' && work.status !== 'shaping') ||
+        (work.status !== 'review' &&
+          work.status !== 'plan_review' &&
+          work.status !== 'active' &&
+          work.status !== 'shaping') ||
         (workDelegations.length === 0 &&
           workCandidates.length > 0 &&
           workCandidates.every((c) => c.executorKind === 'other'))
@@ -6061,7 +7254,32 @@ export class WorkLifecycleReactor {
         continue
       }
 
-      // R1 (read-only explorer) & R2 (`active` orchestrator / `shaping` running planner / async delegation parent).
+      // R1 (plan_review): interrupted independent spec audit -> relaunch read-only spec reviewer.
+      // Interrupted planner spec-polish session falls through cleanly to R2 below.
+      if (work.status === 'plan_review') {
+        const hasAuditCandidate = workCandidates.some(
+          (c) => c.executorKind === 'audit' || c.run.kind === 'audit',
+        )
+        if (hasAuditCandidate) {
+          closeCandidateRuns(
+            closedStatus,
+            closedStopReason,
+            `boot_recovery_relaunch_plan_review:${cause}`,
+          )
+          if (this.autoReviewEnabled && this.options.hostRuntime) {
+            const beforeRunCount = kernel.listRuns({ workId: work.id, kind: 'audit', limit: 50 }).length
+            await this.evaluateWorkInPlanReview(kernel, work.id).catch(() => {})
+            const afterRunCount = kernel.listRuns({ workId: work.id, kind: 'audit', limit: 50 }).length
+            if (afterRunCount > beforeRunCount) {
+              r1Relaunched += 1
+              recoveredWorks += 1
+            }
+          }
+          continue
+        }
+      }
+
+      // R1 (read-only explorer) & R2 (`active` orchestrator / `shaping` or `plan_review` running planner / async delegation parent).
       closeCandidateRuns(closedStatus, closedStopReason, `boot_recovery:${cause}`)
 
       const primarySessionId = await this.resolveRecoverableSessionId(
@@ -6074,7 +7292,9 @@ export class WorkLifecycleReactor {
       const policyBinding = primarySessionId
         ? this.options.sessionPolicyRegistry?.getSessionBinding(primarySessionId)
         : undefined
-      const roleId = policyBinding?.roleId ?? (work.status === 'shaping' ? 'planner' : 'orchestrator')
+      const roleId =
+        policyBinding?.roleId ??
+        (work.status === 'shaping' || work.status === 'plan_review' ? 'planner' : 'orchestrator')
       const archetype = this.resolveRoleArchetype(roleId)
       const isReadOnlyExplorer =
         archetype === 'explorer' || work.traits.researchOnly === true

@@ -237,6 +237,7 @@ export function computeParentProgress(repo: WorkRepo, parentId: WorkId): ParentP
   let ready = 0
   let blocked = 0
   let shaping = 0
+  let planReview = 0
   let superseded = 0
   let composted = 0
 
@@ -259,6 +260,9 @@ export function computeParentProgress(repo: WorkRepo, parentId: WorkId): ParentP
         break
       case 'shaping':
         shaping += 1
+        break
+      case 'plan_review':
+        planReview += 1
         break
       case 'superseded':
         superseded += 1
@@ -284,6 +288,7 @@ export function computeParentProgress(repo: WorkRepo, parentId: WorkId): ParentP
     ready,
     blocked,
     shaping,
+    plan_review: planReview,
     superseded,
     composted,
     completionRatio,

@@ -1084,6 +1084,9 @@ export class WorkIntegrationQueue {
       const approvedReview = kernel
         .listArtifacts({ workId, kinds: ['review'], freshness: 'fresh', limit: 20 })
         .find((art) => {
+          if (art.stage === 'plan_review' || art.l2Detail.reviewPhase === 'plan_review') {
+            return false
+          }
           const hasReviewerIdentity =
             art.originRoleId === 'reviewer' ||
             (typeof art.l2Detail.reviewerSessionId === 'string' &&

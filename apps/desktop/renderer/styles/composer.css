@@ -1248,6 +1248,9 @@
   font-size: 10.5px;
   color: var(--metis-text-muted);
 }
+.thread-work-bind-option-status.status-plan_review {
+  color: var(--metis-work-plan-review);
+}
 .thread-work-bind-option-status.status-ready {
   color: var(--metis-work-ready);
 }

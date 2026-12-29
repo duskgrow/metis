@@ -7658,6 +7658,7 @@ export function MetisConfigCard({
 
 type WorkToolStatusTone =
   | "work-shaping"
+  | "work-plan_review"
   | "work-ready"
   | "work-active"
   | "work-review"
@@ -7705,6 +7706,7 @@ const WORK_VERDICT_LABEL: Readonly<Record<string, string>> = {
 
 const WORK_TARGET_STAGE_LABEL: Readonly<Record<string, string>> = {
   shaping: "立项",
+  plan_review: "方案评审",
   ready: "就绪",
   active: "执行",
   review: "验收",

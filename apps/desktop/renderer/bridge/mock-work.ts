@@ -490,6 +490,7 @@ function pushMockStreamEvent(
 
 const MOCK_STATUS_BADGE: Readonly<Record<WorkStatus, string>> = {
   shaping: "立项",
+  plan_review: "方案评审",
   ready: "待开始",
   active: "进行中",
   blocked: "阻塞",
@@ -501,6 +502,7 @@ const MOCK_STATUS_BADGE: Readonly<Record<WorkStatus, string>> = {
 
 const EMPTY_COUNTS: Record<WorkStatus, number> = {
   shaping: 0,
+  plan_review: 0,
   ready: 0,
   active: 0,
   blocked: 0,
@@ -3904,15 +3906,33 @@ export function createMockWorkActions(
       if (req.action === "approve") {
         const nextStatus: WorkStatus =
           req.toStatus ??
-          (cur.status === "review" ? "done" : cur.status === "shaping" || cur.status === "blocked" ? "ready" : cur.status);
+          (cur.status === "review"
+            ? "done"
+            : cur.status === "shaping" ||
+                cur.status === "plan_review" ||
+                cur.status === "blocked"
+              ? "ready"
+              : cur.status);
         const nextTraits: Record<string, unknown> = { ...updated.traits };
         if (nextTraits.discussing === true && nextStatus !== "shaping") {
           nextTraits.discussing = false;
         }
+        if (
+          (cur.status === "plan_review" || cur.status === "shaping") &&
+          nextStatus === "ready"
+        ) {
+          nextTraits.preferredIsolation =
+            req.isolation === "in_place" ? "in_place" : "isolated";
+        }
         updated = { ...updated, status: nextStatus, traits: nextTraits };
       } else if (req.action === "redirect") {
         const targetStatus: WorkStatus =
-          req.toStatus ?? (cur.status === "review" ? "active" : "ready");
+          req.toStatus ??
+          (cur.status === "plan_review"
+            ? "shaping"
+            : cur.status === "review"
+              ? "active"
+              : "ready");
         const nextTraits: Record<string, unknown> = { ...updated.traits };
         if (req.note?.trim()) {
           nextTraits.redirectNote = req.note.trim();

@@ -767,7 +767,7 @@ export function createWorkMcpServer(
         if (!nextStatus) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'work_mutate(transition) requires status', {
             op: 'transition',
-            hint: 'Pass status: "shaping" | "ready" | "active" | "blocked" | "review".',
+            hint: 'Pass status: "shaping" | "plan_review" | "ready" | "active" | "blocked" | "review".',
           })
         }
         assertNonTerminalStatusForAgent(nextStatus, 'transition')
@@ -1389,7 +1389,7 @@ export function createWorkMcpServer(
       // Structured Work OS v2 flat signal ops (role-policy gated, pre-validated before write)
       case 'stage_ready': {
         const rawTargetStage = args.targetStage ?? payload.targetStage ?? payload.stage
-        const targetStage =
+        const parsedTargetStage =
           rawTargetStage !== undefined
             ? asEnum<WorkSignalTargetStage>(
                 rawTargetStage,
@@ -1404,6 +1404,19 @@ export function createWorkMcpServer(
           : []
         return kernel.store.transaction(() => {
           const work = workId ? kernel.getWork(workId) : null
+          const isPlannerOrigin =
+            effectiveRoleId === 'planner' ||
+            effectiveRoleId === 'plan' ||
+            policy.profileId === 'planner'
+          const inPlanPhase = work?.status === 'shaping' || work?.status === 'plan_review'
+          const targetStage: WorkSignalTargetStage | null =
+            inPlanPhase &&
+            (isPlannerOrigin ||
+              !parsedTargetStage ||
+              parsedTargetStage === 'ready' ||
+              parsedTargetStage === 'plan_review')
+              ? 'plan_review'
+              : (parsedTargetStage ?? null)
           const event = kernel.repo.appendEvent({
             workId,
             runId: runId ?? boundRunId,
@@ -1794,10 +1807,15 @@ export function createWorkMcpServer(
             workId,
           })
         }
-        if (!policy.canMutate && currentWork.status !== 'shaping' && currentWork.status !== 'ready') {
+        if (
+          !policy.canMutate &&
+          currentWork.status !== 'shaping' &&
+          currentWork.status !== 'plan_review' &&
+          currentWork.status !== 'ready'
+        ) {
           throw new WorkKernelError(
             'ERR_CONFLICT',
-            `work_signal(update_spec) for role '${effectiveRoleId}' is only permitted while work status is 'shaping' or 'ready' (current: '${currentWork.status}')`,
+            `work_signal(update_spec) for role '${effectiveRoleId}' is only permitted while work status is 'shaping', 'plan_review', or 'ready' (current: '${currentWork.status}')`,
             {
               op: 'update_spec',
               workId,

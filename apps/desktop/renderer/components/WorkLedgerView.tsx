@@ -103,6 +103,7 @@ import {
   formatRelativeIso,
   formatWorkRoleLabel,
   isWorkTerminal,
+  resolveDefaultIsolateChecked,
   resolveMainlineStageIndex,
   resolveWorkWorktreeContext,
   type WorkRoleCatalogItem,
@@ -260,6 +261,7 @@ interface LedgerBanner {
 
 type BoardColId =
   | "shaping"
+  | "plan_review"
   | "ready"
   | "active"
   | "blocked"
@@ -272,6 +274,7 @@ const BOARD_COLUMNS: ReadonlyArray<{
   readonly cold?: boolean;
 }> = [
   { id: "shaping", label: "立项", cold: true },
+  { id: "plan_review", label: "评审" },
   { id: "ready", label: "就绪" },
   { id: "active", label: "执行" },
   { id: "blocked", label: "阻塞" },
@@ -376,7 +379,7 @@ function MicroStageRail({ status }: { readonly status: WorkStatus }) {
         let dotClass = "is-future";
         if (terminalStopped) {
           dotClass = "is-muted";
-        } else if (status === "blocked" && idx === 2) {
+        } else if (status === "blocked" && idx === stageIdx) {
           dotClass = "is-blocked";
         } else if (idx < stageIdx) {
           dotClass = "is-done";
@@ -824,6 +827,7 @@ export function WorkLedgerView({
     }
     const counts: Record<WorkStatus, number> = {
       shaping: 0,
+      plan_review: 0,
       ready: 0,
       active: 0,
       blocked: 0,
@@ -1353,27 +1357,33 @@ export function WorkLedgerView({
       }
       const card = getCardForWork(w);
       const hasPending = (pendingByWorkId.get(w.id)?.length ?? 0) > 0;
+      const isPlanReviewAwaiting =
+        w.status === "plan_review" &&
+        w.liveExecution?.state !== "auditing" &&
+        w.liveExecution?.state !== "running";
       const isUrgent =
         card.kind === "conflict" ||
         w.status === "review" ||
         w.status === "blocked" ||
+        isPlanReviewAwaiting ||
         hasPending ||
         hasActionableShapingProposal(w);
       if (isUrgent) {
         needsDecision.push(w);
-      } else if (w.status === "active") {
+      } else if (w.status === "active" || w.status === "plan_review") {
         running.push(w);
       } else {
         queue.push(w);
       }
     }
 
-    // Order needsDecision: conflict/blocked first, then review, then shaping triage
+    // Order needsDecision: conflict/blocked first, then plan_review, then review, then shaping triage
     const decisionRank = (w: WorkRecordDto) => {
       if (getCardForWork(w).kind === "conflict") return 0;
       if (w.status === "blocked") return 1;
-      if (w.status === "review") return 2;
-      return 3;
+      if (w.status === "plan_review") return 2;
+      if (w.status === "review") return 3;
+      return 4;
     };
     needsDecision.sort(
       (a, b) =>
@@ -1394,10 +1404,11 @@ export function WorkLedgerView({
     return out;
   }, [foldRunning, listGroups, terminalExpanded]);
 
-  // Board buckets (6 columns)
+  // Board buckets (7 columns)
   const boardColumnsData = useMemo(() => {
     const buckets: Record<BoardColId, WorkRecordDto[]> = {
       shaping: [],
+      plan_review: [],
       ready: [],
       active: [],
       blocked: [],
@@ -1425,6 +1436,7 @@ export function WorkLedgerView({
           (s) =>
             s.origin !== "subagent" &&
             s.origin !== "sidecar" &&
+            s.roleId !== "reviewer" &&
             !s.isDraft &&
             !s.id.startsWith("draft:") &&
             !bridgeData.sessionBindings[s.id],
@@ -2064,13 +2076,49 @@ export function WorkLedgerView({
         return;
       }
       const targetRoleId = opts?.roleId ?? "orchestrator";
-      const useIsolated =
-        opts?.isolation === "isolated" || opts?.createWorktree === true;
       const hostWsEntries =
         snapshot.hosts.find((h) => h.id === hostId)?.workspaceEntries ?? [];
       const matchedDispatchWs = hostWsEntries.find((ws) =>
         sameWorkspacePath(ws.cwd, targetCwd),
       );
+      const bridgeNodeMount = bridgeNodeByWorkId.get(work.id)?.mount;
+      const hasExplicitIsolation =
+        opts?.isolation !== undefined || opts?.createWorktree !== undefined;
+      let isolationPatch: {
+        readonly isolation?: "isolated" | "in_place";
+        readonly createWorktree?: boolean;
+      } = {};
+      if (targetRoleId === "orchestrator") {
+        if (hasExplicitIsolation) {
+          const useIsolated =
+            opts?.isolation === "isolated" || opts?.createWorktree === true;
+          isolationPatch = {
+            isolation: useIsolated ? "isolated" : "in_place",
+            createWorktree: useIsolated,
+          };
+        } else if (
+          matchedDispatchWs?.isGitRepo !== undefined ||
+          bridgeNodeMount?.driver !== undefined
+        ) {
+          const targetSupportsIso =
+            matchedDispatchWs?.isGitRepo !== undefined
+              ? matchedDispatchWs.isGitRepo === true
+              : bridgeNodeMount?.driver === "git";
+          const useIsolated = resolveDefaultIsolateChecked(
+            work,
+            targetSupportsIso,
+          );
+          isolationPatch = {
+            isolation: useIsolated ? "isolated" : "in_place",
+            createWorktree: useIsolated,
+          };
+        } else if (work.traits?.preferredIsolation === "in_place") {
+          isolationPatch = {
+            isolation: "in_place",
+            createWorktree: false,
+          };
+        }
+      }
       const dispatchProjectKey =
         work.projectKey?.trim() || matchedDispatchWs?.project || undefined;
       setBusyWorkId(work.id);
@@ -2082,8 +2130,7 @@ export function WorkLedgerView({
           ...(dispatchProjectKey ? { projectKey: dispatchProjectKey } : {}),
           cwd: targetCwd,
           roleId: targetRoleId,
-          isolation: useIsolated ? "isolated" : "in_place",
-          createWorktree: useIsolated,
+          ...isolationPatch,
           planFirst: targetRoleId === "planner",
           ...(opts?.handoffFromSessionId
             ? { handoffFromSessionId: opts.handoffFromSessionId }
@@ -2121,6 +2168,7 @@ export function WorkLedgerView({
     },
     [
       bridge,
+      bridgeNodeByWorkId,
       loadGraph,
       loadHostWorkData,
       onDispatchWork,
@@ -2316,6 +2364,14 @@ export function WorkLedgerView({
   ) => {
     const hostId = effectiveHostIdRef.current;
     const workId = item.source.workId;
+    if (actionId === "open_session") {
+      if (item.source.sessionId && onSelectSession) {
+        onSelectSession(item.source.sessionId, hostId ?? undefined);
+      } else if (workId) {
+        selectInspectedWork(workId);
+      }
+      return;
+    }
     if (!hostId || !workId || !bridge.performWorkAction) return;
     const targetWork = worksById.get(workId);
     const actionMeta = item.actions.find((a) => a.id === actionId);
@@ -2342,28 +2398,37 @@ export function WorkLedgerView({
       return;
     }
 
-    const req: WorkActionRequest = isConflict
-      ? {
-          workId,
-          action: "resolve_conflict",
-          resolution: resolution ?? "supersede_peer",
-          ...(item.payload.kind === "compare" && item.payload.peerWorkId
-            ? { targetWorkId: item.payload.peerWorkId }
-            : {}),
-          ...(note ? { reason: note } : {}),
-        }
-      : {
-          workId,
-          action:
-            actionId === "redirect"
-              ? "redirect"
-              : actionId === "defer"
-                ? "defer"
-                : actionId === "reopen"
-                  ? "reopen"
-                  : "approve",
-          ...(note ? { reason: note, note } : {}),
-        };
+    if (isConflict) {
+      const req: WorkActionRequest = {
+        workId,
+        action: "resolve_conflict",
+        resolution: resolution ?? "supersede_peer",
+        ...(item.payload.kind === "compare" && item.payload.peerWorkId
+          ? { targetWorkId: item.payload.peerWorkId }
+          : {}),
+        ...(note ? { reason: note } : {}),
+      };
+      await handleQuickWorkAction(req);
+      return;
+    }
+
+    const whitelistedAction =
+      actionId === "approve"
+        ? "approve"
+        : actionId === "redirect"
+          ? "redirect"
+          : actionId === "defer"
+            ? "defer"
+            : actionId === "reopen"
+              ? "reopen"
+              : null;
+    if (!whitelistedAction) return;
+
+    const req: WorkActionRequest = {
+      workId,
+      action: whitelistedAction,
+      ...(note ? { reason: note, note } : {}),
+    };
 
     await handleQuickWorkAction(req);
   };

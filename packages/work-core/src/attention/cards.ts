@@ -26,6 +26,7 @@ import {
 
 const WORK_STATUS_BADGE_LABELS: Readonly<Record<WorkStatus, string>> = {
   shaping: '待澄清',
+  plan_review: '待审方案',
   ready: '待执行',
   active: '执行中',
   blocked: '已阻塞',
@@ -279,7 +280,14 @@ export function deriveWorkAcceptanceChecks(
   const latestFreshProof = findLatestFreshArtifactByKind(artifacts, 'proof')
   const freshProof =
     latestFreshProof && isFreshPassingProofArtifact(latestFreshProof) ? latestFreshProof : null
-  const latestFreshReview = findLatestFreshArtifactByKind(artifacts, 'review')
+  const latestFreshReview = findLatestFreshArtifactByKind(
+    artifacts.filter(
+      (a) =>
+        a.kind !== 'review' ||
+        (a.stage !== 'plan_review' && a.l2Detail.reviewPhase !== 'plan_review'),
+    ),
+    'review',
+  )
   const freshReview =
     latestFreshReview && isFreshPassingReviewArtifact(latestFreshReview) ? latestFreshReview : null
   const reviewMatrixLookup = buildReviewCriteriaMatrixLookup(latestFreshReview)
@@ -410,7 +418,7 @@ export function deriveWorkLiveExecution(input: DeriveWorkLiveExecutionInput): Wo
   } else if (latestRun?.status === 'running') {
     if (latestRun.kind === 'audit') {
       state = 'auditing'
-    } else if (work.status === 'shaping' || roleId === 'planner') {
+    } else if (work.status === 'shaping' || (roleId === 'planner' && work.status !== 'plan_review')) {
       state = 'discussing'
     } else {
       state = 'running'
@@ -425,7 +433,11 @@ export function deriveWorkLiveExecution(input: DeriveWorkLiveExecutionInput): Wo
     state = 'stalled'
   } else if (latestRun?.stopReason === 'user_paused') {
     state = 'paused'
-  } else if (work.status === 'review' || latestRun?.stopReason === 'ready_for_review') {
+  } else if (
+    work.status === 'review' ||
+    work.status === 'plan_review' ||
+    latestRun?.stopReason === 'ready_for_review'
+  ) {
     state = 'awaiting_human'
   } else if (latestRun?.status === 'paused' || latestRun?.status === 'parked') {
     state = 'paused'
@@ -683,6 +695,18 @@ export function buildCardForWork(
   const decisionArt = artifacts.find((a) => a.kind === 'decision')
   const proofArts = artifacts.filter((a) => a.kind === 'proof')
   const staleArts = artifacts.filter((a) => a.freshness === 'stale')
+  const planReviewArt =
+    work.status === 'plan_review'
+      ? findLatestFreshArtifactByKind(
+          artifacts.filter(
+            (a) =>
+              a.kind === 'review' &&
+              (a.stage === 'plan_review' || a.l2Detail.reviewPhase === 'plan_review'),
+          ),
+          'review',
+        )
+      : null
+  const planReviewApproved = planReviewArt ? isFreshPassingReviewArtifact(planReviewArt) : false
   const acceptanceChecks = deriveWorkAcceptanceChecks(work, artifacts)
 
   const blindspots: string[] = []
@@ -707,6 +731,24 @@ export function buildCardForWork(
       ? '尚未产生执行记录或产物'
       : `${artifacts.length} 份产物 · ${runs.length} 次执行`
 
+  const planReviewActions: readonly GlassBoxCardAction[] | undefined =
+    work.status === 'plan_review'
+      ? [
+          {
+            id: 'approve',
+            label: '批准定稿并入列',
+            primary: true,
+          },
+          { id: 'redirect', label: '退回重议' },
+          { id: 'defer', label: '暂缓处理' },
+        ]
+      : undefined
+  const resolvedDeltaLine =
+    work.status === 'plan_review' && planReviewArt
+      ? planReviewArt.l1Summary ||
+        (planReviewApproved ? '独立规格审查通过，待批准定稿并入列' : '规格审查已完成，待人类确认')
+      : decisionArt?.l1Summary || work.summary || fallbackDeltaLine
+
   return buildGlassBoxCard({
     cardId: repo.idGen.next('crd') as CardId,
     workId: work.id,
@@ -714,10 +756,13 @@ export function buildCardForWork(
     createdAt: repo.store.clock.nowIso(),
     badge: `${badgePrefix} · ${statusBadgeLabel}`,
     title: work.title,
-    deltaLine: decisionArt?.l1Summary || work.summary || fallbackDeltaLine,
+    deltaLine: resolvedDeltaLine,
     risk,
     reversible,
-    confidence: opts.confidence ?? (proofArts.length > 0 ? 0.85 : 0.6),
+    confidence:
+      opts.confidence ??
+      (planReviewApproved || proofArts.length > 0 ? 0.85 : 0.6),
+    ...(planReviewActions ? { actions: planReviewActions } : {}),
     rationale: decisionArt?.l1Summary || work.livingSpec || work.summary || work.title,
     testProofs: proofArts.map((p) => ({
       label: p.title,
@@ -750,7 +795,16 @@ export function buildDigestSummary(
   const counts = repo.countWorksByStatus()
   const backpressure = isReviewBackpressured(repo, policy)
   const reviewWorks = repo.listWorks({ statuses: ['review'] })
-  const pendingReviewCards = reviewWorks.map((w) => buildCardForWork(repo, w.id, { kind: 'review' }))
+  const planReviewAwaitingHumanWorks = repo
+    .listWorks({ statuses: ['plan_review'] })
+    .filter((w) => {
+      const runs = repo.listRuns({ workId: w.id, statuses: ['running'], limit: 3 })
+      return runs.length === 0
+    })
+  const pendingReviewCards = [
+    ...planReviewAwaitingHumanWorks.map((w) => buildCardForWork(repo, w.id, { kind: 'decision' })),
+    ...reviewWorks.map((w) => buildCardForWork(repo, w.id, { kind: 'review' })),
+  ]
 
   // Find blocked works involved in active contradictions (deduplicated per canonical pair key)
   const blockedWorks = repo.listWorks({ statuses: ['blocked'] })
@@ -777,7 +831,7 @@ export function buildDigestSummary(
   }
 
   const activeWorks = repo.listWorks({
-    statuses: ['shaping', 'ready', 'active', 'blocked', 'review'],
+    statuses: ['shaping', 'plan_review', 'ready', 'active', 'blocked', 'review'],
   })
   const staleWorkIds = activeWorks.filter((w) => w.traits.stale === true).map((w) => w.id)
 

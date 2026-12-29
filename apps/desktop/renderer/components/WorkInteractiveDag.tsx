@@ -77,7 +77,7 @@ function truncateLabel(raw: string, maxChars: number): string {
 }
 
 function resolveStatusFillVar(status: WorkStatus): string {
-  return `var(--metis-work-${status})`;
+  return `var(--metis-work-${status.replace(/_/g, "-")})`;
 }
 
 export type WorkInteractiveDagNodeInput = WorkDagNodeInput & {

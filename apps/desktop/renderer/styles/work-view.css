@@ -394,6 +394,10 @@
   color: var(--metis-work-shaping);
 }
 
+.work-status-mark.status-plan_review {
+  color: var(--metis-work-plan-review);
+}
+
 .work-status-mark.status-ready {
   color: var(--metis-work-ready);
 }
@@ -490,6 +494,10 @@
   color: var(--metis-work-blocked);
   border-color: color-mix(in oklch, var(--metis-work-blocked) 42%, transparent);
   background: color-mix(in oklch, var(--metis-work-blocked) 11%, transparent);
+}
+
+.work-micro-tag.status-plan_review {
+  color: var(--metis-work-plan-review);
 }
 
 .work-micro-tag.status-ready {
@@ -4386,6 +4394,10 @@
 .bridge-subitem-status {
   font-size: 11px;
   color: var(--metis-text-muted);
+}
+
+.bridge-subitem-status.status-plan_review {
+  color: var(--metis-work-plan-review);
 }
 
 .bridge-subitem-status.status-ready {

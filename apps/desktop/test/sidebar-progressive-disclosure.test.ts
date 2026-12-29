@@ -1703,3 +1703,107 @@ test("P2-C: keyboard arrow traversal navigates cleanly across live strip, collap
     h.unmount();
   }
 });
+
+test("D2: Sidebar eliminates reviewer session leakage and folds completed reviews into collapsible 审查记录 (N) with Active Peek", () => {
+  const workPlan = makeWork("wrk_rev_fold", {
+    title: "方案评审归属测试",
+    status: "plan_review",
+    traits: { workspaces: ["metis"] },
+  });
+  const plannerSes = makeSession("s-rev-planner", {
+    title: "架构规划对话",
+    project: "metis",
+    roleId: "planner",
+    status: "idle",
+  });
+  const runningRevSes = makeSession("s-rev-running", {
+    title: "[审查] 方案评审归属测试",
+    project: "metis",
+    roleId: "reviewer",
+    status: "running",
+  });
+  const doneRevSes = makeSession("s-rev-done", {
+    title: "[审查] 历史规格评审",
+    project: "metis",
+    roleId: "reviewer",
+    status: "idle",
+  });
+  const histOrphanRevSes = makeSession("s-rev-hist-orphan", {
+    title: "[审查] 历史孤儿审查",
+    project: "other-unregistered",
+    cwd: "/unregistered/dir",
+    roleId: "reviewer",
+    status: "idle",
+  });
+
+  const snap = makeSnapshot({
+    sessions: [plannerSes, runningRevSes, doneRevSes, histOrphanRevSes],
+    activeSessionId: plannerSes.id,
+    workByNode: {
+      local: {
+        status: "ready",
+        works: [workPlan],
+        bridge: {
+          connectedClusters: [],
+          standaloneWorks: [],
+          sessionBindings: {
+            [plannerSes.id]: workPlan.id,
+            [runningRevSes.id]: workPlan.id,
+            [doneRevSes.id]: workPlan.id,
+          },
+          pendingInteractions: [],
+        },
+      },
+    },
+  });
+
+  const h = mountSidebar({
+    snapshot: snap,
+    canvasMode: "session",
+  });
+
+  try {
+    // 1. Historical [审查] reviewer session NEVER leaks into 未归属目录对话 / 独立对话
+    assert.equal(
+      h.container.querySelector(`[data-session-id="${histOrphanRevSes.id}"]`),
+      null,
+      "historical [审查] reviewer session must not leak into standalone or unmatched buckets",
+    );
+
+    // 2. Active bound session auto-expands Work sessions; running reviewer shows via Active Peek;
+    // completed reviewer is collapsed inside 审查记录 (1)
+    const workSessionsEl = h.container.querySelector(
+      `[data-testid="sidebar-work-sessions-${workPlan.id}"]`,
+    );
+    assert.ok(workSessionsEl, "Work sessions must auto-expand for active bound session");
+    assert.ok(
+      workSessionsEl.querySelector(`[data-session-id="${runningRevSes.id}"]`),
+      "running reviewer must surface via Active Peek",
+    );
+    assert.equal(
+      workSessionsEl.querySelector(
+        `[data-testid="sidebar-work-reviews-list-${workPlan.id}"]`,
+      ),
+      null,
+      "completed review sessions must collapse by default",
+    );
+    const reviewsToggle = workSessionsEl.querySelector(
+      `[data-testid="sidebar-work-reviews-toggle-${workPlan.id}"]`,
+    );
+    assert.ok(reviewsToggle, "expected 审查记录 (1) toggle button");
+    assert.ok(reviewsToggle.textContent.includes("审查记录 (1)"));
+
+    // 3. Clicking 审查记录 (1) expands completed review session
+    h.click(reviewsToggle);
+    const reviewsList = workSessionsEl.querySelector(
+      `[data-testid="sidebar-work-reviews-list-${workPlan.id}"]`,
+    );
+    assert.ok(reviewsList, "clicking toggle must expand completed review list");
+    assert.ok(
+      reviewsList.querySelector(`[data-session-id="${doneRevSes.id}"]`),
+      "completed review session must be rendered inside expanded 审查记录 list",
+    );
+  } finally {
+    h.unmount();
+  }
+});

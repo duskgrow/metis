@@ -2409,6 +2409,9 @@
 .tool-metis-status-text.is-work-composted {
   color: var(--metis-work-shaping);
 }
+.tool-metis-status-text.is-work-plan_review {
+  color: var(--metis-work-plan-review);
+}
 .tool-metis-status-text.is-work-ready {
   color: var(--metis-work-ready);
 }

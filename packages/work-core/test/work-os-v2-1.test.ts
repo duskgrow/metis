@@ -20,7 +20,14 @@ describe('Metis Work OS v2.1 Kernel Stage Stamping & Honest Acceptance Checks', 
     })
 
     try {
-      assert.deepEqual(MAINLINE_WORK_STATUSES, ['shaping', 'ready', 'active', 'review', 'done'])
+      assert.deepEqual(MAINLINE_WORK_STATUSES, [
+        'shaping',
+        'plan_review',
+        'ready',
+        'active',
+        'review',
+        'done',
+      ])
       assert.equal(isMainlineWorkStatus('shaping'), true)
       assert.equal(isMainlineWorkStatus('blocked'), false)
       assert.equal(isMainlineWorkStatus('composted'), false)

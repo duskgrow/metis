@@ -189,7 +189,10 @@ import {
   type WorkSendBackResult,
   type WorkSendBackSubmitPayload,
 } from "./WorkSharedSections";
-import { WORK_STATUS_LABEL } from "./work-view-utils";
+import {
+  WORK_STATUS_LABEL,
+  resolveDefaultIsolateChecked,
+} from "./work-view-utils";
 import {
   formatElapsed,
   resolveActiveAssistantIndex,
@@ -1672,10 +1675,6 @@ export function ConversationPane({
   const [dismissedStageReadyKey, setDismissedStageReadyKey] = useState<
     string | null
   >(null);
-  const [stageReadyIsolate, setStageReadyIsolate] = useState(false);
-  useEffect(() => {
-    setStageReadyIsolate(false);
-  }, [effectiveLinkedWork?.id]);
   const [threadSendBackModal, setThreadSendBackModal] = useState<{
     readonly open: boolean;
     readonly mode: "active" | "shaping";
@@ -1696,7 +1695,12 @@ export function ConversationPane({
   const handleThreadWorkAction = useCallback(
     async (
       action: "approve" | "transition" | "override_block" | "reopen",
-      opts?: { readonly toStatus?: WorkRecordDto["status"]; readonly successMessage?: string },
+      opts?: {
+        readonly toStatus?: WorkRecordDto["status"];
+        readonly isolation?: "isolated" | "in_place" | "auto";
+        readonly cwd?: string;
+        readonly successMessage?: string;
+      },
     ) => {
       if (!effectiveLinkedWork || !sessionHostId || !bridge.performWorkAction || threadWorkBusy) {
         return;
@@ -1707,6 +1711,8 @@ export function ConversationPane({
           workId: effectiveLinkedWork.id,
           action,
           ...(opts?.toStatus ? { toStatus: opts.toStatus } : {}),
+          ...(opts?.isolation ? { isolation: opts.isolation } : {}),
+          ...(opts?.cwd ? { cwd: opts.cwd } : {}),
         });
         if (!res.ok) {
           if (
@@ -1921,6 +1927,18 @@ export function ConversationPane({
     snapshot.gitStatusByCwd,
   ]);
   const supportsIsolatedCheckout = Boolean(sessionGitStatus?.isGitRepo);
+  const [stageReadyIsolate, setStageReadyIsolate] = useState(() =>
+    resolveDefaultIsolateChecked(effectiveLinkedWork, supportsIsolatedCheckout),
+  );
+  useEffect(() => {
+    setStageReadyIsolate(
+      resolveDefaultIsolateChecked(effectiveLinkedWork, supportsIsolatedCheckout),
+    );
+  }, [
+    effectiveLinkedWork?.id,
+    effectiveLinkedWork?.traits?.preferredIsolation,
+    supportsIsolatedCheckout,
+  ]);
   const handleFetchContextPreview = useCallback(async (): Promise<WorkContextPreviewDto | null> => {
     if (!effectiveLinkedWork || !sessionHostId || !bridge.getWorkDetail) {
       return null;
@@ -3953,8 +3971,21 @@ export function ConversationPane({
           }}
           workDockOpen={workDockOpen}
           onOpenWorkDock={onToggleWorkDock ?? onOpenWorkDock}
-          onApprove={() => {
+          onApprove={(approveOpts) => {
             if (!effectiveLinkedWork) return;
+            if (
+              effectiveLinkedWork.status === "plan_review" ||
+              effectiveLinkedWork.status === "shaping"
+            ) {
+              void handleThreadWorkAction("approve", {
+                ...(approveOpts?.isolation
+                  ? { isolation: approveOpts.isolation }
+                  : {}),
+                ...(approveOpts?.cwd ? { cwd: approveOpts.cwd } : {}),
+                successMessage: "方案已批准定稿，进入就绪缓冲池排队执行",
+              });
+              return;
+            }
             const isConflict = effectiveLinkedWorkCard?.kind === "conflict";
             if (
               requiresApproveFriction(
@@ -5185,12 +5216,15 @@ export function ConversationPane({
                       onClick={() =>
                         void handleThreadHandoffDispatch({
                           roleId: "orchestrator",
-                          isolation:
-                            stageReadyIsolate && supportsIsolatedCheckout
-                              ? "isolated"
-                              : "in_place",
-                          ...(stageReadyIsolate && supportsIsolatedCheckout
-                            ? { createWorktree: true }
+                          ...(supportsIsolatedCheckout
+                            ? {
+                                isolation: stageReadyIsolate
+                                  ? "isolated"
+                                  : "in_place",
+                                ...(stageReadyIsolate
+                                  ? { createWorktree: true }
+                                  : {}),
+                              }
                             : {}),
                           handoffFromSessionId: session.isDraft
                             ? undefined

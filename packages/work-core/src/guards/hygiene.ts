@@ -156,7 +156,7 @@ export async function reconcileAnchors(
 ): Promise<AnchorReconciliationReport> {
   const actor = opts.actor ?? 'kernel:hygiene'
   const activeWorks = repo.listWorks({
-    statuses: ['shaping', 'ready', 'active', 'blocked', 'review'],
+    statuses: ['shaping', 'plan_review', 'ready', 'active', 'blocked', 'review'],
   })
   const freshArtifacts = repo.listArtifacts({ freshness: 'fresh' })
 
@@ -697,7 +697,10 @@ export function compostWork(
     for (const child of descendants) {
       const shouldCompostChild = cascade
         ? !isTerminalWorkStatus(child.status)
-        : child.status === 'shaping' || child.status === 'ready' || child.status === 'blocked'
+        : child.status === 'shaping' ||
+          child.status === 'plan_review' ||
+          child.status === 'ready' ||
+          child.status === 'blocked'
 
       if (!shouldCompostChild) continue
 
@@ -754,7 +757,7 @@ export function runTtlCompost(
 ): readonly CompostWorkResult[] {
   const actor = opts.actor ?? 'kernel:hygiene'
   const nowMs = repo.store.clock.nowMs()
-  const candidates = repo.listWorks({ statuses: ['shaping', 'ready', 'blocked'] })
+  const candidates = repo.listWorks({ statuses: ['shaping', 'plan_review', 'ready', 'blocked'] })
   const results: CompostWorkResult[] = []
 
   for (const work of candidates) {

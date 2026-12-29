@@ -182,7 +182,7 @@ function angularHueDistance(a: number, b: number): number {
   return diff > 180 ? 360 - diff : diff;
 }
 
-test("WorkStatusMark renders 8 pairwise-distinct glyphs, status classes, active pulse, and accessible labels", () => {
+test("WorkStatusMark renders 9 pairwise-distinct glyphs, status classes, active pulse, and accessible labels", () => {
   const glyphKinds = new Set<string>();
   const svgBodies = new Set<string>();
 
@@ -247,13 +247,14 @@ test("WorkStatusMark renders 8 pairwise-distinct glyphs, status classes, active 
     assert.equal(outerSpanMatch[0].includes('aria-hidden="true"'), false);
   }
 
-  assert.equal(glyphKinds.size, 8, "all 8 Work statuses must have unique glyph kinds");
-  assert.equal(svgBodies.size, 8, "all 8 Work statuses must render distinct SVG shapes");
+  assert.equal(glyphKinds.size, 9, "all 9 Work statuses must have unique glyph kinds");
+  assert.equal(svgBodies.size, 9, "all 9 Work statuses must render distinct SVG shapes");
 });
 
 test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-utils, ThreadHeader, and ToolCallCards", async () => {
   assert.deepEqual(WORK_STATUS_LABEL, {
     shaping: "立项",
+    plan_review: "方案评审",
     ready: "待开始",
     active: "进行中",
     blocked: "阻塞",
@@ -296,7 +297,7 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
   assert.ok(stageDrawerHtml.includes('data-testid="work-stage-bar-drawer"'));
   assert.equal(stageDrawerHtml.includes("work-status-dot"), false);
 
-  // Shaping WorkStageDrawer shows exact 5 mainline indicator nodes and truthful footer actions
+  // Shaping WorkStageDrawer shows exact 6 mainline indicator nodes and truthful footer actions
   const shapingDrawerHtml = renderToStaticMarkup(
     React.createElement(
       MetisBridgeContext.Provider,
@@ -315,8 +316,9 @@ test("Canonical WORK_STATUS_LABEL is single source of truth across bridge-view-u
       }),
     ),
   );
-  assert.ok(shapingDrawerHtml.includes(">标记就绪<"));
+  assert.ok(shapingDrawerHtml.includes(">提交方案评审<"));
   assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-shaping"'));
+  assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-plan_review"'));
   assert.ok(shapingDrawerHtml.includes('data-testid="work-stage-node-done"'));
   assert.equal(shapingDrawerHtml.includes(">待审<"), false);
 

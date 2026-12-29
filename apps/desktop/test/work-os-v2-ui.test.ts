@@ -5362,14 +5362,21 @@ test("Delayed mount/unmount: WorkItemHomeView syncs DAG/breadcrumb, auto-registe
       "DAG cluster must return to 未绑定工作区 after unmount",
     );
 
-    // Clicking handoff on unbound work (even with bound scratch session AND residual active read_only lease!)
+    // Clicking handoff on unbound ready work (even with bound scratch session AND residual active read_only lease!)
     // MUST open cwd picker instead of leaking /repo/metis or scratch!
+    currentWork = {
+      ...currentWork,
+      status: "ready",
+      revision: currentWork.revision + 1,
+    };
+    refreshSeq += 1;
+    await renderView();
     const handoffBtn = container.querySelector(
-      '[data-testid="work-stage-bar-advance-page"]',
+      '[data-testid="work-stage-bar-dispatch-page"]',
     ) as HTMLButtonElement | null;
     assert.ok(
       handoffBtn,
-      "expected real stage advance/handoff button (work-stage-bar-advance-page)",
+      "expected real stage dispatch/handoff button (work-stage-bar-dispatch-page)",
     );
     await act(async () => {
       handoffBtn!.click();

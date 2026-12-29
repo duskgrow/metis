@@ -375,6 +375,11 @@ export interface WorkSessionExecutionBridge {
     readonly roleId?: string
   }): void
   unbindSessionWorkBinding?(sessionId: string): void
+  onHumanPromptInWorkSession?(input: {
+    readonly sessionId: string
+    readonly workId?: string
+    readonly roleId?: string
+  }): Promise<void> | void
   resolveSessionWorkContextMeta(input: {
     readonly sessionId: string
     readonly workId?: string
@@ -9665,6 +9670,15 @@ export class MetisHostRuntime {
     ) {
       const binding = this.sessionPolicyRegistry?.getSessionBinding(req.sessionId)
       if (!this.sessionPolicyRegistry?.isSidecarBinding(binding)) {
+        if (typeof this.workSessionBridge.onHumanPromptInWorkSession === 'function') {
+          await Promise.resolve(
+            this.workSessionBridge.onHumanPromptInWorkSession({
+              sessionId: req.sessionId,
+              ...(binding?.workId ? { workId: binding.workId } : {}),
+              ...(binding?.roleId ? { roleId: binding.roleId } : {}),
+            }),
+          ).catch(() => {})
+        }
         const prevCursor = this.sessionPolicyRegistry?.getWorkDeliveryCursor(req.sessionId)
         preparedWorkCtx = this.workSessionBridge.prepareTurnExecutionContext({
           sessionId: req.sessionId,
