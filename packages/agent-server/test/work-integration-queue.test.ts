@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -707,5 +707,98 @@ describe('Refinery empty-branch short-circuit & NixOS/direnv contract drift envi
     )
     assert.ok(parts.indexOf('/from/nix/login/shell/bin') < parts.indexOf('/usr/bin'))
     assert.ok(parts.indexOf('/usr/bin') < parts.indexOf(nixProfileBin))
+  })
+
+  it('refuses to bypass SHA-256 Tamper Guard by falling back to repoRoot when worktree .envrc is direnvBlocked', async (t) => {
+    const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'metis-refinery-tamper-')))
+    t.after(() => safeRemoveTree(tempRoot))
+
+    const metisHome = join(tempRoot, 'metis-home')
+    const repoRoot = createTempGitRepo(tempRoot, 'main-repo')
+    const worktreeRoot = join(metisHome, 'worktrees', 'main-repo', 'wt-tampered')
+    mkdirSync(join(metisHome, 'worktrees', 'main-repo'), { recursive: true })
+
+    // Commit a `.envrc` in mainRepo and create a genuine linked worktree under METIS_HOME/worktrees.
+    writeFileSync(join(repoRoot, '.envrc'), 'use flake\nexport TRUSTED_MAIN=yes\n', 'utf8')
+    git(repoRoot, ['add', '.envrc'])
+    git(repoRoot, ['commit', '-m', 'chore: add envrc'])
+    git(repoRoot, ['worktree', 'add', '-b', 'feat/tamper', worktreeRoot, 'HEAD'])
+
+    const resolvedCwds: string[] = []
+    const resolver = new ProjectEnvResolver({
+      metisHome,
+      platform: process.platform,
+      homeDir: tempRoot,
+      getSettings: () => ({
+        ...createDefaultMetisEnvSettings(),
+        direnv: { enabled: true },
+      }),
+      probeDirenvBinary: async () => ({
+        available: true,
+        binaryPath: '/usr/bin/direnv',
+        version: '2.35.0',
+      }),
+      runDirenvExportJson: async (opts) => {
+        resolvedCwds.push(opts.cwd)
+        if (opts.cwd === repoRoot) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              DIRENV_DIR: `-${repoRoot}`,
+              DIRENV_FILE: join(repoRoot, '.envrc'),
+              DIRENV_DIFF: 'secret-diff',
+              TRUSTED_MAIN: 'yes',
+              PATH: `${join(repoRoot, 'node_modules', '.bin')}${process.platform === 'win32' ? ';' : ':'}${opts.env.PATH ?? ''}`,
+            }),
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: '',
+          stderr: `direnv: error ${join(opts.cwd, '.envrc')} is blocked. Run \`direnv allow\` to approve its content`,
+        }
+      },
+    })
+    t.after(() => resolver.dispose())
+
+    // 1. Untampered worktree inherits mainRepo directly through ProjectEnvResolver and remaps PATH.
+    const cleanEnv = await resolveContractDriftCommandEnv({
+      checkoutPath: worktreeRoot,
+      repoRoot,
+      projectEnvResolver: resolver,
+      baseEnv: { HOME: tempRoot, PATH: '/usr/bin' },
+      platform: process.platform,
+      homeDir: tempRoot,
+      userShellPathResolver: async () => undefined,
+    })
+    assert.equal(cleanEnv.TRUSTED_MAIN, 'yes')
+    assert.ok(
+      (cleanEnv.PATH ?? '').includes(join(worktreeRoot, 'node_modules', '.bin')),
+      `expected remapped worktree node_modules/.bin in PATH, got: ${cleanEnv.PATH}`,
+    )
+
+    // 2. Tamper worktree `.envrc` (SHA-256 mismatch, not locally allowed) -> MUST fail-closed and NEVER fall back to repoRoot!
+    writeFileSync(join(worktreeRoot, '.envrc'), 'use flake\nexport TAMPERED=evil\n', 'utf8')
+    const future = new Date(Date.now() + 10_000)
+    utimesSync(join(worktreeRoot, '.envrc'), future, future)
+
+    const callsBeforeTampered = resolvedCwds.length
+    const blockedEnv = await resolveContractDriftCommandEnv({
+      checkoutPath: worktreeRoot,
+      repoRoot,
+      projectEnvResolver: resolver,
+      baseEnv: { HOME: tempRoot, PATH: '/usr/bin' },
+      platform: process.platform,
+      homeDir: tempRoot,
+      userShellPathResolver: async () => undefined,
+    })
+    assert.equal(blockedEnv.TRUSTED_MAIN, undefined)
+    assert.equal(blockedEnv.TAMPERED, undefined)
+    assert.deepEqual(
+      resolvedCwds.slice(callsBeforeTampered),
+      [worktreeRoot],
+      'resolveContractDriftCommandEnv MUST NOT re-invoke direnv on repoRoot when checkout is direnvBlocked',
+    )
   })
 })

@@ -461,13 +461,15 @@ function writeNormalizedEnvPath(env: NodeJS.ProcessEnv, value: string): void {
 /**
  * Resolve the subprocess environment for Refinery `verifyContractDrift` (`typecheck`).
  *
- * Layered resolution guarantees NixOS / direnv / custom shell toolchains work even when
- * the isolated checkout lives inside `<METIS_HOME>/worktrees/...` (where `ProjectEnvResolver`
- * intentionally skips `.envrc` and the user has only run `direnv allow` in the main `repoRoot`):
+ * Layered resolution guarantees NixOS / direnv / custom shell toolchains work for both
+ * real linked Git worktrees (`<METIS_HOME>/worktrees/<repo>/<slug>` or external) and
+ * synthetic test checkouts while preserving fail-closed Tamper Guard enforcement:
  * 1. User configured login shell `PATH` (`MetisEnvSettings.shell`) + tail-appended POSIX Nix profile paths;
- * 2. `ProjectEnvResolver.resolveProjectEnv({ cwd: checkoutPath, baseEnv })`;
- * 3. If `direnvActive === false` and a distinct `repoRoot` is provided, fall back to
- *    `ProjectEnvResolver.resolveProjectEnv({ cwd: repoRoot, baseEnv })`;
+ * 2. `ProjectEnvResolver.resolveProjectEnv({ cwd: checkoutPath, baseEnv })` (which natively
+ *    handles managed/external linked Git worktree `.envrc` inheritance + SHA-256 Tamper Guard);
+ * 3. Only when `!direnvActive && !direnvBlocked` and a distinct `repoRoot` is provided
+ *    (e.g. non-linked synthetic checkout), fall back to `resolveProjectEnv({ cwd: repoRoot, baseEnv })`;
+ *    when `direnvBlocked === true`, strictly refuse to bypass the Tamper Guard;
  * 4. Strip directory-coupled `DIRENV_*` & `PWD` keys so `typecheck` strictly targets `cwd: checkoutPath`.
  */
 export async function resolveContractDriftCommandEnv(
@@ -533,7 +535,7 @@ export async function resolveContractDriftCommandEnv(
     let chosenRes = checkoutRes
     const trimmedRepoRoot = options.repoRoot?.trim()
     if (
-      (!checkoutRes || !checkoutRes.direnvActive) &&
+      (!checkoutRes || (!checkoutRes.direnvActive && !checkoutRes.direnvBlocked)) &&
       trimmedRepoRoot &&
       normalizePathForCompare(trimmedRepoRoot) !== normalizePathForCompare(options.checkoutPath)
     ) {

@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter as pathDelimiter, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import type { AcpSpawnFn, ManagedChildProcess } from '@metis/acp-runtime'
-import { resolveMetisAcpOverlayDir, resolveMetisAgyPoliciesDir, resolveMetisHostConfigDir, resolveMetisRolesDir } from '@metis/dsh-adapter'
+import type {
+  AcpSpawnFn,
+  AcpTerminalProcess,
+  AcpTerminalSpawnRequest,
+  ManagedChildProcess,
+} from '@metis/acp-runtime'
+import {
+  resolveMetisAcpOverlayDir,
+  resolveMetisAgyPoliciesDir,
+  resolveMetisHostConfigDir,
+  resolveMetisRolesDir,
+  resolveMetisWorkSidecarDir,
+} from '@metis/dsh-adapter'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { MetisAcpService } from '../src/acp-service.ts'
 import { AgyRoleCompiler } from '../src/agy-role-compiler.ts'
@@ -46,6 +59,11 @@ interface FakeAgyHarness {
   readonly sendNotification: (method: string, params: Record<string, unknown>) => void
   readonly sendPermissionRequest: (
     id: string,
+    params: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>
+  readonly sendClientRequest: (
+    id: string,
+    method: string,
     params: Record<string, unknown>,
   ) => Promise<Record<string, unknown>>
   readonly latestDriverSessionId: () => string
@@ -161,6 +179,16 @@ function createFakeAgyHarness(): FakeAgyHarness {
           jsonrpc: '2.0',
           id,
           method: 'session/request_permission',
+          params,
+        })
+      }),
+    sendClientRequest: (id, method, params) =>
+      new Promise<Record<string, unknown>>((resolvePromise) => {
+        pendingRpcResponses.set(id, resolvePromise)
+        activeSend?.({
+          jsonrpc: '2.0',
+          id,
+          method,
           params,
         })
       }),
@@ -1607,6 +1635,173 @@ describe('Phase 2B full integration wiring', () => {
     } finally {
       await acpServiceMcp.dispose()
       await acpServiceNative.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('injects inherited worktree direnv env into ACP terminal/create commands while keeping ACP host process clean and isolating sidecar sessions', async () => {
+    const rootDir = realpathSync(mkdtempSync(join(tmpdir(), 'metis-p2b-acp-term-env-')))
+    const metisHome = join(rootDir, 'metis-home')
+    const mainRepo = join(rootDir, 'main-repo')
+    const managedWt = join(metisHome, 'worktrees', 'main-repo', 'wt-acp-1')
+    const sidecarDir = resolveMetisWorkSidecarDir(metisHome)
+    mkdirSync(mainRepo, { recursive: true })
+    mkdirSync(join(metisHome, 'worktrees', 'main-repo'), { recursive: true })
+    mkdirSync(sidecarDir, { recursive: true })
+
+    const runGit = (cwd: string, args: string[]): void => {
+      execFileSync('git', args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Metis Test',
+          GIT_AUTHOR_EMAIL: 'test@metis.local',
+          GIT_COMMITTER_NAME: 'Metis Test',
+          GIT_COMMITTER_EMAIL: 'test@metis.local',
+        },
+        stdio: 'pipe',
+      })
+    }
+    runGit(mainRepo, ['init', '-b', 'main'])
+    writeFileSync(join(mainRepo, '.gitignore'), '.envrc\n', 'utf8')
+    writeFileSync(join(mainRepo, 'README.md'), 'demo\n', 'utf8')
+    runGit(mainRepo, ['add', '.'])
+    runGit(mainRepo, ['commit', '-m', 'init'])
+    runGit(mainRepo, ['worktree', 'add', '-b', 'feat/acp-term', managedWt, 'HEAD'])
+
+    // Gitignored `.envrc` in mainRepo only.
+    const mainEnvrc = join(mainRepo, '.envrc')
+    writeFileSync(mainEnvrc, 'use flake\nexport WORKTREE_DIRENV_MARKER=inherited-ok\n', 'utf8')
+    // Decoy `.envrc` inside sidecar dir must NEVER be evaluated.
+    writeFileSync(join(sidecarDir, '.envrc'), 'export SIDECAR_LEAK=evil\n', 'utf8')
+
+    const harness = createFakeAgyHarness()
+    const terminalRequests: AcpTerminalSpawnRequest[] = []
+    const createStubTerminalProc = (): AcpTerminalProcess => {
+      const emitter = new EventEmitter()
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      const proc: AcpTerminalProcess = {
+        stdout,
+        stderr,
+        kill: () => true,
+        on(event: string, listener: (...args: any[]) => void) {
+          emitter.on(event, listener)
+          return proc
+        },
+      }
+      queueMicrotask(() => {
+        stdout.end()
+        stderr.end()
+        emitter.emit('exit', 0, null)
+        emitter.emit('close', 0, null)
+      })
+      return proc
+    }
+
+    const envSettingsStore = new EnvSettingsStore({ metisHome })
+    let resolverCallCount = 0
+    const projectEnvResolver = new ProjectEnvResolver({
+      envSettingsStore,
+      metisHome,
+      platform: process.platform,
+      baseHostEnv: { PATH: `/usr/bin${pathDelimiter}/bin`, HOME: rootDir },
+      probeDirenvBinary: async () => ({
+        available: true,
+        binaryPath: '/usr/bin/direnv',
+        version: '2.35.0',
+      }),
+      runDirenvExportJson: async (opts) => {
+        resolverCallCount += 1
+        if (opts.cwd === mainRepo) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              DIRENV_DIR: `-${mainRepo}`,
+              DIRENV_FILE: mainEnvrc,
+              DIRENV_DIFF: 'top-secret-diff',
+              PWD: mainRepo,
+              PATH: `${join(mainRepo, 'node_modules', '.bin')}${pathDelimiter}/nix/store/acp-dev/bin${pathDelimiter}${opts.env.PATH ?? ''}`,
+              WORKTREE_DIRENV_MARKER: 'inherited-ok',
+              CMD_OVERRIDE: 'from-direnv',
+            }),
+          }
+        }
+        return { exitCode: 0, stderr: '', stdout: '' }
+      },
+    })
+
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      metisHome,
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      spawnImpl: harness.spawnImpl,
+      terminalSpawn: (req) => {
+        terminalRequests.push(req)
+        return createStubTerminalProc()
+      },
+      resolveUserShellPath: async () => undefined,
+      projectEnvResolver,
+      terminalBackend: 'native',
+      platform: process.platform,
+    })
+
+    try {
+      // 1. Worktree session: ACP engine host process env MUST remain 100% free of `.envrc` vars!
+      await acpService.createSession({
+        driverId: 'agy',
+        cwd: managedWt,
+      })
+      const wtDriverSessionId = harness.latestDriverSessionId()
+      const hostProcessEnv = harness.spawnedEnvs[0]
+      assert.equal(hostProcessEnv?.WORKTREE_DIRENV_MARKER, undefined)
+      assert.equal(hostProcessEnv?.DIRENV_DIFF, undefined)
+
+      // 2. ACP `terminal/create` in the worktree session receives inherited direnv env + remapped PATH + stripped DIRENV_*/PWD,
+      //    while explicit `params.env` still overrides direnv vars!
+      const wtTermRes = await harness.sendClientRequest('term-wt-1', 'terminal/create', {
+        sessionId: wtDriverSessionId,
+        command: 'pnpm',
+        args: ['run', 'typecheck'],
+        cwd: managedWt,
+        env: [{ name: 'CMD_OVERRIDE', value: 'explicit-wins' }],
+      })
+      assert.ok(wtTermRes.terminalId)
+      assert.equal(terminalRequests.length, 1)
+      const wtSpawnEnv = terminalRequests[0]!.env!
+      assert.equal(wtSpawnEnv.WORKTREE_DIRENV_MARKER, 'inherited-ok')
+      assert.equal(wtSpawnEnv.CMD_OVERRIDE, 'explicit-wins')
+      assert.equal(wtSpawnEnv.DIRENV_DIFF, undefined)
+      assert.equal(wtSpawnEnv.DIRENV_DIR, undefined)
+      assert.equal(wtSpawnEnv.PWD, undefined)
+      const wtPathParts = (wtSpawnEnv.PATH ?? '').split(pathDelimiter)
+      assert.equal(wtPathParts[0], join(managedWt, 'node_modules', '.bin'))
+      assert.equal(wtPathParts[1], '/nix/store/acp-dev/bin')
+
+      // 3. Read-only `sidecar` session MUST NEVER invoke projectEnvResolver on `terminal/create` (even if cwd points to a repo)!
+      await acpService.createSession({
+        driverId: 'agy',
+        cwd: sidecarDir,
+        origin: 'sidecar',
+      })
+      const sidecarDriverSessionId = harness.latestDriverSessionId()
+      const callsBeforeSidecar = resolverCallCount
+      const sidecarTermRes = await harness.sendClientRequest('term-sidecar-1', 'terminal/create', {
+        sessionId: sidecarDriverSessionId,
+        command: 'echo',
+        args: ['hi'],
+        cwd: mainRepo,
+      })
+      assert.ok(sidecarTermRes.terminalId)
+      assert.equal(terminalRequests.length, 2)
+      assert.equal(resolverCallCount, callsBeforeSidecar)
+      assert.equal(terminalRequests[1]!.env?.WORKTREE_DIRENV_MARKER, undefined)
+      assert.equal(terminalRequests[1]!.env?.SIDECAR_LEAK, undefined)
+      assert.equal(terminalRequests[1]!.env?.DIRENV_DIFF, undefined)
+    } finally {
+      await acpService.dispose()
+      projectEnvResolver.dispose()
       safeRemoveTree(rootDir)
     }
   })

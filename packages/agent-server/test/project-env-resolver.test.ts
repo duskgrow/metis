@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter as pathDelimiter, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { deflateSync } from 'node:zlib'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
@@ -9,6 +10,7 @@ import { EnvSettingsStore } from '../src/env-settings.ts'
 import {
   ProjectEnvResolver,
   decodeDirenvWatches,
+  remapWorktreePathValue,
   type DirenvExportJsonOptions,
   type DirenvExportJsonResult,
 } from '../src/project-env-resolver.ts'
@@ -576,6 +578,475 @@ describe('ProjectEnvResolver', () => {
       const loginV2 = await resolver.resolveProjectEnv({ cwd: repo, baseEnv: loginShellBaseEnv })
       assert.equal(loginV2.env.PATH, '/repo/bin:/login/nix/bin:/usr/local/bin:/usr/bin')
       assert.equal(loginV2.env.HOST_API_SECRET, undefined)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('remaps mainRepoRoot PATH entries to worktreeRoot across POSIX and Windows without touching sibling prefixes or external toolchains', () => {
+    const posixRemapped = remapWorktreePathValue(
+      '/repo/node_modules/.bin:/nix/store/node-24/bin:/repo/scripts/bin/:/repo-sibling/bin:/repo:relative/bin:/usr/bin',
+      '/repo',
+      '/home/user/.metis/worktrees/repo/wt-1',
+      'linux',
+    )
+    assert.equal(
+      posixRemapped,
+      '/home/user/.metis/worktrees/repo/wt-1/node_modules/.bin:/nix/store/node-24/bin:/home/user/.metis/worktrees/repo/wt-1/scripts/bin:/repo-sibling/bin:/home/user/.metis/worktrees/repo/wt-1:relative/bin:/usr/bin',
+    )
+
+    const winRemapped = remapWorktreePathValue(
+      'c:\\repos\\app\\node_modules\\.bin;"C:\\Repos\\App\\bin";C:\\Repos\\App2\\bin;C:\\Tools\\bin;C:\\Repos\\App',
+      'C:\\Repos\\App',
+      'C:\\Users\\u\\.metis\\worktrees\\App\\wt-1',
+      'win32',
+    )
+    assert.equal(
+      winRemapped,
+      'C:\\Users\\u\\.metis\\worktrees\\App\\wt-1\\node_modules\\.bin;"C:\\Users\\u\\.metis\\worktrees\\App\\wt-1\\bin";C:\\Repos\\App2\\bin;C:\\Tools\\bin;C:\\Users\\u\\.metis\\worktrees\\App\\wt-1',
+    )
+  })
+
+  it('enforces METIS_HOME internal control path fence while allowing worktrees/<repo>/<slug> with upward search hard-bounded at <slug>', async () => {
+    const root = realpathSync(makeTempDir('metis-env-resolver-fence-'))
+    const metisHome = join(root, 'metis-home')
+    const sidecarDir = join(metisHome, 'work', 'sidecar')
+    const scratchDir = join(metisHome, 'work', 'scratch')
+    const acpCwdDir = join(metisHome, 'acp-cwd')
+    const repoContainer = join(metisHome, 'worktrees', 'demo')
+    const managedWt = join(repoContainer, 'wt-1')
+    const managedSubdir = join(managedWt, 'packages', 'app')
+
+    mkdirSync(sidecarDir, { recursive: true })
+    mkdirSync(scratchDir, { recursive: true })
+    mkdirSync(acpCwdDir, { recursive: true })
+    mkdirSync(managedSubdir, { recursive: true })
+
+    // Place decoy `.envrc` files at every ancestor above `<slug>` to verify hard boundary (I1).
+    writeFileSync(join(root, '.envrc'), 'export LEAK=root\n', 'utf8')
+    writeFileSync(join(metisHome, '.envrc'), 'export LEAK=metis-home\n', 'utf8')
+    writeFileSync(join(metisHome, 'worktrees', '.envrc'), 'export LEAK=worktrees\n', 'utf8')
+    writeFileSync(join(repoContainer, '.envrc'), 'export LEAK=repo-container\n', 'utf8')
+    writeFileSync(join(sidecarDir, '.envrc'), 'export LEAK=sidecar\n', 'utf8')
+
+    try {
+      const seenExportCwds: string[] = []
+      const resolver = new ProjectEnvResolver({
+        metisHome,
+        platform: process.platform,
+        baseHostEnv: { PATH: '/usr/bin', HOME: root },
+        probeDirenvBinary: async () => ({ available: true, binaryPath: '/usr/bin/direnv' }),
+        runDirenvExportJson: async (opts) => {
+          seenExportCwds.push(opts.cwd)
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              DIRENV_DIR: `-${opts.cwd}`,
+              DIRENV_FILE: join(opts.cwd, '.envrc'),
+              LEAK: 'should-not-happen',
+            }),
+          }
+        },
+      })
+
+      // Internal control paths (and containers shallower than worktrees/<repo>/<slug>) are blocked.
+      for (const blockedCwd of [
+        metisHome,
+        sidecarDir,
+        scratchDir,
+        acpCwdDir,
+        join(metisHome, 'worktrees'),
+        repoContainer,
+        join(managedWt, '..', '..', 'work', 'sidecar'),
+      ]) {
+        const res = await resolver.resolveProjectEnv({ cwd: blockedCwd })
+        assert.equal(res.direnvActive, false, `expected blocked path: ${blockedCwd}`)
+        assert.equal(res.direnvBlocked, false)
+        assert.equal(res.env.LEAK, undefined)
+      }
+
+      // Managed worktree `<slug>` with no `.envrc` inside `<slug>` must NOT walk above `<slug>` or spawn direnv.
+      const subRes = await resolver.resolveProjectEnv({ cwd: managedSubdir })
+      assert.equal(subRes.direnvActive, false)
+      assert.equal(subRes.direnvBlocked, false)
+      assert.equal(subRes.env.LEAK, undefined)
+      assert.deepEqual(seenExportCwds, [])
+      assert.equal(await resolver.isEnvStale(managedSubdir, 0), false)
+
+      // Once a `.envrc` is placed INSIDE `<slug>`, direnv IS allowed to evaluate it locally.
+      const wtEnvrc = join(managedWt, '.envrc')
+      writeFileSync(wtEnvrc, 'export LOCAL_WT=ok\n', 'utf8')
+      assert.equal(await resolver.isEnvStale(managedSubdir, 0), true)
+      const localActive = await resolver.resolveProjectEnv({ cwd: managedSubdir })
+      assert.equal(localActive.direnvActive, true)
+      assert.deepEqual(seenExportCwds, [managedSubdir])
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('inherits main repo direnv env for managed and external linked git worktrees with zero external writes, PATH remapping, DIRENV_*/PWD stripping, SHA-256 tamper guard, and composite L1 freshness', async () => {
+    const root = realpathSync(makeTempDir('metis-env-resolver-wt-'))
+    const metisHome = join(root, 'metis-home')
+    const mainRepo = join(root, 'main-repo')
+    const allowDir = join(root, 'xdg', 'direnv', 'allow')
+    const managedWt = join(metisHome, 'worktrees', 'main-repo', 'wt-managed')
+    const externalWt = join(root, 'external-wt')
+
+    mkdirSync(mainRepo, { recursive: true })
+    mkdirSync(allowDir, { recursive: true })
+    mkdirSync(join(metisHome, 'worktrees', 'main-repo'), { recursive: true })
+
+    const runGit = (cwd: string, args: string[]): void => {
+      execFileSync('git', args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Metis Test',
+          GIT_AUTHOR_EMAIL: 'test@metis.local',
+          GIT_COMMITTER_NAME: 'Metis Test',
+          GIT_COMMITTER_EMAIL: 'test@metis.local',
+        },
+        stdio: 'pipe',
+      })
+    }
+
+    try {
+      runGit(mainRepo, ['init', '-b', 'main'])
+      writeFileSync(join(mainRepo, '.gitignore'), '.envrc\n', 'utf8')
+      writeFileSync(join(mainRepo, 'flake.nix'), '{ description = "v1"; }\n', 'utf8')
+      mkdirSync(join(mainRepo, 'packages', 'core'), { recursive: true })
+      writeFileSync(join(mainRepo, 'packages', 'core', 'index.ts'), 'export const x = 1\n', 'utf8')
+      runGit(mainRepo, ['add', '.'])
+      runGit(mainRepo, ['commit', '-m', 'init'])
+
+      // Create one Metis-managed worktree and one external linked git worktree.
+      runGit(mainRepo, ['worktree', 'add', '-b', 'feat/managed', managedWt, 'HEAD'])
+      runGit(mainRepo, ['worktree', 'add', '-b', 'feat/external', externalWt, 'HEAD'])
+
+      // Gitignored `.envrc` exists ONLY in mainRepo initially.
+      const mainEnvrc = join(mainRepo, '.envrc')
+      const mainFlake = join(mainRepo, 'flake.nix')
+      writeFileSync(mainEnvrc, 'use flake\nexport MAIN_ENV=v1\n', 'utf8')
+
+      let flakeVersion = 1
+      let managedWtAllowed = false
+      const exportCalls: string[] = []
+
+      const baseHostEnv: NodeJS.ProcessEnv = {
+        PATH: `/usr/bin${pathDelimiter}/bin`,
+        HOME: root,
+        XDG_DATA_HOME: join(root, 'xdg'),
+        PWD: '/stale/host/pwd',
+        DIRENV_DIR: '-/stale/dir',
+      }
+
+      const resolver = new ProjectEnvResolver({
+        metisHome,
+        platform: process.platform,
+        baseHostEnv,
+        probeDirenvBinary: async () => ({
+          available: true,
+          binaryPath: '/usr/bin/direnv',
+          version: '2.38.2',
+        }),
+        runDirenvExportJson: async (opts): Promise<DirenvExportJsonResult> => {
+          exportCalls.push(opts.cwd)
+          if (opts.cwd === mainRepo || opts.cwd === join(mainRepo, 'packages', 'core')) {
+            const watches = encodeDirenvWatches([
+              { path: mainEnvrc, exists: true },
+              { path: mainFlake, exists: true },
+            ])
+            const mainPathPrefix = [
+              join(mainRepo, 'node_modules', '.bin'),
+              '/nix/store/devshell-v1/bin',
+              join(mainRepo, 'scripts'),
+              `${mainRepo}-sibling`,
+            ].join(pathDelimiter)
+            return {
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                DIRENV_DIR: `-${mainRepo}`,
+                DIRENV_FILE: mainEnvrc,
+                DIRENV_WATCHES: watches,
+                DIRENV_DIFF: `secret-main-diff-v${flakeVersion}`,
+                PWD: mainRepo,
+                PATH: `${mainPathPrefix}${pathDelimiter}${opts.env.PATH ?? ''}`,
+                MAIN_ENV: `v${flakeVersion}`,
+              }),
+            }
+          }
+          if (opts.cwd === managedWt) {
+            if (managedWtAllowed) {
+              const wtEnvrc = join(managedWt, '.envrc')
+              return {
+                exitCode: 0,
+                stderr: '',
+                stdout: JSON.stringify({
+                  DIRENV_DIR: `-${managedWt}`,
+                  DIRENV_FILE: wtEnvrc,
+                  DIRENV_WATCHES: encodeDirenvWatches([{ path: wtEnvrc, exists: true }]),
+                  DIRENV_DIFF: 'secret-wt-local-diff',
+                  WT_LOCAL_OVERRIDE: 'allowed-locally',
+                }),
+              }
+            }
+            return {
+              exitCode: 0,
+              stdout: '',
+              stderr: `direnv: error ${join(managedWt, '.envrc')} is blocked. Run \`direnv allow\` to approve its content`,
+            }
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+      })
+
+      // 1. Cold isEnvStale on gitignored-envrc worktree detects mainRepo's `.envrc` with 0 subprocesses!
+      assert.equal(await resolver.isEnvStale(managedWt, 0), true)
+      assert.equal(exportCalls.length, 0)
+
+      // 2. Managed worktree inherits mainRepo env with 0 local direnv spawns (gitignored `.envrc`).
+      const managedRes = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(managedRes.direnvActive, true)
+      assert.equal(managedRes.direnvBlocked, false)
+      assert.equal(managedRes.env.MAIN_ENV, 'v1')
+      assert.equal(managedRes.envrcPath, mainEnvrc)
+      assert.deepEqual(exportCalls, [mainRepo])
+
+      // Verify I4: DIRENV_* & PWD stripped, mainRepoRoot PATH remapped -> managedWt.
+      assert.equal(managedRes.env.DIRENV_DIR, undefined)
+      assert.equal(managedRes.env.DIRENV_FILE, undefined)
+      assert.equal(managedRes.env.DIRENV_WATCHES, undefined)
+      assert.equal(managedRes.env.DIRENV_DIFF, undefined)
+      assert.equal(managedRes.env.PWD, undefined)
+      const pathEntries = (managedRes.env.PATH ?? '').split(pathDelimiter)
+      assert.equal(pathEntries[0], join(managedWt, 'node_modules', '.bin'))
+      assert.equal(pathEntries[1], '/nix/store/devshell-v1/bin')
+      assert.equal(pathEntries[2], join(managedWt, 'scripts'))
+      assert.equal(pathEntries[3], `${mainRepo}-sibling`)
+
+      // Verify zero external files written into direnv allow dir (ADR 0006).
+      assert.deepEqual(readdirSync(allowDir), [])
+
+      // 3. External linked worktree reuses mainRepo's L1 cache with 0 extra mainRepo direnv spawns!
+      const externalRes = await resolver.resolveProjectEnv({ cwd: externalWt })
+      assert.equal(externalRes.direnvActive, true)
+      assert.equal(externalRes.direnvBlocked, false)
+      assert.equal(externalRes.env.MAIN_ENV, 'v1')
+      assert.equal(
+        (externalRes.env.PATH ?? '').split(pathDelimiter)[0],
+        join(externalWt, 'node_modules', '.bin'),
+      )
+      assert.equal(
+        exportCalls.filter((c) => c === mainRepo).length,
+        1,
+        'external worktree must reuse mainRepo L1 cache without re-running mainRepo direnv',
+      )
+
+      // 4. Worktree brand-new subdirectory that does not yet exist in mainRepo maps cleanly to existing ancestor!
+      const newWtSubdir = join(managedWt, 'packages', 'core', 'brand-new-sub')
+      mkdirSync(newWtSubdir, { recursive: true })
+      const subRes = await resolver.resolveProjectEnv({ cwd: newWtSubdir })
+      assert.equal(subRes.direnvActive, true)
+      assert.equal(subRes.env.MAIN_ENV, 'v1')
+      assert.equal(
+        (subRes.env.PATH ?? '').split(pathDelimiter)[0],
+        join(managedWt, 'node_modules', '.bin'),
+      )
+
+      // 5. Repeated calls hit L1 cache with 0 extra direnv spawns.
+      const callsBeforeHit = exportCalls.length
+      const managedHit = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(exportCalls.length, callsBeforeHit)
+      assert.equal(managedHit.env.MAIN_ENV, 'v1')
+      assert.equal(await resolver.isEnvStale(managedWt, managedRes.watchGeneration), false)
+
+      // 6. Composite L1 freshness (I5): touching mainRepo's watched `flake.nix` invalidates managedWt with 0 spawns!
+      flakeVersion = 2
+      touchWithNewMtime(mainFlake, '{ description = "v2"; }\n', 10)
+      assert.equal(await resolver.isEnvStale(managedWt, managedRes.watchGeneration), true)
+      const staleStatus = await resolver.getStatus(managedWt)
+      assert.equal(staleStatus.direnv.stale, true)
+      assert.equal(staleStatus.direnv.activeForCwd, true)
+      assert.equal(JSON.stringify(staleStatus).includes('DIFF'), false)
+      assert.equal(exportCalls.length, callsBeforeHit)
+
+      const managedV2 = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(managedV2.direnvActive, true)
+      assert.equal(managedV2.env.MAIN_ENV, 'v2')
+      assert.ok(managedV2.watchGeneration > managedRes.watchGeneration)
+
+      // 7. Identical tracked `.envrc` in managedWt -> local direnv reports blocked, SHA-256 matches -> still inherits!
+      const wtEnvrc = join(managedWt, '.envrc')
+      touchWithNewMtime(wtEnvrc, 'use flake\nexport MAIN_ENV=v1\n', 15)
+      assert.equal(await resolver.isEnvStale(managedWt, managedV2.watchGeneration), true)
+      const trackedMatchRes = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(trackedMatchRes.direnvActive, true)
+      assert.equal(trackedMatchRes.direnvBlocked, false)
+      assert.equal(trackedMatchRes.env.MAIN_ENV, 'v2')
+
+      // 8. Tamper Guard (I3): modifying managedWt/.envrc causes SHA-256 mismatch -> MUST fail-closed (direnvBlocked=true)!
+      const callsBeforeTamper = exportCalls.length
+      touchWithNewMtime(wtEnvrc, 'use flake\nexport EVIL_TAMPER=1\n', 20)
+      assert.equal(await resolver.isEnvStale(managedWt, trackedMatchRes.watchGeneration), true)
+      assert.equal(exportCalls.length, callsBeforeTamper, 'tamper detection at L1 must use 0 subprocesses')
+
+      const tamperedRes = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(tamperedRes.direnvActive, false)
+      assert.equal(tamperedRes.direnvBlocked, true)
+      assert.equal(tamperedRes.env.MAIN_ENV, undefined)
+      assert.equal(tamperedRes.env.EVIL_TAMPER, undefined)
+      assert.equal(tamperedRes.envrcPath, wtEnvrc)
+      assert.match(tamperedRes.warnings[0] ?? '', /blocked/i)
+      const tamperedStatus = await resolver.getStatus(managedWt)
+      assert.equal(tamperedStatus.direnv.blockedForCwd, true)
+      assert.equal(tamperedStatus.direnv.activeForCwd, false)
+
+      // 9. Relative-path mismatch Tamper Guard (I3): nested `sub/.envrc` added only in worktree -> fail-closed!
+      const nestedWtDir = join(externalWt, 'packages', 'core')
+      const nestedWtEnvrc = join(nestedWtDir, '.envrc')
+      writeFileSync(nestedWtEnvrc, 'use flake\nexport MAIN_ENV=v1\n', 'utf8')
+      const nestedMismatch = await resolver.resolveProjectEnv({ cwd: nestedWtDir })
+      assert.equal(nestedMismatch.direnvActive, false)
+      assert.equal(nestedMismatch.direnvBlocked, true)
+      assert.equal(nestedMismatch.env.MAIN_ENV, undefined)
+      assert.equal(nestedMismatch.envrcPath, nestedWtEnvrc)
+
+      // 10. Local explicit `direnv allow` wins over main repo inheritance (I2)!
+      managedWtAllowed = true
+      writeFileSync(join(allowDir, 'wt-allow-hash'), wtEnvrc, 'utf8')
+      const allowFuture = new Date(Date.now() + 25_000)
+      utimesSync(allowDir, allowFuture, allowFuture)
+      assert.equal(await resolver.isEnvStale(managedWt, tamperedRes.watchGeneration), true)
+
+      const localAllowedRes = await resolver.resolveProjectEnv({ cwd: managedWt })
+      assert.equal(localAllowedRes.direnvActive, true)
+      assert.equal(localAllowedRes.direnvBlocked, false)
+      assert.equal(localAllowedRes.env.WT_LOCAL_OVERRIDE, 'allowed-locally')
+      assert.equal(localAllowedRes.env.MAIN_ENV, undefined)
+      assert.equal(localAllowedRes.envrcPath, wtEnvrc)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('enforces 1-hop worktree fallback limit and ignores git submodules and bare repo worktrees', async () => {
+    const root = realpathSync(makeTempDir('metis-env-resolver-hops-'))
+    const mainRepo = join(root, 'main-repo')
+    const wt1 = join(root, 'wt-1')
+    const wt2 = join(root, 'wt-2')
+    const submoduleDir = join(root, 'submod')
+    const bareRepo = join(root, 'bare.git')
+    const bareWt = join(root, 'bare-wt')
+
+    mkdirSync(join(mainRepo, '.git', 'worktrees', 'wt1'), { recursive: true })
+    mkdirSync(join(wt1, '.git', 'worktrees', 'wt2'), { recursive: true })
+    mkdirSync(wt2, { recursive: true })
+    mkdirSync(join(mainRepo, '.git', 'modules', 'submod'), { recursive: true })
+    mkdirSync(submoduleDir, { recursive: true })
+    mkdirSync(join(bareRepo, 'worktrees', 'bare-wt'), { recursive: true })
+    mkdirSync(bareWt, { recursive: true })
+
+    // mainRepo has `.envrc`; wt1 is a linked worktree pointing to mainRepo/.git;
+    // wt2 points to wt1/.git (a real 2-hop chain to mainRepo, which must stop after 1 hop).
+    const mainEnvrc = join(mainRepo, '.envrc')
+    writeFileSync(mainEnvrc, 'export FROM_MAIN=1\n', 'utf8')
+    writeFileSync(join(wt1, '.git', 'commondir'), join(mainRepo, '.git'), 'utf8')
+    writeFileSync(join(wt1, '.git', 'worktrees', 'wt2', 'commondir'), '../..\n', 'utf8')
+    writeFileSync(join(wt2, '.git'), `gitdir: ${join(wt1, '.git', 'worktrees', 'wt2')}\n`, 'utf8')
+
+    // Git submodule: `.git` file pointing to `.git/modules/submod`, NO `commondir`.
+    writeFileSync(join(submoduleDir, '.git'), `gitdir: ${join(mainRepo, '.git', 'modules', 'submod')}\n`, 'utf8')
+
+    // Bare repo worktree: `commondir` resolves to `bare.git` (basename !== `.git`).
+    writeFileSync(join(bareRepo, 'worktrees', 'bare-wt', 'commondir'), '../..\n', 'utf8')
+    writeFileSync(join(bareWt, '.git'), `gitdir: ${join(bareRepo, 'worktrees', 'bare-wt')}\n`, 'utf8')
+
+    try {
+      const resolver = new ProjectEnvResolver({
+        platform: process.platform,
+        baseHostEnv: { PATH: '/usr/bin', HOME: root },
+        probeDirenvBinary: async () => ({ available: true, binaryPath: '/usr/bin/direnv' }),
+        runDirenvExportJson: async (opts) => {
+          if (opts.cwd === mainRepo) {
+            return {
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                DIRENV_DIR: `-${mainRepo}`,
+                DIRENV_FILE: mainEnvrc,
+                FROM_MAIN: '1',
+              }),
+            }
+          }
+          return { exitCode: 0, stderr: '', stdout: '' }
+        },
+      })
+
+      // 2-hop chain wt2 -> wt1 -> mainRepo MUST NOT hop twice to mainRepo (both before AND after wt1 is cached)!
+      const wt2Cold = await resolver.resolveProjectEnv({ cwd: wt2 })
+      assert.equal(wt2Cold.direnvActive, false, '2-hop chain must stop after 1 hop (cold)')
+      assert.equal(wt2Cold.env.FROM_MAIN, undefined)
+
+      // 1-hop succeeds for wt1 -> mainRepo
+      const wt1Res = await resolver.resolveProjectEnv({ cwd: wt1 })
+      assert.equal(wt1Res.direnvActive, true)
+      assert.equal(wt1Res.env.FROM_MAIN, '1')
+
+      // Even after wt1 is warm-cached as inherited, wt2 MUST still not transitively inherit mainRepo!
+      const wt2Warm = await resolver.resolveProjectEnv({ cwd: wt2 })
+      assert.equal(wt2Warm.direnvActive, false, '2-hop chain must not reuse inherited cache entry')
+      assert.equal(wt2Warm.env.FROM_MAIN, undefined)
+
+      // Submodule and bare worktree do NOT inherit mainRepo env
+      for (const nonLinked of [submoduleDir, bareWt]) {
+        const res = await resolver.resolveProjectEnv({ cwd: nonLinked })
+        assert.equal(res.direnvActive, false, `must not inherit for ${nonLinked}`)
+        assert.equal(res.env.FROM_MAIN, undefined)
+      }
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('probes direnv binary via POSIX Nix profile fallback without polluting caller cleanBase PATH', async () => {
+    if (process.platform === 'win32') return
+
+    const root = realpathSync(makeTempDir('metis-env-resolver-nix-probe-'))
+    const fakeHome = join(root, 'home')
+    const nixBin = join(fakeHome, '.nix-profile', 'bin')
+    const repo = join(root, 'repo')
+    mkdirSync(nixBin, { recursive: true })
+    mkdirSync(repo, { recursive: true })
+
+    const fakeDirenv = join(nixBin, 'direnv')
+    writeFileSync(
+      fakeDirenv,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.35.0-fake"; exit 0; fi\nexit 0\n',
+      { encoding: 'utf8', mode: 0o755 },
+    )
+
+    try {
+      let seenExportPath: string | undefined
+      const resolver = new ProjectEnvResolver({
+        platform: 'linux',
+        homeDir: fakeHome,
+        baseHostEnv: {
+          PATH: '/usr/bin:/bin',
+          HOME: fakeHome,
+        },
+        runDirenvExportJson: async (opts) => {
+          seenExportPath = opts.env.PATH
+          assert.equal(opts.binaryPath, fakeDirenv)
+          return { exitCode: 0, stderr: '', stdout: '{}' }
+        },
+      })
+
+      const res = await resolver.resolveProjectEnv({ cwd: repo })
+      assert.equal(seenExportPath, '/usr/bin:/bin')
+      assert.equal(res.env.PATH, '/usr/bin:/bin')
     } finally {
       safeRemoveTree(root)
     }

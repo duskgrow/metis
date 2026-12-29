@@ -4,7 +4,15 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
-import { AcpClient, type AcpCreateSessionParams, type AcpCreateSessionResult, type AcpSendPromptResult, type AcpTransport } from './client.ts'
+import {
+  AcpClient,
+  type AcpCreateSessionParams,
+  type AcpCreateSessionResult,
+  type AcpSendPromptResult,
+  type AcpTerminalEnvResolveContext,
+  type AcpTerminalSpawnFn,
+  type AcpTransport,
+} from './client.ts'
 import { validateMcpBudget } from './drivers.ts'
 import { JsonRpcError } from './jsonrpc.ts'
 import { extractTierInfo, normalizeConfigOptions, normalizeSlashCommands } from './normalizer.ts'
@@ -73,6 +81,11 @@ export interface AcpSupervisorOptions {
   /** Returns a jitter factor in [-1, 1] applied as ±15% on exponential rate-limit backoff. */
   readonly jitterFn?: () => number
   readonly spawnImpl?: AcpSpawnFn
+  readonly terminalSpawn?: AcpTerminalSpawnFn
+  readonly resolveTerminalEnv?: (
+    sessionKey: string | undefined,
+    context: AcpTerminalEnvResolveContext,
+  ) => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined
   readonly sandboxWrapper?: AcpSandboxWrapper
   readonly makeChildSessionKey?: (parentKey: string, childDriverSessionId: string, driverId: string) => string
   readonly onEvent?: (sessionKey: string, event: NormalizedSessionEvent) => void
@@ -468,6 +481,8 @@ export class AcpSupervisor {
   private readonly clearTimeoutFn: (handle: ReturnType<typeof setTimeout>) => void
   private readonly jitterFn: () => number
   private readonly spawnImpl: AcpSpawnFn
+  private readonly terminalSpawn?: AcpTerminalSpawnFn
+  private readonly resolveTerminalEnv?: AcpSupervisorOptions['resolveTerminalEnv']
   private readonly sandboxWrapper?: AcpSandboxWrapper
   private readonly makeChildSessionKey?: AcpSupervisorOptions['makeChildSessionKey']
   private readonly onEvent?: AcpSupervisorOptions['onEvent']
@@ -522,6 +537,8 @@ export class AcpSupervisor {
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => globalThis.clearTimeout(handle))
     this.jitterFn = options.jitterFn ?? (() => Math.random() * 2 - 1)
     this.spawnImpl = options.spawnImpl ?? defaultSpawn
+    this.terminalSpawn = options.terminalSpawn
+    this.resolveTerminalEnv = options.resolveTerminalEnv
     this.sandboxWrapper = options.sandboxWrapper
     this.makeChildSessionKey = options.makeChildSessionKey
     this.onEvent = options.onEvent
@@ -1308,6 +1325,17 @@ export class AcpSupervisor {
     const result = await AcpClient.connectWithNegotiation(createTransport, {
       preferredVersion,
       now: this.now,
+      ...(this.terminalSpawn ? { terminalSpawn: this.terminalSpawn } : {}),
+      ...(this.resolveTerminalEnv
+        ? {
+            resolveTerminalEnv: (context) => {
+              const sessionKey = connection
+                ? this.resolveRequestSessionKey(connection, context.sessionId)
+                : undefined
+              return this.resolveTerminalEnv!(sessionKey, context)
+            },
+          }
+        : {}),
       onEvent: (event) => {
         if (!connection || connection.closed) return
         this.routeConnectionEvent(connection, event)

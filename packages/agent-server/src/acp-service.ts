@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { readFile, readdir, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
   DEFAULT_METIS_ROLE_ID,
@@ -241,7 +241,9 @@ import {
   type AcpSlashCommand,
   type AcpSpawnFn,
   type AcpSubagentState,
+  type AcpTerminalEnvResolveContext,
   type AcpTerminalExitStatus,
+  type AcpTerminalSpawnFn,
   type AcpTierInfo,
   type AcpToolCallSnapshot,
   type AcpTurnTelemetry,
@@ -782,6 +784,7 @@ export interface MetisAcpServiceOptions {
   readonly idleTimeoutMs?: number
   readonly execCommand?: ExecCommandFn
   readonly spawnImpl?: AcpSpawnFn
+  readonly terminalSpawn?: AcpTerminalSpawnFn
   readonly supervisor?: AcpSupervisor
   readonly authTerminalManager?: AuthTerminalManager
   readonly authTerminalSpawn?: AuthTerminalSpawnFn
@@ -800,7 +803,10 @@ export interface MetisAcpServiceOptions {
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
   /** Optional uniform AGY role compiler for `--agent` + PreToolUse hook policy generation. */
   readonly agyRoleCompiler?: AgyRoleCompiler
-  /** Optional Phase 2B host project environment resolver (injected ONLY into external stdio MCP specs). */
+  /**
+   * Optional host project environment resolver (injected ONLY into external stdio MCP specs
+   * and non-sidecar ACP command-level `terminal/create` calls; NEVER into ACP engine host processes).
+   */
   readonly projectEnvResolver?: ProjectEnvResolver
   /** Optional Phase 2B loopback internal capability bridge for `metis-terminal` / `metis-search`. */
   readonly internalCapabilityBridge?: InternalCapabilityBridge
@@ -3672,6 +3678,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         sharedSpawnCwd: this.sharedSpawnCwd,
         now: this.now,
         spawnImpl: options.spawnImpl,
+        ...(options.terminalSpawn ? { terminalSpawn: options.terminalSpawn } : {}),
+        resolveTerminalEnv: (sessionKey, context) =>
+          this.resolveTerminalEnvForSession(sessionKey, context),
         onEvent: (sessionKey, event) => this.handleSessionEvent(sessionKey, event),
         onAuthStatusUpdate: (update) => this.handleAuthStatusUpdate(update),
         onPermissionRequest: (sessionKey, req) => this.handlePermissionRequest(sessionKey, req),
@@ -4524,6 +4533,64 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     })
     delete env.DIRENV_DIFF
     return env
+  }
+
+  /**
+   * Resolve command-level environment variables for ACP `terminal/create` without
+   * ever injecting `.envrc` variables into the external ACP engine host process
+   * or read-only `sidecar` sessions (I6).
+   */
+  private async resolveTerminalEnvForSession(
+    sessionKey: string | undefined,
+    context: AcpTerminalEnvResolveContext,
+  ): Promise<NodeJS.ProcessEnv> {
+    const runtimeEnv = await this.getRuntimeEnv()
+    const cleanRuntimeEnv: NodeJS.ProcessEnv = { ...runtimeEnv }
+    delete cleanRuntimeEnv.DIRENV_DIFF
+
+    const tracked = sessionKey ? this.trackedSessions.get(sessionKey) : undefined
+    const policyBinding = sessionKey
+      ? this.sessionPolicyRegistry?.getSessionBinding(sessionKey)
+      : undefined
+    const managedSession = sessionKey ? this.supervisor.getSession(sessionKey) : undefined
+    const sessionCwd = tracked?.cwd ?? (managedSession?.cwd || undefined)
+    const isSidecar =
+      tracked?.origin === 'sidecar' ||
+      policyBinding?.origin === 'sidecar' ||
+      (sessionCwd ? isMetisWorkSidecarPath(sessionCwd, this.metisHome) : false)
+
+    if (isSidecar || !this.projectEnvResolver) {
+      return cleanRuntimeEnv
+    }
+
+    const rawCmdCwd = context.cwd?.trim()
+    let targetCwd: string | undefined
+    if (rawCmdCwd) {
+      const expanded = expandHostCwd(rawCmdCwd, cleanRuntimeEnv)
+      targetCwd = isAbsolute(expanded)
+        ? resolve(expanded)
+        : sessionCwd
+          ? resolve(sessionCwd, expanded)
+          : resolve(expanded)
+    } else if (sessionCwd) {
+      targetCwd = sessionCwd
+    }
+
+    if (!targetCwd || isMetisWorkSidecarPath(targetCwd, this.metisHome)) {
+      return cleanRuntimeEnv
+    }
+
+    try {
+      const resolved = await this.projectEnvResolver.resolveProjectEnv({
+        cwd: targetCwd,
+        baseEnv: cleanRuntimeEnv,
+      })
+      const out: NodeJS.ProcessEnv = { ...resolved.env }
+      delete out.DIRENV_DIFF
+      return out
+    } catch {
+      return cleanRuntimeEnv
+    }
   }
 
   private usesAgyBrainSidecar(tracked: TrackedSession): boolean {

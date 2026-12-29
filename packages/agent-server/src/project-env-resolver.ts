@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants as fsConstants } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
 import { inflateSync } from 'node:zlib'
 import {
   resolveUserShell,
@@ -20,7 +20,7 @@ import {
   type MetisEnvShellStatus,
 } from '@metis/protocol'
 import type { EnvSettingsStore } from './env-settings.ts'
-import { expandHostCwd } from './host-runtime-env.ts'
+import { appendNixProfileFallbackPaths, expandHostCwd } from './host-runtime-env.ts'
 import { resolveCanonicalPath } from './permission-policy.ts'
 
 export interface DirenvWatchEntry {
@@ -95,6 +95,7 @@ const DEFAULT_PROBE_BINARY_TTL_MS = 30_000
 const DIRENV_PROBE_TIMEOUT_MS = 3_000
 const MAX_DIRENV_WATCHES_INFLATE_BYTES = 2 * 1024 * 1024
 const MAX_DIRENV_EXPORT_BUFFER_BYTES = 4 * 1024 * 1024
+const MAX_TAMPER_GUARD_ENVRC_BYTES = 1024 * 1024
 const DIRENV_BLOCKED_RE = /is blocked/i
 
 const DIRENV_STATE_KEYS = [
@@ -102,6 +103,14 @@ const DIRENV_STATE_KEYS = [
   'DIRENV_FILE',
   'DIRENV_WATCHES',
   'DIRENV_DIFF',
+] as const
+
+const INHERITED_STRIPPED_ENV_KEYS = [
+  'DIRENV_DIR',
+  'DIRENV_FILE',
+  'DIRENV_WATCHES',
+  'DIRENV_DIFF',
+  'PWD',
 ] as const
 
 type DirenvStateKey = (typeof DIRENV_STATE_KEYS)[number]
@@ -114,6 +123,26 @@ interface DirenvInternalState {
   DIRENV_DIFF?: string
 }
 
+interface MainRepoWatchContext {
+  readonly mainCwd: string
+  readonly mainRoot: string
+  readonly mainNearestEnvrcPath?: string
+}
+
+interface LinkedWorktreeInfo {
+  readonly worktreeRoot: string
+  readonly mainRepoRoot: string
+  readonly dotGitFilePath: string
+  readonly gitDirPath: string
+  readonly commonDirFilePath: string
+  readonly mappedMainCwd: string
+}
+
+type MetisPathClassification =
+  | { readonly kind: 'blocked' }
+  | { readonly kind: 'managed_worktree'; readonly worktreeRoot: string }
+  | { readonly kind: 'external' }
+
 interface CachedDirenvEntry {
   readonly cacheKey: string
   readonly normalizedCwd: string
@@ -121,8 +150,12 @@ interface CachedDirenvEntry {
   readonly direnvMode: MetisDirenvMode
   readonly binaryAvailable: boolean
   readonly binaryPath?: string
+  readonly envrcSearchBoundary?: string
   readonly nearestEnvrcPath?: string
   readonly envrcPath?: string
+  readonly inheritedFromMain?: boolean
+  readonly skippedWorktreeFallback?: boolean
+  readonly mainWatchContext?: MainRepoWatchContext
   readonly direnvState: DirenvInternalState
   readonly appliedDelta: Record<string, string | null>
   readonly watchSnapshots: readonly WatchPathStatSnapshot[]
@@ -216,19 +249,135 @@ async function defaultStatPath(targetPath: string): Promise<WatchPathStatSnapsho
   }
 }
 
+function findEnvKey(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (typeof env[key] === 'string') return key
+  if (platform !== 'win32') return undefined
+  const lower = key.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') return k
+  }
+  return undefined
+}
+
 function getEnvValue(
   env: NodeJS.ProcessEnv,
   key: string,
   platform: NodeJS.Platform,
 ): string | undefined {
-  const direct = env[key]
-  if (typeof direct === 'string') return direct
-  if (platform !== 'win32') return undefined
-  const lower = key.toLowerCase()
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === lower && typeof v === 'string') return v
+  const matchedKey = findEnvKey(env, key, platform)
+  return matchedKey ? env[matchedKey] : undefined
+}
+
+function deleteEnvKeys(
+  env: NodeJS.ProcessEnv,
+  keys: readonly string[],
+  platform: NodeJS.Platform,
+): void {
+  if (platform !== 'win32') {
+    for (const key of keys) {
+      delete env[key]
+    }
+    return
   }
-  return undefined
+  const lowerSet = new Set(keys.map((k) => k.toLowerCase()))
+  for (const existing of Object.keys(env)) {
+    if (lowerSet.has(existing.toLowerCase())) {
+      delete env[existing]
+    }
+  }
+}
+
+async function computeFileSha256(filePath: string): Promise<string | undefined> {
+  try {
+    const info = await stat(filePath)
+    if (!info.isFile() || info.size > MAX_TAMPER_GUARD_ENVRC_BYTES) {
+      return undefined
+    }
+    const buf = await readFile(filePath)
+    return createHash('sha256').update(buf).digest('hex')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Remap any absolute `PATH` entries located at or underneath `mainRepoRoot` to
+ * their corresponding path inside `worktreeRoot`, preserving ordering and all
+ * external toolchain entries (e.g. `/nix/store/...`) verbatim.
+ */
+export function remapWorktreePathValue(
+  pathValue: string,
+  mainRepoRoot: string,
+  worktreeRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const useWin32Path =
+    platform === 'win32' ||
+    /^[A-Za-z]:[\\/]/.test(mainRepoRoot) ||
+    mainRepoRoot.includes('\\')
+  const pathApi = useWin32Path ? win32 : posix
+  const caseInsensitive = platform === 'win32' || useWin32Path
+
+  const normalizedMainRoots: string[] = []
+  const seenRoots = new Set<string>()
+  const addMainRoot = (candidate: string | undefined): void => {
+    if (!candidate) return
+    const resolved = pathApi.resolve(candidate)
+    const key = caseInsensitive ? resolved.toLowerCase() : resolved
+    if (seenRoots.has(key)) return
+    seenRoots.add(key)
+    normalizedMainRoots.push(resolved)
+  }
+  addMainRoot(mainRepoRoot)
+  if (!useWin32Path || process.platform === 'win32') {
+    addMainRoot(resolveCanonicalPath(mainRepoRoot))
+  }
+
+  const resolvedWorktreeRoot = pathApi.resolve(worktreeRoot)
+
+  return pathValue
+    .split(delimiter)
+    .map((rawSegment) => {
+      if (rawSegment.length === 0) return rawSegment
+      const wasQuoted =
+        platform === 'win32' &&
+        rawSegment.length >= 2 &&
+        rawSegment.startsWith('"') &&
+        rawSegment.endsWith('"')
+      const cleaned = wasQuoted ? rawSegment.slice(1, -1) : rawSegment
+      if (!cleaned || !pathApi.isAbsolute(cleaned)) {
+        return rawSegment
+      }
+      const normalizedSeg = pathApi.resolve(cleaned)
+      const segCmp = caseInsensitive ? normalizedSeg.toLowerCase() : normalizedSeg
+
+      for (const candidateRoot of normalizedMainRoots) {
+        const rootCmp = caseInsensitive ? candidateRoot.toLowerCase() : candidateRoot
+        if (segCmp === rootCmp) {
+          return wasQuoted ? `"${resolvedWorktreeRoot}"` : resolvedWorktreeRoot
+        }
+        const relCmp = pathApi.relative(rootCmp, segCmp)
+        if (
+          relCmp &&
+          relCmp !== '..' &&
+          !relCmp.startsWith(`..${pathApi.sep}`) &&
+          !relCmp.startsWith('../') &&
+          !relCmp.startsWith('..\\') &&
+          !pathApi.isAbsolute(relCmp)
+        ) {
+          const rawRel = pathApi.relative(candidateRoot, normalizedSeg)
+          const remapped = pathApi.join(resolvedWorktreeRoot, rawRel)
+          return wasQuoted ? `"${remapped}"` : remapped
+        }
+      }
+      return rawSegment
+    })
+    .join(delimiter)
 }
 
 function resolveDirenvAllowDir(
@@ -331,12 +480,23 @@ function execFileCapture(
 
 function defaultProbeDirenvBinary(
   platform: NodeJS.Platform,
+  homeDir: string,
+  pathExists?: (candidate: string) => boolean,
 ): (env: NodeJS.ProcessEnv) => Promise<DirenvBinaryProbeResult> {
   return async (env: NodeJS.ProcessEnv): Promise<DirenvBinaryProbeResult> => {
-    const resolvedPath = findExecutableOnPath('direnv', env, platform)
+    const rawPath = getEnvValue(env, 'PATH', platform)
+    const probePath = appendNixProfileFallbackPaths(rawPath, {
+      platform,
+      homeDir,
+      env,
+      ...(pathExists ? { pathExists } : {}),
+    })
+    const probeEnv: NodeJS.ProcessEnv =
+      probePath && probePath !== rawPath ? { ...env, PATH: probePath } : env
+    const resolvedPath = findExecutableOnPath('direnv', probeEnv, platform)
     const targetBinary = resolvedPath ?? (platform === 'win32' ? 'direnv.exe' : 'direnv')
     const result = await execFileCapture(targetBinary, ['--version'], {
-      env,
+      env: probeEnv,
       timeoutMs: DIRENV_PROBE_TIMEOUT_MS,
       maxBuffer: 64 * 1024,
     })
@@ -521,7 +681,8 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     this.statPathHook = options.statPath ?? defaultStatPath
     this.findNearestEnvrcHook = options.findNearestEnvrc
     this.probeDirenvBinaryHook =
-      options.probeDirenvBinary ?? defaultProbeDirenvBinary(this.platform)
+      options.probeDirenvBinary ??
+      defaultProbeDirenvBinary(this.platform, this.homeDir, this.pathExistsHook)
     this.runDirenvExportJsonHook = options.runDirenvExportJson ?? defaultRunDirenvExportJson
     this.logger = options.logger
 
@@ -582,10 +743,15 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     return latest
   }
 
-  private isInsideMetisHome(cwd: string): boolean {
-    if (!this.metisHomeDir) return false
-    const canonicalRoot = resolveCanonicalPath(this.metisHomeDir) ?? this.metisHomeDir
-    const canonicalTarget = resolveCanonicalPath(cwd) ?? resolve(cwd)
+  private pathsEqual(a: string, b: string): boolean {
+    const normA = resolve(a)
+    const normB = resolve(b)
+    return this.platform === 'win32'
+      ? normA.toLowerCase() === normB.toLowerCase()
+      : normA === normB
+  }
+
+  private isCanonicalPathEqualOrInside(canonicalRoot: string, canonicalTarget: string): boolean {
     const rootCmp = this.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
     const targetCmp = this.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget
     if (rootCmp === targetCmp) return true
@@ -600,13 +766,101 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     )
   }
 
-  private async findNearestEnvrc(cwd: string): Promise<string | undefined> {
-    if (this.isInsideMetisHome(cwd)) {
+  /**
+   * Classify `cwd` relative to `$METIS_HOME`:
+   * - Internal control paths (`$METIS_HOME`, `work/sidecar`, `work/scratch`, `acp-cwd`,
+   *   `worktrees`, `worktrees/<repo>`, etc.) are strictly blocked from `.envrc` resolution.
+   * - Managed Git worktrees (`$METIS_HOME/worktrees/<repo>/<slug>` and subdirectories)
+   *   are explicitly allowed with upward lookup hard-bounded at `<slug>`.
+   * - Paths outside `$METIS_HOME` are classified as `external`.
+   */
+  private classifyMetisPath(cwd: string): MetisPathClassification {
+    if (!this.metisHomeDir) {
+      return { kind: 'external' }
+    }
+    const canonicalRoot = resolveCanonicalPath(this.metisHomeDir)
+    const canonicalTarget = resolveCanonicalPath(cwd)
+    if (!canonicalRoot || !canonicalTarget) {
+      // Fail closed on unresolvable symlink cycles when a metisHome fence is active.
+      return { kind: 'blocked' }
+    }
+    if (!this.isCanonicalPathEqualOrInside(canonicalRoot, canonicalTarget)) {
+      return { kind: 'external' }
+    }
+    const relRaw = relative(canonicalRoot, canonicalTarget)
+    if (!relRaw) {
+      return { kind: 'blocked' }
+    }
+    const segments = relRaw.split(/[\\/]+/).filter(Boolean)
+    const firstSeg = segments[0]
+    const isWorktreesRoot =
+      firstSeg !== undefined &&
+      (this.platform === 'win32' ? firstSeg.toLowerCase() === 'worktrees' : firstSeg === 'worktrees')
+    if (isWorktreesRoot && segments.length >= 3) {
+      return {
+        kind: 'managed_worktree',
+        worktreeRoot: join(canonicalRoot, segments[0]!, segments[1]!, segments[2]!),
+      }
+    }
+    return { kind: 'blocked' }
+  }
+
+  private pickInnerBoundary(a?: string, b?: string): string | undefined {
+    if (!a) return b
+    if (!b) return a
+    const canonA = resolveCanonicalPath(a) ?? resolve(a)
+    const canonB = resolveCanonicalPath(b) ?? resolve(b)
+    if (this.isCanonicalPathEqualOrInside(canonA, canonB)) return canonB
+    return canonA
+  }
+
+  private normalizeRelativeInsideRoot(root: string, filePath: string): string | undefined {
+    const canonicalRoot = resolveCanonicalPath(root)
+    const canonicalFile = resolveCanonicalPath(filePath)
+    if (!canonicalRoot || !canonicalFile) return undefined
+    const rel = relative(canonicalRoot, canonicalFile)
+    if (
+      !rel ||
+      rel === '..' ||
+      rel.startsWith(`..${sep}`) ||
+      rel.startsWith('../') ||
+      rel.startsWith('..\\') ||
+      isAbsolute(rel)
+    ) {
       return undefined
     }
-    if (this.findNearestEnvrcHook) {
-      return this.findNearestEnvrcHook(cwd)
+    const portable = rel.replace(/\\/g, '/')
+    return this.platform === 'win32' ? portable.toLowerCase() : portable
+  }
+
+  private async findNearestEnvrc(
+    cwd: string,
+    explicitBoundaryRoot?: string,
+  ): Promise<string | undefined> {
+    const metisPath = this.classifyMetisPath(cwd)
+    if (metisPath.kind === 'blocked') {
+      return undefined
     }
+    const effectiveBoundary = this.pickInnerBoundary(
+      metisPath.kind === 'managed_worktree' ? metisPath.worktreeRoot : undefined,
+      explicitBoundaryRoot,
+    )
+    const canonicalBoundary = effectiveBoundary
+      ? (resolveCanonicalPath(effectiveBoundary) ?? resolve(effectiveBoundary))
+      : undefined
+
+    if (this.findNearestEnvrcHook) {
+      const candidate = await this.findNearestEnvrcHook(cwd)
+      if (!candidate) return undefined
+      if (canonicalBoundary) {
+        const canonicalCandidate = resolveCanonicalPath(candidate) ?? resolve(candidate)
+        if (!this.isCanonicalPathEqualOrInside(canonicalBoundary, canonicalCandidate)) {
+          return undefined
+        }
+      }
+      return candidate
+    }
+
     let current = resolve(cwd)
     while (true) {
       const candidate = join(current, '.envrc')
@@ -614,12 +868,233 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       if (info.exists && info.isDirectory !== true) {
         return candidate
       }
+      if (canonicalBoundary) {
+        const canonicalCurrent = resolveCanonicalPath(current) ?? current
+        if (this.pathsEqual(canonicalCurrent, canonicalBoundary)) {
+          return undefined
+        }
+      }
       const parent = dirname(current)
       if (parent === current) {
         return undefined
       }
+      if (canonicalBoundary) {
+        const canonicalParent = resolveCanonicalPath(parent) ?? parent
+        if (!this.isCanonicalPathEqualOrInside(canonicalBoundary, canonicalParent)) {
+          return undefined
+        }
+      }
       current = parent
     }
+  }
+
+  /**
+   * Zero-subprocess detection of a Linked Git Worktree (`.git` file -> `gitdir:` ->
+   * `commondir` -> main repository working tree root), hard-bounded by `stopAtBoundary`
+   * when provided. Returns `null` for main repos, submodules, bare repos, or non-git paths.
+   */
+  private async detectLinkedWorktree(
+    cwd: string,
+    stopAtBoundary?: string,
+  ): Promise<LinkedWorktreeInfo | null> {
+    const canonicalBoundary = stopAtBoundary
+      ? (resolveCanonicalPath(stopAtBoundary) ?? resolve(stopAtBoundary))
+      : undefined
+    let current = resolve(cwd)
+    const canonicalCwd = resolveCanonicalPath(cwd) ?? current
+
+    while (true) {
+      const dotGitPath = join(current, '.git')
+      let dotGitInfo: Awaited<ReturnType<typeof stat>> | undefined
+      try {
+        dotGitInfo = await stat(dotGitPath)
+      } catch {
+        dotGitInfo = undefined
+      }
+
+      if (dotGitInfo) {
+        if (dotGitInfo.isDirectory()) {
+          const gitDir = resolve(dotGitPath)
+          const commonDirFilePath = join(gitDir, 'commondir')
+          let rawCommon: string
+          try {
+            rawCommon = (await readFile(commonDirFilePath, 'utf8')).trim()
+          } catch {
+            // Standard main repository `.git/` directory without `commondir`.
+            return null
+          }
+          if (!rawCommon) return null
+          const commonDir = resolve(gitDir, rawCommon)
+          if (this.pathsEqual(commonDir, gitDir)) {
+            return null
+          }
+          return this.buildLinkedWorktreeInfo({
+            worktreeRoot: current,
+            canonicalCwd,
+            dotGitFilePath: dotGitPath,
+            gitDirPath: gitDir,
+            commonDirFilePath,
+            commonDir,
+          })
+        }
+
+        if (dotGitInfo.isFile()) {
+          let content: string
+          try {
+            content = await readFile(dotGitPath, 'utf8')
+          } catch {
+            return null
+          }
+          const match = /^gitdir:\s*(.+)$/mu.exec(content)
+          const rawGitDir = match?.[1]?.trim()
+          if (!rawGitDir) return null
+          const gitDir = resolve(current, rawGitDir)
+          try {
+            const gitDirInfo = await stat(gitDir)
+            if (!gitDirInfo.isDirectory()) return null
+          } catch {
+            return null
+          }
+
+          const commonDirFilePath = join(gitDir, 'commondir')
+          let rawCommon: string
+          try {
+            rawCommon = (await readFile(commonDirFilePath, 'utf8')).trim()
+          } catch {
+            // Submodule or standalone gitfile without `commondir`.
+            return null
+          }
+          if (!rawCommon) return null
+          const commonDir = resolve(gitDir, rawCommon)
+          if (this.pathsEqual(commonDir, gitDir)) {
+            return null
+          }
+
+          return this.buildLinkedWorktreeInfo({
+            worktreeRoot: current,
+            canonicalCwd,
+            dotGitFilePath: dotGitPath,
+            gitDirPath: gitDir,
+            commonDirFilePath,
+            commonDir,
+          })
+        }
+
+        return null
+      }
+
+      if (canonicalBoundary) {
+        const canonicalCurrent = resolveCanonicalPath(current) ?? current
+        if (this.pathsEqual(canonicalCurrent, canonicalBoundary)) {
+          return null
+        }
+      }
+
+      const parent = dirname(current)
+      if (parent === current) {
+        return null
+      }
+      if (canonicalBoundary) {
+        const canonicalParent = resolveCanonicalPath(parent) ?? parent
+        if (!this.isCanonicalPathEqualOrInside(canonicalBoundary, canonicalParent)) {
+          return null
+        }
+      }
+      current = parent
+    }
+  }
+
+  private async buildLinkedWorktreeInfo(params: {
+    readonly worktreeRoot: string
+    readonly canonicalCwd: string
+    readonly dotGitFilePath: string
+    readonly gitDirPath: string
+    readonly commonDirFilePath: string
+    readonly commonDir: string
+  }): Promise<LinkedWorktreeInfo | null> {
+    const normalizedCommon = resolve(params.commonDir)
+    if (basename(normalizedCommon).toLowerCase() !== '.git') {
+      // Bare repository without a main working tree.
+      return null
+    }
+    const candidateMain = dirname(normalizedCommon)
+    if (!candidateMain || candidateMain === normalizedCommon) {
+      return null
+    }
+    try {
+      const info = await stat(candidateMain)
+      if (!info.isDirectory()) return null
+    } catch {
+      return null
+    }
+
+    const canonicalWorktreeRoot =
+      resolveCanonicalPath(params.worktreeRoot) ?? resolve(params.worktreeRoot)
+    const canonicalMainRoot = resolveCanonicalPath(candidateMain) ?? resolve(candidateMain)
+    if (this.pathsEqual(canonicalWorktreeRoot, canonicalMainRoot)) {
+      return null
+    }
+    if (this.classifyMetisPath(candidateMain).kind === 'blocked') {
+      return null
+    }
+
+    const relSubdir = relative(canonicalWorktreeRoot, params.canonicalCwd)
+    let mappedMainCwd = candidateMain
+    if (
+      relSubdir &&
+      relSubdir !== '.' &&
+      relSubdir !== '..' &&
+      !relSubdir.startsWith(`..${sep}`) &&
+      !relSubdir.startsWith('../') &&
+      !relSubdir.startsWith('..\\') &&
+      !isAbsolute(relSubdir)
+    ) {
+      let probeDir = resolve(candidateMain, relSubdir)
+      while (true) {
+        const canonicalProbe = resolveCanonicalPath(probeDir) ?? probeDir
+        if (!this.isCanonicalPathEqualOrInside(canonicalMainRoot, canonicalProbe)) {
+          mappedMainCwd = candidateMain
+          break
+        }
+        try {
+          const probeInfo = await stat(probeDir)
+          if (probeInfo.isDirectory()) {
+            mappedMainCwd = probeDir
+            break
+          }
+        } catch {
+          // Walk up until an existing ancestor directory inside mainRepoRoot is found.
+        }
+        const parent = dirname(probeDir)
+        if (parent === probeDir || this.pathsEqual(canonicalProbe, canonicalMainRoot)) {
+          mappedMainCwd = candidateMain
+          break
+        }
+        probeDir = parent
+      }
+    }
+
+    return {
+      worktreeRoot: params.worktreeRoot,
+      mainRepoRoot: candidateMain,
+      dotGitFilePath: params.dotGitFilePath,
+      gitDirPath: params.gitDirPath,
+      commonDirFilePath: params.commonDirFilePath,
+      mappedMainCwd,
+    }
+  }
+
+  private materializeEntryEnv(
+    baseEnv: NodeJS.ProcessEnv,
+    entry: CachedDirenvEntry,
+  ): NodeJS.ProcessEnv {
+    const out = applyDeltaToEnv(baseEnv, entry.appliedDelta)
+    if (entry.inheritedFromMain) {
+      deleteEnvKeys(out, INHERITED_STRIPPED_ENV_KEYS, this.platform)
+    } else {
+      delete out.DIRENV_DIFF
+    }
+    return out
   }
 
   private async probeDirenv(env: NodeJS.ProcessEnv): Promise<DirenvBinaryProbeResult> {
@@ -678,9 +1153,19 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     if (entry.direnvMode !== expectedMode) return false
     if (entry.binaryAvailable !== binaryAvailable) return false
 
-    const nearestEnvrc = await this.findNearestEnvrc(entry.cwd)
+    const nearestEnvrc = await this.findNearestEnvrc(entry.cwd, entry.envrcSearchBoundary)
     if (nearestEnvrc !== entry.nearestEnvrcPath) {
       return false
+    }
+
+    if (entry.mainWatchContext) {
+      const mainNearest = await this.findNearestEnvrc(
+        entry.mainWatchContext.mainCwd,
+        entry.mainWatchContext.mainRoot,
+      )
+      if (mainNearest !== entry.mainWatchContext.mainNearestEnvrcPath) {
+        return false
+      }
     }
 
     if (entry.watchSnapshots.length === 0) {
@@ -714,6 +1199,460 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     return Promise.all(unique.map((target) => this.statPathHook(target)))
   }
 
+  private computeWatchGeneration(params: {
+    readonly prev?: CachedDirenvEntry
+    readonly normalizedCwd: string
+    readonly nextDelta: Readonly<Record<string, string | null>>
+    readonly active: boolean
+    readonly blocked: boolean
+    readonly nearestEnvrc?: string
+    readonly envrcPath?: string
+    readonly watchSnapshots: readonly WatchPathStatSnapshot[]
+  }): number {
+    const { prev, normalizedCwd, nextDelta, active, blocked, nearestEnvrc, envrcPath, watchSnapshots } =
+      params
+    if (prev !== undefined) {
+      const deltaChanged = !deltasEqual(prev.appliedDelta, nextDelta)
+      const stateChanged =
+        prev.active !== active || prev.blocked !== blocked || prev.envrcPath !== envrcPath
+      return deltaChanged || stateChanged ? ++this.globalGeneration : prev.watchGeneration
+    }
+    const hasInitialEffect = active || blocked || Object.keys(nextDelta).length > 0
+    if (!hasInitialEffect) {
+      return 0
+    }
+    const existingForCwd = this.findLatestEntryForCwd(normalizedCwd)
+    const matchesExistingCwdSnapshot =
+      existingForCwd !== undefined &&
+      existingForCwd.watchGeneration > 0 &&
+      existingForCwd.active === active &&
+      existingForCwd.blocked === blocked &&
+      existingForCwd.nearestEnvrcPath === nearestEnvrc &&
+      existingForCwd.envrcPath === envrcPath &&
+      watchSnapshotListsEqual(existingForCwd.watchSnapshots, watchSnapshots)
+    return matchesExistingCwdSnapshot ? existingForCwd.watchGeneration : ++this.globalGeneration
+  }
+
+  private async resolveEntryInternal(params: {
+    readonly cwd: string
+    readonly normalizedCwd: string
+    readonly baseEnv: NodeJS.ProcessEnv
+    readonly cleanBase: NodeJS.ProcessEnv
+    readonly settings: MetisEnvSettings
+    readonly probe: DirenvBinaryProbeResult
+    readonly managedWorktreeRoot?: string
+    readonly allowWorktreeFallback: boolean
+  }): Promise<CachedDirenvEntry> {
+    const {
+      cwd,
+      normalizedCwd,
+      baseEnv,
+      cleanBase,
+      settings,
+      probe,
+      managedWorktreeRoot,
+      allowWorktreeFallback,
+    } = params
+    const cacheKey = this.makeCacheKey(normalizedCwd, cleanBase)
+
+    const cached = this.getLruEntry(cacheKey)
+    if (
+      cached &&
+      (!allowWorktreeFallback || !cached.skippedWorktreeFallback) &&
+      (await this.checkL1Freshness(cached, settings.direnv.enabled, probe.available))
+    ) {
+      return cached
+    }
+
+    let pending = this.inFlight.get(cacheKey)
+    if (!pending) {
+      const epoch = this.cacheEpoch
+      pending = this.runL2Reload({
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        settings,
+        probe,
+        baseEnv,
+        prev: cached,
+        epoch,
+        managedWorktreeRoot,
+        allowWorktreeFallback,
+      })
+      this.inFlight.set(cacheKey, pending)
+      pending.finally(() => {
+        if (this.inFlight.get(cacheKey) === pending) {
+          this.inFlight.delete(cacheKey)
+        }
+      })
+    }
+
+    return pending
+  }
+
+  private async tryResolveLinkedWorktreeFallback(params: {
+    readonly cacheKey: string
+    readonly normalizedCwd: string
+    readonly cwd: string
+    readonly settings: MetisEnvSettings
+    readonly probe: DirenvBinaryProbeResult
+    readonly baseEnv: NodeJS.ProcessEnv
+    readonly cleanBase: NodeJS.ProcessEnv
+    readonly prev?: CachedDirenvEntry
+    readonly epoch: number
+    readonly allowDir: string
+    readonly searchBoundary?: string
+    readonly nearestEnvrc?: string
+    readonly localBlocked: boolean
+    readonly localBlockedWarning?: string
+    readonly localWatchPaths: readonly string[]
+  }): Promise<CachedDirenvEntry | undefined> {
+    const {
+      cacheKey,
+      normalizedCwd,
+      cwd,
+      settings,
+      probe,
+      baseEnv,
+      cleanBase,
+      prev,
+      epoch,
+      allowDir,
+      searchBoundary,
+      nearestEnvrc,
+      localBlocked,
+      localBlockedWarning,
+      localWatchPaths,
+    } = params
+
+    const wtInfo = await this.detectLinkedWorktree(cwd, searchBoundary)
+    if (!wtInfo) {
+      return undefined
+    }
+
+    const wtEnvrc = await this.findNearestEnvrc(cwd, wtInfo.worktreeRoot)
+    const mainEnvrc = await this.findNearestEnvrc(wtInfo.mappedMainCwd, wtInfo.mainRepoRoot)
+    const mainWatchContext: MainRepoWatchContext = {
+      mainCwd: wtInfo.mappedMainCwd,
+      mainRoot: wtInfo.mainRepoRoot,
+      ...(mainEnvrc ? { mainNearestEnvrcPath: mainEnvrc } : {}),
+    }
+
+    // SHA-256 Tamper Guard (I3): if the worktree contains an unapproved `.envrc`,
+    // require an exact match on BOTH relative path AND SHA-256 bytes against the
+    // main repository's corresponding `.envrc`; otherwise fail closed.
+    if (wtEnvrc !== undefined) {
+      let tamperGuardMatched = false
+      if (mainEnvrc !== undefined) {
+        const wtRel = this.normalizeRelativeInsideRoot(wtInfo.worktreeRoot, wtEnvrc)
+        const mainRel = this.normalizeRelativeInsideRoot(wtInfo.mainRepoRoot, mainEnvrc)
+        if (wtRel !== undefined && mainRel !== undefined && wtRel === mainRel) {
+          const [wtHash, mainHash] = await Promise.all([
+            computeFileSha256(wtEnvrc),
+            computeFileSha256(mainEnvrc),
+          ])
+          if (wtHash !== undefined && mainHash !== undefined && wtHash === mainHash) {
+            tamperGuardMatched = true
+          }
+        }
+      }
+
+      if (!tamperGuardMatched) {
+        const warning = `direnv: .envrc is blocked in ${wtEnvrc} (differs from main repository .envrc); run 'direnv allow' in this worktree to approve its content`
+        const watchPaths: string[] = [
+          allowDir,
+          wtEnvrc,
+          wtInfo.dotGitFilePath,
+          wtInfo.commonDirFilePath,
+          ...localWatchPaths,
+        ]
+        if (mainEnvrc) watchPaths.push(mainEnvrc)
+        const watchSnapshots = await this.snapshotWatchPaths(watchPaths)
+        const watchGeneration = this.computeWatchGeneration({
+          prev,
+          normalizedCwd,
+          nextDelta: {},
+          active: false,
+          blocked: true,
+          nearestEnvrc,
+          envrcPath: wtEnvrc,
+          watchSnapshots,
+        })
+        const entry: CachedDirenvEntry = {
+          cacheKey,
+          normalizedCwd,
+          cwd,
+          direnvMode: settings.direnv.enabled,
+          binaryAvailable: true,
+          binaryPath: probe.binaryPath,
+          ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+          ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
+          envrcPath: wtEnvrc,
+          mainWatchContext,
+          direnvState: {},
+          appliedDelta: {},
+          watchSnapshots,
+          watchedCount: 1,
+          active: false,
+          blocked: true,
+          warnings: [warning],
+          error: warning,
+          watchGeneration,
+          updatedAt: this.now(),
+        }
+        if (epoch === this.cacheEpoch) {
+          this.setLruEntry(entry)
+        }
+        return entry
+      }
+    }
+
+    // Neither worktree nor main repo has an `.envrc` (unless a custom hook overrides discovery).
+    if (mainEnvrc === undefined && !this.findNearestEnvrcHook) {
+      if (localBlocked) {
+        return undefined
+      }
+      const watchPaths: string[] = [
+        wtInfo.dotGitFilePath,
+        wtInfo.commonDirFilePath,
+        ...localWatchPaths,
+      ]
+      const watchSnapshots = await this.snapshotWatchPaths(watchPaths)
+      const watchGeneration = this.computeWatchGeneration({
+        prev,
+        normalizedCwd,
+        nextDelta: {},
+        active: false,
+        blocked: false,
+        nearestEnvrc,
+        watchSnapshots,
+      })
+      const entry: CachedDirenvEntry = {
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        direnvMode: settings.direnv.enabled,
+        binaryAvailable: true,
+        binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+        ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
+        mainWatchContext,
+        direnvState: {},
+        appliedDelta: {},
+        watchSnapshots,
+        watchedCount: 0,
+        active: false,
+        blocked: false,
+        warnings: [],
+        watchGeneration,
+        updatedAt: this.now(),
+      }
+      if (epoch === this.cacheEpoch) {
+        this.setLruEntry(entry)
+      }
+      return entry
+    }
+
+    // 1-hop fallback (I2): reuse main repository's L1/L2 cache with `allowWorktreeFallback: false`.
+    const normalizedMain = this.normalizeCwd(wtInfo.mappedMainCwd)
+    const mainMetisPath = this.classifyMetisPath(normalizedMain.cwd)
+    if (mainMetisPath.kind === 'blocked') {
+      return undefined
+    }
+    const mainEntry = await this.resolveEntryInternal({
+      cwd: normalizedMain.cwd,
+      normalizedCwd: normalizedMain.normalizedCwd,
+      baseEnv,
+      cleanBase,
+      settings,
+      probe,
+      managedWorktreeRoot:
+        mainMetisPath.kind === 'managed_worktree' ? mainMetisPath.worktreeRoot : undefined,
+      allowWorktreeFallback: false,
+    })
+
+    const compositeWatchPaths: string[] = [
+      allowDir,
+      wtInfo.dotGitFilePath,
+      wtInfo.commonDirFilePath,
+      ...localWatchPaths,
+    ]
+    if (wtEnvrc) compositeWatchPaths.push(wtEnvrc)
+    if (mainEnvrc) compositeWatchPaths.push(mainEnvrc)
+    for (const snap of mainEntry.watchSnapshots) {
+      compositeWatchPaths.push(snap.path)
+    }
+    const watchSnapshots = await this.snapshotWatchPaths(compositeWatchPaths)
+
+    if (mainEntry.active && !mainEntry.inheritedFromMain) {
+      const inheritedDelta: Record<string, string | null> = {}
+      for (const [key, value] of Object.entries(mainEntry.appliedDelta)) {
+        const cmpKey = this.platform === 'win32' ? key.toUpperCase() : key
+        if (
+          cmpKey === 'DIRENV_DIR' ||
+          cmpKey === 'DIRENV_FILE' ||
+          cmpKey === 'DIRENV_WATCHES' ||
+          cmpKey === 'DIRENV_DIFF' ||
+          cmpKey === 'PWD'
+        ) {
+          continue
+        }
+        inheritedDelta[key] = value
+      }
+
+      // Explicitly strip directory-coupled keys (I4) even when present in caller baseEnv.
+      for (const strippedKey of INHERITED_STRIPPED_ENV_KEYS) {
+        if (strippedKey === 'DIRENV_DIFF') continue
+        inheritedDelta[strippedKey] = null
+      }
+
+      // Remap any mainRepoRoot-prefixed PATH entries -> worktreeRoot (I4).
+      const deltaPathKey = findEnvKey(inheritedDelta as NodeJS.ProcessEnv, 'PATH', this.platform)
+      const basePathKey = findEnvKey(cleanBase, 'PATH', this.platform)
+      const effectivePathKey = deltaPathKey ?? basePathKey ?? 'PATH'
+      const rawEffectivePath =
+        (deltaPathKey ? inheritedDelta[deltaPathKey] : undefined) ??
+        (basePathKey ? cleanBase[basePathKey] : undefined)
+      if (typeof rawEffectivePath === 'string') {
+        const remappedPath = remapWorktreePathValue(
+          rawEffectivePath,
+          wtInfo.mainRepoRoot,
+          wtInfo.worktreeRoot,
+          this.platform,
+        )
+        if (remappedPath !== rawEffectivePath || deltaPathKey !== undefined) {
+          if (basePathKey && deltaPathKey && basePathKey !== deltaPathKey) {
+            inheritedDelta[basePathKey] = null
+          }
+          inheritedDelta[effectivePathKey] = remappedPath
+        }
+      }
+
+      delete inheritedDelta.DIRENV_DIFF
+      const effectiveEnvrcPath = mainEntry.envrcPath ?? mainEnvrc
+      const watchGeneration = this.computeWatchGeneration({
+        prev,
+        normalizedCwd,
+        nextDelta: inheritedDelta,
+        active: true,
+        blocked: false,
+        nearestEnvrc,
+        envrcPath: effectiveEnvrcPath,
+        watchSnapshots,
+      })
+
+      const entry: CachedDirenvEntry = {
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        direnvMode: settings.direnv.enabled,
+        binaryAvailable: true,
+        binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+        ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
+        ...(effectiveEnvrcPath ? { envrcPath: effectiveEnvrcPath } : {}),
+        inheritedFromMain: true,
+        mainWatchContext,
+        direnvState: {},
+        appliedDelta: inheritedDelta,
+        watchSnapshots,
+        watchedCount: mainEntry.watchedCount + (wtEnvrc ? 1 : 0),
+        active: true,
+        blocked: false,
+        warnings: [...mainEntry.warnings],
+        watchGeneration,
+        updatedAt: this.now(),
+      }
+      if (epoch === this.cacheEpoch) {
+        this.setLruEntry(entry)
+      }
+      return entry
+    }
+
+    // Main repo did not activate (blocked or error): surface honest state with composite watches.
+    if (mainEntry.blocked || localBlocked) {
+      const effectiveEnvrcPath = wtEnvrc ?? mainEntry.envrcPath ?? mainEnvrc
+      const warning =
+        localBlockedWarning ??
+        mainEntry.warnings[0] ??
+        `direnv: .envrc is blocked in ${effectiveEnvrcPath ?? join(cwd, '.envrc')}; run 'direnv allow' to enable project environment`
+      const watchGeneration = this.computeWatchGeneration({
+        prev,
+        normalizedCwd,
+        nextDelta: {},
+        active: false,
+        blocked: true,
+        nearestEnvrc,
+        envrcPath: effectiveEnvrcPath,
+        watchSnapshots,
+      })
+      const entry: CachedDirenvEntry = {
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        direnvMode: settings.direnv.enabled,
+        binaryAvailable: true,
+        binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+        ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
+        ...(effectiveEnvrcPath ? { envrcPath: effectiveEnvrcPath } : {}),
+        mainWatchContext,
+        direnvState: {},
+        appliedDelta: {},
+        watchSnapshots,
+        watchedCount: effectiveEnvrcPath ? 1 : 0,
+        active: false,
+        blocked: true,
+        warnings: [warning],
+        error: warning,
+        watchGeneration,
+        updatedAt: this.now(),
+      }
+      if (epoch === this.cacheEpoch) {
+        this.setLruEntry(entry)
+      }
+      return entry
+    }
+
+    const effectiveEnvrcPath = mainEntry.envrcPath ?? mainEnvrc ?? nearestEnvrc
+    const watchGeneration = this.computeWatchGeneration({
+      prev,
+      normalizedCwd,
+      nextDelta: {},
+      active: false,
+      blocked: false,
+      nearestEnvrc,
+      envrcPath: effectiveEnvrcPath,
+      watchSnapshots,
+    })
+    const entry: CachedDirenvEntry = {
+      cacheKey,
+      normalizedCwd,
+      cwd,
+      direnvMode: settings.direnv.enabled,
+      binaryAvailable: true,
+      binaryPath: probe.binaryPath,
+      ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+      ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
+      ...(effectiveEnvrcPath ? { envrcPath: effectiveEnvrcPath } : {}),
+      mainWatchContext,
+      direnvState: {},
+      appliedDelta: {},
+      watchSnapshots,
+      watchedCount: mainEntry.watchedCount,
+      active: false,
+      blocked: false,
+      warnings: [...mainEntry.warnings],
+      ...(mainEntry.error ? { error: mainEntry.error } : {}),
+      watchGeneration,
+      updatedAt: this.now(),
+    }
+    if (epoch === this.cacheEpoch) {
+      this.setLruEntry(entry)
+    }
+    return entry
+  }
+
   private async runL2Reload(params: {
     readonly cacheKey: string
     readonly normalizedCwd: string
@@ -723,20 +1662,97 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     readonly baseEnv: NodeJS.ProcessEnv
     readonly prev?: CachedDirenvEntry
     readonly epoch: number
+    readonly managedWorktreeRoot?: string
+    readonly allowWorktreeFallback: boolean
   }): Promise<CachedDirenvEntry> {
-    const { cacheKey, normalizedCwd, cwd, settings, probe, baseEnv, prev, epoch } = params
-    const nearestEnvrc = await this.findNearestEnvrc(cwd)
+    const {
+      cacheKey,
+      normalizedCwd,
+      cwd,
+      settings,
+      probe,
+      baseEnv,
+      prev,
+      epoch,
+      managedWorktreeRoot,
+      allowWorktreeFallback,
+    } = params
+    const searchBoundary = managedWorktreeRoot
+    const nearestEnvrc = await this.findNearestEnvrc(cwd, searchBoundary)
     const allowDir = resolveDirenvAllowDir(baseEnv, this.platform, this.homeDir)
     const cleanBase = stripDirenvKeys(baseEnv)
 
-    // Pass clean baseEnv + previously applied delta + the 4 cached DIRENV_* state keys
-    // so direnv computes accurate incremental reloads AND unloads.
-    const exportInputEnv: NodeJS.ProcessEnv = prev
-      ? applyDeltaToEnv(cleanBase, prev.appliedDelta)
+    // Invariant I1: inside a managed worktree (`$METIS_HOME/worktrees/<repo>/<slug>`),
+    // when no `.envrc` exists inside `<slug>`, NEVER invoke local `direnv export json`
+    // because direnv would otherwise walk upward out of `<slug>` into `$METIS_HOME` or `$HOME`.
+    if (managedWorktreeRoot !== undefined && nearestEnvrc === undefined) {
+      if (allowWorktreeFallback) {
+        const inherited = await this.tryResolveLinkedWorktreeFallback({
+          cacheKey,
+          normalizedCwd,
+          cwd,
+          settings,
+          probe,
+          baseEnv,
+          cleanBase,
+          prev,
+          epoch,
+          allowDir,
+          searchBoundary,
+          nearestEnvrc,
+          localBlocked: false,
+          localWatchPaths: [],
+        })
+        if (inherited) {
+          return inherited
+        }
+      }
+
+      const watchSnapshots = await this.snapshotWatchPaths([])
+      const watchGeneration = this.computeWatchGeneration({
+        prev,
+        normalizedCwd,
+        nextDelta: {},
+        active: false,
+        blocked: false,
+        nearestEnvrc: undefined,
+        watchSnapshots,
+      })
+      const entry: CachedDirenvEntry = {
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        direnvMode: settings.direnv.enabled,
+        binaryAvailable: true,
+        binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
+        ...(!allowWorktreeFallback ? { skippedWorktreeFallback: true } : {}),
+        direnvState: {},
+        appliedDelta: {},
+        watchSnapshots,
+        watchedCount: 0,
+        active: false,
+        blocked: false,
+        warnings: [],
+        watchGeneration,
+        updatedAt: this.now(),
+      }
+      if (epoch === this.cacheEpoch) {
+        this.setLruEntry(entry)
+      }
+      return entry
+    }
+
+    // Pass clean baseEnv + previously applied local delta + the 4 cached DIRENV_* state keys
+    // so direnv computes accurate incremental reloads AND unloads. Never seed inherited
+    // main-repo deltas into local direnv export calls.
+    const localPrev = prev && !prev.inheritedFromMain ? prev : undefined
+    const exportInputEnv: NodeJS.ProcessEnv = localPrev
+      ? applyDeltaToEnv(cleanBase, localPrev.appliedDelta)
       : { ...cleanBase }
-    if (prev) {
+    if (localPrev) {
       for (const key of DIRENV_STATE_KEYS) {
-        const val = prev.direnvState[key]
+        const val = localPrev.direnvState[key]
         if (val !== undefined) {
           exportInputEnv[key] = val
         }
@@ -756,8 +1772,31 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       const warning = `direnv: .envrc is blocked in ${envrcDisplay}; run 'direnv allow' to enable project environment`
       const watchPaths: string[] = [allowDir]
       if (nearestEnvrc) watchPaths.push(nearestEnvrc)
-      const watchSnapshots = await this.snapshotWatchPaths(watchPaths)
 
+      if (allowWorktreeFallback) {
+        const fallback = await this.tryResolveLinkedWorktreeFallback({
+          cacheKey,
+          normalizedCwd,
+          cwd,
+          settings,
+          probe,
+          baseEnv,
+          cleanBase,
+          prev,
+          epoch,
+          allowDir,
+          searchBoundary,
+          nearestEnvrc,
+          localBlocked: true,
+          localBlockedWarning: warning,
+          localWatchPaths: watchPaths,
+        })
+        if (fallback) {
+          return fallback
+        }
+      }
+
+      const watchSnapshots = await this.snapshotWatchPaths(watchPaths)
       const changed =
         !prev ||
         !prev.blocked ||
@@ -773,7 +1812,9 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
         direnvMode: settings.direnv.enabled,
         binaryAvailable: true,
         binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
         ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc, envrcPath: nearestEnvrc } : {}),
+        ...(!allowWorktreeFallback ? { skippedWorktreeFallback: true } : {}),
         direnvState: {},
         appliedDelta: {},
         watchSnapshots,
@@ -816,7 +1857,9 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
         direnvMode: settings.direnv.enabled,
         binaryAvailable: true,
         binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
         ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc, envrcPath: nearestEnvrc } : {}),
+        ...(!allowWorktreeFallback ? { skippedWorktreeFallback: true } : {}),
         direnvState: {},
         appliedDelta: {},
         watchSnapshots,
@@ -851,7 +1894,9 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
         direnvMode: settings.direnv.enabled,
         binaryAvailable: true,
         binaryPath: probe.binaryPath,
+        ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
         ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc, envrcPath: nearestEnvrc } : {}),
+        ...(!allowWorktreeFallback ? { skippedWorktreeFallback: true } : {}),
         direnvState: {},
         appliedDelta: {},
         watchSnapshots,
@@ -869,7 +1914,7 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       return entry
     }
 
-    const nextDirenvState: DirenvInternalState = prev ? { ...prev.direnvState } : {}
+    const nextDirenvState: DirenvInternalState = localPrev ? { ...localPrev.direnvState } : {}
     for (const key of DIRENV_STATE_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(parsedJson, key)) continue
       const val = parsedJson[key]
@@ -881,7 +1926,31 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     }
 
     const direnvActive = Boolean(nextDirenvState.DIRENV_DIR || nextDirenvState.DIRENV_FILE)
-    const nextDelta: Record<string, string | null> = prev ? { ...prev.appliedDelta } : {}
+    if (!direnvActive && allowWorktreeFallback) {
+      const fallbackWatchPaths: string[] = []
+      if (nearestEnvrc) fallbackWatchPaths.push(nearestEnvrc)
+      const fallback = await this.tryResolveLinkedWorktreeFallback({
+        cacheKey,
+        normalizedCwd,
+        cwd,
+        settings,
+        probe,
+        baseEnv,
+        cleanBase,
+        prev,
+        epoch,
+        allowDir,
+        searchBoundary,
+        nearestEnvrc,
+        localBlocked: false,
+        localWatchPaths: fallbackWatchPaths,
+      })
+      if (fallback) {
+        return fallback
+      }
+    }
+
+    const nextDelta: Record<string, string | null> = localPrev ? { ...localPrev.appliedDelta } : {}
 
     for (const [key, value] of Object.entries(parsedJson)) {
       if (key === 'DIRENV_DIFF') {
@@ -931,27 +2000,16 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     }
     const watchSnapshots = await this.snapshotWatchPaths(watchPathsToStat)
 
-    const deltaChanged = !prev || !deltasEqual(prev.appliedDelta, nextDelta)
-    const stateChanged = !prev || prev.active !== direnvActive || prev.blocked !== false
-    const hasInitialEffect = !prev && (direnvActive || Object.keys(nextDelta).length > 0)
-    const existingForCwd = !prev ? this.findLatestEntryForCwd(normalizedCwd) : undefined
-    const matchesExistingCwdSnapshot =
-      existingForCwd !== undefined &&
-      existingForCwd.watchGeneration > 0 &&
-      existingForCwd.active === direnvActive &&
-      existingForCwd.blocked === false &&
-      existingForCwd.nearestEnvrcPath === nearestEnvrc &&
-      watchSnapshotListsEqual(existingForCwd.watchSnapshots, watchSnapshots)
-    const watchGeneration =
-      prev !== undefined
-        ? deltaChanged || stateChanged
-          ? ++this.globalGeneration
-          : prev.watchGeneration
-        : hasInitialEffect
-          ? matchesExistingCwdSnapshot
-            ? existingForCwd.watchGeneration
-            : ++this.globalGeneration
-          : 0
+    const watchGeneration = this.computeWatchGeneration({
+      prev,
+      normalizedCwd,
+      nextDelta,
+      active: direnvActive,
+      blocked: false,
+      nearestEnvrc,
+      envrcPath: effectiveEnvrcPath,
+      watchSnapshots,
+    })
 
     const entry: CachedDirenvEntry = {
       cacheKey,
@@ -960,8 +2018,10 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       direnvMode: settings.direnv.enabled,
       binaryAvailable: true,
       binaryPath: probe.binaryPath,
+      ...(searchBoundary ? { envrcSearchBoundary: searchBoundary } : {}),
       ...(nearestEnvrc ? { nearestEnvrcPath: nearestEnvrc } : {}),
       ...(effectiveEnvrcPath ? { envrcPath: effectiveEnvrcPath } : {}),
+      ...(!allowWorktreeFallback && !direnvActive ? { skippedWorktreeFallback: true } : {}),
       direnvState: nextDirenvState,
       appliedDelta: nextDelta,
       watchSnapshots,
@@ -992,9 +2052,9 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     const cleanBase = stripDirenvKeys(effectiveBaseEnv)
     const shell = this.getResolvedShell(effectiveBaseEnv)
     const { cwd, normalizedCwd } = this.normalizeCwd(options.cwd)
-    const cacheKey = this.makeCacheKey(normalizedCwd, cleanBase)
 
-    if (this.isInsideMetisHome(cwd)) {
+    const metisPath = this.classifyMetisPath(cwd)
+    if (metisPath.kind === 'blocked') {
       const env = { ...effectiveBaseEnv }
       delete env.DIRENV_DIFF
       return {
@@ -1038,52 +2098,26 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
       }
     }
 
-    const cached = this.getLruEntry(cacheKey)
-    if (
-      cached &&
-      (await this.checkL1Freshness(cached, settings.direnv.enabled, probe.available))
-    ) {
-      return {
-        env: applyDeltaToEnv(effectiveBaseEnv, cached.appliedDelta),
-        shell,
-        warnings: [...cached.warnings],
-        watchGeneration: cached.watchGeneration,
-        direnvActive: cached.active,
-        direnvBlocked: cached.blocked,
-        ...(cached.envrcPath ? { envrcPath: cached.envrcPath } : {}),
-      }
-    }
+    const entry = await this.resolveEntryInternal({
+      cwd,
+      normalizedCwd,
+      baseEnv: effectiveBaseEnv,
+      cleanBase,
+      settings,
+      probe,
+      managedWorktreeRoot:
+        metisPath.kind === 'managed_worktree' ? metisPath.worktreeRoot : undefined,
+      allowWorktreeFallback: true,
+    })
 
-    let pending = this.inFlight.get(cacheKey)
-    if (!pending) {
-      const epoch = this.cacheEpoch
-      pending = this.runL2Reload({
-        cacheKey,
-        normalizedCwd,
-        cwd,
-        settings,
-        probe,
-        baseEnv: effectiveBaseEnv,
-        prev: cached,
-        epoch,
-      })
-      this.inFlight.set(cacheKey, pending)
-      pending.finally(() => {
-        if (this.inFlight.get(cacheKey) === pending) {
-          this.inFlight.delete(cacheKey)
-        }
-      })
-    }
-
-    const freshEntry = await pending
     return {
-      env: applyDeltaToEnv(effectiveBaseEnv, freshEntry.appliedDelta),
+      env: this.materializeEntryEnv(effectiveBaseEnv, entry),
       shell,
-      warnings: [...freshEntry.warnings],
-      watchGeneration: freshEntry.watchGeneration,
-      direnvActive: freshEntry.active,
-      direnvBlocked: freshEntry.blocked,
-      ...(freshEntry.envrcPath ? { envrcPath: freshEntry.envrcPath } : {}),
+      warnings: [...entry.warnings],
+      watchGeneration: entry.watchGeneration,
+      direnvActive: entry.active,
+      direnvBlocked: entry.blocked,
+      ...(entry.envrcPath ? { envrcPath: entry.envrcPath } : {}),
     }
   }
 
@@ -1098,13 +2132,22 @@ export class ProjectEnvResolver implements MetisProjectEnvResolverLike {
     }
 
     const { cwd: resolvedCwd, normalizedCwd } = this.normalizeCwd(cwd)
-    if (this.isInsideMetisHome(resolvedCwd)) {
+    const metisPath = this.classifyMetisPath(resolvedCwd)
+    if (metisPath.kind === 'blocked') {
       return sinceGeneration > 0
     }
     const entry = this.findLatestEntryForCwd(normalizedCwd)
     if (!entry) {
       if (sinceGeneration > 0) return true
-      const nearestEnvrc = await this.findNearestEnvrc(resolvedCwd)
+      const searchBoundary =
+        metisPath.kind === 'managed_worktree' ? metisPath.worktreeRoot : undefined
+      let nearestEnvrc = await this.findNearestEnvrc(resolvedCwd, searchBoundary)
+      if (!nearestEnvrc) {
+        const wtInfo = await this.detectLinkedWorktree(resolvedCwd, searchBoundary)
+        if (wtInfo) {
+          nearestEnvrc = await this.findNearestEnvrc(wtInfo.mappedMainCwd, wtInfo.mainRepoRoot)
+        }
+      }
       if (!nearestEnvrc) return false
       const probe = await this.probeDirenv(this.baseHostEnv)
       return probe.available

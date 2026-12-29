@@ -43,6 +43,18 @@ export interface AcpTerminalSpawnRequest {
 
 export type AcpTerminalSpawnFn = (req: AcpTerminalSpawnRequest) => AcpTerminalProcess
 
+export interface AcpTerminalEnvResolveContext {
+  readonly sessionId?: string
+  readonly cwd?: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly baseEnv: NodeJS.ProcessEnv
+}
+
+export type AcpTerminalResolveEnvFn = (
+  context: AcpTerminalEnvResolveContext,
+) => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined
+
 export type AcpTerminalTimerHandle = ReturnType<typeof setTimeout>
 export type AcpTerminalSetTimeoutFn = (
   callback: () => void,
@@ -80,11 +92,21 @@ export interface AcpTerminalManagerOptions {
   readonly clearTimeoutFn?: AcpTerminalClearTimeoutFn
   readonly idGenerator?: () => string
   readonly baseEnv?: NodeJS.ProcessEnv
+  readonly resolveTerminalEnv?: AcpTerminalResolveEnvFn
   readonly maxConcurrentTerminals?: number
   readonly maxOutputByteLimit?: number
   readonly outputThrottleMs?: number
   readonly sigkillGraceMs?: number
   readonly onTerminalOutput?: (update: AcpTerminalOutputUpdate) => void
+}
+
+interface ParsedTerminalCreateRequest {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly cwd?: string
+  readonly sessionId?: string
+  readonly byteLimit: number
+  readonly extraEnv: Record<string, string>
 }
 
 interface OutputChunk {
@@ -221,6 +243,7 @@ export class AcpTerminalManager {
   private readonly clearTimeoutFn: AcpTerminalClearTimeoutFn
   private readonly idGenerator: () => string
   private readonly baseEnv?: NodeJS.ProcessEnv
+  private readonly resolveTerminalEnv?: AcpTerminalResolveEnvFn
   private readonly maxConcurrentTerminals: number
   private readonly maxOutputByteLimit: number
   private readonly outputThrottleMs: number
@@ -229,6 +252,7 @@ export class AcpTerminalManager {
 
   private readonly terminals = new Map<string, ManagedTerminalEntry>()
   private readonly releasingTerminals = new Set<ManagedTerminalEntry>()
+  private pendingCreates = 0
   private disposed = false
 
   constructor(options: AcpTerminalManagerOptions = {}) {
@@ -238,6 +262,7 @@ export class AcpTerminalManager {
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle))
     this.idGenerator = options.idGenerator ?? (() => `acp-term-${randomUUID()}`)
     this.baseEnv = options.baseEnv
+    this.resolveTerminalEnv = options.resolveTerminalEnv
     this.maxConcurrentTerminals = Math.max(
       1,
       Math.floor(options.maxConcurrentTerminals ?? DEFAULT_ACP_TERMINAL_MAX_CONCURRENT),
@@ -276,8 +301,63 @@ export class AcpTerminalManager {
     return this.terminals.has(terminalId)
   }
 
-  /** Handle ACP `terminal/create`. */
+  /** Handle ACP `terminal/create` synchronously (preserving backward-compatible sync API). */
   create(params: unknown): AcpTerminalCreateResult {
+    const parsed = this.parseCreateRequest(params)
+    if (this.activeCount + this.pendingCreates >= this.maxConcurrentTerminals) {
+      throw new JsonRpcError(
+        -32000,
+        `Too many concurrent ACP terminals (limit: ${this.maxConcurrentTerminals})`,
+      )
+    }
+    const defaultBaseEnv: NodeJS.ProcessEnv = { ...(this.baseEnv ?? process.env) }
+    return this.spawnManagedTerminal(parsed, defaultBaseEnv)
+  }
+
+  /**
+   * Handle ACP `terminal/create` asynchronously, allowing `resolveTerminalEnv`
+   * (e.g. host-side `ProjectEnvResolver`) to enrich command-level environment
+   * variables per `cwd` without mutating the external ACP engine host process.
+   */
+  async createAsync(params: unknown): Promise<AcpTerminalCreateResult> {
+    const parsed = this.parseCreateRequest(params)
+    if (this.activeCount + this.pendingCreates >= this.maxConcurrentTerminals) {
+      throw new JsonRpcError(
+        -32000,
+        `Too many concurrent ACP terminals (limit: ${this.maxConcurrentTerminals})`,
+      )
+    }
+    this.pendingCreates += 1
+    try {
+      const defaultBaseEnv: NodeJS.ProcessEnv = { ...(this.baseEnv ?? process.env) }
+      delete defaultBaseEnv.DIRENV_DIFF
+      let effectiveBaseEnv = defaultBaseEnv
+      if (this.resolveTerminalEnv) {
+        try {
+          const resolved = await this.resolveTerminalEnv({
+            ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+            ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
+            command: parsed.command,
+            args: parsed.args,
+            baseEnv: defaultBaseEnv,
+          })
+          if (resolved) {
+            effectiveBaseEnv = resolved
+          }
+        } catch {
+          // Best-effort command-level env resolution: never block terminal creation.
+        }
+      }
+      if (this.disposed) {
+        throw new JsonRpcError(-32099, 'ACP terminal manager is disposed')
+      }
+      return this.spawnManagedTerminal(parsed, effectiveBaseEnv)
+    } finally {
+      this.pendingCreates = Math.max(0, this.pendingCreates - 1)
+    }
+  }
+
+  private parseCreateRequest(params: unknown): ParsedTerminalCreateRequest {
     if (this.disposed) {
       throw new JsonRpcError(-32099, 'ACP terminal manager is disposed')
     }
@@ -344,18 +424,30 @@ export class AcpTerminalManager {
       )
     }
 
-    if (this.activeCount >= this.maxConcurrentTerminals) {
-      throw new JsonRpcError(
-        -32000,
-        `Too many concurrent ACP terminals (limit: ${this.maxConcurrentTerminals})`,
-      )
-    }
-
     const extraEnv = parseTerminalEnv(params.env)
+    return {
+      command,
+      args,
+      ...(cwd ? { cwd } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      byteLimit,
+      extraEnv,
+    }
+  }
+
+  private spawnManagedTerminal(
+    parsed: ParsedTerminalCreateRequest,
+    resolvedBaseEnv: NodeJS.ProcessEnv,
+  ): AcpTerminalCreateResult {
+    if (this.disposed) {
+      throw new JsonRpcError(-32099, 'ACP terminal manager is disposed')
+    }
+    const { command, args, cwd, sessionId, byteLimit, extraEnv } = parsed
     const mergedEnv: NodeJS.ProcessEnv = {
-      ...(this.baseEnv ?? process.env),
+      ...resolvedBaseEnv,
       ...extraEnv,
     }
+    delete mergedEnv.DIRENV_DIFF
 
     let child: AcpTerminalProcess
     try {

@@ -20,6 +20,7 @@ import {
 import {
   AcpTerminalManager,
   type AcpTerminalOutputUpdate,
+  type AcpTerminalResolveEnvFn,
   type AcpTerminalSpawnFn,
 } from './terminal-manager.ts'
 export * from './terminal-manager.ts'
@@ -73,6 +74,8 @@ export interface AcpClientOptions {
   readonly onElicitationRequest?: (req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
   readonly onTerminalOutput?: (update: AcpTerminalOutputUpdate) => void
   readonly terminalSpawn?: AcpTerminalSpawnFn
+  readonly terminalBaseEnv?: NodeJS.ProcessEnv
+  readonly resolveTerminalEnv?: AcpTerminalResolveEnvFn
   readonly terminalMaxConcurrent?: number
   readonly terminalOutputThrottleMs?: number
   readonly onClose?: (error?: Error) => void
@@ -306,6 +309,8 @@ export class AcpClient {
     this.terminalManager = new AcpTerminalManager({
       now: this.now,
       ...(options.terminalSpawn ? { spawnProcess: options.terminalSpawn } : {}),
+      ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
+      ...(options.resolveTerminalEnv ? { resolveTerminalEnv: options.resolveTerminalEnv } : {}),
       ...(options.terminalMaxConcurrent !== undefined
         ? { maxConcurrentTerminals: options.terminalMaxConcurrent }
         : {}),
@@ -1064,7 +1069,7 @@ export class AcpClient {
     }
 
     if (method === 'terminal/create') {
-      return this.terminalManager.create(params)
+      return this.terminalManager.createAsync(params)
     }
 
     if (method === 'terminal/output') {

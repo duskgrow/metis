@@ -484,4 +484,195 @@ describe('AcpTerminalManager adversarial safety (UTF-8 chunk splits, release->di
     assert.deepEqual(proc.killSignals, ['SIGTERM', 'SIGKILL'])
     assert.equal(clock.pendingCount(), 0)
   })
+
+  it('supports createAsync with async resolveTerminalEnv, strips DIRENV_DIFF, preserves explicit env precedence, enforces concurrency cap, and aborts on dispose', async () => {
+    const spawned: FakeTerminalProcess[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let callCount = 0
+
+    const manager = new AcpTerminalManager({
+      maxConcurrentTerminals: 1,
+      baseEnv: {
+        PATH: '/base/bin',
+        DIRENV_DIFF: 'base-secret-diff-must-not-leak',
+        BASE_ONLY: 'from-base',
+      },
+      resolveTerminalEnv: async (ctx) => {
+        callCount += 1
+        if (callCount === 1) {
+          await firstGate
+          return {
+            ...ctx.baseEnv,
+            PATH: `/project/bin:${ctx.baseEnv.PATH ?? ''}`,
+            PROJECT_VAR: `resolved-for-${ctx.cwd ?? 'none'}`,
+            OVERRIDE_ME: 'from-project-env',
+            DIRENV_DIFF: 'resolved-secret-diff-must-not-leak',
+          }
+        }
+        throw new Error('simulated transient env resolver failure')
+      },
+      spawnProcess: (req) => {
+        const proc = createFakeTerminalProcess(req)
+        spawned.push(proc)
+        return proc
+      },
+    })
+
+    try {
+      const p1 = manager.createAsync({
+        sessionId: 'sess-async',
+        command: 'pnpm',
+        args: ['test'],
+        cwd: '/repo/wt-1',
+        env: [{ name: 'OVERRIDE_ME', value: 'explicit-wins' }],
+      })
+
+      // Second concurrent createAsync while first is still resolving must respect maxConcurrentTerminals (1)!
+      await assert.rejects(
+        manager.createAsync({
+          sessionId: 'sess-async',
+          command: 'echo',
+          args: ['blocked-by-concurrency'],
+        }),
+        (err) => err instanceof JsonRpcError && err.code === -32000,
+      )
+
+      releaseFirst()
+      const created1 = await p1
+      assert.ok(created1.terminalId)
+      assert.equal(spawned.length, 1)
+      const env1 = spawned[0]!.request.env!
+      assert.equal(env1.PROJECT_VAR, 'resolved-for-/repo/wt-1')
+      assert.equal(env1.OVERRIDE_ME, 'explicit-wins')
+      assert.equal(env1.PATH, '/project/bin:/base/bin')
+      assert.equal(env1.BASE_ONLY, 'from-base')
+      assert.equal('DIRENV_DIFF' in env1, false)
+
+      // Finish first process so slot frees up; second call hits throwing resolveTerminalEnv -> falls back cleanly to baseEnv.
+      spawned[0]!.finish(0)
+      const created2 = await manager.createAsync({
+        sessionId: 'sess-async',
+        command: 'echo',
+        args: ['fallback'],
+      })
+      assert.ok(created2.terminalId)
+      assert.equal(spawned.length, 2)
+      assert.equal(spawned[1]!.request.env?.BASE_ONLY, 'from-base')
+      assert.equal(spawned[1]!.request.env?.PROJECT_VAR, undefined)
+      assert.equal('DIRENV_DIFF' in (spawned[1]!.request.env ?? {}), false)
+    } finally {
+      manager.dispose()
+    }
+
+    // Dispose while resolveTerminalEnv is still pending must reject with -32099 and never spawn!
+    let releaseDisposeGate!: () => void
+    const disposeGate = new Promise<void>((resolve) => {
+      releaseDisposeGate = resolve
+    })
+    const spawnedAfterDispose: FakeTerminalProcess[] = []
+    const mgr2 = new AcpTerminalManager({
+      resolveTerminalEnv: async (ctx) => {
+        await disposeGate
+        return { ...ctx.baseEnv, SHOULD_NOT_SPAWN: '1' }
+      },
+      spawnProcess: (req) => {
+        const proc = createFakeTerminalProcess(req)
+        spawnedAfterDispose.push(proc)
+        return proc
+      },
+    })
+    const pendingCreate = mgr2.createAsync({ command: 'echo', args: ['late'] })
+    mgr2.dispose()
+    releaseDisposeGate()
+    await assert.rejects(
+      pendingCreate,
+      (err) => err instanceof JsonRpcError && err.code === -32099,
+    )
+    assert.equal(spawnedAfterDispose.length, 0)
+  })
+
+  it('AcpClient routes terminal/create through createAsync with resolveTerminalEnv', async () => {
+    const clientToAgent = new PassThrough()
+    const agentToClient = new PassThrough()
+    const spawned: FakeTerminalProcess[] = []
+    const responseWaiters = new Map<string, (msg: Record<string, unknown>) => void>()
+
+    const sendFromAgent = (frame: Record<string, unknown>): void => {
+      agentToClient.write(`${JSON.stringify(frame)}\n`)
+    }
+    const callClient = (id: string, method: string, params: unknown): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        responseWaiters.set(id, resolve)
+        sendFromAgent({ jsonrpc: '2.0', id, method, params })
+      })
+
+    let buf = ''
+    clientToAgent.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      let nl = buf.indexOf('\n')
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (line) {
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            sendFromAgent({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'mock-agent', version: '1.0.0' },
+                agentCapabilities: {},
+              },
+            })
+          } else if (typeof msg.id === 'string' && responseWaiters.has(msg.id)) {
+            const waiter = responseWaiters.get(msg.id)!
+            responseWaiters.delete(msg.id)
+            waiter(msg)
+          }
+        }
+        nl = buf.indexOf('\n')
+      }
+    })
+
+    const client = new AcpClient({
+      transport: {
+        input: agentToClient,
+        output: clientToAgent,
+        dispose: () => {
+          agentToClient.end()
+          clientToAgent.end()
+        },
+      },
+      terminalSpawn: (req) => {
+        const proc = createFakeTerminalProcess(req)
+        spawned.push(proc)
+        return proc
+      },
+      resolveTerminalEnv: async (ctx) => ({
+        ...ctx.baseEnv,
+        INJECTED_FOR_SESSION: `${ctx.sessionId ?? 'none'}@${ctx.cwd ?? 'none'}`,
+        DIRENV_DIFF: 'must-strip',
+      }),
+    })
+
+    try {
+      await client.initialize({ preferredVersion: 1 })
+      const res = await callClient('term-async-1', 'terminal/create', {
+        sessionId: 'drv-s9',
+        command: 'node',
+        args: ['-v'],
+        cwd: '/worktree/app',
+      })
+      assert.ok((res.result as { terminalId?: string })?.terminalId)
+      assert.equal(spawned.length, 1)
+      assert.equal(spawned[0]!.request.env?.INJECTED_FOR_SESSION, 'drv-s9@/worktree/app')
+      assert.equal('DIRENV_DIFF' in (spawned[0]!.request.env ?? {}), false)
+    } finally {
+      client.close()
+    }
+  })
 })
