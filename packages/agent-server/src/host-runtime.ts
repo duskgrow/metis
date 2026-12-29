@@ -343,6 +343,8 @@ export interface HostSystemExecutionTurnInput {
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
   readonly missingOutputs?: readonly string[]
+  readonly shapingViolations?: readonly string[]
+  readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
   readonly noticeLabel?: string
   readonly noticeDetail?: string
   readonly wireText?: string
@@ -381,6 +383,8 @@ export interface WorkSessionExecutionBridge {
     readonly integrationRebase?: SessionWorkIntegrationRebaseInput
     readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
     readonly missingOutputs?: readonly string[]
+    readonly shapingViolations?: readonly string[]
+    readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
   }): PreparedTurnExecutionContext | null
 }
 
@@ -9519,6 +9523,8 @@ export class MetisHostRuntime {
         ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
         ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
         ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
+        ...(input.shapingViolations ? { shapingViolations: input.shapingViolations } : {}),
+        ...(input.shapingNudgeMode ? { shapingNudgeMode: input.shapingNudgeMode } : {}),
       })
     }
 

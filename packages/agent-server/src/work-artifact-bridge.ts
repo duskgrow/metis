@@ -11,6 +11,7 @@ import {
   EXECUTE_TOOL_NAMES,
   extractAttributedPathsFromArtifactL2,
   isBareMetisWorkToolName,
+  isDeliveryBriefEnvelope,
   isMetisAgentsMcpServer,
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
@@ -19,9 +20,12 @@ import {
   MOVE_TOOL_NAMES,
   normalizeWorkL1Summary,
   parseMcpToolCall,
+  parseMetisJsonObjectLenient,
   parseMetisMcpSemanticKind,
+  parseWorkArtifactL2Envelope,
   stripToolNamespace,
   type DeliveryBriefL2Cohort,
+  type DeliveryBriefL2Envelope,
   type DeliveryBriefL2Verification,
   type MetisRoleArchetype,
   type MetisSessionArtifact,
@@ -819,6 +823,887 @@ async function defaultCollectGitDiff(
   }
 }
 
+export interface ObservedToolProofEntry {
+  readonly label: string
+  readonly status: 'passed' | 'failed' | 'skipped'
+  readonly summary: string
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readFiniteExitCode(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function readTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function extractCommandFromInputLike(input: unknown): string | undefined {
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (isPlainObject(parsed)) {
+          return (
+            readTrimmedString(parsed.command) ??
+            readTrimmedString(parsed.cmd) ??
+            readTrimmedString(parsed.script)
+          )
+        }
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+  if (!isPlainObject(input)) return undefined
+  return (
+    readTrimmedString(input.command) ??
+    readTrimmedString(input.cmd) ??
+    readTrimmedString(input.script)
+  )
+}
+
+function extractTaskIdFromInputLike(input: unknown): string | undefined {
+  if (typeof input === 'string') {
+    const parsed = parseMetisJsonObjectLenient(input)
+    if (parsed.record) {
+      return readTrimmedString(parsed.record.task_id) ?? readTrimmedString(parsed.record.taskId)
+    }
+    return undefined
+  }
+  if (!isPlainObject(input)) return undefined
+  return readTrimmedString(input.task_id) ?? readTrimmedString(input.taskId)
+}
+
+function isWrapperOnlyOutputObject(rec: Record<string, unknown>): boolean {
+  const keys = Object.keys(rec)
+  return (
+    keys.length > 0 &&
+    keys.length <= 3 &&
+    keys.every(
+      (k) =>
+        k === 'output' ||
+        k === 'text' ||
+        k === 'result' ||
+        k === 'content' ||
+        k === 'isError' ||
+        k === 'duration',
+    )
+  )
+}
+
+function extractTerminalOutputEnvelope(
+  rawOutput: unknown,
+  outputPreview: unknown,
+): {
+  readonly taskId?: string
+  readonly command?: string
+  readonly exitCode?: number
+  readonly status?: string
+  readonly isError?: boolean
+} | null {
+  const inspectRecord = (
+    rec: Record<string, unknown>,
+  ): {
+    readonly taskId?: string
+    readonly command?: string
+    readonly exitCode?: number
+    readonly status?: string
+    readonly isError?: boolean
+  } | null => {
+    const hasTerminalShape =
+      rec.taskId !== undefined ||
+      rec.task_id !== undefined ||
+      rec.exitCode !== undefined ||
+      rec.exit_code !== undefined ||
+      rec.command !== undefined ||
+      rec.status !== undefined
+    if (!hasTerminalShape) return null
+    const taskId = readTrimmedString(rec.taskId) ?? readTrimmedString(rec.task_id)
+    const command = readTrimmedString(rec.command)
+    const exitCode =
+      readFiniteExitCode(rec.exitCode) ??
+      readFiniteExitCode(rec.exit_code) ??
+      readFiniteExitCode(rec.code)
+    const status = readTrimmedString(rec.status)?.toLowerCase()
+    const isError = rec.isError === true ? true : undefined
+    if (
+      taskId === undefined &&
+      command === undefined &&
+      exitCode === undefined &&
+      status === undefined &&
+      isError === undefined
+    ) {
+      return null
+    }
+    return {
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(command !== undefined ? { command } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(isError ? { isError: true } : {}),
+    }
+  }
+
+  const unwrapCandidate = (
+    candidate: unknown,
+    depth = 0,
+  ): {
+    readonly taskId?: string
+    readonly command?: string
+    readonly exitCode?: number
+    readonly status?: string
+    readonly isError?: boolean
+  } | null => {
+    if (candidate === undefined || candidate === null || depth > 4) return null
+
+    // Reuse `@metis/protocol`'s `parseMetisJsonObjectLenient` so AGY `Duration:` headers,
+    // MCP `content` arrays, `{ output / text / result }` string wrappers, and shim
+    // `\n...[truncated]` partial JSON envelopes all extract `taskId`/`command`/`status`/`exitCode`.
+    const parsed = parseMetisJsonObjectLenient(candidate)
+    if (parsed.record) {
+      const inspected = inspectRecord(parsed.record)
+      if (inspected) {
+        const outerIsError =
+          isPlainObject(candidate) && candidate.isError === true ? true : inspected.isError
+        return {
+          ...inspected,
+          ...(outerIsError ? { isError: true } : {}),
+        }
+      }
+      // Handle nested object wrappers such as `{ output: { taskId, exitCode, status } }`
+      if (isWrapperOnlyOutputObject(parsed.record)) {
+        for (const key of ['output', 'result', 'text', 'content'] as const) {
+          const nested = parsed.record[key]
+          if (nested !== undefined && nested !== candidate) {
+            const inner = unwrapCandidate(nested, depth + 1)
+            if (inner) {
+              return {
+                ...inner,
+                ...(parsed.record.isError === true ? { isError: true } : {}),
+              }
+            }
+          }
+        }
+        if (parsed.record.isError === true) {
+          return { isError: true }
+        }
+      }
+    }
+    return null
+  }
+
+  const fromRaw = unwrapCandidate(rawOutput)
+  const fromPreview = typeof outputPreview === 'string' ? unwrapCandidate(outputPreview) : null
+  if (fromRaw && fromPreview) {
+    return {
+      ...(fromRaw.taskId ?? fromPreview.taskId ? { taskId: fromRaw.taskId ?? fromPreview.taskId } : {}),
+      ...(fromRaw.command ?? fromPreview.command
+        ? { command: fromRaw.command ?? fromPreview.command }
+        : {}),
+      ...(fromRaw.exitCode !== undefined
+        ? { exitCode: fromRaw.exitCode }
+        : fromPreview.exitCode !== undefined
+          ? { exitCode: fromPreview.exitCode }
+          : {}),
+      ...(fromRaw.status ?? fromPreview.status ? { status: fromRaw.status ?? fromPreview.status } : {}),
+      ...(fromRaw.isError || fromPreview.isError ? { isError: true } : {}),
+    }
+  }
+  return fromRaw ?? fromPreview
+}
+
+export interface ExtractObservedToolProofsOptions {
+  /**
+   * Optional mutable map carried across turns for the same session so a background
+   * `metis-terminal/run_command` launched on Turn 1 can resolve its command when
+   * `metis-terminal/task_output({ task_id })` finishes on Turn 2 (even if output is truncated).
+   */
+  readonly commandByTaskId?: Map<string, string>
+}
+
+export interface TimedObservedToolProofEntry {
+  readonly proof: ObservedToolProofEntry
+  readonly observedAtMs?: number
+}
+
+function extractEventTimestampMs(rawEv: Record<string, unknown>): number | undefined {
+  for (const key of ['timestampMs', 'tsMs', 'completedAtMs', 'startedAtMs'] as const) {
+    const val = rawEv[key]
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  }
+  const tsStr = readTrimmedString(rawEv.ts) ?? readTrimmedString(rawEv.timestamp)
+  if (tsStr) {
+    const parsed = Date.parse(tsStr)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+/**
+ * Extract real host-observed shell/command execution proofs from normalized Metis session events
+ * along with best-effort event timestamps (`observedAtMs`) for chronological parent/child merging.
+ * Supports canonical `MetisToolCallEvent` (`kind === 'tool_call'`) emitted by both DSH and ACP
+ * runtimes as well as legacy synthetic test events (`tool_result` / `command_result` /
+ * `exec_result` / `tool_call_completed`).
+ *
+ * Security invariant (anti-forgery): NEVER converts untrusted agent `signal.report_artifact`
+ * events or free-form assistant text into observed tool proofs.
+ */
+export function extractTimedObservedToolProofsFromSessionEvents(
+  sessionEvents: readonly unknown[],
+  opts: ExtractObservedToolProofsOptions = {},
+): readonly TimedObservedToolProofEntry[] {
+  const proofs: TimedObservedToolProofEntry[] = []
+  const commandByTaskId = opts.commandByTaskId ?? new Map<string, string>()
+  const callStateById = new Map<
+    string,
+    {
+      command?: string
+      taskId?: string
+      isExecuteTool: boolean
+      isTaskOutput: boolean
+      summary?: string
+      observedAtMs?: number
+    }
+  >()
+  const proofIndexByCallId = new Map<string, number>()
+
+  for (const rawEv of sessionEvents) {
+    if (!isPlainObject(rawEv)) continue
+    const rawKind =
+      typeof rawEv.kind === 'string'
+        ? rawEv.kind.trim().toLowerCase()
+        : typeof rawEv.type === 'string'
+          ? rawEv.type.trim().toLowerCase()
+          : ''
+    const evTsMs = extractEventTimestampMs(rawEv)
+
+    // 1. Canonical MetisToolCallEvent (`kind === 'tool_call'`)
+    if (rawKind === 'tool_call') {
+      const callId =
+        readTrimmedString(rawEv.callId) ??
+        readTrimmedString(rawEv.toolCallId) ??
+        readTrimmedString(rawEv.id)
+      const prevState = callId ? callStateById.get(callId) : undefined
+
+      const rawName = readTrimmedString(rawEv.toolName) ?? readTrimmedString(rawEv.name) ?? ''
+      const normName = rawName.toLowerCase()
+      const strippedName = stripToolNamespace(rawName).trim().toLowerCase()
+      const baseName = normName.includes('__')
+        ? normName.slice(normName.lastIndexOf('__') + 2)
+        : strippedName
+      const toolKind = readTrimmedString(rawEv.toolKind)?.toLowerCase() ?? ''
+      const explicitMcpServer = readTrimmedString(rawEv.mcpServer)
+      const explicitMcpTool = readTrimmedString(rawEv.mcpTool)
+      const parsedMcp = parseMcpToolCall({
+        ...(rawName ? { name: rawName } : {}),
+        ...(explicitMcpServer ? { explicitServer: explicitMcpServer } : {}),
+        ...(explicitMcpTool ? { explicitTool: explicitMcpTool } : {}),
+        rawInput: rawEv.rawInput ?? rawEv.input ?? rawEv.args ?? rawEv.arguments,
+        knownMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+        hashedBuiltinMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+      })
+      const mcpServer = parsedMcp.mcpServer ?? explicitMcpServer
+      const mcpTool = parsedMcp.mcpTool ?? explicitMcpTool
+      const mcpToolLower = mcpTool ? stripToolNamespace(mcpTool).trim().toLowerCase() : ''
+      const mcpSemanticKind =
+        parseMetisMcpSemanticKind(rawEv.mcpSemanticKind) ??
+        parsedMcp.explicitSemanticKind ??
+        (parsedMcp.isMcp
+          ? classifyMcpSemanticKind({
+              mcpServer,
+              mcpTool,
+              rawKind: toolKind,
+              isLazyCall: parsedMcp.isLazyCall,
+              annotations: parsedMcp.annotations,
+              explicitSemanticKind: parsedMcp.explicitSemanticKind,
+            })
+          : undefined)
+
+      const isNonShellMetisTool =
+        isMetisWorkMcpServer(mcpServer) ||
+        isMetisConfigMcpServer(mcpServer) ||
+        isMetisAgentsMcpServer(mcpServer) ||
+        isMetisSearchMcpServer(mcpServer) ||
+        isBareMetisWorkToolName(rawName)
+
+      const isTerminalServer = isMetisTerminalMcpServer(mcpServer)
+      const isTaskOutput = isTerminalServer && mcpToolLower === 'task_output'
+      const isTerminalPollOrControl =
+        isTerminalServer && (mcpToolLower === 'task_list' || mcpToolLower === 'task_control')
+
+      const viewPayload = isPlainObject(rawEv.viewPayload) ? rawEv.viewPayload : undefined
+      const isExecuteViewPayload = viewPayload?.kind === 'execute'
+
+      const isExecuteTool =
+        prevState?.isExecuteTool ||
+        (!isNonShellMetisTool &&
+          !isTerminalPollOrControl &&
+          (isExecuteViewPayload ||
+            (isTerminalServer && (!mcpToolLower || mcpToolLower === 'run_command' || isTaskOutput)) ||
+            toolKind === 'execute' ||
+            mcpSemanticKind === 'execute' ||
+            isExecuteToolNameCandidate(normName) ||
+            isExecuteToolNameCandidate(strippedName) ||
+            isExecuteToolNameCandidate(baseName) ||
+            isExecuteToolNameCandidate(mcpToolLower)))
+
+      const outputEnv = extractTerminalOutputEnvelope(rawEv.rawOutput, rawEv.outputPreview)
+      const resolvedTaskId =
+        outputEnv?.taskId ??
+        extractTaskIdFromInputLike(parsedMcp.unwrappedInput) ??
+        extractTaskIdFromInputLike(rawEv.rawInput) ??
+        extractTaskIdFromInputLike(rawEv.input) ??
+        extractTaskIdFromInputLike(rawEv.args) ??
+        extractTaskIdFromInputLike(rawEv.arguments) ??
+        prevState?.taskId
+
+      const resolvedCommand =
+        readTrimmedString(rawEv.command) ??
+        (isExecuteViewPayload ? readTrimmedString(viewPayload?.command) : undefined) ??
+        extractCommandFromInputLike(parsedMcp.unwrappedInput) ??
+        extractCommandFromInputLike(rawEv.rawInput) ??
+        extractCommandFromInputLike(rawEv.input) ??
+        extractCommandFromInputLike(rawEv.args) ??
+        extractCommandFromInputLike(rawEv.arguments) ??
+        outputEnv?.command ??
+        prevState?.command ??
+        (resolvedTaskId ? commandByTaskId.get(resolvedTaskId) : undefined)
+
+      if (resolvedTaskId && resolvedCommand) {
+        commandByTaskId.set(resolvedTaskId, resolvedCommand)
+        if (commandByTaskId.size > 128) {
+          const oldestKey = commandByTaskId.keys().next().value
+          if (oldestKey !== undefined) commandByTaskId.delete(oldestKey)
+        }
+      }
+
+      const resolvedSummary = readTrimmedString(rawEv.summary) ?? prevState?.summary
+      const resolvedObservedAtMs = evTsMs ?? prevState?.observedAtMs
+
+      if (callId) {
+        callStateById.set(callId, {
+          ...(resolvedCommand !== undefined ? { command: resolvedCommand } : {}),
+          ...(resolvedTaskId !== undefined ? { taskId: resolvedTaskId } : {}),
+          isExecuteTool,
+          isTaskOutput: prevState?.isTaskOutput || isTaskOutput,
+          ...(resolvedSummary !== undefined ? { summary: resolvedSummary } : {}),
+          ...(resolvedObservedAtMs !== undefined ? { observedAtMs: resolvedObservedAtMs } : {}),
+        })
+      }
+
+      if (!isExecuteTool) continue
+
+      const eventStatus = readTrimmedString(rawEv.status)?.toLowerCase() ?? ''
+      if (eventStatus !== 'done' && eventStatus !== 'error') {
+        continue
+      }
+
+      // Skip non-terminal background metis-terminal launches (`status: 'running'`)
+      if (outputEnv?.status === 'running') {
+        continue
+      }
+
+      const exitCode =
+        readFiniteExitCode(rawEv.exitCode) ??
+        (isExecuteViewPayload ? readFiniteExitCode(viewPayload?.exitCode) : undefined) ??
+        outputEnv?.exitCode
+
+      // For `task_output` polling, only record when the underlying task reached a terminal state
+      // with a known command and terminal exitCode/status.
+      const effectiveIsTaskOutput = prevState?.isTaskOutput || isTaskOutput
+      if (
+        effectiveIsTaskOutput &&
+        exitCode === undefined &&
+        outputEnv?.status !== 'completed' &&
+        outputEnv?.status !== 'failed' &&
+        outputEnv?.status !== 'killed' &&
+        outputEnv?.status !== 'timed_out'
+      ) {
+        continue
+      }
+
+      if (!resolvedCommand) {
+        continue
+      }
+
+      let proofStatus: 'passed' | 'failed' | 'skipped'
+      if (eventStatus === 'error' || outputEnv?.isError === true) {
+        proofStatus = 'failed'
+      } else if (exitCode !== undefined) {
+        proofStatus = exitCode === 0 ? 'passed' : 'failed'
+      } else if (
+        outputEnv?.status === 'failed' ||
+        outputEnv?.status === 'killed' ||
+        outputEnv?.status === 'timed_out'
+      ) {
+        proofStatus = 'failed'
+      } else {
+        proofStatus = 'passed'
+      }
+
+      const label = resolvedCommand.slice(0, 512)
+      const summary =
+        exitCode !== undefined
+          ? `${label.slice(0, 140)} (exit ${exitCode})`
+          : resolvedSummary
+            ? resolvedSummary.slice(0, 200)
+            : `${label.slice(0, 140)}: ${proofStatus}`
+
+      const timedEntry: TimedObservedToolProofEntry = {
+        proof: { label, status: proofStatus, summary },
+        ...(resolvedObservedAtMs !== undefined ? { observedAtMs: resolvedObservedAtMs } : {}),
+      }
+      if (callId && proofIndexByCallId.has(callId)) {
+        proofs[proofIndexByCallId.get(callId)!] = timedEntry
+      } else {
+        if (callId) {
+          proofIndexByCallId.set(callId, proofs.length)
+        }
+        proofs.push(timedEntry)
+      }
+      continue
+    }
+
+    // 2. Legacy synthetic tool/command result event shapes (kept for backward compatibility)
+    if (
+      rawKind !== 'tool_result' &&
+      rawKind !== 'command_result' &&
+      rawKind !== 'exec_result' &&
+      rawKind !== 'tool_call_completed'
+    ) {
+      continue
+    }
+    const payload = isPlainObject(rawEv.payload) ? rawEv.payload : rawEv
+    const exitCode = readFiniteExitCode(payload.exitCode) ?? readFiniteExitCode(rawEv.exitCode)
+    const rawStatus =
+      (readTrimmedString(payload.status) ?? readTrimmedString(rawEv.status) ?? '').toLowerCase()
+    let status: 'passed' | 'failed' | 'skipped' | null = null
+    if (exitCode !== undefined) {
+      status = exitCode === 0 ? 'passed' : 'failed'
+    } else if (rawStatus === 'passed' || rawStatus === 'ok' || rawStatus === 'succeeded') {
+      status = 'passed'
+    } else if (rawStatus === 'failed' || rawStatus === 'error') {
+      status = 'failed'
+    } else if (rawStatus === 'skipped') {
+      status = 'skipped'
+    }
+    if (!status) continue
+
+    const label =
+      readTrimmedString(payload.label)?.slice(0, 512) ??
+      readTrimmedString(payload.command)?.slice(0, 512) ??
+      readTrimmedString(payload.toolName) ??
+      readTrimmedString(rawEv.command)?.slice(0, 512) ??
+      readTrimmedString(rawEv.toolName) ??
+      'command'
+    const summary =
+      readTrimmedString(payload.summary)?.slice(0, 200) ??
+      readTrimmedString(rawEv.summary)?.slice(0, 200) ??
+      (exitCode !== undefined ? `${label.slice(0, 140)} (exit ${exitCode})` : `${label.slice(0, 140)}: ${status}`)
+    proofs.push({
+      proof: { label, status, summary },
+      ...(evTsMs !== undefined ? { observedAtMs: evTsMs } : {}),
+    })
+  }
+
+  return proofs
+}
+
+/**
+ * Extract real host-observed shell/command execution proofs from normalized Metis session events.
+ */
+export function extractObservedToolProofsFromSessionEvents(
+  sessionEvents: readonly unknown[],
+  opts: ExtractObservedToolProofsOptions = {},
+): readonly ObservedToolProofEntry[] {
+  return extractTimedObservedToolProofsFromSessionEvents(sessionEvents, opts).map((item) => item.proof)
+}
+
+function stripLeadingShellEnvAssignments(segment: string): string {
+  let rest = segment.trim()
+  while (rest.length > 0) {
+    const match = /^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:[^'])*'|[^\s]+)\s+/.exec(rest)
+    if (!match) break
+    rest = rest.slice(match[0].length).trimStart()
+  }
+  return rest
+}
+
+function normalizeVerificationCommandForMatch(raw: string): string {
+  return stripLeadingShellEnvAssignments(raw).trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/**
+ * Split a shell command by top-level `&&` outside single/double quotes.
+ * Returns `null` if top-level `;`, `||`, or unquoted newlines appear (since
+ * `;` / `||` can mask failing commands with exit code 0, e.g. `pnpm test || true`).
+ */
+function splitStrictAndChain(raw: string): readonly string[] | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const segments: string[] = []
+  let current = ''
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && !inSingle) {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle
+      current += ch
+      continue
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble
+      current += ch
+      continue
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === ';' || ch === '\n' || ch === '\r') {
+        return null
+      }
+      if (ch === '|' && trimmed[i + 1] === '|') {
+        return null
+      }
+      if (ch === '&' && trimmed[i + 1] === '&') {
+        const norm = normalizeVerificationCommandForMatch(current)
+        if (norm) segments.push(norm)
+        current = ''
+        i += 1
+        continue
+      }
+    }
+    current += ch
+  }
+  if (inSingle || inDouble) return null
+  const tail = normalizeVerificationCommandForMatch(current)
+  if (tail) segments.push(tail)
+  return segments.length > 0 ? segments : null
+}
+
+function observedMatchesDeclaredSegment(
+  declaredSegment: string,
+  observedLabel: string,
+  observedStatus: ObservedToolProofEntry['status'],
+): boolean {
+  const normObserved = normalizeVerificationCommandForMatch(observedLabel)
+  if (!declaredSegment || !normObserved) return false
+  if (declaredSegment === normObserved) return true
+
+  // Strict `&&` chain match: a passing `cmdA && cmdB` certifies `cmdA` and `cmdB`
+  // individually because `&&` requires every segment to exit 0, whereas `;` or `||`
+  // returns null from `splitStrictAndChain` and NEVER certifies sub-commands.
+  const observedSegments = splitStrictAndChain(observedLabel)
+  if (!observedSegments) return false
+  if (observedStatus === 'passed' || observedStatus === 'failed') {
+    return observedSegments.includes(declaredSegment)
+  }
+  return false
+}
+
+/**
+ * Cross-checks agent-declared `delivery_brief` verifications against real observed
+ * host `toolProofs` (anti-forgery Algedonic Bypass). Any verification claimed as
+ * `passed: true` without an observed passing tool receipt covering every `&&` segment
+ * (or contradicted by a later failed receipt) is stamped `unverifiedClaim: true` and
+ * escalated into `algedonicAlerts`.
+ */
+export function crossCheckDeliveryVerificationsAgainstToolProofs(
+  declaredVerifications: readonly DeliveryBriefL2Verification[],
+  observedProofs: readonly ObservedToolProofEntry[],
+): {
+  readonly verifications: readonly DeliveryBriefL2Verification[]
+  readonly algedonicAlerts: readonly string[]
+  readonly unverifiedCount: number
+} {
+  // Collapse multi-run / red-green TDD observed receipts first so superseded earlier failures
+  // never leak into `verifications` or falsely trigger L0 `failing_test_proof` bounces, while
+  // preserving true chronological regressions (passed -> later failed).
+  const effectiveObserved = collapseLatestObservedToolProofs(observedProofs)
+  const alerts: string[] = []
+  const alertSet = new Set<string>()
+  const merged: DeliveryBriefL2Verification[] = []
+  const coveredObservedIndexes = new Set<number>()
+  let unverifiedCount = 0
+
+  for (const claimed of declaredVerifications) {
+    const strictDeclaredSegments = splitStrictAndChain(claimed.command)
+    const requiredSegments =
+      strictDeclaredSegments && strictDeclaredSegments.length > 0
+        ? strictDeclaredSegments
+        : [normalizeVerificationCommandForMatch(claimed.command)].filter((s) => s.length > 0)
+
+    let allSegmentsVerified = requiredSegments.length > 0
+    for (const seg of requiredSegments) {
+      const matchingIndexes: number[] = []
+      for (let i = 0; i < effectiveObserved.length; i += 1) {
+        if (
+          observedMatchesDeclaredSegment(
+            seg,
+            effectiveObserved[i]!.label,
+            effectiveObserved[i]!.status,
+          )
+        ) {
+          matchingIndexes.push(i)
+        }
+      }
+      for (const idx of matchingIndexes) {
+        coveredObservedIndexes.add(idx)
+      }
+      const latestMatched =
+        matchingIndexes.length > 0
+          ? effectiveObserved[matchingIndexes[matchingIndexes.length - 1]!]
+          : null
+      if (!latestMatched || latestMatched.status !== 'passed') {
+        allSegmentsVerified = false
+      }
+    }
+
+    if (claimed.passed) {
+      if (allSegmentsVerified) {
+        merged.push({
+          ...claimed,
+          unverifiedClaim: false,
+        })
+      } else {
+        unverifiedCount += 1
+        const alertMsg = `未观测到真实通过回执: ${claimed.command}`
+        if (!alertSet.has(alertMsg)) {
+          alertSet.add(alertMsg)
+          alerts.push(alertMsg)
+        }
+        merged.push({
+          ...claimed,
+          unverifiedClaim: true,
+        })
+      }
+    } else {
+      merged.push({
+        ...claimed,
+        ...(claimed.unverifiedClaim !== undefined ? { unverifiedClaim: claimed.unverifiedClaim } : {}),
+      })
+    }
+  }
+
+  for (let i = 0; i < effectiveObserved.length; i += 1) {
+    if (coveredObservedIndexes.has(i)) continue
+    const obs = effectiveObserved[i]!
+    merged.push({
+      command: obs.label,
+      passed: obs.status === 'passed',
+      summary: obs.summary,
+      unverifiedClaim: false,
+    })
+  }
+
+  return {
+    verifications: merged,
+    algedonicAlerts: alerts,
+    unverifiedCount,
+  }
+}
+
+/**
+ * Collapse chronological observed tool proofs so each normalized command keeps ONLY its
+ * latest outcome in chronological order of latest occurrence, and any earlier failure for
+ * a command is superseded when a later passing strict `&&` chain covers that command.
+ * Prevents red-green TDD runs from retaining stale `failedCount > 0` and preserves
+ * 3+ attempt status flips (`[failed, passed, failed]` -> final `failed`).
+ */
+export function collapseLatestObservedToolProofs(
+  proofs: readonly ObservedToolProofEntry[],
+): readonly ObservedToolProofEntry[] {
+  const collapsed: Array<{
+    readonly normKey: string
+    readonly entry: ObservedToolProofEntry
+  }> = []
+
+  for (const entry of proofs) {
+    const normKey = normalizeVerificationCommandForMatch(entry.label)
+    if (!normKey) continue
+
+    for (let i = collapsed.length - 1; i >= 0; i -= 1) {
+      const prev = collapsed[i]!
+      if (prev.normKey === normKey) {
+        collapsed.splice(i, 1)
+        continue
+      }
+      if (
+        entry.status === 'passed' &&
+        prev.entry.status === 'failed' &&
+        observedMatchesDeclaredSegment(prev.normKey, entry.label, 'passed')
+      ) {
+        collapsed.splice(i, 1)
+      }
+    }
+
+    collapsed.push({ normKey, entry })
+  }
+
+  return collapsed.map((item) => item.entry)
+}
+
+function resolveCurrentRoundReworkCutoff(
+  kernel: WorkKernel,
+  workId: WorkId,
+  _stage: WorkStatus,
+): string | null {
+  try {
+    const recentEvents = kernel.listEvents({
+      workId,
+      type: 'work.status_changed',
+      order: 'desc',
+      limit: 50,
+    })
+    for (const ev of recentEvents) {
+      const from = typeof ev.payload.from === 'string' ? ev.payload.from : ''
+      const to = typeof ev.payload.to === 'string' ? ev.payload.to : ''
+      // Leaving `review` or `done` into any working/re-planning stage (single-hop `review -> active`
+      // or multi-hop `review -> ready -> active` / `review -> shaping -> ready -> active` /
+      // `done -> ready -> active`) starts a fresh verification round: prior-round passing proofs
+      // must NEVER certify unrun claims in the new round.
+      if ((from === 'review' || from === 'done') && to !== 'review' && to !== 'done') {
+        return ev.ts
+      }
+    }
+  } catch {
+    // Best-effort event lookup.
+  }
+  return null
+}
+
+function collectHistoricalStageToolProofs(
+  artifacts: readonly Artifact[],
+  stage: WorkStatus,
+  opts: {
+    readonly reworkCutoffTs?: string | null
+    readonly currentRunId?: RunId | null
+  } = {},
+): readonly ObservedToolProofEntry[] {
+  // `kernel.listArtifacts` returns DESC (`created_at DESC, id DESC`); sort into true
+  // chronological order (oldest -> newest) so a newer passing re-run overrides an older failure.
+  const ordered = artifacts
+    .map((art, index) => ({ art, index }))
+    .sort((a, b) => {
+      if (a.art.createdAt !== b.art.createdAt) {
+        return a.art.createdAt < b.art.createdAt ? -1 : 1
+      }
+      // On ties in DESC inputs, higher index is older -> comes earlier.
+      return b.index - a.index
+    })
+
+  // F-14: Never let prior-round proofs created before/at the latest review artifact or
+  // `review/done -> active` rework transition certify unrun claims in a new rework round.
+  let lastReviewOrderedIdx = -1
+  let lastReviewTs: string | null = null
+  for (let i = 0; i < ordered.length; i += 1) {
+    const art = ordered[i]!.art
+    if (art.kind === 'review') {
+      lastReviewOrderedIdx = i
+      lastReviewTs = art.createdAt
+    }
+  }
+  const reworkCutoffTs = opts.reworkCutoffTs ?? null
+
+  const out: ObservedToolProofEntry[] = []
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (i <= lastReviewOrderedIdx) continue
+    const { art } = ordered[i]!
+    if (art.freshness !== 'fresh' || art.kind !== 'proof') continue
+    if (art.stage && art.stage !== stage) continue
+    if (lastReviewTs && art.createdAt < lastReviewTs) continue
+    if (reworkCutoffTs) {
+      if (art.createdAt < reworkCutoffTs) continue
+      if (art.createdAt === reworkCutoffTs && opts.currentRunId && art.runId !== opts.currentRunId) {
+        continue
+      }
+    }
+    const rawProofs = art.l2Detail.testProofs
+    if (!Array.isArray(rawProofs)) continue
+    for (const item of rawProofs) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const label = typeof rec.label === 'string' ? rec.label.trim() : ''
+      const status =
+        rec.status === 'passed' || rec.status === 'failed' || rec.status === 'skipped'
+          ? rec.status
+          : null
+      const summary = typeof rec.summary === 'string' ? rec.summary : ''
+      if (label && status) {
+        out.push({ label, status, summary })
+      }
+    }
+  }
+  return out
+}
+
+function findLatestAgentDeclaredDeliveryBrief(
+  artifacts: readonly Artifact[],
+): DeliveryBriefL2Envelope | null {
+  let newestArt: Artifact | null = null
+  let newestBrief: DeliveryBriefL2Envelope | null = null
+  for (const art of artifacts) {
+    if (art.freshness !== 'fresh' || art.kind === 'review') continue
+    if (
+      typeof art.sourceRef === 'string' &&
+      (art.sourceRef.startsWith('git-diff:') || art.sourceRef.startsWith('run-proof:'))
+    ) {
+      continue
+    }
+    const parsed = parseWorkArtifactL2Envelope(art.l2Detail)
+    if (!isDeliveryBriefEnvelope(parsed)) continue
+    // Strict `>` comparison ensures newest `createdAt` wins and preserves first-seen tie-break
+    // for DESC `kernel.listArtifacts` results (`ORDER BY created_at DESC, id DESC`).
+    if (!newestArt || art.createdAt > newestArt.createdAt) {
+      newestArt = art
+      newestBrief = parsed
+    }
+  }
+  return newestBrief
+}
+
+function mergeDeclaredMetadataIntoDiffCohorts(
+  diffCohorts: readonly DeliveryBriefL2Cohort[],
+  declaredCohorts: readonly DeliveryBriefL2Cohort[] | undefined,
+): readonly DeliveryBriefL2Cohort[] {
+  if (!declaredCohorts || declaredCohorts.length === 0) return diffCohorts
+  return diffCohorts.map((cohort) => {
+    const cohortPathSet = new Set(cohort.paths.map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '')))
+    const matched = declaredCohorts.find((dc) =>
+      dc.paths.some((dp) => {
+        const norm = dp.replace(/\\/g, '/').replace(/^\.\//, '')
+        return cohortPathSet.has(norm)
+      }),
+    )
+    if (!matched) return cohort
+    return {
+      ...cohort,
+      ...(matched.sliceId ? { sliceId: matched.sliceId } : {}),
+      ...(matched.intent && matched.intent !== '代码变更' ? { intent: matched.intent } : {}),
+      ...(matched.risk ? { risk: matched.risk } : {}),
+    }
+  })
+}
+
 /**
  * Dual-warehouse multimodal artifact bridge between `MetisFileArtifactStore`
  * (session-scoped files/images) and the Work OS SQLite/CAS `artifacts` ledger.
@@ -940,6 +1825,22 @@ export class WorkArtifactBridge {
     const exactMatch = kernel.findArtifactBySourceRefAndHash(workId, sourceRef, contentHash)
     if (exactMatch) {
       return exactMatch
+    }
+
+    // Deduplicate dual-write mirroring when `work_signal(report_artifact)` already persisted
+    // the exact same contentHash into Work CAS (`metis://work/...`) before mirroring into
+    // `MetisFileArtifactStore` (without conflating distinct `metis-file:` session artifacts
+    // that happen to share identical bytes across stages).
+    const existingFreshSameHash = kernel
+      .listArtifacts({ workId, freshness: 'fresh', limit: 200 })
+      .find(
+        (art) =>
+          art.contentHash === contentHash &&
+          typeof art.sourceRef === 'string' &&
+          art.sourceRef.startsWith('metis://work/'),
+      )
+    if (existingFreshSameHash) {
+      return existingFreshSameHash
     }
 
     const stage: WorkStatus =
@@ -1073,7 +1974,10 @@ export class WorkArtifactBridge {
           const declaredInDirty = new Set<string>()
           for (const art of existing) {
             if (art.freshness !== 'fresh' || art.kind === 'review') continue
-            if (typeof art.sourceRef === 'string' && art.sourceRef.startsWith('git-diff:')) {
+            if (
+              typeof art.sourceRef === 'string' &&
+              (art.sourceRef.startsWith('git-diff:') || art.sourceRef.startsWith('run-proof:'))
+            ) {
               continue
             }
             for (const p of extractAttributedPathsFromArtifactL2(art.l2Detail)) {
@@ -1150,9 +2054,43 @@ export class WorkArtifactBridge {
             .join('\n')
           const contentHash = sha256Hex(diffContent)
           const sourceRef = `git-diff:${runId}`
-          const dup = existing.find(
-            (a) => a.kind === 'diff' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+          const reworkCutoffTs = resolveCurrentRoundReworkCutoff(kernel, workId, stage)
+          const latestReviewTsForDiff = existing.reduce<string | null>(
+            (maxTs, a) => (a.kind === 'review' && (!maxTs || a.createdAt > maxTs) ? a.createdAt : maxTs),
+            null,
           )
+          const declaredBrief = findLatestAgentDeclaredDeliveryBrief(existing)
+          const observedProofs: ObservedToolProofEntry[] = [
+            ...collectHistoricalStageToolProofs(existing, stage, {
+              reworkCutoffTs,
+              currentRunId: runId,
+            }),
+            ...(input.toolProofs ?? []),
+          ]
+          const crossChecked = crossCheckDeliveryVerificationsAgainstToolProofs(
+            declaredBrief?.verifications ?? [],
+            observedProofs,
+          )
+          const combinedAlerts = Array.from(
+            new Set([
+              ...(declaredBrief?.algedonicAlerts ?? []),
+              ...crossChecked.algedonicAlerts,
+            ]),
+          )
+          const dup = existing.find((a) => {
+            if (a.kind !== 'diff') return false
+            if (a.sourceRef === sourceRef) return true
+            if (a.contentHash !== contentHash) return false
+            if (latestReviewTsForDiff && a.createdAt <= latestReviewTsForDiff) return false
+            if (reworkCutoffTs && a.createdAt <= reworkCutoffTs) return false
+            // Do not reuse a prior diff artifact whose verification status changed (e.g.
+            // previously flagged unverifiedClaim=true, now verified after re-running CI).
+            const prevVerifs = Array.isArray(a.l2Detail.verifications) ? a.l2Detail.verifications : []
+            if (JSON.stringify(prevVerifs) !== JSON.stringify(crossChecked.verifications)) {
+              return false
+            }
+            return true
+          })
           if (dup) {
             diffArtifact = dup
           } else {
@@ -1170,13 +2108,10 @@ export class WorkArtifactBridge {
               diffData.statusShort,
               diffData.stat,
             )
-            const cohorts = synthesizeDeliveryBriefCohorts(diffPaths)
-            const verifications: DeliveryBriefL2Verification[] = (input.toolProofs ?? []).map(
-              (p) => ({
-                command: p.label,
-                passed: p.status === 'passed',
-                summary: p.summary,
-              }),
+            const synthesizedCohorts = synthesizeDeliveryBriefCohorts(diffPaths)
+            const cohorts = mergeDeclaredMetadataIntoDiffCohorts(
+              synthesizedCohorts,
+              declaredBrief?.cohorts,
             )
             diffArtifact = kernel.recordArtifact({
               workId,
@@ -1186,12 +2121,21 @@ export class WorkArtifactBridge {
               content: diffContent,
               l1Summary,
               l2Detail: {
-                envelopeKind: 'delivery_brief_v1',
+                envelopeKind: 'delivery_brief_v2',
                 filesChanged: diffData.filesChanged,
                 insertions: diffData.insertions,
                 deletions: diffData.deletions,
+                ...(declaredBrief?.mermaidDiagram ? { mermaidDiagram: declaredBrief.mermaidDiagram } : {}),
+                ...(combinedAlerts.length > 0 ? { algedonicAlerts: combinedAlerts } : {}),
                 cohorts,
-                verifications,
+                verifications: crossChecked.verifications,
+                ...(declaredBrief?.deviations && declaredBrief.deviations.length > 0
+                  ? { deviations: declaredBrief.deviations }
+                  : {}),
+                ...(declaredBrief?.residualRisks && declaredBrief.residualRisks.length > 0
+                  ? { residualRisks: declaredBrief.residualRisks }
+                  : {}),
+                ...(declaredBrief?.commitDraft ? { commitDraft: declaredBrief.commitDraft } : {}),
                 stat: diffData.stat,
                 statusShort: diffData.statusShort,
                 ...(attributedPaths ? { attributedPaths } : {}),
@@ -1211,30 +2155,65 @@ export class WorkArtifactBridge {
     }
 
     let proofArtifact: Artifact | null = null
-    // Only harvest real verification proofs from structured tool/command results or explicit report_artifact signals —
+    // Only harvest real verification proofs from host-observed tool/command execution events —
     // NEVER synthesize passing proofs from untrusted free-form assistant prose!
+    const reworkCutoffTsForProof = resolveCurrentRoundReworkCutoff(kernel, workId, stage)
     const combinedProofs = [...(input.toolProofs ?? [])]
     if (combinedProofs.length > 0) {
-      const dedupedProofs: Array<{
-        readonly label: string
-        readonly status: 'passed' | 'failed' | 'skipped'
-        readonly summary: string
-      }> = []
-      const seenLabels = new Set<string>()
-      for (const p of combinedProofs) {
-        const key = `${p.label}:${p.status}`
-        if (seenLabels.has(key)) continue
-        seenLabels.add(key)
-        dedupedProofs.push(p)
-      }
+      const dedupedProofs = collapseLatestObservedToolProofs(combinedProofs)
       const proofContent = dedupedProofs
         .map((p) => `- [${p.status.toUpperCase()}] ${p.label}: ${p.summary}`)
         .join('\n')
       const contentHash = sha256Hex(proofContent)
       const sourceRef = `run-proof:${runId}`
-      const dup = existing.find(
-        (a) => a.kind === 'proof' && (a.sourceRef === sourceRef || a.contentHash === contentHash),
+      const latestReviewTsForDup = existing.reduce<string | null>(
+        (maxTs, a) => (a.kind === 'review' && (!maxTs || a.createdAt > maxTs) ? a.createdAt : maxTs),
+        null,
       )
+      const declaredBrief = !diffArtifact ? findLatestAgentDeclaredDeliveryBrief(existing) : null
+      const crossChecked = declaredBrief
+        ? crossCheckDeliveryVerificationsAgainstToolProofs(
+            declaredBrief.verifications,
+            [
+              ...collectHistoricalStageToolProofs(existing, stage, {
+                reworkCutoffTs: reworkCutoffTsForProof,
+                currentRunId: runId,
+              }),
+              ...dedupedProofs,
+            ],
+          )
+        : null
+      const mergedAlerts = crossChecked
+        ? Array.from(
+            new Set([
+              ...(declaredBrief?.algedonicAlerts ?? []),
+              ...crossChecked.algedonicAlerts,
+            ]),
+          )
+        : []
+      const includeDeliveryBriefOnProof =
+        Boolean(declaredBrief && crossChecked) &&
+        ((crossChecked?.verifications.length ?? 0) > 0 || mergedAlerts.length > 0)
+      const dup = existing.find((a) => {
+        if (a.kind !== 'proof') return false
+        if (a.sourceRef === sourceRef) return true
+        if (a.contentHash !== contentHash) return false
+        if (latestReviewTsForDup && a.createdAt <= latestReviewTsForDup) return false
+        if (reworkCutoffTsForProof && a.createdAt <= reworkCutoffTsForProof) return false
+        if (includeDeliveryBriefOnProof && crossChecked) {
+          const prevVerifs = Array.isArray(a.l2Detail.verifications) ? a.l2Detail.verifications : []
+          if (JSON.stringify(prevVerifs) !== JSON.stringify(crossChecked.verifications)) {
+            return false
+          }
+          const prevAlerts = Array.isArray(a.l2Detail.algedonicAlerts)
+            ? a.l2Detail.algedonicAlerts
+            : []
+          if (JSON.stringify(prevAlerts) !== JSON.stringify(mergedAlerts)) {
+            return false
+          }
+        }
+        return true
+      })
       if (dup) {
         proofArtifact = dup
       } else {
@@ -1256,6 +2235,22 @@ export class WorkArtifactBridge {
             testProofs: dedupedProofs,
             passedCount,
             failedCount,
+            ...(includeDeliveryBriefOnProof && declaredBrief && crossChecked
+              ? {
+                  envelopeKind: 'delivery_brief_v2',
+                  filesChanged: declaredBrief.filesChanged,
+                  insertions: declaredBrief.insertions,
+                  deletions: declaredBrief.deletions,
+                  cohorts: declaredBrief.cohorts,
+                  verifications: crossChecked.verifications,
+                  ...(mergedAlerts.length > 0 ? { algedonicAlerts: mergedAlerts } : {}),
+                  ...(declaredBrief.deviations ? { deviations: declaredBrief.deviations } : {}),
+                  ...(declaredBrief.residualRisks
+                    ? { residualRisks: declaredBrief.residualRisks }
+                    : {}),
+                  ...(declaredBrief.commitDraft ? { commitDraft: declaredBrief.commitDraft } : {}),
+                }
+              : {}),
           },
           stage,
           originRoleId: input.originRoleId ?? null,
@@ -1264,6 +2259,59 @@ export class WorkArtifactBridge {
           sourceRef,
           actor,
         })
+      }
+    } else if (!diffArtifact) {
+      const declaredBrief = findLatestAgentDeclaredDeliveryBrief(existing)
+      if (declaredBrief && declaredBrief.verifications.length > 0) {
+        const observedProofs = collectHistoricalStageToolProofs(existing, stage, {
+          reworkCutoffTs: reworkCutoffTsForProof,
+          currentRunId: runId,
+        })
+        const crossChecked = crossCheckDeliveryVerificationsAgainstToolProofs(
+          declaredBrief.verifications,
+          observedProofs,
+        )
+        if (crossChecked.unverifiedCount > 0) {
+          const mergedAlerts = Array.from(
+            new Set([...(declaredBrief.algedonicAlerts ?? []), ...crossChecked.algedonicAlerts]),
+          )
+          const alertContent = mergedAlerts.map((a) => `- ${a}`).join('\n')
+          const sourceRef = `run-proof:${runId}`
+          const dup = existing.find((a) => a.kind === 'proof' && a.sourceRef === sourceRef)
+          proofArtifact =
+            dup ??
+            kernel.recordArtifact({
+              workId,
+              runId,
+              kind: 'proof',
+              title: `验证实证核验告警 (${crossChecked.unverifiedCount} 项未观测)`,
+              content: alertContent,
+              l1Summary: normalizeWorkL1Summary(
+                `未观测到 ${crossChecked.unverifiedCount} 项申报验证命令的真实通过回执`,
+                100,
+              ),
+              l2Detail: {
+                envelopeKind: 'delivery_brief_v2',
+                filesChanged: declaredBrief.filesChanged,
+                insertions: declaredBrief.insertions,
+                deletions: declaredBrief.deletions,
+                cohorts: declaredBrief.cohorts,
+                verifications: crossChecked.verifications,
+                algedonicAlerts: mergedAlerts,
+                ...(declaredBrief.deviations ? { deviations: declaredBrief.deviations } : {}),
+                ...(declaredBrief.residualRisks
+                  ? { residualRisks: declaredBrief.residualRisks }
+                  : {}),
+                ...(declaredBrief.commitDraft ? { commitDraft: declaredBrief.commitDraft } : {}),
+              },
+              stage,
+              originRoleId: input.originRoleId ?? null,
+              mimeType: 'text/markdown',
+              encoding: 'utf8',
+              sourceRef,
+              actor,
+            })
+        }
       }
     }
 

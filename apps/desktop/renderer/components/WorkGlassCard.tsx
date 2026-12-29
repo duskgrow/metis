@@ -187,6 +187,10 @@ export interface WorkStageDrawerProps {
   readonly onDeferPending?: (item: BridgePendingInteractionDto) => void;
   readonly onOpenAsk?: (work: WorkRecordDto, quote?: WorkAskQuoteContextDto) => void;
   readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly externalFocusedArtifact?: {
+    readonly artifactId: WorkArtifactId;
+    readonly nonce: number;
+  } | null;
 }
 
 export type WorkGlassCardProps = WorkStageDrawerProps;
@@ -366,6 +370,7 @@ export function WorkStageDrawer({
   onInheritHeritage,
   onOpenAsk,
   onOpenFile,
+  externalFocusedArtifact = null,
 }: WorkStageDrawerProps) {
   const { bridge, snapshot } = useMetisBridge();
   const effectiveRolesCatalog = useMemo<readonly WorkRoleCatalogItem[]>(
@@ -385,6 +390,14 @@ export function WorkStageDrawer({
     readonly id: WorkArtifactId;
     readonly nonce: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (!externalFocusedArtifact) return;
+    setFocusedArt((prev) => ({
+      id: externalFocusedArtifact.artifactId,
+      nonce: Math.max((prev?.nonce ?? 0) + 1, externalFocusedArtifact.nonce),
+    }));
+  }, [externalFocusedArtifact]);
 
   // Send-back modal state
   const [sendBackModal, setSendBackModal] = useState<{
@@ -996,6 +1009,8 @@ export function WorkStageDrawer({
     return (
       <WorkSpecSection
         key="spec"
+        nodeId={nodeId}
+        effectiveCwd={effectiveCwd}
         work={work}
         artifacts={activeDetail?.artifacts}
         fallbackProse={card.l2.rationale || work.summary || ""}

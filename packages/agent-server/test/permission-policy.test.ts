@@ -966,14 +966,14 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
     'deny',
   )
 
-  // Planner scoped fs.write: .metis/plans/spec.md & docs/guide.md allowed, src/app.ts denied
+  // Built-in planner is strictly read-only: .metis/plans/spec.md, docs/guide.md, and src/app.ts are all denied
   assert.equal(
     evaluateRolePermissionWithBuiltinSemantics({
       role: plannerRole,
       request: { capability: 'fs.write', path: '.metis/plans/spec.md', inWorkspace: true },
       globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
     }).effectiveDecision,
-    'allow',
+    'deny',
   )
   assert.equal(
     evaluateRolePermissionWithBuiltinSemantics({
@@ -981,7 +981,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
       request: { capability: 'fs.write', path: 'docs/guide.md', inWorkspace: true },
       globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
     }).effectiveDecision,
-    'allow',
+    'deny',
   )
   assert.equal(
     evaluateRolePermissionWithBuiltinSemantics({

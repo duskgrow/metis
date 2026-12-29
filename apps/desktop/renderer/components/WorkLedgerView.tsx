@@ -53,6 +53,7 @@ import type {
   SessionItem,
   WorkActionRequest,
   WorkActionResponse,
+  WorkArtifactId,
   WorkAskQuoteContextDto,
   WorkAutonomyLevel,
   WorkAutopilotStatusDto,
@@ -205,6 +206,11 @@ export interface WorkLedgerViewProps {
   readonly onClearGraphHighlight?: () => void;
   readonly quickCaptureFocusNonce?: number;
   readonly externalRefreshNonce?: number;
+  readonly focusedWorkArtifact?: {
+    readonly workId: WorkId;
+    readonly artifactId: WorkArtifactId;
+    readonly nonce: number;
+  } | null;
   readonly onSelectWorkId: (workId: WorkId | null, hostId?: string) => void;
   readonly onBackFromWork?: () => void;
   readonly onFocusProjectInGraph?: (projectKey: string) => void;
@@ -402,6 +408,7 @@ export function WorkLedgerView({
   onClearGraphHighlight,
   quickCaptureFocusNonce = 0,
   externalRefreshNonce = 0,
+  focusedWorkArtifact = null,
   onSelectWorkId,
   onBackFromWork,
   onFocusProjectInGraph,
@@ -2534,7 +2541,11 @@ export function WorkLedgerView({
         });
         if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
         if (res.ok) {
-          approvedIds.add(w.id);
+          if (res.result?.integrationResult?.outcome === "awaiting_landing") {
+            runtimeInPlaceSkipped += 1;
+          } else {
+            approvedIds.add(w.id);
+          }
         } else if (res.code === "INTENTIONAL_FRICTION_REQUIRED") {
           runtimeFrictionSkipped += 1;
         } else if (res.code === "IN_PLACE_COMMIT_CONFIRMATION_REQUIRED") {
@@ -3191,7 +3202,9 @@ export function WorkLedgerView({
       card.kind === "conflict"
         ? "方案分歧"
         : inPlaceAwaiting
-          ? "审查已过 · 待提交"
+          ? inPlaceAwaiting.autoPassedByReview === true
+            ? "审查已过 · 待提交"
+            : "待确认提交"
           : pendingCount > 0
             ? `${pendingCount} 项待拍板`
             : liveState === "merge_conflict" &&
@@ -3882,7 +3895,9 @@ export function WorkLedgerView({
                                   className="ledger-board-awaiting-badge tone-warn"
                                   data-testid={`board-card-inplace-awaiting-${w.id}`}
                                 >
-                                  审查已过 · 待提交
+                                  {inPlaceAwaiting.autoPassedByReview === true
+                                    ? "审查已过 · 待提交"
+                                    : "待确认提交"}
                                 </span>
                               ) : liveState === "awaiting_landing" ? (
                                 <span className="ledger-board-awaiting-badge tone-warn">
@@ -4107,6 +4122,14 @@ export function WorkLedgerView({
             onAskMetis
               ? (work) => onAskMetis({ work, hostId: workItemHostId })
               : undefined
+          }
+          externalFocusedArtifact={
+            focusedWorkArtifact && focusedWorkArtifact.workId === selectedWorkId
+              ? {
+                  artifactId: focusedWorkArtifact.artifactId,
+                  nonce: focusedWorkArtifact.nonce,
+                }
+              : null
           }
           onUpdated={async () => {
             await loadHostWorkData(workItemHostId);

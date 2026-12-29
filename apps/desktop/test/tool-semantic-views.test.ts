@@ -2305,3 +2305,99 @@ test("Work OS tool call unification: DSH bare parity, AGY zero-flicker, read rol
   assert.ok(v2Html.includes("下游集成测试"));
   assert.ok(v2Html.includes('data-work-id="wrk_downstream_9"'));
 });
+
+test("ToolTimeline SSR renders delivery_brief_v2 unverifiedClaim, review_brief_v2 violatedRef, and metis:// managed action labels", () => {
+  const html = renderToStaticMarkup(
+    wrapBridge(
+      makeSnapshot([makeSession("s-s4-ssr")]),
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools: [
+          {
+            id: "s4-del-v2",
+            name: "work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "report_artifact",
+            status: "done",
+            durationMs: 9,
+            inputPreview: JSON.stringify({ op: "report_artifact", artifactKind: "diff" }),
+            outputPreview: JSON.stringify({
+              artifact: {
+                id: "art_s4delv2",
+                kind: "diff",
+                title: "S4 交付",
+                sourceRef: "metis://work/wrk_s4ssr/artifact/art_s4delv2",
+                l2Detail: {
+                  envelopeKind: "delivery_brief_v2",
+                  filesChanged: 2,
+                  insertions: 50,
+                  deletions: 4,
+                  cohorts: [
+                    {
+                      sliceId: "S4",
+                      title: "Desktop",
+                      intent: "卡片升级",
+                      paths: ["apps/desktop/renderer/App.tsx"],
+                    },
+                  ],
+                  verifications: [
+                    {
+                      command: "pnpm test",
+                      passed: true,
+                      summary: "claimed",
+                      unverifiedClaim: true,
+                    },
+                  ],
+                },
+              },
+            }),
+          },
+          {
+            id: "s4-rev-v2",
+            name: "work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "report_artifact",
+            status: "done",
+            durationMs: 11,
+            inputPreview: JSON.stringify({ op: "report_artifact", artifactKind: "review" }),
+            outputPreview: JSON.stringify({
+              artifact: {
+                id: "art_s4revv2",
+                kind: "review",
+                title: "S4 审查",
+                l2Detail: {
+                  envelopeKind: "review_brief_v2",
+                  verdict: "changes_requested",
+                  counts: { critical: 0, major: 1, minor: 0 },
+                  criteriaMatrix: [{ criterionId: "AC-1", criterion: "单测通过", status: "verified" }],
+                  findings: [
+                    {
+                      severity: "major",
+                      title: "缺少覆盖确认",
+                      violatedRef: "AC-5",
+                      location: "metis://work/wrk_s4ssr/artifact/art_s4delv2",
+                      scenario: "目标已存在",
+                      fix: "补齐 409 覆盖确认",
+                    },
+                  ],
+                },
+              },
+            }),
+          },
+        ],
+        onOpenFile: () => {},
+        onOpenWork: () => {},
+      }),
+    ),
+  );
+
+  assert.ok(html.includes("未观测实证"));
+  assert.ok(html.includes("#S4"));
+  assert.ok(html.includes("违反 AC-5"));
+  assert.ok(html.includes("查看托管产物"));
+  assert.ok(html.includes('data-file-ref="metis://work/wrk_s4ssr/artifact/art_s4delv2"'));
+});

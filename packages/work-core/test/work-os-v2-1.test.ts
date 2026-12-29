@@ -607,4 +607,131 @@ describe('Metis Work OS v2.1 Kernel Stage Stamping & Honest Acceptance Checks', 
       kernel.close()
     }
   })
+
+  it('S2: deriveWorkAcceptanceChecks syncs from latest fresh review criteriaMatrix by [AC-k] prefix and normalized text with clean fallback', async () => {
+    const clock = createTestClock('2026-12-29T02:00:00.000Z')
+    const kernel = createWorkKernel({
+      dataDir: ':memory:',
+      clock,
+      idGen: createSequentialIdGen(),
+    })
+
+    try {
+      const acceptance = [
+        '[AC-1] 仓库零熵与零路径引导：禁写 .metis/**',
+        '[AC-2] METIS_HOME 双仓打通与 L3 分页',
+        '  所有核心单测必须通过  ',
+        '通过 CI 门禁构建测试',
+        '视觉观感人工确认',
+      ]
+      const work = (
+        await kernel.createWork({
+          title: 'CriteriaMatrix Sync Work',
+          status: 'review',
+          acceptance,
+          skipDedup: true,
+        })
+      ).work
+
+      const proofArt = kernel.recordArtifact({
+        workId: work.id,
+        kind: 'proof',
+        title: 'CI 门禁全绿 (10/10)',
+        content: 'all passed',
+        l2Detail: { status: 'passed', passedCount: 10, failedCount: 0 },
+      })
+
+      clock.advanceMs(1000)
+      const reviewArt = kernel.recordArtifact({
+        workId: work.id,
+        kind: 'review',
+        title: '独立验收报告 v2',
+        content: 'Review details',
+        originRoleId: 'reviewer',
+        l2Detail: {
+          envelopeKind: 'review_brief_v2',
+          verdict: 'changes_requested',
+          counts: { critical: 0, major: 1, minor: 0 },
+          criteriaMatrix: [
+            {
+              criterionId: 'AC-1',
+              criterion: '仓库零熵',
+              status: 'verified',
+              evidence: 'planner 写权已移除且 .metis/** 拦截测试通过',
+            },
+            {
+              criterion: '[AC-2] METIS_HOME 双仓打通与 L3 分页',
+              status: 'failed',
+              evidence: 'L3 分页边界未覆盖 4 字节 emoji',
+            },
+            {
+              criterion: '所有核心单测必须通过',
+              status: 'attention',
+              evidence: '需补跑桌面端 UI 冒烟',
+            },
+            {
+              criterionId: 'I-1',
+              kind: 'invariant',
+              criterion: 'SQLite Schema v4 不变',
+              status: 'verified',
+              evidence: 'schema.ts unchanged',
+            },
+          ],
+          findings: [],
+        },
+      })
+
+      const checks = deriveWorkAcceptanceChecks(
+        kernel.requireWork(work.id),
+        kernel.listArtifacts({ workId: work.id }),
+      )
+
+      assert.equal(checks.length, acceptance.length)
+
+      // [AC-1] matched via criterionId -> verified
+      assert.deepEqual(checks[0], {
+        text: acceptance[0],
+        verdict: 'verified',
+        evidence: 'planner 写权已移除且 .metis/** 拦截测试通过',
+        artifactId: reviewArt.id,
+        verifiedBy: 'review',
+      })
+
+      // [AC-2] matched via [AC-2] prefix in criterion -> failed maps to attention with failure summary
+      assert.deepEqual(checks[1], {
+        text: acceptance[1],
+        verdict: 'attention',
+        evidence: '未通过：L3 分页边界未覆盖 4 字节 emoji',
+        artifactId: reviewArt.id,
+        verifiedBy: 'review',
+      })
+
+      // Normalized trimmed text match -> attention
+      assert.deepEqual(checks[2], {
+        text: acceptance[2],
+        verdict: 'attention',
+        evidence: '需补跑桌面端 UI 冒烟',
+        artifactId: reviewArt.id,
+        verifiedBy: 'review',
+      })
+
+      // Unmatched verifiable criterion falls back cleanly to fresh passing proof
+      assert.deepEqual(checks[3], {
+        text: acceptance[3],
+        verdict: 'verified',
+        evidence: proofArt.title,
+        artifactId: proofArt.id,
+        verifiedBy: 'ci',
+      })
+
+      // Unmatched subjective criterion falls back cleanly to 待人类确认
+      assert.deepEqual(checks[4], {
+        text: acceptance[4],
+        verdict: 'attention',
+        evidence: '待人类确认',
+      })
+    } finally {
+      kernel.close()
+    }
+  })
 })

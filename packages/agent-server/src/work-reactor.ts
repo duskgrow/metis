@@ -2,7 +2,13 @@ import { existsSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   extractAttributedPathsFromArtifactL2,
+  extractMarkdownMermaidBlocks,
+  isDeliveryBriefEnvelope,
+  isForbiddenWorkspaceMetisPath,
+  isReviewBriefEnvelope,
+  isSpecBriefEnvelope,
   normalizeWorkL1Summary,
+  parseMetisArtifactUri,
   parseWorkArtifactL2Envelope,
   parseWorkAwaitingLandingTrait,
   resolveMetisRoleArchetype,
@@ -19,6 +25,7 @@ import {
   canonicalizePathWithAncestors,
   type Clock,
   createSystemClock,
+  type ExecutionLease,
   isTerminalWorkStatus,
   METIS_SESSION_CHANNEL_ID,
   type Run,
@@ -34,9 +41,15 @@ import type { MetisRoleRegistry } from './roles.ts'
 import type { SessionEventBus } from './session-event-bus.ts'
 import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
 import {
+  collapseLatestObservedToolProofs,
+  extractObservedToolProofsFromSessionEvents,
   extractRunTouchedRelativePaths,
+  extractTimedObservedToolProofsFromSessionEvents,
+  type ObservedToolProofEntry,
+  type TimedObservedToolProofEntry,
   type WorkArtifactBridge,
 } from './work-artifact-bridge.ts'
+import { validateMarkdownMermaidBlocks } from './artifact-compliance.ts'
 import {
   detectAndSerializeFileOverlap,
   listGitCheckoutModifiedFiles,
@@ -166,11 +179,140 @@ export function hasUnresolvedConflictMarkersInDiff(unifiedDiffText: string): boo
   return false
 }
 
+const MERMAID_HEADER_RE =
+  /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|xychart-beta)\b/i
+
+function hasValidMermaidDiagramHeader(raw: string | undefined): boolean {
+  if (typeof raw !== 'string') return false
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('%%')) continue
+    return MERMAID_HEADER_RE.test(trimmed)
+  }
+  return false
+}
+
+export interface DeterministicShapingPreGateResult {
+  readonly ok: boolean
+  readonly violations: readonly string[]
+}
+
+/**
+ * 0-Token deterministic L0 pre-gate executed on `shaping -> ready` (`stage_ready`).
+ * Blocks `.metis/**` workspace pollution unconditionally, and for non-`atomic` work
+ * verifies that a fresh `spec` artifact with a valid structured `SpecBrief` envelope
+ * (valid Mermaid header, keyDecisions, invariants/slices) and acceptance criteria exist.
+ */
+export function runDeterministicShapingPreGate(
+  work: Work,
+  freshArtifacts: readonly Artifact[],
+): DeterministicShapingPreGateResult {
+  const violations: string[] = []
+
+  // 1. Always reject forbidden `.metis/**` workspace paths in expectedOutputs or fresh spec artifacts
+  for (const out of work.expectedOutputs ?? []) {
+    if (out.path && isForbiddenWorkspaceMetisPath(out.path)) {
+      violations.push(
+        `expectedOutputs contains forbidden workspace .metis path "${out.path}" — use a logical slot or metis:// URI instead.`,
+      )
+    }
+  }
+  const freshSpecs = freshArtifacts.filter((a) => a.freshness === 'fresh' && a.kind === 'spec')
+  for (const spec of freshSpecs) {
+    const rawPath =
+      (typeof spec.l2Detail.path === 'string' ? spec.l2Detail.path : undefined) ??
+      (typeof spec.l2Detail.relativePath === 'string' ? spec.l2Detail.relativePath : undefined)
+    if (rawPath && isForbiddenWorkspaceMetisPath(rawPath)) {
+      violations.push(
+        `Fresh spec artifact "${spec.title}" references forbidden workspace .metis path "${rawPath}".`,
+      )
+    }
+    if (
+      typeof spec.sourceRef === 'string' &&
+      !spec.sourceRef.startsWith('metis://') &&
+      isForbiddenWorkspaceMetisPath(spec.sourceRef.replace(/^file:/i, ''))
+    ) {
+      violations.push(
+        `Fresh spec artifact "${spec.title}" has forbidden sourceRef "${spec.sourceRef}".`,
+      )
+    }
+  }
+
+  // 2. Fast-lane exemption: `sizingTier === 'atomic'` skips heavyweight diagram/slice ceremony
+  if (work.sizingTier === 'atomic') {
+    return { ok: violations.length === 0, violations }
+  }
+
+  // 3. Non-atomic work requires fresh structured spec + valid Mermaid header + decisions + contract + acceptance
+  // `kernel.listArtifacts` returns DESC (`created_at DESC, id DESC`); strict `>` picks the newest
+  // spec by `createdAt` while preserving first-seen DESC tie-break AND handling ASC test fixtures.
+  let latestSpec: Artifact | null = null
+  for (const spec of freshSpecs) {
+    if (!latestSpec || spec.createdAt > latestSpec.createdAt) {
+      latestSpec = spec
+    }
+  }
+  if (!latestSpec) {
+    violations.push(
+      'Missing fresh spec artifact: persist your spec via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2", ...}).',
+    )
+  } else {
+    const parsed = parseWorkArtifactL2Envelope(latestSpec.l2Detail)
+    if (!isSpecBriefEnvelope(parsed)) {
+      violations.push(
+        `Latest spec artifact (${latestSpec.id}) is missing a valid structured l2 envelope (spec_brief_v2).`,
+      )
+    } else {
+      if (!hasValidMermaidDiagramHeader(parsed.mermaidDiagram)) {
+        violations.push(
+          'Spec l2.mermaidDiagram is missing or lacks a valid Mermaid header (flowchart/graph/sequenceDiagram/stateDiagram-v2/classDiagram/erDiagram/xychart-beta).',
+        )
+      }
+      if (parsed.keyDecisions.length < 1) {
+        violations.push('Spec l2.keyDecisions must contain at least 1 key architecture tradeoff.')
+      }
+      const contractCount = (parsed.invariants?.length ?? 0) + (parsed.slices?.length ?? 0)
+      if (contractCount < 1) {
+        violations.push(
+          'Spec execution contract requires at least 1 entry in l2.invariants or l2.slices.',
+        )
+      }
+    }
+  }
+
+  if (!Array.isArray(work.acceptance) || work.acceptance.length < 1) {
+    violations.push(
+      'Work acceptance criteria are empty: persist at least 1 testable criterion via work_signal(op="update_spec", acceptance=[...]).',
+    )
+  }
+
+  return { ok: violations.length === 0, violations }
+}
+
+function hasHumanUserMessageInEvents(events: readonly unknown[]): boolean {
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    const rec = ev as Record<string, unknown>
+    if (rec.kind !== 'user_message') continue
+    const text =
+      typeof rec.text === 'string'
+        ? rec.text
+        : typeof rec.content === 'string'
+          ? rec.content
+          : ''
+    if (!text.includes('<METIS_EXECUTION_CONTEXT')) {
+      return true
+    }
+  }
+  return false
+}
+
 function isFailingProofArtifact(art: Artifact): boolean {
   if (art.kind !== 'proof') return false
   const l2 = art.l2Detail
   const parsedEnvelope = parseWorkArtifactL2Envelope(l2)
-  if (parsedEnvelope?.envelopeKind === 'delivery_brief_v1' && parsedEnvelope.verifications.length > 0) {
+  if (isDeliveryBriefEnvelope(parsedEnvelope) && parsedEnvelope.verifications.length > 0) {
     if (parsedEnvelope.verifications.some((v) => v.passed === false)) {
       return true
     }
@@ -202,7 +344,7 @@ function isExplicitPassingProofArtifact(art: Artifact): boolean {
   if (art.kind !== 'proof' || isFailingProofArtifact(art)) return false
   const l2 = art.l2Detail
   const parsedEnvelope = parseWorkArtifactL2Envelope(l2)
-  if (parsedEnvelope?.envelopeKind === 'delivery_brief_v1' && parsedEnvelope.verifications.length > 0) {
+  if (isDeliveryBriefEnvelope(parsedEnvelope) && parsedEnvelope.verifications.length > 0) {
     if (parsedEnvelope.verifications.every((v) => v.passed === true)) {
       return true
     }
@@ -545,93 +687,15 @@ function buildSessionEventCursor(
   }
 }
 
-function extractStructuredProofs(
+export function extractStructuredProofs(
   sessionEvents: readonly unknown[],
-  workEvents: readonly WorkEvent[],
+  _workEvents?: readonly WorkEvent[],
 ): ReadonlyArray<{
   readonly label: string
   readonly status: 'passed' | 'failed' | 'skipped'
   readonly summary: string
 }> {
-  const proofs: Array<{
-    readonly label: string
-    readonly status: 'passed' | 'failed' | 'skipped'
-    readonly summary: string
-  }> = []
-
-  // 1. Real tool / command execution results from session events
-  for (const ev of sessionEvents) {
-    if (!isRecord(ev)) continue
-    const kind = getEventKind(ev)
-    if (
-      kind !== 'tool_result' &&
-      kind !== 'command_result' &&
-      kind !== 'exec_result' &&
-      kind !== 'tool_call_completed'
-    ) {
-      continue
-    }
-    const payload = isRecord(ev.payload) ? ev.payload : ev
-    const exitCode =
-      typeof payload.exitCode === 'number'
-        ? payload.exitCode
-        : typeof ev.exitCode === 'number'
-          ? ev.exitCode
-          : undefined
-    const rawStatus =
-      typeof payload.status === 'string'
-        ? payload.status.trim().toLowerCase()
-        : typeof ev.status === 'string'
-          ? ev.status.trim().toLowerCase()
-          : ''
-    let status: 'passed' | 'failed' | 'skipped' | null = null
-    if (exitCode !== undefined) {
-      status = exitCode === 0 ? 'passed' : 'failed'
-    } else if (rawStatus === 'passed' || rawStatus === 'ok' || rawStatus === 'succeeded') {
-      status = 'passed'
-    } else if (rawStatus === 'failed' || rawStatus === 'error') {
-      status = 'failed'
-    } else if (rawStatus === 'skipped') {
-      status = 'skipped'
-    }
-    if (!status) continue
-
-    const label =
-      (typeof payload.label === 'string' && payload.label.trim()) ||
-      (typeof payload.command === 'string' && payload.command.trim().slice(0, 80)) ||
-      (typeof payload.toolName === 'string' && payload.toolName.trim()) ||
-      (typeof ev.command === 'string' && ev.command.trim().slice(0, 80)) ||
-      (typeof ev.toolName === 'string' && ev.toolName.trim()) ||
-      'command'
-    const summary =
-      (typeof payload.summary === 'string' && payload.summary.trim().slice(0, 200)) ||
-      (typeof ev.summary === 'string' && ev.summary.trim().slice(0, 200)) ||
-      (exitCode !== undefined ? `${label} (exit ${exitCode})` : `${label}: ${status}`)
-    proofs.push({ label, status, summary })
-  }
-
-  // 2. Explicit structured `work_signal(op: 'report_artifact', payload: { kind: 'proof', ... })`
-  for (const ev of workEvents) {
-    if (ev.type !== 'signal.report_artifact') continue
-    const artKind = typeof ev.payload.kind === 'string' ? ev.payload.kind.trim().toLowerCase() : ''
-    if (artKind !== 'proof') continue
-    const rawVerdict =
-      typeof ev.payload.verdict === 'string' ? ev.payload.verdict.trim().toLowerCase() : ''
-    const status: 'passed' | 'failed' | 'skipped' =
-      rawVerdict === 'failed' || rawVerdict === 'error'
-        ? 'failed'
-        : rawVerdict === 'skipped'
-          ? 'skipped'
-          : 'passed'
-    const label =
-      (typeof ev.payload.title === 'string' && ev.payload.title.trim()) || 'reported_proof'
-    const summary =
-      (typeof ev.payload.summary === 'string' && ev.payload.summary.trim().slice(0, 200)) ||
-      `${label}: ${status}`
-    proofs.push({ label, status, summary })
-  }
-
-  return proofs
+  return extractObservedToolProofsFromSessionEvents(sessionEvents)
 }
 
 function pruneMapCapacity<K, V>(map: Map<K, V>, maxSize = MAX_TRACKED_REACTOR_MAP_ENTRIES): void {
@@ -681,7 +745,10 @@ export class WorkLifecycleReactor {
   private readonly lastHandledWorkEventSeqByRunId = new Map<RunId, number>()
   private readonly lastHandledWorkEventSeqByWorkId = new Map<WorkId, number>()
   private readonly sessionEventCursorBySessionId = new Map<string, SessionEventCursor>()
+  private readonly proofEventCursorBySessionId = new Map<string, SessionEventCursor>()
   private readonly inPlaceBaselineByRunId = new Map<RunId, InPlaceGitBaselineSnapshot>()
+  private readonly observedToolProofsByWorkStage = new Map<string, ObservedToolProofEntry[]>()
+  private readonly terminalCommandByTaskIdBySessionId = new Map<string, Map<string, string>>()
 
   constructor(options: WorkLifecycleReactorOptions) {
     this.options = options
@@ -750,7 +817,10 @@ export class WorkLifecycleReactor {
     this.lastHandledWorkEventSeqByRunId.clear()
     this.lastHandledWorkEventSeqByWorkId.clear()
     this.sessionEventCursorBySessionId.clear()
+    this.proofEventCursorBySessionId.clear()
     this.inPlaceBaselineByRunId.clear()
+    this.observedToolProofsByWorkStage.clear()
+    this.terminalCommandByTaskIdBySessionId.clear()
     this.autopilotTickInFlight = null
     this.autopilotRescheduleRequested = false
   }
@@ -2071,6 +2141,23 @@ export class WorkLifecycleReactor {
       ).catch(() => null)
     }
 
+    // Persist observed host toolProofs across multi-turn active execute runs BEFORE any early-return
+    // branch (observe idle, needs_input, QUESTION_CUE_RE, missing_outputs_nudge, blocker) advances
+    // `sessionEventCursorBySessionId`, using independent per-session proof cursors (for both parent
+    // and delegated child sessions) so neither child turns nor non-advancing `otherActiveChildRuns`
+    // returns ever duplicate or invert parent/child proof chronology.
+    let preAccumulatedActiveToolProofs: readonly ObservedToolProofEntry[] | null = null
+    if (work.status === 'active' && activeRun.kind === 'execute') {
+      preAccumulatedActiveToolProofs = await this.recordObservedTurnToolProofs(
+        kernel,
+        work,
+        activeRun,
+        sessionId,
+        allSessionEvents,
+        sessionEvents,
+      )
+    }
+
     const blockerSignal = recentWorkEvents.find(
       (ev) =>
         ev.type === 'andon.raised' ||
@@ -2120,6 +2207,73 @@ export class WorkLifecycleReactor {
       return
     }
 
+    // 1b. Shaping Beat 1 conversational Mermaid self-heal (bounded <= 1) MUST run BEFORE
+    // `needs_input` / `QUESTION_CUE_RE` early returns because Beat 1 planner replies normally
+    // emit `needs_input` and ask human confirmation questions alongside their draft diagram.
+    let activeWork = work
+    if (activeWork.status === 'shaping' && !wasCancelled) {
+      const hasNewHumanInput = hasHumanUserMessageInEvents(sessionEvents)
+      if (
+        hasNewHumanInput &&
+        ((Number(activeWork.traits.shapingPreGateNudgeCount) || 0) > 0 ||
+          (Number(activeWork.traits.shapingMermaidFixCount) || 0) > 0)
+      ) {
+        activeWork = kernel.updateWork(activeWork.id, {
+          mergeTraits: {
+            shapingPreGateNudgeCount: 0,
+            shapingMermaidFixCount: 0,
+          },
+          actor: 'system:reactor',
+        })
+      }
+
+      if (
+        !stageReadySignal &&
+        lastAssistantText.trim().length > 0 &&
+        extractMarkdownMermaidBlocks(lastAssistantText).length > 0 &&
+        (Number(activeWork.traits.shapingMermaidFixCount) || 0) < 1 &&
+        typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
+      ) {
+        const mermaidViolations = await validateMarkdownMermaidBlocks(lastAssistantText, {
+          field: 'assistant_reply',
+        }).catch(() => [])
+        if (mermaidViolations.length > 0) {
+          advanceTurnWatermarks(allSessionEvents)
+          this.pruneSettledRunTracking(activeRun.id)
+          const violationMessages = mermaidViolations.map(
+            (v) => `${v.message}${v.hint ? ` (${v.hint})` : ''}`,
+          )
+          const fixedCount = (Number(activeWork.traits.shapingMermaidFixCount) || 0) + 1
+          const nudgedWork = kernel.updateWork(activeWork.id, {
+            mergeTraits: { shapingMermaidFixCount: fixedCount },
+            actor: 'system:reactor',
+          })
+          activeWork = nudgedWork
+          kernel.appendEvent({
+            workId: nudgedWork.id,
+            runId: activeRun.id,
+            actor: 'system:reactor',
+            type: 'run.shaping_mermaid_fix_nudged',
+            payload: {
+              fixCount: fixedCount,
+              violations: violationMessages,
+            },
+          })
+          try {
+            await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+              kind: 'shaping_contract_nudge',
+              workId: nudgedWork.id,
+              shapingViolations: violationMessages,
+              shapingNudgeMode: 'mermaid_repair',
+            })
+            return
+          } catch {
+            // Fall through cleanly to needs_input / discussing if self-heal turn fails to send.
+          }
+        }
+      }
+    }
+
     // 2. Explicit needs_input signal
     if (needsInputSignal) {
       advanceTurnWatermarks(allSessionEvents)
@@ -2142,8 +2296,8 @@ export class WorkLifecycleReactor {
         summary: question,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(work.id, live)
-      this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      this.setLiveExecution(activeWork.id, live)
+      this.publishRunAndWork(activeWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
       return
     }
 
@@ -2191,16 +2345,118 @@ export class WorkLifecycleReactor {
         summary: summaryText,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(work.id, live)
-      this.publishRunAndWork(work, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
+      this.setLiveExecution(activeWork.id, live)
+      this.publishRunAndWork(activeWork, activeRun.id, sessionId, 'paused', 'needs_input', live, true)
       return
     }
 
-    // 5. Shaping stage handling
-    if (work.status === 'shaping') {
+    // 5. Shaping stage handling (T=1 deterministic shaping pre-gate)
+    if (activeWork.status === 'shaping') {
       advanceTurnWatermarks(allSessionEvents)
       this.pruneSettledRunTracking(activeRun.id)
-      if (stageReadySignal && work.traits.discussing !== true) {
+
+      const shapingWork = activeWork
+
+      if (stageReadySignal && shapingWork.traits.discussing !== true) {
+        const freshArtifacts = kernel.listArtifacts({
+          workId: shapingWork.id,
+          freshness: 'fresh',
+          limit: 200,
+        })
+        const preGate = runDeterministicShapingPreGate(shapingWork, freshArtifacts)
+        if (!preGate.ok) {
+          const prevNudgeCount = Number(shapingWork.traits.shapingPreGateNudgeCount) || 0
+          if (
+            prevNudgeCount < 1 &&
+            typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
+          ) {
+            const nudgedWork = kernel.updateWork(shapingWork.id, {
+              mergeTraits: { shapingPreGateNudgeCount: prevNudgeCount + 1 },
+              actor: 'system:reactor',
+            })
+            kernel.appendEvent({
+              workId: nudgedWork.id,
+              runId: activeRun.id,
+              actor: 'system:reactor',
+              type: 'run.shaping_pregate_nudged',
+              payload: {
+                nudgeCount: prevNudgeCount + 1,
+                violations: preGate.violations,
+              },
+            })
+            try {
+              await this.options.hostRuntime.sendSystemExecutionTurn(sessionId, {
+                kind: 'shaping_contract_nudge',
+                workId: nudgedWork.id,
+                shapingViolations: preGate.violations,
+              })
+              return
+            } catch (nudgeErr) {
+              const errMsg = nudgeErr instanceof Error ? nudgeErr.message : String(nudgeErr)
+              const failSummary = `立项预检补齐提示发送失败：${errMsg.slice(0, 180)}`
+              kernel.updateRun(activeRun.id, {
+                status: 'paused',
+                stopReason: 'needs_input',
+                stage: 'shaping',
+                summary: failSummary,
+              })
+              const live: WorkLiveExecutionDto = {
+                state: 'needs_input',
+                runId: activeRun.id,
+                sessionId,
+                roleId,
+                stage: 'shaping',
+                stopReason: 'needs_input',
+                summary: failSummary,
+                updatedAt: this.clock.nowIso(),
+              }
+              this.setLiveExecution(nudgedWork.id, live)
+              this.publishRunAndWork(
+                nudgedWork,
+                activeRun.id,
+                sessionId,
+                'paused',
+                'needs_input',
+                live,
+                true,
+              )
+              return
+            }
+          }
+
+          const gateSummary = `立项门禁未通过，请人工确认：${preGate.violations.slice(0, 2).join('；')}`.slice(
+            0,
+            240,
+          )
+          kernel.updateRun(activeRun.id, {
+            status: 'paused',
+            stopReason: 'needs_input',
+            stage: 'shaping',
+            summary: gateSummary,
+          })
+          const live: WorkLiveExecutionDto = {
+            state: 'needs_input',
+            runId: activeRun.id,
+            sessionId,
+            roleId,
+            stage: 'shaping',
+            stopReason: 'needs_input',
+            summary: gateSummary,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(shapingWork.id, live)
+          this.publishRunAndWork(
+            shapingWork,
+            activeRun.id,
+            sessionId,
+            'paused',
+            'needs_input',
+            live,
+            true,
+          )
+          return
+        }
+
         const requestedStage =
           typeof stageReadySignal.payload.targetStage === 'string'
             ? stageReadySignal.payload.targetStage.trim().toLowerCase()
@@ -2216,7 +2472,7 @@ export class WorkLifecycleReactor {
               stageReadySignal.payload.summary) ||
             'Shaping ready',
         })
-        const updatedWork = kernel.transitionWork(work.id, targetStatus, {
+        const updatedWork = kernel.transitionWork(shapingWork.id, targetStatus, {
           reason: 'stage_ready',
           actor: 'system:reactor',
         }).work
@@ -2254,8 +2510,8 @@ export class WorkLifecycleReactor {
         summary: lastAssistantText.slice(0, 200) || null,
         updatedAt: this.clock.nowIso(),
       }
-      this.setLiveExecution(work.id, live)
-      this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+      this.setLiveExecution(shapingWork.id, live)
+      this.publishRunAndWork(shapingWork, activeRun.id, sessionId, 'completed', 'completed', live, false)
       return
     }
 
@@ -2373,9 +2629,10 @@ export class WorkLifecycleReactor {
           // retain report_artifact outputs, and promote active -> review!
           advanceTurnWatermarks(allSessionEvents)
           this.pruneSettledRunTracking(activeRun.id)
-          const structuredProofs = extractStructuredProofs(sessionEvents, recentWorkEvents)
+          const structuredProofs =
+            preAccumulatedActiveToolProofs ?? extractStructuredProofs(sessionEvents, recentWorkEvents)
           if (structuredProofs.length > 0) {
-            await this.options.artifactBridge
+            const explorerHarvest = await this.options.artifactBridge
               .harvestRunCompletionArtifacts({
                 kernel,
                 workId: work.id,
@@ -2386,7 +2643,10 @@ export class WorkLifecycleReactor {
                 toolProofs: structuredProofs,
                 actor: 'system:reactor',
               })
-              .catch(() => {})
+              .catch(() => null)
+            if (explorerHarvest?.proofArtifact) {
+              this.clearObservedToolProofs(kernel, work.id, 'active')
+            }
           }
           kernel.updateRun(activeRun.id, {
             status: 'completed',
@@ -2655,7 +2915,16 @@ export class WorkLifecycleReactor {
               }),
         )
 
-        const structuredProofs = extractStructuredProofs(combinedTurnEvents, recentWorkEvents)
+        const structuredProofs =
+          preAccumulatedActiveToolProofs ??
+          (await this.recordObservedTurnToolProofs(
+            kernel,
+            work,
+            activeRun,
+            sessionId,
+            allSessionEvents,
+            sessionEvents,
+          ))
 
         // Stage 1 checkpoint commit on isolated git_worktree ONLY (NEVER on in_place!)
         if (isolationKind === 'git_worktree' && checkoutPath) {
@@ -2716,6 +2985,10 @@ export class WorkLifecycleReactor {
             actor: 'system:reactor',
           })
           .catch(() => ({ diffArtifact: null, proofArtifact: null }))
+
+        if (harvested.proofArtifact) {
+          this.clearObservedToolProofs(kernel, work.id, 'active', effectiveLease)
+        }
 
         // Tier 1 Pre-Review Attribution & Cleanup Gate (`active -> review`, bounded <= 1 attempt):
         // Catch undeclared shell-generated dirty files or unattributed new working-tree deltas
@@ -2900,6 +3173,7 @@ export class WorkLifecycleReactor {
         // Deliverables verified -> transition active -> review!
         advanceTurnWatermarks(allSessionEvents)
         this.pruneSettledRunTracking(activeRun.id)
+        this.clearObservedToolProofs(kernel, work.id, 'active', effectiveLease)
 
         let updatedWork = work
         const clearTraitsPatch: Record<string, unknown> = {}
@@ -2911,6 +3185,12 @@ export class WorkLifecycleReactor {
         }
         if (work.traits.awaitingLanding !== undefined && work.traits.awaitingLanding !== null) {
           clearTraitsPatch.awaitingLanding = null
+        }
+        if (
+          work.traits.autoPassedByReview !== undefined &&
+          work.traits.autoPassedByReview !== null
+        ) {
+          clearTraitsPatch.autoPassedByReview = null
         }
         if (Object.keys(clearTraitsPatch).length > 0) {
           updatedWork = kernel.updateWork(work.id, {
@@ -2983,6 +3263,169 @@ export class WorkLifecycleReactor {
     }
     this.setLiveExecution(work.id, live)
     this.publishRunAndWork(work, activeRun.id, sessionId, 'completed', 'completed', live, false)
+  }
+
+  private getSessionTaskCommandMap(sessionId: string): Map<string, string> {
+    let map = this.terminalCommandByTaskIdBySessionId.get(sessionId)
+    if (!map) {
+      map = new Map<string, string>()
+      this.terminalCommandByTaskIdBySessionId.set(sessionId, map)
+      pruneMapCapacity(this.terminalCommandByTaskIdBySessionId)
+    }
+    return map
+  }
+
+  private readLeaseObservedToolProofs(
+    lease: ExecutionLease | null | undefined,
+  ): ObservedToolProofEntry[] {
+    if (!lease || !Array.isArray(lease.metadata.observedToolProofs)) return []
+    const out: ObservedToolProofEntry[] = []
+    for (const item of lease.metadata.observedToolProofs) {
+      if (!isRecord(item)) continue
+      const label = typeof item.label === 'string' ? item.label.trim() : ''
+      const status =
+        item.status === 'passed' || item.status === 'failed' || item.status === 'skipped'
+          ? item.status
+          : null
+      const summary = typeof item.summary === 'string' ? item.summary : ''
+      if (label && status) {
+        out.push({ label, status, summary })
+      }
+      if (out.length >= 64) break
+    }
+    return out
+  }
+
+  private async recordObservedTurnToolProofs(
+    kernel: WorkKernel,
+    work: Work,
+    activeRun: Run | null,
+    sessionId: string,
+    parentAllEvents: readonly unknown[],
+    parentNewTurnEvents: readonly unknown[],
+  ): Promise<readonly ObservedToolProofEntry[]> {
+    const taggedEntries: Array<{
+      readonly source: 'child' | 'parent'
+      readonly order: number
+      readonly timed: TimedObservedToolProofEntry
+    }> = []
+    let order = 0
+
+    // 1. Incrementally ingest strictly new events from each delegated child session for this Work
+    //    using its own proof cursor and its own `commandByTaskId` map (each child event at most once).
+    const childSessions = this.options.sessionPolicyRegistry?.listChildSessions(sessionId) ?? []
+    for (const childMeta of childSessions) {
+      if (childMeta.workId && childMeta.workId !== work.id) continue
+      const prevChildCursor = this.proofEventCursorBySessionId.get(childMeta.sessionId)
+      const allChildEvents = await this.fetchRecentSessionEvents(childMeta.sessionId, {
+        sinceSeq: prevChildCursor?.lastSeq ?? undefined,
+      }).catch(() => [])
+      if (allChildEvents.length === 0) continue
+      const newChildEvents = sliceNewSessionEvents(allChildEvents, prevChildCursor)
+      this.proofEventCursorBySessionId.set(
+        childMeta.sessionId,
+        buildSessionEventCursor(allChildEvents, prevChildCursor),
+      )
+      pruneMapCapacity(this.proofEventCursorBySessionId)
+      if (newChildEvents.length === 0) continue
+
+      const childTimed = extractTimedObservedToolProofsFromSessionEvents(newChildEvents, {
+        commandByTaskId: this.getSessionTaskCommandMap(childMeta.sessionId),
+      })
+      for (const timed of childTimed) {
+        taggedEntries.push({ source: 'child', order: order++, timed })
+      }
+    }
+
+    // 2. Incrementally ingest strictly new parent events using the parent's own proof cursor so
+    //    non-advancing `otherActiveChildRuns` early returns never duplicate parent proofs.
+    //    When `prevParentProofCursor` is defined, slice against `parentAllEvents` (same coordinate
+    //    space as `buildSessionEventCursor`) so unsequenced streams never drop or misalign counts.
+    const prevParentProofCursor = this.proofEventCursorBySessionId.get(sessionId)
+    const newParentEvents = prevParentProofCursor
+      ? sliceNewSessionEvents(parentAllEvents, prevParentProofCursor)
+      : parentNewTurnEvents
+    if (parentAllEvents.length > 0) {
+      this.proofEventCursorBySessionId.set(
+        sessionId,
+        buildSessionEventCursor(parentAllEvents, prevParentProofCursor),
+      )
+      pruneMapCapacity(this.proofEventCursorBySessionId)
+    }
+    if (newParentEvents.length > 0) {
+      const parentTimed = extractTimedObservedToolProofsFromSessionEvents(newParentEvents, {
+        commandByTaskId: this.getSessionTaskCommandMap(sessionId),
+      })
+      for (const timed of parentTimed) {
+        taggedEntries.push({ source: 'parent', order: order++, timed })
+      }
+    }
+
+    // 3. Merge newly observed child + parent proofs chronologically:
+    //    - When all newly observed proofs carry timestamps, sort strictly by `observedAtMs` ascending
+    //      (child before parent on exact same-ms tie).
+    //    - Otherwise keep child proofs BEFORE parent proofs (never invert parent -> stale child!).
+    const allHaveTimestamps =
+      taggedEntries.length > 1 && taggedEntries.every((item) => item.timed.observedAtMs !== undefined)
+    if (allHaveTimestamps) {
+      taggedEntries.sort((a, b) => {
+        const diff = a.timed.observedAtMs! - b.timed.observedAtMs!
+        if (diff !== 0) return diff
+        if (a.source !== b.source) return a.source === 'child' ? -1 : 1
+        return a.order - b.order
+      })
+    }
+    const turnProofs: ObservedToolProofEntry[] = taggedEntries.map((item) => item.timed.proof)
+
+    const key = `${work.id}:${work.status}`
+    const activeLease =
+      (activeRun?.leaseId ? kernel.getLease(activeRun.leaseId) : null) ??
+      kernel.findActiveWriteLeaseForWork(work.id)
+    const existing =
+      this.observedToolProofsByWorkStage.get(key) ?? this.readLeaseObservedToolProofs(activeLease)
+
+    if (turnProofs.length === 0) {
+      if (existing.length > 0 && !this.observedToolProofsByWorkStage.has(key)) {
+        this.observedToolProofsByWorkStage.set(key, [...existing])
+        pruneMapCapacity(this.observedToolProofsByWorkStage)
+      }
+      return existing
+    }
+
+    const merged = [...collapseLatestObservedToolProofs([...existing, ...turnProofs])].slice(-64)
+    this.observedToolProofsByWorkStage.set(key, merged)
+    pruneMapCapacity(this.observedToolProofsByWorkStage)
+
+    if (activeLease && activeLease.status === 'active') {
+      try {
+        kernel.updateLeaseMetadata(activeLease.id, { observedToolProofs: merged })
+      } catch {
+        // Best-effort durable backup; in-memory accumulator remains authoritative for this process.
+      }
+    }
+    return merged
+  }
+
+  clearObservedToolProofs(
+    kernel: WorkKernel,
+    workId: WorkId,
+    stage: WorkStatus,
+    activeLease?: ExecutionLease | null,
+  ): void {
+    this.observedToolProofsByWorkStage.delete(`${workId}:${stage}`)
+    const lease = activeLease ?? kernel.findActiveWriteLeaseForWork(workId)
+    if (
+      lease &&
+      lease.status === 'active' &&
+      Array.isArray(lease.metadata.observedToolProofs) &&
+      lease.metadata.observedToolProofs.length > 0
+    ) {
+      try {
+        kernel.updateLeaseMetadata(lease.id, { observedToolProofs: [] })
+      } catch {
+        // Best-effort metadata cleanup.
+      }
+    }
   }
 
   private async persistTurnInPlaceAttribution(
@@ -3061,7 +3504,11 @@ export class WorkLifecycleReactor {
 
     for (const expected of work.expectedOutputs) {
       let satisfied = false
-      if (expected.path && expected.path.trim().length > 0) {
+      const parsedExpectedUri =
+        expected.path && expected.path.trim().startsWith('metis://')
+          ? parseMetisArtifactUri(expected.path)
+          : null
+      if (expected.path && expected.path.trim().length > 0 && !parsedExpectedUri) {
         const containedPath = resolveContainedCheckoutPath(checkoutPath, expected.path)
         if (containedPath && existsSync(containedPath)) {
           satisfied = true
@@ -3069,16 +3516,47 @@ export class WorkLifecycleReactor {
       }
       if (!satisfied) {
         const normTitle = expected.title.trim().toLowerCase()
-        const normPath = expected.path?.trim().toLowerCase()
+        const normPath = expected.path?.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
         const normKind = expected.kind?.trim().toLowerCase()
         satisfied = artifacts.some((art) => {
           if (art.freshness !== 'fresh') return false
+          const artSlot =
+            typeof art.l2Detail.slot === 'string'
+              ? art.l2Detail.slot.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+              : ''
+          const artRel =
+            typeof art.l2Detail.relativePath === 'string'
+              ? art.l2Detail.relativePath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+              : ''
+          const artPath =
+            typeof art.l2Detail.path === 'string'
+              ? art.l2Detail.path.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+              : ''
+          const artSourceRef =
+            typeof art.sourceRef === 'string' ? art.sourceRef.trim().toLowerCase() : ''
+
+          if (parsedExpectedUri) {
+            if (parsedExpectedUri.kind === 'work_artifact') {
+              return art.id === parsedExpectedUri.artifactId
+            }
+            const targetSlot = parsedExpectedUri.slot.toLowerCase()
+            return (
+              artSlot === targetSlot ||
+              artRel === targetSlot ||
+              artPath === targetSlot ||
+              artSourceRef === expected.path!.trim().toLowerCase()
+            )
+          }
           if (normPath) {
-            const rel =
-              typeof art.l2Detail.relativePath === 'string'
-                ? art.l2Detail.relativePath.toLowerCase()
-                : ''
-            if (rel === normPath || rel.endsWith(`/${normPath}`) || art.title.toLowerCase().includes(normPath)) {
+            if (
+              artSlot === normPath ||
+              artRel === normPath ||
+              artPath === normPath ||
+              artRel.endsWith(`/${normPath}`) ||
+              artSlot.endsWith(`/${normPath}`) ||
+              artSourceRef === normPath ||
+              art.title.toLowerCase().includes(normPath)
+            ) {
               return true
             }
           }
@@ -3522,7 +4000,7 @@ export class WorkLifecycleReactor {
         const nextRound = reworkCount + 1
         const bounced = kernel.store.transaction(() => {
           kernel.updateWork(work.id, {
-            mergeTraits: { autoReworkCount: nextRound },
+            mergeTraits: { autoReworkCount: nextRound, autoPassedByReview: null },
             actor: 'system:review_pre_gate',
           })
           return kernel.transitionWork(work.id, 'active', {
@@ -3534,6 +4012,7 @@ export class WorkLifecycleReactor {
         const activeWriteLease = isResearchWork
           ? null
           : kernel.findActiveWriteLeaseForWork(bounced.id)
+        this.clearObservedToolProofs(kernel, bounced.id, 'active', activeWriteLease)
         const reworkRun = kernel.startRun({
           workId: bounced.id,
           kind: isResearchWork ? 'ask' : 'execute',
@@ -3860,8 +4339,7 @@ export class WorkLifecycleReactor {
     const reportedEnvelope = reportedArtifact
       ? parseWorkArtifactL2Envelope(reportedArtifact.l2Detail)
       : null
-    const reportedReviewBrief =
-      reportedEnvelope?.envelopeKind === 'review_brief_v1' ? reportedEnvelope : null
+    const reportedReviewBrief = isReviewBriefEnvelope(reportedEnvelope) ? reportedEnvelope : null
     let reportedContent = ''
     if (reportedArtifact) {
       try {
@@ -3923,7 +4401,7 @@ export class WorkLifecycleReactor {
     const mergedL2Detail: Record<string, unknown> = reportedReviewBrief
       ? {
           ...reportedArtifact!.l2Detail,
-          envelopeKind: 'review_brief_v1',
+          envelopeKind: reportedReviewBrief.envelopeKind,
           verdict,
           snapshotKey,
           reviewedRunId,
@@ -4128,12 +4606,13 @@ export class WorkLifecycleReactor {
 
     const parsedBrief = parseWorkArtifactL2Envelope(reviewArtifact.l2Detail)
     const findings =
-      parsedBrief?.envelopeKind === 'review_brief_v1' && parsedBrief.findings.length > 0
+      isReviewBriefEnvelope(parsedBrief) && parsedBrief.findings.length > 0
         ? parsedBrief.findings
             .map((f) => {
               const loc = f.location ? ` (${f.location})` : ''
+              const violated = f.violatedRef ? ` [${f.violatedRef}]` : ''
               const fix = f.fix ? ` -> ${f.fix}` : ''
-              return `[${f.severity.toUpperCase()}]${loc} ${f.title}: ${f.scenario}${fix}`
+              return `[${f.severity.toUpperCase()}]${violated}${loc} ${f.title}: ${f.scenario}${fix}`
             })
             .join('\n')
         : typeof reviewArtifact.l2Detail.findings === 'string' &&
@@ -4180,7 +4659,7 @@ export class WorkLifecycleReactor {
 
     if (canSendToExisting && targetSessionId && this.options.hostRuntime) {
       let updatedWork = kernel.updateWork(work.id, {
-        mergeTraits: { autoReworkCount: nextReworkCount },
+        mergeTraits: { autoReworkCount: nextReworkCount, autoPassedByReview: null },
         actor: 'system:reviewer',
       })
       updatedWork = kernel.transitionWork(updatedWork.id, 'active', {
@@ -4192,6 +4671,7 @@ export class WorkLifecycleReactor {
       const activeWriteLease = isResearchWork
         ? null
         : kernel.findActiveWriteLeaseForWork(updatedWork.id)
+      this.clearObservedToolProofs(kernel, updatedWork.id, 'active', activeWriteLease)
       const reworkRun = kernel.startRun({
         workId: updatedWork.id,
         kind: isResearchWork ? 'ask' : 'execute',

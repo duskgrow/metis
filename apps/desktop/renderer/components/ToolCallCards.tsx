@@ -63,6 +63,12 @@ import {
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
 import {
+  isDecisionBriefEnvelope,
+  isDeliveryBriefEnvelope,
+  isResearchBriefEnvelope,
+  isReviewBriefEnvelope,
+  isSpecBriefEnvelope,
+  parseMetisArtifactUri,
   parseWorkArtifactL2Envelope,
   parseWorkSizingTier,
   type WorkArtifactL2Envelope,
@@ -7910,6 +7916,7 @@ function sanitizeWorkArtifactPathCandidate(raw: string | undefined): string | un
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (parseMetisArtifactUri(trimmed)) return trimmed;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return undefined;
   if (trimmed.toLowerCase().startsWith("file:")) {
     const stripped = trimmed.slice(5).trim();
@@ -7928,6 +7935,22 @@ function sanitizeWorkArtifactPathCandidate(raw: string | undefined): string | un
   return trimmed;
 }
 
+export function formatWorkArtifactRefActionLabel(
+  rawRef: string,
+  kind?: string,
+): string {
+  const parsed = parseMetisArtifactUri(rawRef);
+  if (!parsed) return rawRef;
+  if (
+    kind === "spec" ||
+    (parsed.kind === "session_artifact" &&
+      (parsed.slot.startsWith("plans/") || parsed.slot.includes("/plans/")))
+  ) {
+    return "查看托管方案";
+  }
+  return "查看托管产物";
+}
+
 export function resolveWorkArtifactFilePath(
   artifactRec?: BuiltinMcpRec,
   args?: BuiltinMcpRec,
@@ -7936,7 +7959,9 @@ export function resolveWorkArtifactFilePath(
   const l2Rec = asRec(artifactRec?.l2Detail);
   const rawSourceRef = asStr(artifactRec?.sourceRef);
   const fromSourceRef =
-    rawSourceRef && rawSourceRef.trim().toLowerCase().startsWith("file:")
+    rawSourceRef &&
+    (rawSourceRef.trim().toLowerCase().startsWith("file:") ||
+      Boolean(parseMetisArtifactUri(rawSourceRef)))
       ? sanitizeWorkArtifactPathCandidate(rawSourceRef)
       : undefined;
   return (
@@ -8141,7 +8166,7 @@ function WorkL2EnvelopeCompactView({
   envelope: WorkArtifactL2Envelope;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
-  if (envelope.envelopeKind === "spec_brief_v1") {
+  if (isSpecBriefEnvelope(envelope)) {
     const tierLabel = envelope.sizingTier
       ? formatSizingTierLabel(envelope.sizingTier)
       : undefined;
@@ -8158,6 +8183,12 @@ function WorkL2EnvelopeCompactView({
             <span>
               <span className="tool-metis-kv-k">决策</span>{" "}
               {envelope.keyDecisions.length} 项
+            </span>
+          )}
+          {envelope.slices && envelope.slices.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">切片</span>{" "}
+              {envelope.slices.length} 组
             </span>
           )}
           {envelope.affectedModules.length > 0 && (
@@ -8182,9 +8213,12 @@ function WorkL2EnvelopeCompactView({
     );
   }
 
-  if (envelope.envelopeKind === "delivery_brief_v1") {
+  if (isDeliveryBriefEnvelope(envelope)) {
     const passedCount = envelope.verifications.filter((v) => v.passed).length;
     const totalVerifs = envelope.verifications.length;
+    const unverifiedCount = envelope.verifications.filter(
+      (v) => v.unverifiedClaim === true,
+    ).length;
     return (
       <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
         <div className="tool-metis-kv-strip mono">
@@ -8208,9 +8242,14 @@ function WorkL2EnvelopeCompactView({
           )}
           {totalVerifs > 0 && (
             <span
-              className={`tool-metis-status-text ${passedCount === totalVerifs ? "is-done" : "is-error"}`}
+              className={`tool-metis-status-text ${passedCount === totalVerifs && unverifiedCount === 0 ? "is-done" : "is-error"}`}
             >
               验证 {passedCount}/{totalVerifs} 通过
+            </span>
+          )}
+          {unverifiedCount > 0 && (
+            <span className="tool-metis-status-text is-error">
+              未观测实证 {unverifiedCount}
             </span>
           )}
         </div>
@@ -8218,6 +8257,11 @@ function WorkL2EnvelopeCompactView({
           <div className="tool-work-checklist">
             {envelope.cohorts.slice(0, 4).map((c, i) => (
               <div key={`${c.title}-${i}`} className="tool-work-check-row">
+                {c.sliceId && (
+                  <span className="tool-metis-inline-tag mono">
+                    #{c.sliceId}
+                  </span>
+                )}
                 <span className="tool-metis-roster-key">{c.title}</span>
                 <span className="tool-metis-kv-k">·</span>
                 <span>{c.intent}</span>
@@ -8230,11 +8274,16 @@ function WorkL2EnvelopeCompactView({
             {envelope.verifications.slice(0, 4).map((v, i) => (
               <div key={`${v.command}-${i}`} className="tool-work-check-row">
                 <span
-                  className={`tool-metis-status-text ${v.passed ? "is-done" : "is-error"}`}
+                  className={`tool-metis-status-text ${v.passed && !v.unverifiedClaim ? "is-done" : "is-error"}`}
                 >
                   {v.passed ? "✓" : "✕"}
                 </span>
                 <span>{v.command}</span>
+                {v.unverifiedClaim === true && (
+                  <span className="tool-metis-status-text is-error">
+                    未观测实证
+                  </span>
+                )}
                 {v.summary && (
                   <span className="tool-metis-kv-k">· {v.summary}</span>
                 )}
@@ -8246,86 +8295,159 @@ function WorkL2EnvelopeCompactView({
     );
   }
 
-  // review_brief_v1
-  const verdictLabel =
-    WORK_VERDICT_LABEL[envelope.verdict] ?? envelope.verdict;
-  const verdictTone =
-    envelope.verdict === "approved"
-      ? "is-done"
-      : envelope.verdict === "changes_requested"
-        ? "is-error"
-        : "is-waiting";
-  return (
-    <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
-      <div className="tool-metis-kv-strip mono">
-        <span className="tool-metis-inline-tag">审查结论</span>
-        <span className={`tool-metis-status-text ${verdictTone}`}>
-          {verdictLabel}
-        </span>
-        <span>
-          <span className="tool-metis-kv-k">严重</span> {envelope.counts.critical}
-          {" · "}
-          <span className="tool-metis-kv-k">重要</span> {envelope.counts.major}
-          {" · "}
-          <span className="tool-metis-kv-k">轻微</span> {envelope.counts.minor}
-        </span>
-        {envelope.criteriaMatrix.length > 0 && (
-          <span>
-            <span className="tool-metis-kv-k">验收项</span>{" "}
-            {envelope.criteriaMatrix.filter((c) => c.status === "verified").length}/
-            {envelope.criteriaMatrix.length}
+  if (isReviewBriefEnvelope(envelope)) {
+    const verdictLabel =
+      WORK_VERDICT_LABEL[envelope.verdict] ?? envelope.verdict;
+    const verdictTone =
+      envelope.verdict === "approved"
+        ? "is-done"
+        : envelope.verdict === "changes_requested"
+          ? "is-error"
+          : "is-waiting";
+    return (
+      <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-inline-tag">审查结论</span>
+          <span className={`tool-metis-status-text ${verdictTone}`}>
+            {verdictLabel}
           </span>
+          <span>
+            <span className="tool-metis-kv-k">严重</span>{" "}
+            {envelope.counts.critical}
+            {" · "}
+            <span className="tool-metis-kv-k">重要</span> {envelope.counts.major}
+            {" · "}
+            <span className="tool-metis-kv-k">轻微</span> {envelope.counts.minor}
+          </span>
+          {envelope.criteriaMatrix.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">验收项</span>{" "}
+              {
+                envelope.criteriaMatrix.filter((c) => c.status === "verified")
+                  .length
+              }
+              /{envelope.criteriaMatrix.length}
+            </span>
+          )}
+        </div>
+        {envelope.findings.length > 0 && (
+          <div className="tool-work-checklist">
+            {envelope.findings.slice(0, 4).map((f, i) => (
+              <div key={`${f.title}-${i}`} className="tool-work-check-row">
+                <span
+                  className={`tool-metis-inline-tag ${f.severity === "critical" || f.severity === "major" ? "is-warn" : ""}`}
+                >
+                  {f.severity === "critical"
+                    ? "严重"
+                    : f.severity === "major"
+                      ? "重要"
+                      : "轻微"}
+                </span>
+                {f.violatedRef && (
+                  <span className="tool-metis-inline-tag is-warn mono">
+                    违反 {f.violatedRef}
+                  </span>
+                )}
+                <span>{f.title}</span>
+                {f.location &&
+                  (() => {
+                    const trimmedLoc = f.location.trim();
+                    const parsedUri = parseMetisArtifactUri(trimmedLoc);
+                    const parsedLocation = parsedUri
+                      ? { rawPath: trimmedLoc }
+                      : !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmedLoc)
+                        ? parseInlineCodeFileRef(trimmedLoc)
+                        : null;
+                    if (parsedLocation && onOpenFile) {
+                      return (
+                        <button
+                          type="button"
+                          className="tool-inline-file-link mono"
+                          data-testid="tool-file-link"
+                          data-file-ref={f.location}
+                          title={f.location}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenFile(parsedLocation);
+                          }}
+                        >
+                          {parsedUri
+                            ? formatWorkArtifactRefActionLabel(trimmedLoc)
+                            : f.location}
+                        </button>
+                      );
+                    }
+                    return (
+                      <span className="tool-metis-roster-meta mono">
+                        {f.location}
+                      </span>
+                    );
+                  })()}
+              </div>
+            ))}
+          </div>
         )}
       </div>
-      {envelope.findings.length > 0 && (
-        <div className="tool-work-checklist">
-          {envelope.findings.slice(0, 4).map((f, i) => (
-            <div key={`${f.title}-${i}`} className="tool-work-check-row">
-              <span
-                className={`tool-metis-inline-tag ${f.severity === "critical" || f.severity === "major" ? "is-warn" : ""}`}
-              >
-                {f.severity === "critical"
-                  ? "严重"
-                  : f.severity === "major"
-                    ? "重要"
-                    : "轻微"}
-              </span>
-              <span>{f.title}</span>
-              {f.location &&
-                (() => {
-                  const trimmedLoc = f.location.trim();
-                  const parsedLocation =
-                    !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmedLoc)
-                      ? parseInlineCodeFileRef(trimmedLoc)
-                      : null;
-                  if (parsedLocation && onOpenFile) {
-                    return (
-                      <button
-                        type="button"
-                        className="tool-inline-file-link mono"
-                        data-testid="tool-file-link"
-                        data-file-ref={f.location}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenFile(parsedLocation);
-                        }}
-                      >
-                        {f.location}
-                      </button>
-                    );
-                  }
-                  return (
-                    <span className="tool-metis-roster-meta mono">
-                      {f.location}
-                    </span>
-                  );
-                })()}
-            </div>
-          ))}
+    );
+  }
+
+  if (isResearchBriefEnvelope(envelope)) {
+    return (
+      <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-inline-tag">调研简报</span>
+          {envelope.findings.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">证据</span>{" "}
+              {envelope.findings.length} 条
+            </span>
+          )}
         </div>
-      )}
-    </div>
-  );
+        <div className="tool-metis-desc">{envelope.conclusion}</div>
+        {envelope.findings.length > 0 && (
+          <div className="tool-work-checklist">
+            {envelope.findings.slice(0, 3).map((f, i) => (
+              <div key={`${f.claim}-${i}`} className="tool-work-check-row">
+                <span className="tool-metis-inline-tag">
+                  {f.confidence === "high"
+                    ? "高"
+                    : f.confidence === "medium"
+                      ? "中"
+                      : "低"}
+                </span>
+                <span>{f.claim}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (isDecisionBriefEnvelope(envelope)) {
+    return (
+      <div className="tool-work-l2-brief" data-testid="tool-work-l2-brief">
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-inline-tag">决策记录</span>
+          {envelope.consequences.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">影响</span>{" "}
+              {envelope.consequences.length} 项
+            </span>
+          )}
+          {envelope.alternatives && envelope.alternatives.length > 0 && (
+            <span>
+              <span className="tool-metis-kv-k">弃选</span>{" "}
+              {envelope.alternatives.length} 项
+            </span>
+          )}
+        </div>
+        <div className="tool-metis-desc">{envelope.decision}</div>
+      </div>
+    );
+  }
+
+  return null;
 }
 
 export interface MetisWorkCardProps
@@ -8909,7 +9031,7 @@ export function MetisWorkCard({
       artifactL1Summary !== headerSubject &&
       !headerSubject?.includes(artifactL1Summary) &&
       (!parsedL2Envelope ||
-        (parsedL2Envelope.envelopeKind === "spec_brief_v1" &&
+        (isSpecBriefEnvelope(parsedL2Envelope) &&
           artifactL1Summary !== parsedL2Envelope.goal)),
   );
 
@@ -9221,12 +9343,13 @@ export function MetisWorkCard({
                       className="tool-inline-file-link mono"
                       data-testid="tool-file-link"
                       data-file-ref={out.path}
+                      title={out.path}
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenFile({ rawPath: out.path! });
                       }}
                     >
-                      {out.path}
+                      {formatWorkArtifactRefActionLabel(out.path)}
                     </button>
                   ) : (
                     <span className="tool-metis-roster-meta mono">
@@ -9333,12 +9456,13 @@ export function MetisWorkCard({
                       className="tool-inline-file-link mono"
                       data-testid="tool-file-link"
                       data-file-ref={art.filePath}
+                      title={art.filePath}
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenFile({ rawPath: art.filePath! });
                       }}
                     >
-                      {art.filePath}
+                      {formatWorkArtifactRefActionLabel(art.filePath, art.kind)}
                     </button>
                   )}
                 </span>
@@ -9520,12 +9644,16 @@ export function MetisWorkCard({
                   className="tool-inline-file-link mono"
                   data-testid="tool-file-link"
                   data-file-ref={artifactFilePath}
+                  title={artifactFilePath}
                   onClick={(e) => {
                     e.stopPropagation();
                     onOpenFile({ rawPath: artifactFilePath });
                   }}
                 >
-                  {artifactFilePath}
+                  {formatWorkArtifactRefActionLabel(
+                    artifactFilePath,
+                    asStr(artifactRec?.kind) ?? asStr(args?.artifactKind),
+                  )}
                 </button>
               ) : (
                 <span className="tool-metis-roster-meta mono">

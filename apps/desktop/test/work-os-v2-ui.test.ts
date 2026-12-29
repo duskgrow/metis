@@ -6892,6 +6892,168 @@ test("in_place_commit Tier 2 three-surface UI: WorkItemHomeView, WorkStageDrawer
     );
     assert.ok(boardBadge?.textContent?.includes("审查已过 · 待提交"));
 
+    // 3b. F-19 regression: non-autoPassed in_place_commit awaiting work (e.g. bare human approve
+    //     on unapproved review) MUST NOT display misleading "审查已过" on Home, List, or Board!
+    const manualAwaitingWork = makeWork({
+      ...awaitingInPlaceWork,
+      id: "wrk_inplace_ui_manual" as WorkId,
+      title: "Human-approved awaiting in-place commit",
+      traits: {
+        risk: "low",
+        reversible: true,
+        autoPassedByReview: false,
+        awaitingLanding: {
+          mode: "in_place_commit",
+          reason: "post_run_drift",
+          candidatePaths: ["src/clean-a.ts", "src/drifted.ts"],
+          preselectedPaths: ["src/clean-a.ts"],
+          disputedFiles: [
+            { path: "src/drifted.ts", reason: "post_run_drift", detail: "审阅期变化" },
+          ],
+          overlappingPaths: [],
+          attributionSource: "verified_execution",
+          dirtyCount: 2,
+          autoPassedByReview: false,
+          updatedAt: "2026-12-28T08:05:00.000Z",
+        },
+      },
+    });
+    detailsById.set(
+      manualAwaitingWork.id,
+      makeDetail(manualAwaitingWork, makeCard(manualAwaitingWork)),
+    );
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkItemHomeView, {
+            nodeId: "local",
+            workId: manualAwaitingWork.id,
+            bridgeData: snap.workByNode?.local?.bridge,
+            allWorks: [manualAwaitingWork],
+            sessions: [],
+            hostWorkspaces: [
+              { id: "ws-git", project: "metis", cwd: "/tmp/repo", isGitRepo: true },
+            ],
+            installedPacks: ["code_workspace"],
+            onBack: () => {},
+            onSelectWork: () => {},
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const manualStageBadge = container.querySelector('[data-testid="work-stage-bar-badge-page"]');
+    assert.ok(
+      manualStageBadge?.textContent?.includes("原地改动 · 待确认提交"),
+      `Expected honest non-autoPassed stage badge, got: ${manualStageBadge?.textContent}`,
+    );
+    assert.equal(manualStageBadge?.textContent?.includes("审查已过"), false);
+
+    const manualLedgerSnap = {
+      ...ledgerSnap,
+      workByNode: {
+        ...ledgerSnap.workByNode,
+        local: {
+          ...ledgerSnap.workByNode.local,
+          works: [manualAwaitingWork],
+          cardsByWorkId: { [manualAwaitingWork.id]: makeCard(manualAwaitingWork) },
+          digest: {
+            ...ledgerSnap.workByNode.local.digest,
+            items: [
+              {
+                work: manualAwaitingWork,
+                card: makeCard(manualAwaitingWork),
+                unreadEvents: 0,
+                activeRuns: 0,
+              },
+            ],
+          },
+          bridge: {
+            ...ledgerSnap.workByNode.local.bridge,
+            nodes: [
+              {
+                work: manualAwaitingWork,
+                card: makeCard(manualAwaitingWork),
+                subtaskProgress: {
+                  parentId: manualAwaitingWork.id,
+                  total: 0,
+                  done: 0,
+                  active: 0,
+                  review: 0,
+                  ready: 0,
+                  blocked: 0,
+                  shaping: 0,
+                  superseded: 0,
+                  composted: 0,
+                  completionRatio: 0,
+                  allChildrenTerminal: false,
+                },
+                activeRuns: [],
+                recentArtifacts: [],
+                pendingInteractions: [],
+              },
+            ],
+          },
+        },
+      },
+    };
+    const manualLedgerBridge: MetisBridge = {
+      ...bridge,
+      getSnapshot: async () => manualLedgerSnap,
+      loadWorkDigest: async () => ({ ok: true, digest: manualLedgerSnap.workByNode.local.digest }),
+      loadWorkBridge: async () => ({ ok: true, bridge: manualLedgerSnap.workByNode.local.bridge }),
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: manualLedgerBridge,
+                snapshot: manualLedgerSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkLedgerView, {
+              snapshot: manualLedgerSnap,
+              selectedWorkId: null,
+              onSelectWorkId: () => {},
+              onSelectSession: () => {},
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const manualListBadge = container.querySelector(
+      `[data-testid="ledger-row-inplace-awaiting-${manualAwaitingWork.id}"]`,
+    );
+    assert.ok(manualListBadge?.textContent?.includes("待确认提交"));
+    assert.equal(manualListBadge?.textContent?.includes("审查已过"), false);
+
+    const manualBoardTab = container.querySelector(
+      '[data-testid="ledger-tab-board"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(manualBoardTab);
+    await act(async () => {
+      manualBoardTab!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const manualBoardBadge = container.querySelector(
+      `[data-testid="board-card-inplace-awaiting-${manualAwaitingWork.id}"]`,
+    );
+    assert.ok(manualBoardBadge?.textContent?.includes("待确认提交"));
+    assert.equal(manualBoardBadge?.textContent?.includes("审查已过"), false);
+
     // 4. node-rpc-dispatch forwards commitPaths and explicit commitInPlace=false cleanly
     const rpcPayloads: Array<Record<string, unknown>> = [];
     const fakeNodeHandle = {
@@ -7393,6 +7555,752 @@ test("WorkIntegrationStatusBanner, stage bar, and WorkLedgerView distinguish con
     assert.equal(driftBoardBadge!.textContent?.trim(), "契约待重验");
     const gitBoardCard = container.querySelector(`[data-testid="board-card-${gitConflictWork.id}"]`);
     assert.ok(gitBoardCard?.textContent?.includes("合入冲突"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("S4 Four-Layer Deliverables: v2 envelopes, AlgedonicAlertStrip, Weave deduplication, locked spec fallback, and metis:// expectedOutputs", async () => {
+  const { WorkSpecSection, WorkStageArtifactsSection } = await import(
+    "../renderer/components/WorkSharedSections.tsx"
+  );
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const bridge = createMockBridge("normal");
+    const snap = await bridge.getSnapshot();
+    const openedFiles: string[] = [];
+    const sentBack: string[] = [];
+
+    const work: WorkRecordDto = {
+      id: "wrk_s4weave" as WorkId,
+      title: "S4 四层渐进交付与同源投影",
+      summary: "验证 v2 信封与去重",
+      livingSpec: "### 完整执行规格\n正文细节。",
+      status: "review",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "observe",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "metis",
+      priorityScore: 50,
+      revision: 2,
+      acceptance: ["AC-1 通过", "AC-2 覆盖"],
+      anchors: [],
+      traits: {},
+      ttlAt: null,
+      expectedOutputs: [
+        {
+          title: "托管方案",
+          path: "metis://work/wrk_s4weave/artifact/art_s4spec",
+        },
+        {
+          title: "会话方案槽位",
+          path: "metis://session/artifacts/plans/s4-design.md",
+        },
+      ],
+      sizingTier: "milestone",
+      createdAt: "2026-12-29T00:00:00.000Z",
+      updatedAt: "2026-12-29T01:00:00.000Z",
+    };
+
+    const artifacts: WorkArtifactDto[] = [
+      {
+        id: "art_s4spec" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "spec",
+        title: "S4 架构规格",
+        contentHash: "h_spec",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "四层交付与同源投影",
+        l2Detail: {
+          envelopeKind: "spec_brief_v2",
+          goal: "落地四层双轨渐进交付视觉卡片",
+          sizingTier: "milestone",
+          affectedModules: ["apps/desktop/renderer"],
+          algedonicAlerts: ["需确保 960x720 窄窗零横向溢出"],
+          keyDecisions: [
+            {
+              topic: "方案说明渲染",
+              decision: "WorkSpecSection 单源投影 SpecBriefView",
+              tradeoff: "避免与阶段产物重复渲染",
+              rejected: "两处各渲染一份完整卡片",
+            },
+          ],
+          invariants: ["严禁向用户仓库写入 .metis/ 过程文件"],
+          catastropheTriggers: ["任意视图出现水平滚动条"],
+          slices: [
+            {
+              id: "S4",
+              title: "Desktop 渐进交付视图",
+              archetype: "worker",
+              paths: ["apps/desktop/renderer/components/WorkArtifactBriefCards.tsx"],
+              intent: "升级 5 类交付卡片与一键沉淀",
+              verification: "pnpm --filter @metis/desktop test",
+            },
+          ],
+        },
+        stage: "review",
+        originRoleId: "planner",
+        createdAt: "2026-12-29T00:10:00.000Z",
+      },
+      {
+        id: "art_s4delivery" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "diff",
+        title: "S4 实施交付",
+        contentHash: "h_del",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "变更 4 文件 (+120/-15)",
+        l2Detail: {
+          envelopeKind: "delivery_brief_v2",
+          filesChanged: 4,
+          insertions: 120,
+          deletions: 15,
+          deviations: ["改用 AnchoredPopover 承载沉淀弹层"],
+          cohorts: [
+            {
+              sliceId: "S4",
+              title: "渐进交付卡片",
+              intent: "新增痛觉条、分布条与切片抽屉",
+              paths: ["apps/desktop/renderer/components/WorkArtifactBriefCards.tsx"],
+              insertions: 90,
+              deletions: 10,
+              risk: "medium",
+            },
+          ],
+          verifications: [
+            {
+              command: "pnpm --filter @metis/desktop test",
+              passed: true,
+              summary: "全部通过",
+              criterionIds: ["AC-1"],
+              unverifiedClaim: true,
+            },
+          ],
+          commitDraft: {
+            subject: "feat(desktop): render four-layer deliverable cards",
+            body: "包含痛觉条与同源投影去重。",
+          },
+        },
+        stage: "review",
+        originRoleId: "orchestrator",
+        createdAt: "2026-12-29T00:20:00.000Z",
+      },
+      {
+        id: "art_s4_review" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "review",
+        title: "S4 对抗审查",
+        contentHash: "h_rev",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "1 项重要发现",
+        l2Detail: {
+          envelopeKind: "review_brief_v2",
+          verdict: "changes_requested",
+          counts: { critical: 0, major: 1, minor: 0 },
+          algedonicAlerts: ["存在 1 项未覆盖窄窗边界"],
+          blindspots: ["未在 Windows 高 DPI 下实测"],
+          criteriaMatrix: [
+            {
+              criterionId: "AC-1",
+              criterion: "五类交付卡片完整渲染",
+              status: "verified",
+              evidence: "单测通过",
+              proofLocation: "metis://work/wrk_s4weave/artifact/art_s4delivery",
+            },
+            {
+              criterionId: "AC-2",
+              criterion: "窄窗零溢出",
+              status: "failed",
+              evidence: "待修复",
+            },
+          ],
+          findings: [
+            {
+              severity: "major",
+              title: "长路径徽标未省略",
+              violatedRef: "AC-2",
+              location: "apps/desktop/renderer/styles/work-os-shell.css:3020",
+              scenario: "960px 窄窗下长文件名撑宽卡片",
+              fix: "添加 min-width: 0 与 text-overflow: ellipsis",
+            },
+          ],
+          round: 1,
+          maxRounds: 3,
+        },
+        stage: "review",
+        originRoleId: "reviewer",
+        createdAt: "2026-12-29T00:30:00.000Z",
+      },
+      {
+        id: "art_s4_research" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "digest",
+        title: "URI 路由调研简报",
+        contentHash: "h_res",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "调研 metis:// 路由落点",
+        l2Detail: {
+          envelopeKind: "research_brief_v1",
+          question: "metis:// 虚拟 URI 应在何处拦截路由？",
+          conclusion: "统一在 App.handleOpenReferencedFile 入口首位分流",
+          findings: [
+            {
+              claim: "所有点击链路均汇聚至 handleOpenReferencedFile",
+              source: "apps/desktop/renderer/App.tsx:2134",
+              confidence: "high",
+              impact: "一处拦截即可覆盖全端",
+            },
+          ],
+          blindspots: ["独立弹窗内链接需透传 onOpenFile"],
+        },
+        stage: "review",
+        originRoleId: "explorer",
+        createdAt: "2026-12-29T00:40:00.000Z",
+      },
+      {
+        id: "art_s4_decision" as WorkArtifactId,
+        workId: work.id,
+        runId: null,
+        kind: "decision",
+        title: "沉淀至仓库路径策略",
+        contentHash: "h_dec",
+        depAnchors: [],
+        freshness: "fresh",
+        l1Summary: "默认沉淀至 docs/ 并禁止 .metis/",
+        l2Detail: {
+          envelopeKind: "decision_brief_v1",
+          context: "用户需要按需将过程文档长期保留至 Git 仓库",
+          decision: "仅通过显式「沉淀至仓库」按钮复制到 docs/**，禁止写入 .metis/**",
+          consequences: ["用户仓库保持零过程残留", "支持 409 覆盖二次确认"],
+          alternatives: [
+            {
+              option: "自动同步所有产物到仓库 .metis/plans/",
+              reasonRejected: "污染 Git 工作树与提交历史",
+            },
+          ],
+        },
+        stage: "review",
+        originRoleId: "planner",
+        createdAt: "2026-12-29T00:50:00.000Z",
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(
+            "div",
+            null,
+            React.createElement(WorkSpecSection, {
+              nodeId: "local",
+              effectiveCwd: "/repo/metis",
+              work,
+              artifacts,
+              allowEdit: true,
+              onSaveSpec: async () => {},
+              onOpenFile: (t) => openedFiles.push(t.rawPath),
+            }),
+            React.createElement(WorkStageArtifactsSection, {
+              nodeId: "local",
+              work,
+              artifacts,
+              effectiveCwd: "/repo/metis",
+              onOpenFile: (t) => openedFiles.push(t.rawPath),
+              onSendBackFinding: (r) => sentBack.push(r),
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    // Single-source Weave projection deduplication: exactly 1 spec brief card rendered (in WorkSpecSection)
+    assert.equal(
+      container.querySelectorAll('[data-testid="work-brief-spec-card"]').length,
+      1,
+      "SpecBriefView must be deduplicated so only WorkSpecSection renders it when unlocked",
+    );
+    assert.ok(container.querySelector('[data-testid="work-spec-weave-brief"]'));
+    assert.ok(
+      container.querySelector('[data-testid="work-artifact-projected-badge"]'),
+      "WorkStageArtifactsSection must mark the projected spec artifact cleanly",
+    );
+
+    // All 5 envelope card types rendered
+    assert.ok(container.querySelector('[data-testid="work-brief-delivery-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-review-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-research-card"]'));
+    assert.ok(container.querySelector('[data-testid="work-brief-decision-card"]'));
+
+    // AlgedonicAlertStrip, distribution bars, unverifiedClaim, violatedRef, commitDraft
+    assert.ok(container.querySelectorAll('[data-testid="work-algedonic-strip"]').length >= 3);
+    assert.ok(container.querySelector('[data-testid="work-delivery-distribution-bar"]'));
+    assert.ok(container.querySelector('[data-testid="work-review-coverage-bar"]'));
+    assert.ok(container.querySelector('[data-testid="work-verification-unverified-badge"]'));
+    assert.ok(container.querySelector('[data-testid="work-delivery-commit-draft"]'));
+    assert.ok(container.querySelector('[data-testid="work-review-violated-ref"]'));
+    assert.ok(container.textContent?.includes("未观测实证"));
+    assert.ok(container.textContent?.includes("违反 AC-2"));
+    assert.ok(container.textContent?.includes("弃选：两处各渲染一份完整卡片"));
+
+    // Expand scheduling contract drawer & click slice path
+    const contractToggle = container.querySelector(
+      '[data-testid="work-spec-contract-toggle"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(contractToggle);
+    await act(async () => {
+      contractToggle!.click();
+    });
+    assert.ok(container.querySelector('[data-testid="work-spec-contract-body"]'));
+    assert.ok(container.querySelector('[data-testid="work-spec-slice-S4"]'));
+
+    // Clicking metis:// expectedOutput invokes onOpenFile with full virtual URI
+    const managedUriBtn = container.querySelector(
+      '[data-testid="work-expected-managed-uri"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(managedUriBtn);
+    await act(async () => {
+      managedUriBtn!.click();
+    });
+    assert.equal(openedFiles[0], "metis://work/wrk_s4weave/artifact/art_s4spec");
+
+    // Clicking review proofLocation with metis:// URI invokes onOpenFile
+    const proofLocBtn = container.querySelector(
+      '[data-testid="work-review-proof-location"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(proofLocBtn);
+    await act(async () => {
+      proofLocBtn!.click();
+    });
+    assert.equal(openedFiles[1], "metis://work/wrk_s4weave/artifact/art_s4delivery");
+
+    // Zero banned jargon check across all 5 v2 brief cards
+    const fullText = container.textContent ?? "";
+    for (const banned of ["L1", "L2", "L3", "CAS", "制品", "塑形", "锚点", "账本"]) {
+      const hit = /^[A-Za-z0-9_]+$/.test(banned)
+        ? new RegExp(`(?<![A-Za-z0-9_])${banned}(?![A-Za-z0-9_])`).test(fullText)
+        : fullText.includes(banned);
+      assert.equal(hit, false, `S4 brief cards must not render banned jargon "${banned}"`);
+    }
+
+    // Locked spec mode: shows human-locked prose on top with collapsible architecture brief toggle below
+    const lockedWork: WorkRecordDto = {
+      ...work,
+      traits: { specLocked: true },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkSpecSection, {
+            nodeId: "local",
+            effectiveCwd: "/repo/metis",
+            work: lockedWork,
+            artifacts,
+            onOpenFile: (t) => openedFiles.push(t.rawPath),
+          }),
+        ),
+      );
+      await Promise.resolve();
+    });
+    assert.equal(container.querySelector('[data-testid="work-spec-weave-brief"]'), null);
+    assert.ok(container.querySelector('[data-testid="work-home-spec-locked"]'));
+    const lockedToggle = container.querySelector(
+      '[data-testid="work-spec-locked-brief-toggle"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(lockedToggle);
+    assert.equal(container.querySelector('[data-testid="work-brief-spec-card"]'), null);
+    await act(async () => {
+      lockedToggle!.click();
+    });
+    assert.ok(container.querySelector('[data-testid="work-brief-spec-card"]'));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("S4 Promote Artifact: node-rpc-dispatch validates standalone/work promote_artifact & offset, and PromoteArtifactPopover handles 409 overwrite + open file", async () => {
+  // 1. node-rpc-dispatch validation & forwarding
+  const capturedRequests: Array<{ path: string; body?: unknown }> = [];
+  const fakeNode = {
+    nodeId: "local",
+    fetchJson: async (path: string, init?: { method?: string; body?: string }) => {
+      const parsedBody = init?.body ? JSON.parse(init.body) : undefined;
+      capturedRequests.push({ path, body: parsedBody });
+      if (path.startsWith("/api/metis/work/artifact")) {
+        return {
+          ok: true,
+          layer: "l3",
+          artifact: { id: "art_page1", workId: "wrk_1", kind: "spec", title: "Spec" },
+          cas: { content: "chunk2", truncated: false, totalBytes: 12, contentHash: "h", offset: 6 },
+        };
+      }
+      return {
+        ok: true,
+        action: "promote_artifact",
+        unlockedWorks: [],
+        eventSeq: 12,
+        promotedArtifact: {
+          targetPath: "docs/plans/standalone.md",
+          bytes: 42,
+          sessionArtifactId: "sa_1",
+        },
+      };
+    },
+    invoke: async () => ({}),
+    openStream: () => ({ dispose: () => {} }) as never,
+  } as unknown as MetisNodeHandle;
+
+  const rpcCtx = {
+    handle: fakeNode,
+    streams: {} as never,
+    waterfalls: {} as never,
+    nextId: () => "req_s4_1",
+  };
+
+  // Standalone session promote_artifact without workId succeeds
+  const standaloneRes = await dispatchNodeRpc(rpcCtx, "work:action", {
+    action: "promote_artifact",
+    sessionId: "sess_standalone_1",
+    sessionArtifactId: "sa_1",
+    targetPath: "docs/plans/standalone.md",
+    overwrite: true,
+  });
+  assert.equal(standaloneRes.ok, true);
+  const sentBody = capturedRequests[0]?.body as Record<string, unknown>;
+  assert.equal(sentBody.workId, undefined);
+  assert.equal(sentBody.sessionId, "sess_standalone_1");
+  assert.equal(sentBody.sessionArtifactId, "sa_1");
+  assert.equal(sentBody.targetPath, "docs/plans/standalone.md");
+  assert.equal(sentBody.overwrite, true);
+
+  // Missing workId for non-promote actions is rejected
+  const missingWorkRes = await dispatchNodeRpc(rpcCtx, "work:action", {
+    action: "approve",
+  });
+  assert.equal(missingWorkRes.ok, false);
+
+  // Control characters in targetPath are rejected
+  const badTargetRes = await dispatchNodeRpc(rpcCtx, "work:action", {
+    action: "promote_artifact",
+    sessionId: "sess_1",
+    sessionArtifactId: "sa_1",
+    targetPath: "docs/plans/bad\u0000name.md",
+  });
+  assert.equal(badTargetRes.ok, false);
+
+  // work:artifactRead forwards non-negative offset and rejects negative offset
+  const readPageRes = await dispatchNodeRpc(rpcCtx, "work:artifactRead", {
+    artifactId: "art_page1",
+    layer: "l3",
+    offset: 6,
+    maxBytes: 1024,
+  });
+  assert.equal(readPageRes.ok, true);
+  assert.ok(capturedRequests[1]?.path.includes("offset=6"));
+
+  const badOffsetRes = await dispatchNodeRpc(rpcCtx, "work:artifactRead", {
+    artifactId: "art_page1",
+    layer: "l3",
+    offset: -1,
+  });
+  assert.equal(badOffsetRes.ok, false);
+
+  // 2. Interactive PromoteArtifactPopover UI flow: 409 ERR_CONFLICT -> confirm overwrite -> open file
+  const { PromoteArtifactPopover } = await import(
+    "../renderer/components/PromoteArtifactPopover.tsx"
+  );
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    const calls: WorkActionRequest[] = [];
+    const opened: string[] = [];
+    const baseBridge = createMockBridge("normal");
+    const snap = await baseBridge.getSnapshot();
+    const customBridge: RendererBridge = {
+      ...baseBridge,
+      performWorkAction: async (_nodeId, req) => {
+        calls.push(req);
+        if (req.overwrite !== true) {
+          return { ok: false, code: "ERR_CONFLICT", error: "目标文件已存在" };
+        }
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            action: "promote_artifact",
+            unlockedWorks: [],
+            eventSeq: 99,
+            promotedArtifact: {
+              targetPath: req.targetPath ?? "docs/plans/spec.md",
+              bytes: 128,
+              sessionArtifactId: req.sessionArtifactId,
+            },
+          },
+        };
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge: customBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(PromoteArtifactPopover, {
+              nodeId: "local",
+              cwd: "/repo/metis",
+              sessionId: "sess_s4",
+              sessionArtifactId: "sa_s4",
+              defaultTargetPath: "docs/plans/s4-spec.md",
+              onOpenFile: (ref) => opened.push(ref.rawPath),
+            }),
+          ),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector(
+      '[data-testid="promote-artifact-trigger"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(trigger);
+    await act(async () => {
+      trigger!.click();
+    });
+
+    const submitBtn = win.document.body.querySelector(
+      '[data-testid="promote-artifact-submit"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(submitBtn);
+    await act(async () => {
+      submitBtn!.click();
+      await Promise.resolve();
+    });
+
+    // 409 conflict UI shown
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.overwrite, undefined);
+    const overwriteBtn = win.document.body.querySelector(
+      '[data-testid="promote-artifact-overwrite-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(overwriteBtn, "409 ERR_CONFLICT must show inline overwrite confirmation button");
+
+    await act(async () => {
+      overwriteBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.overwrite, true);
+
+    const openFileBtn = win.document.body.querySelector(
+      '[data-testid="promote-artifact-open-file"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(openFileBtn, "Successful promotion must offer 1-click open file button");
+    await act(async () => {
+      openFileBtn!.click();
+    });
+    assert.deepEqual(opened, ["docs/plans/s4-spec.md"]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("F-7 regression: WorkSpecSection invalidates cached raw L3 spec markdown when a newer spec artifact arrives in the same stage", async () => {
+  const { WorkSpecSection } = await import(
+    "../renderer/components/WorkSharedSections.tsx"
+  );
+  const { win, restore } = installMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    const work = makeWork({
+      id: "wrk_f7_spec",
+      status: "shaping",
+      livingSpec: "fallback prose",
+    });
+    const rev1Art: WorkArtifactDto = {
+      id: "art_spec_rev1",
+      workId: work.id,
+      runId: null,
+      kind: "spec",
+      title: "Spec Rev 1",
+      contentHash: "hash_rev1",
+      depAnchors: [],
+      freshness: "fresh",
+      l1Summary: "Rev 1 summary",
+      l2Detail: {
+        envelopeKind: "spec_brief_v2",
+        goal: "Rev 1 goal",
+        affectedModules: ["packages/work-core"],
+        keyDecisions: [{ topic: "T1", decision: "Rev 1 decision" }],
+        invariants: ["Inv 1"],
+      },
+      stage: "shaping",
+      originRoleId: "planner",
+      mimeType: "text/markdown",
+      encoding: "utf8",
+      createdAt: "2026-12-29T01:00:00.000Z",
+    };
+    const rev2Art: WorkArtifactDto = {
+      ...rev1Art,
+      id: "art_spec_rev2",
+      title: "Spec Rev 2",
+      contentHash: "hash_rev2",
+      l1Summary: "Rev 2 summary",
+      l2Detail: {
+        envelopeKind: "spec_brief_v2",
+        goal: "Rev 2 updated goal",
+        affectedModules: ["packages/work-core"],
+        keyDecisions: [{ topic: "T1", decision: "Rev 2 decision" }],
+        invariants: ["Inv 1", "Inv 2"],
+      },
+      createdAt: "2026-12-29T01:10:00.000Z",
+    };
+
+    const readIds: string[] = [];
+    const baseBridge = createMockBridge("normal");
+    const snap = await baseBridge.getSnapshot();
+    const customBridge: RendererBridge = {
+      ...baseBridge,
+      readWorkArtifact: async (_nodeId, query) => {
+        readIds.push(query.artifactId);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            layer: "l3",
+            artifact: query.artifactId === "art_spec_rev2" ? rev2Art : rev1Art,
+            cas: {
+              content:
+                query.artifactId === "art_spec_rev2"
+                  ? "# Full Spec Rev 2 Content"
+                  : "# Full Spec Rev 1 Content",
+              truncated: false,
+              totalBytes: 25,
+              contentHash: query.artifactId === "art_spec_rev2" ? "hash_rev2" : "hash_rev1",
+              encoding: "utf8",
+            },
+          },
+        };
+      },
+    };
+
+    const renderWithArtifacts = (arts: readonly WorkArtifactDto[]) =>
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          { value: { bridge: customBridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+          React.createElement(WorkSpecSection, {
+            nodeId: "local",
+            work,
+            artifacts: arts,
+            cwd: "/repo/metis",
+          }),
+        ),
+      );
+
+    await act(async () => {
+      root.render(renderWithArtifacts([rev1Art]));
+      await Promise.resolve();
+    });
+
+    // Expand full raw L3 for Rev 1
+    const expandRev1Btn = container.querySelector(
+      '[data-testid="work-spec-toggle-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(expandRev1Btn);
+    await act(async () => {
+      expandRev1Btn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(container.textContent?.includes("Full Spec Rev 1 Content"));
+    assert.deepEqual(readIds, ["art_spec_rev1"]);
+
+    // Same work.id & work.status ("shaping"), newer spec artifact arrives (DESC order: rev2 first)
+    await act(async () => {
+      root.render(renderWithArtifacts([rev2Art, rev1Art]));
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.textContent?.includes("Full Spec Rev 1 Content"),
+      false,
+      "stale Rev 1 raw markdown cache must be cleared when a newer spec artifact arrives",
+    );
+
+    const expandRev2Btn = container.querySelector(
+      '[data-testid="work-spec-toggle-btn"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(expandRev2Btn);
+    await act(async () => {
+      expandRev2Btn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(
+      container.textContent?.includes("Full Spec Rev 2 Content"),
+      "expanding raw spec after revision must fetch and display Rev 2 L3 markdown",
+    );
+    assert.deepEqual(readIds, ["art_spec_rev1", "art_spec_rev2"]);
+
+    // F-11 regression: same-millisecond DESC createdAt tie must preserve first-seen newest spec (index 0)
+    const { findPrimarySpecBriefArtifact } = await import(
+      "../renderer/components/WorkSharedSections.tsx"
+    );
+    const sameTs = "2026-12-29T02:00:00.000Z";
+    const tieNewer: WorkArtifactDto = {
+      ...rev2Art,
+      id: "art_spec_tie_newer",
+      title: "Newer Same-Ms Spec",
+      createdAt: sameTs,
+    };
+    const tieOlder: WorkArtifactDto = {
+      ...rev1Art,
+      id: "art_spec_tie_older",
+      title: "Older Same-Ms Spec",
+      createdAt: sameTs,
+    };
+    const picked = findPrimarySpecBriefArtifact([tieNewer, tieOlder]);
+    assert.equal(
+      picked?.artifact.id,
+      "art_spec_tie_newer",
+      "same-ms DESC tie must keep first-seen (newest) spec artifact",
+    );
   } finally {
     await act(async () => {
       root.unmount();

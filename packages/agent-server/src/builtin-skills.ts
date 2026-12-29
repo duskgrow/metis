@@ -54,7 +54,7 @@ const ROLES_AND_PERMISSIONS_REF = `# Roles & Permissions Reference
 | Archetype | Default Built-In Role | Typical Capabilities |
 | :--- | :--- | :--- |
 | \`orchestrator\` | \`orchestrator\` | End-to-end delivery, delegation, \`metis.config\`, \`work.*\` |
-| \`planner\` | \`planner\` | Architecture specs & plans (scoped \`fs.write\` to \`.metis/plans/**\`, \`docs/**\`) |
+| \`planner\` | \`planner\` | Architecture specs & plans (strictly read-only workspace; persists managed specs under METIS_HOME via \`work_signal\`) |
 | \`worker\` | \`worker\` | Scoped implementation & test execution (no nested delegation) |
 | \`explorer\` | \`explorer\` | Read-only codebase search & web research (\`onAsk: "deny"\`) |
 | \`reviewer\` | \`reviewer\` | Single-shot read-only adversarial audit (\`onAsk: "deny"\`) |

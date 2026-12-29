@@ -2543,6 +2543,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'work_delta',
       'review_feedback',
       'missing_outputs_nudge',
+      'shaping_contract_nudge',
       'integration_rebase',
       'in_place_attribution',
     ])
@@ -2553,6 +2554,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'unbound',
     ])
     assert.equal(parseWorkExecutionContextKind('REVIEW_FEEDBACK'), 'review_feedback')
+    assert.equal(parseWorkExecutionContextKind('SHAPING_CONTRACT_NUDGE'), 'shaping_contract_nudge')
     assert.equal(parseWorkExecutionContextKind('IN_PLACE_ATTRIBUTION'), 'in_place_attribution')
     assert.equal(parseWorkExecutionContextKind('invalid'), undefined)
     assert.equal(parseHostWorkContextDeliveryMode('pending_first_turn'), 'pending_first_turn')

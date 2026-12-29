@@ -61,6 +61,10 @@ import {
 } from "./artifacts-utils";
 import { MarkdownBody } from "./MarkdownBody";
 import {
+  PromoteArtifactPopover,
+  buildDefaultSessionArtifactPromotePath,
+} from "./PromoteArtifactPopover";
+import {
   SelectionPopover,
   type SelectionPopoverAction,
 } from "./SelectionPopover";
@@ -1781,6 +1785,29 @@ export function ArtifactsPane({
               <span>{allCollapsed ? "全部展开" : "全部折叠"}</span>
             </button>
           )}
+          {activeArtifact &&
+            (activeArtifact.kind === "markdown" ||
+              activeArtifact.kind === "text") &&
+            effectiveCwd &&
+            sessionId &&
+            effectiveNodeId && (
+              <PromoteArtifactPopover
+                nodeId={effectiveNodeId}
+                cwd={effectiveCwd}
+                workId={matchedSession?.workId}
+                sessionId={sessionId}
+                sessionArtifactId={activeArtifact.id}
+                defaultTargetPath={buildDefaultSessionArtifactPromotePath({
+                  relativePath: activeArtifact.relativePath,
+                  name: activeArtifact.name,
+                  kind: activeArtifact.kind,
+                })}
+                triggerClassName="artifacts-tool-btn"
+                disabled={hostOffline}
+                testId="artifact-action-promote"
+                onOpenFile={onOpenFile}
+              />
+            )}
           {onAddAttachment && activeArtifact && (
             <button
               type="button"

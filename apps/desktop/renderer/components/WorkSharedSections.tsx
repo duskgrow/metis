@@ -23,8 +23,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  isSpecBriefEnvelope,
   parseWorkArtifactL2Envelope,
   parseWorkAwaitingLandingTrait,
+  type SpecBriefL2Envelope,
   type WorkInPlaceDisputedFileDto,
 } from "@metis/protocol/work";
 import type {
@@ -55,6 +57,11 @@ import { useRegisterOverlay } from "../keyboard/context";
 import { DeliverablesCard } from "./DeliverablesCard";
 import { MarkdownBody } from "./MarkdownBody";
 import {
+  PromoteArtifactPopover,
+  buildDefaultWorkArtifactPromotePath,
+} from "./PromoteArtifactPopover";
+import {
+  SpecBriefView,
   WorkExpectedOutputsList,
   WorkStructuredBriefCard,
 } from "./WorkArtifactBriefCards";
@@ -816,7 +823,15 @@ export function resolveWorkStagePrimaryAction(
         kind: "approve",
         label: "确认通过",
         ...(inPlaceAwaiting
-          ? { statusBadge: { label: "审查已过 · 待确认提交", tone: "warn" as const } }
+          ? {
+              statusBadge: {
+                label:
+                  inPlaceAwaiting.autoPassedByReview === true
+                    ? "审查已过 · 待确认提交"
+                    : "原地改动 · 待确认提交",
+                tone: "warn" as const,
+              },
+            }
           : liveState === "awaiting_landing"
             ? { statusBadge: { label: "待主工作区落盘", tone: "warn" as const } }
             : liveState === "merge_conflict" || conflictInfo
@@ -3145,6 +3160,39 @@ const STAGE_REVERSE_ORDER: readonly ArtifactStageGroupKey[] = [
   UNLABELED_ARTIFACT_STAGE,
 ];
 
+export function findPrimarySpecBriefArtifact(
+  artifacts?: readonly WorkArtifactDto[] | null,
+): {
+  readonly artifact: WorkArtifactDto;
+  readonly envelope: SpecBriefL2Envelope;
+} | null {
+  if (!artifacts || artifacts.length === 0) return null;
+  let best: {
+    readonly artifact: WorkArtifactDto;
+    readonly envelope: SpecBriefL2Envelope;
+    readonly ts: number;
+  } | null = null;
+  for (const art of artifacts) {
+    if (art.kind !== "spec") continue;
+    if (art.freshness && art.freshness !== "fresh") continue;
+    const parsed = parseWorkArtifactL2Envelope(art.l2Detail);
+    if (!isSpecBriefEnvelope(parsed)) continue;
+    const ts = art.createdAt ? Date.parse(art.createdAt) : 0;
+    const safeTs = Number.isFinite(ts) ? ts : 0;
+    if (!best || safeTs > best.ts) {
+      best = { artifact: art, envelope: parsed, ts: safeTs };
+    }
+  }
+  return best ? { artifact: best.artifact, envelope: best.envelope } : null;
+}
+
+const PROMOTABLE_WORK_ARTIFACT_KINDS: ReadonlySet<WorkArtifactKind> = new Set([
+  "spec",
+  "decision",
+  "digest",
+  "note",
+]);
+
 export function WorkStageArtifactsSection({
   nodeId,
   work,
@@ -3164,6 +3212,13 @@ export function WorkStageArtifactsSection({
   const { bridge, snapshot } = useMetisBridge();
   const nodeRolesCatalog = snapshot?.rolesByNode?.[nodeId];
   const currentStage = resolveEffectiveMainlineStage(work, runsCount);
+  const projectedSpecArtifactId = useMemo(
+    () =>
+      isWorkSpecLocked(work)
+        ? null
+        : (findPrimarySpecBriefArtifact(artifacts)?.artifact.id ?? null),
+    [artifacts, work],
+  );
 
   const items = useMemo(
     () => normalizeArtifactsWithoutGuessing(artifacts, card?.l3?.artifactRefs),
@@ -3446,6 +3501,12 @@ export function WorkStageArtifactsSection({
                       const isLoadingArt = artifactLoadingId === art.id;
                       const cas = readData?.cas;
                       const structuredEnvelope = parseWorkArtifactL2Envelope(art.l2Detail);
+                      const isProjectedSpec =
+                        projectedSpecArtifactId !== null &&
+                        art.id === projectedSpecArtifactId;
+                      const canPromoteArtifact =
+                        PROMOTABLE_WORK_ARTIFACT_KINDS.has(art.kind) &&
+                        Boolean(effectiveCwd && nodeId);
                       const isBinaryOrMedia =
                         art.kind === "media" || cas?.encoding === "base64";
                       const safeImgUrl =
@@ -3481,6 +3542,15 @@ export function WorkStageArtifactsSection({
                               {WORK_ARTIFACT_KIND_LABEL[art.kind]}
                             </span>
                             <span className="wk-art-title">{art.title}</span>
+                            {isProjectedSpec && (
+                              <span
+                                className="wk-tag tone-muted"
+                                data-testid="work-artifact-projected-badge"
+                                title="该方案架构摘要已在上方「方案说明」区直接呈现"
+                              >
+                                已投影至方案说明
+                              </span>
+                            )}
                             {art.originRoleId && (
                               <span
                                 className="wk-tag tone-muted"
@@ -3496,7 +3566,7 @@ export function WorkStageArtifactsSection({
                             )}
                           </button>
 
-                          {structuredEnvelope && (
+                          {structuredEnvelope && !isProjectedSpec && (
                             <WorkStructuredBriefCard
                               envelope={structuredEnvelope}
                               rawExpanded={artOpen}
@@ -3559,18 +3629,38 @@ export function WorkStageArtifactsSection({
                                 </div>
                               )}
                               <div className="wk-art-provenance">
-                                <span>
-                                  产生阶段：
-                                  {formatArtifactStageGroupLabel(art.stageKey)}
-                                </span>
-                                {art.originRoleId && (
+                                <span className="wk-art-provenance-meta">
                                   <span>
-                                    · 来源：
-                                    {formatWorkRoleLabel(
-                                      art.originRoleId,
-                                      nodeRolesCatalog,
-                                    )}
+                                    产生阶段：
+                                    {formatArtifactStageGroupLabel(art.stageKey)}
                                   </span>
+                                  {art.originRoleId && (
+                                    <span>
+                                      · 来源：
+                                      {formatWorkRoleLabel(
+                                        art.originRoleId,
+                                        nodeRolesCatalog,
+                                      )}
+                                    </span>
+                                  )}
+                                </span>
+                                {canPromoteArtifact && (
+                                  <PromoteArtifactPopover
+                                    nodeId={nodeId}
+                                    cwd={effectiveCwd}
+                                    workId={work.id}
+                                    artifactId={art.id}
+                                    defaultTargetPath={buildDefaultWorkArtifactPromotePath(
+                                      {
+                                        kind: art.kind,
+                                        title: art.title,
+                                        id: art.id,
+                                      },
+                                    )}
+                                    placement="up"
+                                    testId={`work-artifact-promote-${art.id}`}
+                                    onOpenFile={onOpenFile}
+                                  />
                                 )}
                               </div>
                             </div>
@@ -3789,6 +3879,8 @@ export function WorkSubitemsSection({
 // ---------------------------------------------------------------------------
 
 export interface WorkSpecSectionProps {
+  readonly nodeId?: string;
+  readonly effectiveCwd?: string;
   readonly work: WorkRecordDto;
   readonly artifacts?: readonly WorkArtifactDto[];
   readonly fallbackProse?: string;
@@ -3801,6 +3893,8 @@ export interface WorkSpecSectionProps {
 }
 
 export function WorkSpecSection({
+  nodeId,
+  effectiveCwd,
   work,
   artifacts,
   fallbackProse = "",
@@ -3811,22 +3905,105 @@ export function WorkSpecSection({
   onOpenFile,
   resolveImageSrc,
 }: WorkSpecSectionProps) {
+  const { bridge } = useMetisBridge();
   const [expanded, setExpanded] = useState(work.status === "shaping");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [weaveRawOpen, setWeaveRawOpen] = useState(false);
+  const [weaveRawContent, setWeaveRawContent] = useState<string | null>(null);
+  const [weaveRawLoading, setWeaveRawLoading] = useState(false);
+  const [lockedBriefOpen, setLockedBriefOpen] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const primarySpecBrief = useMemo(
+    () => findPrimarySpecBriefArtifact(artifacts),
+    [artifacts],
+  );
+  const primarySpecArtifactId = primarySpecBrief?.artifact.id ?? null;
+  const primarySpecArtifactIdRef = useRef<string | null>(primarySpecArtifactId);
+  primarySpecArtifactIdRef.current = primarySpecArtifactId;
 
   useEffect(() => {
     setExpanded(work.status === "shaping");
     setEditing(false);
+    setWeaveRawOpen(false);
+    setWeaveRawContent(null);
+    setWeaveRawLoading(false);
+    setLockedBriefOpen(false);
   }, [work.id, work.status]);
+
+  useEffect(() => {
+    setWeaveRawOpen(false);
+    setWeaveRawContent(null);
+    setWeaveRawLoading(false);
+  }, [primarySpecArtifactId]);
 
   const prose = work.livingSpec?.trim() || fallbackProse.trim();
   const hasExpectedOutputs = Boolean(
     work.expectedOutputs && work.expectedOutputs.length > 0,
   );
   const locked = isWorkSpecLocked(work);
+  const useWeaveProjection = Boolean(primarySpecBrief && !locked);
 
-  if (!prose && !hasExpectedOutputs && !allowEdit) return null;
+  const handleToggleWeaveRaw = useCallback(async () => {
+    if (weaveRawOpen) {
+      setWeaveRawOpen(false);
+      return;
+    }
+    setWeaveRawOpen(true);
+    if (
+      weaveRawContent !== null ||
+      !primarySpecBrief ||
+      !nodeId ||
+      !bridge.readWorkArtifact
+    ) {
+      return;
+    }
+    const requestedArtifactId = primarySpecBrief.artifact.id;
+    setWeaveRawLoading(true);
+    try {
+      const res = await bridge.readWorkArtifact(nodeId, {
+        artifactId: requestedArtifactId,
+        layer: "l3",
+        maxBytes: 256 * 1024,
+      });
+      if (
+        !mountedRef.current ||
+        primarySpecArtifactIdRef.current !== requestedArtifactId
+      ) {
+        return;
+      }
+      if (res.ok && res.data?.cas?.content) {
+        setWeaveRawContent(res.data.cas.content);
+      }
+    } catch {
+      /* fallback to livingSpec prose */
+    } finally {
+      if (
+        mountedRef.current &&
+        primarySpecArtifactIdRef.current === requestedArtifactId
+      ) {
+        setWeaveRawLoading(false);
+      }
+    }
+  }, [
+    bridge,
+    nodeId,
+    primarySpecBrief,
+    weaveRawContent,
+    weaveRawOpen,
+  ]);
+
+  if (!prose && !primarySpecBrief && !hasExpectedOutputs && !allowEdit) {
+    return null;
+  }
 
   if (allowEdit && editing) {
     return (
@@ -3877,6 +4054,8 @@ export function WorkSpecSection({
     );
   }
 
+  const weaveMarkdown = weaveRawContent?.trim() || prose;
+
   return (
     <section
       className="wk-section"
@@ -3898,15 +4077,41 @@ export function WorkSpecSection({
           )}
         </span>
         <div className="wk-sec-head-right">
-          {prose && (
+          {useWeaveProjection ? (
             <button
               type="button"
               className="work-link-btn"
-              onClick={() => setExpanded((v) => !v)}
+              onClick={() => void handleToggleWeaveRaw()}
               data-testid="work-spec-toggle-btn"
             >
-              {expanded ? "收起" : "展开全文"}
+              {weaveRawOpen ? "收起原文" : "展开全文"}
             </button>
+          ) : (
+            prose && (
+              <button
+                type="button"
+                className="work-link-btn"
+                onClick={() => setExpanded((v) => !v)}
+                data-testid="work-spec-toggle-btn"
+              >
+                {expanded ? "收起" : "展开全文"}
+              </button>
+            )
+          )}
+          {primarySpecBrief && nodeId && effectiveCwd && (
+            <PromoteArtifactPopover
+              nodeId={nodeId}
+              cwd={effectiveCwd}
+              workId={work.id}
+              artifactId={primarySpecBrief.artifact.id}
+              defaultTargetPath={buildDefaultWorkArtifactPromotePath({
+                kind: "spec",
+                title: primarySpecBrief.artifact.title || work.title,
+                id: primarySpecBrief.artifact.id,
+              })}
+              testId="work-spec-promote-btn"
+              onOpenFile={onOpenFile}
+            />
           )}
           {allowEdit && locked && onUnlockSpec && (
             <button
@@ -3932,34 +4137,92 @@ export function WorkSpecSection({
               data-testid="work-home-edit-spec"
             >
               <Edit3 size={11} aria-hidden="true" />
-              <span>编辑</span>
+              <span>编辑说明</span>
             </button>
           )}
         </div>
       </div>
 
-      {!prose ? (
-        <div className="work-muted-hint">
-          还没有填写方案说明，点击右上角「编辑」补充目标与约束。
-        </div>
-      ) : expanded ? (
-        <div className="wk-spec-full" data-testid="work-spec-expanded">
-          <MarkdownBody
-            content={prose}
-            compact
+      {useWeaveProjection && primarySpecBrief ? (
+        <div className="wk-spec-weave" data-testid="work-spec-weave-brief">
+          <SpecBriefView
+            envelope={primarySpecBrief.envelope}
+            rawExpanded={weaveRawOpen}
+            onToggleRaw={() => void handleToggleWeaveRaw()}
             onOpenFile={onOpenFile}
-            resolveImageSrc={resolveImageSrc}
+            hideRawToggle
           />
+          {weaveRawOpen && (
+            <div className="wk-spec-full" data-testid="work-spec-expanded">
+              {weaveRawLoading && !weaveMarkdown ? (
+                <div className="work-muted-hint">正在读取完整规格原文…</div>
+              ) : weaveMarkdown ? (
+                <MarkdownBody
+                  content={weaveMarkdown}
+                  compact
+                  onOpenFile={onOpenFile}
+                  resolveImageSrc={resolveImageSrc}
+                />
+              ) : (
+                <div className="work-muted-hint">暂无额外规格原文</div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
-        <div className="wk-spec-clamped" data-testid="work-spec-clamped">
-          {prose
-            .replace(/^#+\s*/gm, "")
-            .replace(/^\s*[-*+]\s+/gm, "")
-            .replace(/[*_`~]+/g, "")
-            .replace(/\n+/g, " ")
-            .trim()}
-        </div>
+        <>
+          {!prose ? (
+            <div className="work-muted-hint">
+              还没有填写方案说明，点击右上角「编辑说明」补充目标与约束。
+            </div>
+          ) : expanded ? (
+            <div className="wk-spec-full" data-testid="work-spec-expanded">
+              <MarkdownBody
+                content={prose}
+                compact
+                onOpenFile={onOpenFile}
+                resolveImageSrc={resolveImageSrc}
+              />
+            </div>
+          ) : (
+            <div className="wk-spec-clamped" data-testid="work-spec-clamped">
+              {prose
+                .replace(/^#+\s*/gm, "")
+                .replace(/^\s*[-*+]\s+/gm, "")
+                .replace(/[*_`~]+/g, "")
+                .replace(/\n+/g, " ")
+                .trim()}
+            </div>
+          )}
+
+          {locked && primarySpecBrief && (
+            <div className="wk-spec-locked-brief-wrap">
+              <button
+                type="button"
+                className="work-link-btn"
+                aria-expanded={lockedBriefOpen}
+                onClick={() => setLockedBriefOpen((v) => !v)}
+                data-testid="work-spec-locked-brief-toggle"
+              >
+                {lockedBriefOpen ? (
+                  <ChevronDown size={11} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={11} aria-hidden="true" />
+                )}
+                <span>
+                  {lockedBriefOpen ? "收起架构摘要" : "展开架构摘要"}
+                </span>
+              </button>
+              {lockedBriefOpen && (
+                <SpecBriefView
+                  envelope={primarySpecBrief.envelope}
+                  hideRawToggle
+                  onOpenFile={onOpenFile}
+                />
+              )}
+            </div>
+          )}
+        </>
       )}
 
       {hasExpectedOutputs && work.expectedOutputs && (

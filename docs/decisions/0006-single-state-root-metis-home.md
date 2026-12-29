@@ -18,7 +18,7 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `tmp/`：隔离的私有运行时临时目录（启动前强制覆盖 `TMPDIR` / `TEMP` / `TMP`），其中 `tmp/terminal/` 按需懒创建并存放受管终端任务的完整输出日志（易失文件，随会话关闭或服务释放自动清理）；
 - `roles/`：用户自定义与覆写内置的声明式角色定义目录（Markdown + YAML frontmatter `MetisRoleSpec`）；
 - `sessions-meta.json`：跨引擎会话的被动角色、策略与父子委派谱系元数据（`roleId`、`onAsk`、`cwd`、`origin`（`'user' | 'subagent' | 'sidecar'`）、`parentSessionId`、`subagentMode`、`delegationDepth`、`workId` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
-- `artifacts/`：按需懒创建的会话级 `metis-file` 产物存储目录（按会话隔离为 `artifacts/<session-slug>/` 并维护 `manifest.json`，用于持久化跨引擎委派镜像产物与 Metis 托管产物文件；原子 `0600` 写入并强制 canonical 路径围栏，会话永久删除时自动清理）；
+- `artifacts/`：按需懒创建的会话级 `metis-file` 产物存储目录（按会话隔离为 `artifacts/<session-slug>/` 并维护 `manifest.json`，用于持久化跨引擎委派镜像产物、独立会话 `report_artifact` 直写及 Work 绑定双写镜像，以 `metis://session/artifacts/<slot>` 虚拟寻址；原子 `0600` 写入并强制 canonical 路径围栏，会话永久删除时自动清理，见 [ADR 0019](./0019-metis-home-virtual-artifacts-and-four-layer-deliverables.md)）；
 - `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）；
 - `workspace/`：全新环境的默认工作区目录（仅在工作区注册表与历史会话均为空时自动初始化，不迁改已有用户的历史工作区）；
 - `worktrees/`：Metis 托管创建的 Git Worktree 根目录（按仓库与分支目录隔离存放，独立维护各 Worktree 的工作目录与 `HEAD`）；
@@ -30,7 +30,7 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `hub/`：Metis Hub 持久状态目录（含 `0600` 权限的 `session-secret` 会话签名密钥与节点公钥固定记录，避免 Hub 重启导致已有客户端会话失效）；
 - `cache/sessions/`：Desktop 会话历史只读本地缓存（按哈希键隔离存储已提交消息前缀，受单主机条数与总容量上限约束，损坏时 fail-closed 自动清理）；
 - `drafts/`：Desktop 按 `(hostId, draftKey)` 持久化的未发送输入草稿（含正文、行内原子节点、附件元数据与 Diff 批注，受总条数与总容量上限约束并 fail-closed 校验），其中图片与二进制附件按 SHA-256 内容寻址去重外置存放在 `drafts/blobs/` 下；
-- `work/`：Metis Work OS 唯一持久化状态根（[ADR 0012](./0012-metis-work-os-kernel.md)、[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)、[ADR 0016](./0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)），包含 `ledger.sqlite`（SQLite Schema v4 + WAL + FTS5 trigram，含 1:N 执行租约表 `execution_leases`、多模态 `artifacts` 与正交隔离的 `sidecar_threads` / `sidecar_messages` 便签表）、`packs.json`（按需启停的内置能力包状态）、`artifacts/`（二进制安全内容寻址不可变制品仓 CAS）、`scratch/`（无工作区正式 Work Run 执行隔离目录）与 `sidecar/`；
+- `work/`：Metis Work OS 唯一持久化状态根（[ADR 0012](./0012-metis-work-os-kernel.md)、[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)、[ADR 0016](./0016-work-os-v2-autonomous-engine-and-macro-micro-workbench.md)、[ADR 0019](./0019-metis-home-virtual-artifacts-and-four-layer-deliverables.md)），包含 `ledger.sqlite`（SQLite Schema v4 + WAL + FTS5 trigram，含 1:N 执行租约表 `execution_leases`、多模态 `artifacts` 与正交隔离的 `sidecar_threads` / `sidecar_messages` 便签表）、`packs.json`（按需启停的内置能力包状态）、`artifacts/`（二进制安全内容寻址不可变制品仓 CAS，以 `metis://work/<workId>/artifact/<artId>` 虚拟寻址，严禁向用户仓库 `.metis/**` 写入过程文档）、`scratch/`（无工作区正式 Work Run 执行隔离目录）与 `sidecar/`；
 - `work/sidecar/`：`engine_reuse` 瞬态只读便签推理会话专属内部隔离目录（`0o700` 权限，[ADR 0015](./0015-metis-chief-v2-work-os-control-plane.md)），强制施加零工具只读硬沙箱、跳过项目 `.envrc`/`direnv` 且每轮推理结束物理销毁会话，严禁与无工作区正式 Work Run 使用的 `work/scratch/` 混用。
 
 开发与测试场景只需设置独立的 `METIS_HOME` 即可实现完全隔离，不读取也不污染用户的默认 `~/.metis`。

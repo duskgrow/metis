@@ -59,6 +59,81 @@ const MAX_FILE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 const MAX_RECALL_ARTIFACT_BYTES = 65_536
 const MAX_ARTIFACT_L2_DETAIL_BYTES = 32 * 1024
 const MAX_ARTIFACT_L1_SUMMARY_CHARS = 100
+const METIS_SESSION_ARTIFACTS_URI_PREFIX = 'metis://session/artifacts/'
+
+function normalizeLogicalArtifactSlot(raw: string): string {
+  let candidate = raw.trim().replace(/^["']+|["']+$/g, '')
+  if (candidate.startsWith(METIS_SESSION_ARTIFACTS_URI_PREFIX)) {
+    candidate = candidate.slice(METIS_SESSION_ARTIFACTS_URI_PREFIX.length)
+    const hashIdx = candidate.indexOf('#')
+    if (hashIdx >= 0) {
+      candidate = candidate.slice(0, hashIdx)
+    }
+    if (candidate.includes('%')) {
+      try {
+        candidate = decodeURIComponent(candidate)
+      } catch {
+        throw new WorkKernelError(
+          'ERR_WORKSPACE_PATH_ESCAPE',
+          `Invalid logical artifact slot '${raw}': malformed percent-encoding`,
+          { op: 'report_artifact', path: raw },
+        )
+      }
+    }
+  }
+  const cleaned = candidate
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/+$/, '')
+  if (
+    !cleaned ||
+    cleaned.length > 240 ||
+    /[\x00-\x1f\x7f]/.test(cleaned) ||
+    cleaned.startsWith('/') ||
+    /^[A-Za-z]:\//.test(cleaned) ||
+    cleaned.includes('://')
+  ) {
+    throw new WorkKernelError(
+      'ERR_WORKSPACE_PATH_ESCAPE',
+      `Invalid logical artifact slot '${raw}': expected a relative logical slot such as 'specs/<slug>.md'`,
+      {
+        op: 'report_artifact',
+        path: raw,
+        hint: 'Pass a relative logical slot such as "specs/<slug>.md" or "reports/<slug>.md" (never an absolute path or .metis/**).',
+      },
+    )
+  }
+  const segments = cleaned.split('/')
+  if (segments.length === 0 || segments.length > 10) {
+    throw new WorkKernelError(
+      'ERR_WORKSPACE_PATH_ESCAPE',
+      `Invalid logical artifact slot '${raw}': path depth out of bounds`,
+      { op: 'report_artifact', path: raw },
+    )
+  }
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.trim() !== seg) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `Invalid logical artifact slot '${raw}': path traversal or empty segment is forbidden`,
+        { op: 'report_artifact', path: raw },
+      )
+    }
+    if (seg.toLowerCase() === '.metis') {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `Forbidden workspace '.metis/**' path in report_artifact: '${raw}'. Use a logical slot such as 'specs/<slug>.md' instead.`,
+        {
+          op: 'report_artifact',
+          path: raw,
+          hint: 'Never reference repository .metis/** paths; pass a logical slot like "specs/<slug>.md" with inline content.',
+        },
+      )
+    }
+  }
+  return segments.join('/')
+}
 
 function normalizeArtifactL1Summary(raw: string, maxChars = MAX_ARTIFACT_L1_SUMMARY_CHARS): string {
   const collapsed = raw
@@ -1076,7 +1151,13 @@ export function createWorkMcpServer(
           }
         }
         if (layer === 'l3') {
-          const cas = kernel.readArtifactContent(id, { maxBytes: maxBytes ?? 16_384 })
+          const defaultMaxBytes = artifact.kind === 'spec' ? 32_768 : 16_384
+          const offset = asNonNegativeInt(args.offset ?? args.afterSeq, 'offset') ?? 0
+          const effectiveMaxBytes = Math.max(4, maxBytes ?? defaultMaxBytes)
+          const cas = kernel.readArtifactContent(id, {
+            maxBytes: effectiveMaxBytes,
+            offset,
+          })
           return { artifact, cas }
         }
         return { artifact }
@@ -1595,9 +1676,14 @@ export function createWorkMcpServer(
           )
         }
 
+        const logicalSlot =
+          !resolvedFromFile && content !== undefined && relPath !== undefined
+            ? normalizeLogicalArtifactSlot(relPath)
+            : undefined
+        const effectiveRelPath = logicalSlot ?? relPath
         const effectiveTitle =
           title ??
-          relPath ??
+          effectiveRelPath ??
           (summary ? truncateUtf8(summary, 80) : `${artifactKind} artifact`)
         const effectiveSummary = summary || effectiveTitle
         const normalizedL1Summary =
@@ -1608,22 +1694,48 @@ export function createWorkMcpServer(
         const mergedL2Detail: Record<string, unknown> = {
           ...(callerL2Detail ?? {}),
           ...(verdict ? { verdict } : {}),
-          ...(relPath ? { path: relPath } : {}),
+          ...(logicalSlot
+            ? { slot: logicalSlot, relativePath: logicalSlot, path: logicalSlot }
+            : relPath
+              ? { path: relPath }
+              : {}),
           summary: effectiveSummary,
         }
-        const effectiveSourceRef = sourceRef ?? (relPath ? `file:${relPath}` : undefined)
         const casContent = content ?? effectiveSummary
 
         return kernel.store.transaction(() => {
           let artifact: Artifact | undefined
+          let effectiveSourceRef: string | undefined =
+            sourceRef ?? (resolvedFromFile && relPath ? `file:${relPath}` : undefined)
+
           if (workId) {
             kernel.requireWork(workId)
             const contentHash = createHash('sha256').update(casContent, 'utf8').digest('hex')
+            if (effectiveSourceRef === undefined && logicalSlot === undefined && relPath) {
+              effectiveSourceRef = `file:${relPath}`
+            }
             const existing = effectiveSourceRef
               ? kernel.findArtifactBySourceRefAndHash(workId, effectiveSourceRef, contentHash)
               : null
             if (existing) {
               artifact = existing
+            } else if (effectiveSourceRef === undefined) {
+              const preGeneratedId = kernel.idGen.next('art') as ArtifactId
+              effectiveSourceRef = `metis://work/${workId}/artifact/${preGeneratedId}`
+              artifact = kernel.recordArtifact({
+                id: preGeneratedId,
+                workId,
+                runId: runId ?? boundRunId ?? undefined,
+                kind: artifactKind,
+                title: effectiveTitle,
+                content: casContent,
+                l1Summary: normalizedL1Summary,
+                l2Detail: mergedL2Detail,
+                originRoleId: effectiveRoleId,
+                mimeType: mimeType ?? 'text/markdown',
+                sourceRef: effectiveSourceRef,
+                actor,
+              })
             } else {
               artifact = kernel.recordArtifact({
                 workId,
@@ -1639,6 +1751,8 @@ export function createWorkMcpServer(
                 actor,
               })
             }
+          } else if (effectiveSourceRef === undefined && logicalSlot !== undefined) {
+            effectiveSourceRef = `${METIS_SESSION_ARTIFACTS_URI_PREFIX}${logicalSlot}`
           }
 
           const event = kernel.repo.appendEvent({
@@ -1653,7 +1767,7 @@ export function createWorkMcpServer(
               kind: artifactKind,
               artifactId: artifact?.id ?? null,
               title: effectiveTitle,
-              path: relPath ?? null,
+              path: effectiveRelPath ?? null,
               verdict: verdict ?? null,
               sourceRef: effectiveSourceRef ?? null,
             },
@@ -1680,15 +1794,15 @@ export function createWorkMcpServer(
             workId,
           })
         }
-        if (!policy.canMutate && currentWork.status !== 'shaping') {
+        if (!policy.canMutate && currentWork.status !== 'shaping' && currentWork.status !== 'ready') {
           throw new WorkKernelError(
             'ERR_CONFLICT',
-            `work_signal(update_spec) for role '${effectiveRoleId}' is only permitted while work status is 'shaping' (current: '${currentWork.status}')`,
+            `work_signal(update_spec) for role '${effectiveRoleId}' is only permitted while work status is 'shaping' or 'ready' (current: '${currentWork.status}')`,
             {
               op: 'update_spec',
               workId,
               status: currentWork.status,
-              hint: "Use work_signal(op='report_artifact', artifactKind='spec', ...) to propose spec revisions after shaping.",
+              hint: "Use work_signal(op='report_artifact', artifactKind='spec', ...) to propose spec revisions after execution starts.",
             },
           )
         }

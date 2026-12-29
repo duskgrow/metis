@@ -191,6 +191,81 @@ function isFreshPassingReviewArtifact(art: Artifact): boolean {
   return PASSING_REVIEW_VERDICTS.has(rawVerdict)
 }
 
+const AC_PREFIX_RE = /^\[?(AC-\d+)\]?(?:\s*[:：\-]|\s|$)/iu
+const FAILED_EVIDENCE_PREFIX_RE = /^(?:未通过|失败|failed\b)/iu
+
+interface ParsedReviewMatrixEntry {
+  readonly status: 'verified' | 'attention' | 'failed'
+  readonly evidence?: string
+}
+
+function extractAcIdPrefix(text: string): string | null {
+  const match = AC_PREFIX_RE.exec(text.trim())
+  return match?.[1] ? match[1].toUpperCase() : null
+}
+
+function normalizeCriterionMatchText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function buildReviewCriteriaMatrixLookup(reviewArt: Artifact | null): {
+  readonly byAcId: ReadonlyMap<string, ParsedReviewMatrixEntry>
+  readonly byText: ReadonlyMap<string, ParsedReviewMatrixEntry>
+} | null {
+  if (!reviewArt || reviewArt.kind !== 'review' || reviewArt.freshness !== 'fresh') {
+    return null
+  }
+  const rawMatrix = reviewArt.l2Detail.criteriaMatrix
+  if (!Array.isArray(rawMatrix) || rawMatrix.length === 0) {
+    return null
+  }
+  const byAcId = new Map<string, ParsedReviewMatrixEntry>()
+  const byText = new Map<string, ParsedReviewMatrixEntry>()
+
+  for (const rawItem of rawMatrix) {
+    if (!isPlainRecord(rawItem)) continue
+    if (typeof rawItem.kind === 'string' && rawItem.kind.trim().toLowerCase() === 'invariant') {
+      continue
+    }
+    const rawStatus =
+      typeof rawItem.status === 'string' ? rawItem.status.trim().toLowerCase() : ''
+    if (rawStatus !== 'verified' && rawStatus !== 'attention' && rawStatus !== 'failed') {
+      continue
+    }
+    const criterionText = typeof rawItem.criterion === 'string' ? rawItem.criterion.trim() : ''
+    const rawCriterionId =
+      typeof rawItem.criterionId === 'string' ? rawItem.criterionId.trim() : ''
+    if (!criterionText && !rawCriterionId) continue
+
+    const rawEvidence =
+      typeof rawItem.evidence === 'string' && rawItem.evidence.trim().length > 0
+        ? rawItem.evidence.trim()
+        : typeof rawItem.proofLocation === 'string' && rawItem.proofLocation.trim().length > 0
+          ? rawItem.proofLocation.trim()
+          : undefined
+
+    const entry: ParsedReviewMatrixEntry = {
+      status: rawStatus,
+      ...(rawEvidence !== undefined ? { evidence: rawEvidence } : {}),
+    }
+
+    const acFromId = rawCriterionId ? extractAcIdPrefix(rawCriterionId) : null
+    const acFromText = criterionText ? extractAcIdPrefix(criterionText) : null
+    const acId = acFromId ?? acFromText
+    if (acId && !byAcId.has(acId)) {
+      byAcId.set(acId, entry)
+    }
+    if (criterionText) {
+      const normText = normalizeCriterionMatchText(criterionText)
+      if (normText && !byText.has(normText)) {
+        byText.set(normText, entry)
+      }
+    }
+  }
+
+  return byAcId.size > 0 || byText.size > 0 ? { byAcId, byText } : null
+}
+
 /**
  * Derive honest, machine-backed acceptance checks for a Work without fabricating
  * verdicts or forcing manual checkboxing.
@@ -207,6 +282,7 @@ export function deriveWorkAcceptanceChecks(
   const latestFreshReview = findLatestFreshArtifactByKind(artifacts, 'review')
   const freshReview =
     latestFreshReview && isFreshPassingReviewArtifact(latestFreshReview) ? latestFreshReview : null
+  const reviewMatrixLookup = buildReviewCriteriaMatrixLookup(latestFreshReview)
 
   if (work.acceptance.length === 0) {
     return [...explicitMap.values()]
@@ -233,6 +309,45 @@ export function deriveWorkAcceptanceChecks(
         text: criterion,
         verdict: 'verified',
         evidence: '已随事项验收通过',
+      }
+    }
+
+    if (reviewMatrixLookup && latestFreshReview) {
+      const acId = extractAcIdPrefix(trimmed)
+      const matched =
+        (acId ? reviewMatrixLookup.byAcId.get(acId) : undefined) ??
+        reviewMatrixLookup.byText.get(normalizeCriterionMatchText(trimmed))
+      if (matched) {
+        if (matched.status === 'verified') {
+          return {
+            text: criterion,
+            verdict: 'verified',
+            evidence: matched.evidence ?? latestFreshReview.title,
+            artifactId: latestFreshReview.id,
+            verifiedBy: 'review',
+          }
+        }
+        if (matched.status === 'failed') {
+          const failureEvidence = matched.evidence
+            ? FAILED_EVIDENCE_PREFIX_RE.test(matched.evidence)
+              ? matched.evidence
+              : `未通过：${matched.evidence}`
+            : '审查未通过'
+          return {
+            text: criterion,
+            verdict: 'attention',
+            evidence: failureEvidence,
+            artifactId: latestFreshReview.id,
+            verifiedBy: 'review',
+          }
+        }
+        return {
+          text: criterion,
+          verdict: 'attention',
+          evidence: matched.evidence ?? '审查提示需关注',
+          artifactId: latestFreshReview.id,
+          verifiedBy: 'review',
+        }
       }
     }
 

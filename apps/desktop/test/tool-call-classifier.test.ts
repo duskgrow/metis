@@ -2247,3 +2247,18 @@ test("Review regressions: MCP incremental merge preserves >500-char args, stream
   assert.equal(extracted.tools[1]?.mcpServer, "foreign-mcp");
   assert.equal(extracted.tools[1]?.summary, "Foreign Ticket");
 });
+
+test("S4 path-utils recognizes metis:// virtual URIs in href and inline code while rejecting foreign schemes", async () => {
+  const { parseFileReferenceHref, parseInlineCodeFileRef } = await import(
+    "../renderer/bridge/path-utils.ts"
+  );
+  const workUri = "metis://work/wrk_0my60xhxb21c5f0457dd9/artifact/art_0my7il2u03faa136f99ed";
+  const sessionUri = "metis://session/artifacts/plans/s4-design.md";
+
+  assert.deepEqual(parseFileReferenceHref(workUri), { rawPath: workUri });
+  assert.deepEqual(parseFileReferenceHref(sessionUri), { rawPath: sessionUri });
+  assert.deepEqual(parseInlineCodeFileRef(workUri), { rawPath: workUri });
+  assert.deepEqual(parseInlineCodeFileRef(sessionUri), { rawPath: sessionUri });
+  assert.equal(parseFileReferenceHref("metis://invalid/path"), null);
+  assert.equal(parseInlineCodeFileRef("https://example.com/foo.md"), null);
+});

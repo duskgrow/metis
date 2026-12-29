@@ -828,6 +828,15 @@ describe('Stream B: Work OS Flow, Execution Context Injection, D2/D3 & Automated
       policyRegistry.bindSessionRole('sess_planner', { roleId: 'planner', workId: work.id, cwd: workspace })
       service.bindSession({ action: 'bind', sessionId: 'sess_planner', workId: work.id, mode: 'ask_only' })
 
+      const validSpecL2 = {
+        envelopeKind: 'spec_brief_v2',
+        goal: 'Design spec stored in CAS',
+        sizingTier: 'milestone',
+        affectedModules: ['docs'],
+        mermaidDiagram: 'flowchart TB\n  A["Design"] --> B["CAS"]',
+        keyDecisions: [{ topic: 'Storage', decision: 'CAS', tradeoff: 'Immutable' }],
+        invariants: ['Never write .metis/**'],
+      }
       const okFileRes = await service.callTool({ sessionId: 'sess_planner', cwd: workspace }, 'work_signal', {
         op: 'report_artifact',
         workId: work.id,
@@ -835,6 +844,7 @@ describe('Stream B: Work OS Flow, Execution Context Injection, D2/D3 & Automated
         title: 'Design Spec',
         path: 'docs/design.md',
         summary: 'Design spec stored in CAS',
+        l2: validSpecL2,
       })
       assert.equal(okFileRes.isError, false)
       const okArt = (okFileRes.result as { artifact?: { id: string; kind: string } }).artifact
@@ -850,6 +860,7 @@ describe('Stream B: Work OS Flow, Execution Context Injection, D2/D3 & Automated
         artifactKind: 'spec',
         title: 'Design Spec',
         path: 'docs/design.md',
+        l2: validSpecL2,
       })
       assert.equal(dupFileRes.isError, false)
 

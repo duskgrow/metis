@@ -452,6 +452,9 @@ importers:
       it-ws:
         specifier: 'catalog:'
         version: 6.1.5
+      pele:
+        specifier: 'catalog:'
+        version: 1.13.0
       ws:
         specifier: 'catalog:'
         version: 8.23.1

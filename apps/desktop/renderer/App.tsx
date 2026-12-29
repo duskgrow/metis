@@ -17,6 +17,7 @@ import {
   type GraphViewportMemory,
   type WorkbenchNavStop,
 } from "@metis/client-core";
+import { parseMetisArtifactUri } from "@metis/protocol/work";
 import { useMetisBridge } from "./bridge/context";
 import {
   composerDrafts,
@@ -59,6 +60,7 @@ import type {
   ThemePreference,
   WorkActionRequest,
   WorkActionResponse,
+  WorkArtifactId,
   WorkConflictResolution,
   WorkGlassBoxCardDto,
   WorkHandoffDispatchOptions,
@@ -427,6 +429,11 @@ function DesktopWorkspace({
     useState<FocusedDiffTarget | null>(null);
   const [focusedArtifactTarget, setFocusedArtifactTarget] =
     useState<FocusedArtifactTarget | null>(null);
+  const [focusedWorkArtifact, setFocusedWorkArtifact] = useState<{
+    readonly workId: WorkId;
+    readonly artifactId: WorkArtifactId;
+    readonly nonce: number;
+  } | null>(null);
   const [focusedMessageTarget, setFocusedMessageTarget] =
     useState<FocusedMessageTarget | null>(null);
   const [comments, setComments] = useState<InlineDiffComment[]>([]);
@@ -2133,6 +2140,48 @@ function DesktopWorkspace({
   }, [kb, setDiffOpenScoped]);
   const handleOpenReferencedFile = useCallback(
     (target: ParsedFileReference, options?: OpenFileReferenceOptions) => {
+      const parsedUri = parseMetisArtifactUri(target.rawPath);
+      if (parsedUri) {
+        jumpSeqRef.current += 1;
+        const nonce = jumpSeqRef.current;
+        if (parsedUri.kind === "work_artifact") {
+          setFocusedWorkArtifact({
+            workId: parsedUri.workId,
+            artifactId: parsedUri.artifactId,
+            nonce,
+          });
+          if (
+            canvasModeRef.current === "session" &&
+            activeSessionLinkedWork?.id === parsedUri.workId
+          ) {
+            openThreadWorkDock();
+          } else {
+            handleSelectWorkId(parsedUri.workId);
+          }
+          return;
+        }
+        const slot = parsedUri.slot;
+        const sessionArtifacts = activeSession?.artifacts ?? [];
+        const matched = sessionArtifacts.find(
+          (a) =>
+            a.relativePath === slot ||
+            a.relativePath.endsWith(`/${slot}`) ||
+            a.name === slot,
+        );
+        setFocusedArtifactTarget({
+          ...(matched ? { artifactId: matched.id } : {}),
+          relativePath: matched?.relativePath ?? slot,
+          nonce,
+        });
+        setInspectorTab("artifacts");
+        setCanvasMode("session");
+        setDiffOpenScoped(true);
+        if (activeSession?.id) {
+          bridge.markArtifactsRead?.(activeSession.id);
+        }
+        requestAnimationFrame(() => kb.focusRegion("inspector"));
+        return;
+      }
       jumpSeqRef.current += 1;
       setCanvasMode("session");
       setDiffOpenScoped(true);
@@ -2146,7 +2195,18 @@ function DesktopWorkspace({
         ),
       );
     },
-    [activeWorkspaceCwd, setDiffOpenScoped],
+    [
+      activeSession?.artifacts,
+      activeSession?.id,
+      activeSessionLinkedWork?.id,
+      activeWorkspaceCwd,
+      bridge,
+      handleSelectWorkId,
+      kb,
+      openThreadWorkDock,
+      setCanvasMode,
+      setDiffOpenScoped,
+    ],
   );
   const handleBrowseDirectory = useCallback(
     (dir: string) => {
@@ -3316,6 +3376,7 @@ function DesktopWorkspace({
                   onClearGraphHighlight={() => setGraphHighlightLabel(null)}
                   quickCaptureFocusNonce={quickCaptureFocusNonce}
                   externalRefreshNonce={workExternalRefreshNonce}
+                  focusedWorkArtifact={focusedWorkArtifact}
                   onSelectWorkId={handleSelectWorkId}
                   onBackFromWork={handleBackToOverview}
                   onFocusProjectInGraph={(projectKey) =>
@@ -3625,6 +3686,15 @@ function DesktopWorkspace({
                       })
                     }
                     onOpenFile={handleOpenReferencedFile}
+                    externalFocusedArtifact={
+                      focusedWorkArtifact &&
+                      focusedWorkArtifact.workId === activeSessionLinkedWork.id
+                        ? {
+                            artifactId: focusedWorkArtifact.artifactId,
+                            nonce: focusedWorkArtifact.nonce,
+                          }
+                        : null
+                    }
                   />
                 ) : null
               }

@@ -465,6 +465,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'work_delta',
   'review_feedback',
   'missing_outputs_nudge',
+  'shaping_contract_nudge',
   'integration_rebase',
   'in_place_attribution',
 ] as const

@@ -1196,6 +1196,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'work_delta',
   'review_feedback',
   'missing_outputs_nudge',
+  'shaping_contract_nudge',
   'integration_rebase',
   'in_place_attribution',
 ] as const
@@ -1241,6 +1242,8 @@ export interface CompileSessionWorkContextOptions {
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
   readonly missingOutputs?: readonly string[]
+  readonly shapingViolations?: readonly string[]
+  readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
   readonly maxBytes?: number
   readonly workspacePathOverride?: string | null
 }
@@ -1316,6 +1319,20 @@ function buildStageDirective(
     return 'Required expectedOutputs are still missing. Produce and verify all missing deliverables, then call work_signal(op="stage_ready", targetStage="review").'
   }
 
+  if (kind === 'shaping_contract_nudge') {
+    const violations = (opts.shapingViolations ?? [])
+      .map((v) => collapseWhitespace(v))
+      .filter((v) => v.length > 0)
+    const violationHint =
+      violations.length > 0
+        ? ` (${truncateUtf8(violations.join('; '), 120)})`
+        : ''
+    if (opts.shapingNudgeMode === 'mermaid_repair') {
+      return `Conversational Mermaid syntax check failed${violationHint}. Fix the Mermaid diagram syntax (no HTML tags like <br>, valid Mermaid header/edges), re-output the corrected diagram cleanly, and pause for human confirmation via work_signal(op="needs_input", summary=...) — DO NOT call work_signal(op="stage_ready", targetStage="ready") until the user confirms.`
+    }
+    return `Shaping contract pre-gate failed${violationHint}. Fix all violations and re-submit via work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}) + work_signal(op="update_spec", ...), then call work_signal(op="stage_ready", targetStage="ready").`
+  }
+
   if (kind === 'integration_rebase') {
     const rb = opts.integrationRebase
     const attemptLabel = rb ? `${rb.attempt}/${rb.maxAttempts}` : '1/2'
@@ -1326,14 +1343,14 @@ function buildStageDirective(
   if (kind === 'in_place_attribution') {
     const attr = opts.inPlaceAttribution
     const attemptLabel = attr ? `${attr.attempt}/${attr.maxAttempts}` : '1/1'
-    return `In-place attribution & cleanup round ${attemptLabel}: inspect git status/diff for the listed dirty files, delete any temporary debug/scratch files YOU created (NEVER delete or revert files belonging to the human or concurrent peer works), report ALL real deliverable file paths for this work via work_signal(op="report_artifact", artifactKind="proof", title="Delivery Brief", l2={envelopeKind:"delivery_brief_v1", cohorts:[{title,intent,paths:[...]}], verifications:[...]}), then call work_signal(op="stage_ready", targetStage="review").`
+    return `In-place attribution & cleanup round ${attemptLabel}: inspect git status/diff for the listed dirty files, delete any temporary debug/scratch files YOU created (NEVER delete or revert files belonging to the human or concurrent peer works), report ALL real deliverable file paths for this work via work_signal(op="report_artifact", artifactKind="proof", title="Delivery Brief", l2={envelopeKind:"delivery_brief_v2", cohorts:[{title,intent,paths:[...]}], verifications:[...]}), then call work_signal(op="stage_ready", targetStage="review").`
   }
 
   let baseDirective: string
   switch (work.status) {
     case 'shaping':
       baseDirective = isPlanner
-        ? 'Clarify requirements and design, persist spec via work_signal(op="update_spec") and report_artifact(artifactKind="spec", path=...), then call work_signal(op="stage_ready", targetStage="ready").'
+        ? 'Clarify requirements and design, persist spec via work_signal(op="update_spec") and work_signal(op="report_artifact", artifactKind="spec", path="specs/<slug>.md", content=..., l2={envelopeKind:"spec_brief_v2",...}), then call work_signal(op="stage_ready", targetStage="ready").'
         : 'Work is in shaping: clarify scope, acceptance criteria, and deliverables before implementation.'
       break
     case 'ready':
@@ -1351,7 +1368,7 @@ function buildStageDirective(
       break
     case 'review':
       baseDirective = isReviewer
-        ? 'Blind independent read-only audit (author handoff prose stripped): verify strictly against acceptance criteria, spec invariants, attributed diff, and real test proofs, then call work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=..., l2={envelopeKind:"review_brief_v1",...}).'
+        ? 'Blind independent read-only audit (author handoff prose stripped): verify strictly against acceptance criteria, spec invariants, attributed diff, and real test proofs, then call work_signal(op="report_artifact", artifactKind="review", verdict="approved"|"changes_requested"|"ambiguous", summary=..., l2={envelopeKind:"review_brief_v2",...}).'
         : 'Work is currently under review; inspect review artifacts or await verdict.'
       break
     case 'blocked':
@@ -1372,6 +1389,128 @@ function buildStageDirective(
   }
 
   return fullDirective
+}
+
+interface ExtractedExecutionContractSlice {
+  readonly id: string
+  readonly paths: readonly string[]
+  readonly intent: string
+}
+
+interface ExtractedExecutionContract {
+  readonly invariants: readonly string[]
+  readonly slices: readonly ExtractedExecutionContractSlice[]
+  readonly catastropheTriggers: readonly string[]
+}
+
+function readCleanContractStrings(raw: unknown, maxItems: number): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = collapseWhitespace(item)
+    if (clean.length > 0) {
+      out.push(clean)
+      if (out.length >= maxItems) break
+    }
+  }
+  return out
+}
+
+function extractExecutionContractFromSpec(
+  artifact: Artifact | null,
+): ExtractedExecutionContract | null {
+  if (
+    !artifact ||
+    artifact.kind !== 'spec' ||
+    !artifact.l2Detail ||
+    typeof artifact.l2Detail !== 'object' ||
+    Array.isArray(artifact.l2Detail)
+  ) {
+    return null
+  }
+  const rec = artifact.l2Detail as Record<string, unknown>
+  const invariants = readCleanContractStrings(rec.invariants, 8)
+  const catastropheTriggers = readCleanContractStrings(rec.catastropheTriggers, 6)
+  const slices: ExtractedExecutionContractSlice[] = []
+  if (Array.isArray(rec.slices)) {
+    for (const rawSlice of rec.slices) {
+      if (!rawSlice || typeof rawSlice !== 'object' || Array.isArray(rawSlice)) continue
+      const sRec = rawSlice as Record<string, unknown>
+      const id = typeof sRec.id === 'string' ? collapseWhitespace(sRec.id) : ''
+      const title = typeof sRec.title === 'string' ? collapseWhitespace(sRec.title) : ''
+      const intent = typeof sRec.intent === 'string' ? collapseWhitespace(sRec.intent) : ''
+      const paths = readCleanContractStrings(sRec.paths, 6)
+      if (!id && !title && !intent) continue
+      slices.push({
+        id: id || `S${slices.length + 1}`,
+        paths,
+        intent: intent || title,
+      })
+      if (slices.length >= 8) break
+    }
+  }
+  if (invariants.length === 0 && slices.length === 0 && catastropheTriggers.length === 0) {
+    return null
+  }
+  return { invariants, slices, catastropheTriggers }
+}
+
+function formatExecutionContractBody(
+  contract: ExtractedExecutionContract,
+  blindReviewerMode: boolean,
+  bodyBudget: number,
+): string {
+  if (blindReviewerMode) {
+    if (contract.invariants.length === 0) return ''
+    const lines = contract.invariants.map((inv) => `- ${truncateUtf8(inv, 140)}`)
+    return truncateUtf8(`invariants:\n${lines.join('\n')}`, bodyBudget)
+  }
+
+  const blocks: Array<{ readonly key: string; readonly full: string; readonly minReserve: number }> = []
+  if (contract.invariants.length > 0) {
+    blocks.push({
+      key: 'invariants',
+      full: `invariants: ${contract.invariants.map((v) => truncateUtf8(v, 96)).join(' ; ')}`,
+      minReserve: 180,
+    })
+  }
+  if (contract.slices.length > 0) {
+    const sliceText = contract.slices
+      .map((s) => {
+        const pathLabel = s.paths.length > 0 ? ` [${s.paths.slice(0, 3).join(', ')}]` : ''
+        return `- ${s.id}${pathLabel}: ${truncateUtf8(s.intent, 84)}`
+      })
+      .join('\n')
+    blocks.push({
+      key: 'slices',
+      full: `slices:\n${sliceText}`,
+      minReserve: 240,
+    })
+  }
+  if (contract.catastropheTriggers.length > 0) {
+    blocks.push({
+      key: 'catastropheTriggers',
+      full: `catastropheTriggers: ${contract.catastropheTriggers.map((c) => truncateUtf8(c, 96)).join(' ; ')}`,
+      minReserve: 120,
+    })
+  }
+  if (blocks.length === 0) return ''
+
+  const joined = blocks.map((b) => b.full).join('\n')
+  if (Buffer.byteLength(joined, 'utf8') <= bodyBudget) {
+    return joined
+  }
+
+  // Balanced per-category fitting so invariants, slices, and catastropheTriggers never starve one another
+  const sepBytes = Math.max(0, blocks.length - 1)
+  const usableBudget = Math.max(64, bodyBudget - sepBytes)
+  const totalReserve = blocks.reduce((acc, b) => acc + b.minReserve, 0)
+  const fittedBlocks = blocks.map((b) => {
+    const share = Math.max(48, Math.floor((usableBudget * b.minReserve) / totalReserve))
+    return truncateUtf8(b.full, share)
+  })
+  return truncateUtf8(fittedBlocks.join('\n'), bodyBudget)
 }
 
 function formatAcceptanceLines(work: Work): string[] {
@@ -1447,12 +1586,26 @@ export function compileSessionWorkContext(
     repo.listArtifacts({ workId: work.id, kinds: ['spec'], freshness: 'fresh', limit: 1 })[0] ??
     null
 
-  // 2. LIVING_SPEC (compact human summary <= 1,200 B + explicit L3 spec artifact pointer)
+  // 1b. Tangle [EXECUTION_CONTRACT] compiled from latest fresh spec L2 (invariants/slices/catastropheTriggers)
+  const executionContractBudget = kind === 'work_delta' ? 360 : 680
+  const extractedContract = extractExecutionContractFromSpec(latestSpecArtifact)
+  const executionContractBody = extractedContract
+    ? formatExecutionContractBody(
+        extractedContract,
+        blindReviewerMode,
+        executionContractBudget - Buffer.byteLength('[EXECUTION_CONTRACT]\n', 'utf8') - 2,
+      )
+    : ''
+  const hasExecutionContract = executionContractBody.trim().length > 0
+
+  // 2. LIVING_SPEC (compact human summary <= 1,200 B, or slimmed <= 720 B when [EXECUTION_CONTRACT] is emitted)
   const rawSpec = work.livingSpec.trim().length > 0 ? work.livingSpec.trim() : work.summary.trim()
-  const specBudget = kind === 'work_delta' ? 420 : 1_200
+  const specBudget = kind === 'work_delta' ? 420 : hasExecutionContract ? 720 : 1_200
   const specBodyMaxBytes = specBudget - Buffer.byteLength('[LIVING_SPEC]\n', 'utf8') - 2
   const specPointerLine = latestSpecArtifact
-    ? `L3 spec: work_recall(op="artifact", targetId="${latestSpecArtifact.id}", layer="l3")`
+    ? hasExecutionContract
+      ? `L3 spec: work_recall(op="artifact", targetId="${latestSpecArtifact.id}", layer="l3", maxBytes=32768)`
+      : `L3 spec: work_recall(op="artifact", targetId="${latestSpecArtifact.id}", layer="l3")`
     : ''
   const pointerReserve = specPointerLine ? Buffer.byteLength(specPointerLine, 'utf8') + 2 : 0
   const effectiveSpecCap = Math.max(96, specBodyMaxBytes - pointerReserve)
@@ -1494,6 +1647,19 @@ export function compileSessionWorkContext(
     missingOutputLines.push(
       `missingOutputs: ${opts.missingOutputs.map((m) => truncateUtf8(collapseWhitespace(m), 80)).join(' ; ')}`,
     )
+  }
+  const shapingViolationLines: string[] = []
+  if (
+    kind === 'shaping_contract_nudge' &&
+    opts.shapingViolations &&
+    opts.shapingViolations.length > 0
+  ) {
+    for (const violation of opts.shapingViolations.slice(0, 8)) {
+      const clean = collapseWhitespace(violation)
+      if (clean.length > 0) {
+        shapingViolationLines.push(`* ${truncateUtf8(clean, 140)}`)
+      }
+    }
   }
   const reviewFeedbackLines: string[] = []
   if (opts.reviewFeedback) {
@@ -1636,6 +1802,16 @@ export function compileSessionWorkContext(
           },
         ]
       : []),
+    ...(shapingViolationLines.length > 0
+      ? [
+          {
+            heading: 'SHAPING_VIOLATIONS',
+            body: shapingViolationLines.join('\n'),
+            maxBytes: 560,
+            essential: true,
+          },
+        ]
+      : []),
     ...(integrationRebaseLines.length > 0
       ? [
           {
@@ -1652,6 +1828,16 @@ export function compileSessionWorkContext(
             heading: 'IN_PLACE_ATTRIBUTION',
             body: inPlaceAttributionLines.join('\n'),
             maxBytes: 680,
+            essential: true,
+          },
+        ]
+      : []),
+    ...(hasExecutionContract
+      ? [
+          {
+            heading: 'EXECUTION_CONTRACT',
+            body: executionContractBody,
+            maxBytes: executionContractBudget,
             essential: true,
           },
         ]

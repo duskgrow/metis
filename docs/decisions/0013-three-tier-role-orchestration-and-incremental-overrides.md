@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 跨任务控制面** | **`chief`** | **工作幕僚** | Work OS 常驻 Super-Agent（Desktop 控制室 CoPilotDock 称「全局幕僚 / 空间幕僚」）：面向人类收口目标、维护 Work 账本、签发 Mandate、守护注意力防火墙（静默推进，仅在需拍板/待验收/卡死时升级）；**严格只读代码区，绝不写代码或跑终端命令**；标记 `delegatable: false` 防止下层倒挂调用。 | `allow: ['explorer', 'planner', 'orchestrator']`，`maxDepth: 2` |
 | **L2 任务负责层（默认）** | **`orchestrator`** | **任务编排** | 普通对话的默认角色（`isDefault: true`，`DEFAULT_ROLE_ID = 'orchestrator'`），亦承接 `chief` 派发的工程类 Work 端到端交付：执行 Intent Gate，单点小改直接完成，复杂/多模块任务按 6 段契约调度 `explorer` / `worker` / `reviewer` 及自定义专员，独占 `metis.config`。 | `allow: ['*']`（动态排除 `delegatable: false`），`maxDepth: 2` |
-| **L2 任务负责层（规划）** | **`planner`** | **架构规划** | 战略规划与架构设计角色：**绝不修改业务源码或执行命令**，仅可写入 `.metis/plans/**` 与 `docs/**`；执行「意图判别 → 阻断歧义澄清 → `explorer` 事实核查 → 落盘方案 → `reviewer` 独立评审 → 停止交接」。 | `allow: ['explorer', 'reviewer']`，`maxDepth: 1` |
+| **L2 任务负责层（规划）** | **`planner`** | **架构规划** | 战略规划与架构设计角色：**绝不修改业务源码或执行命令**（后续 [ADR 0019](./0019-metis-home-virtual-artifacts-and-four-layer-deliverables.md) 进一步收回其工作区写权，改为严格只读并通过 `work_signal(report_artifact)` 写入 `$METIS_HOME` 托管虚拟槽位，由人类按需显式沉淀至仓库 `docs/`）；执行「意图判别 → 阻断歧义澄清 → `explorer` 事实核查 → 托管落盘方案 → 停止交接」。 | `allow: ['explorer']`，`maxDepth: 1` |
 | **L3 叶子专员（探索）** | **`explorer`** | **探索调研员** | 严格只读代码库与文档快速侦察员（`onAsk: 'deny'`），并行搜读并返回带 `file:line` 证据的结构化结论。 | `allow: []`，`maxDepth: 0` |
 | **L3 叶子专员（执行）** | **`worker`** | **执行子代理** | 专注单目标契约内代码实现、重构与真实命令验证的独立执行手，严禁越界重构与递归委派，遇阻塞即带证据停机上报。 | `allow: []`，`maxDepth: 0` |
 | **L3 叶子专员（审查）** | **`reviewer`** | **对抗审查顾问** | 单轮新鲜视角只读对抗审查与架构顾问（`interaction: 'one_shot'`、`onAsk: 'deny'`），Default-FAIL 立场，只报告有证据的 `Critical / Major / Minor` 缺陷与手术式修复建议，不改码不追问。 | `allow: []`，`maxDepth: 0` |

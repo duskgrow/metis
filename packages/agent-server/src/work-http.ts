@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
@@ -32,8 +42,13 @@ import {
   WORK_WORKSPACE_DRIVER_KINDS,
   PROMPT_IMAGE_ATTACHMENT_LIMITS,
   formatExecutionContextEnvelope,
+  formatSessionArtifactUri,
+  formatWorkArtifactUri,
+  isForbiddenWorkspaceMetisPath,
   isTerminalWorkStatus,
+  normalizeMetisLogicalSlot,
   parseCapabilityPackId,
+  parseMetisArtifactUri,
   parseMetisPromptImageAttachments,
   parseWorkActionType,
   parseWorkArtifactKind,
@@ -67,6 +82,7 @@ import {
   type HostSessionWorkContextMeta,
   type HostSessionsListResponse,
   type MetisPromptImageAttachment,
+  type MetisSessionArtifact,
   type SidecarAskRequest,
   type SidecarAskResponse,
   type SidecarCancelRequest,
@@ -234,7 +250,12 @@ import type {
   DelegationChildLifecycleEvent,
   DelegationWorkBinderLike,
 } from './metis-delegation-service.ts'
-import type { MetisFileArtifactStore } from './metis-file-artifact-store.ts'
+import {
+  MetisFileArtifactStoreError,
+  validateWorkspaceOutputPath,
+  type MetisFileArtifactStore,
+} from './metis-file-artifact-store.ts'
+import { validateDeliverableCompliance } from './artifact-compliance.ts'
 import { resolveCanonicalPath } from './permission-policy.ts'
 import { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
@@ -344,6 +365,7 @@ export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
     sessionId: string,
     input: HostSystemExecutionTurnInput,
   ): Promise<unknown>
+  emitArtifactUpdate?(sessionId: string, artifacts: readonly MetisSessionArtifact[]): void
 }
 
 export type MetisWorkWorkspaceGitServiceLike = WorkLeaseGitServiceLike
@@ -2573,7 +2595,18 @@ export class MetisWorkService {
         {
           op: 'report_artifact',
           path: relPath,
-          hint: 'Pass a workspace-relative path (e.g. ".metis/plans/spec.md") without ".." or absolute roots.',
+          hint: 'Pass a logical artifact slot (e.g. "specs/<slug>.md") or a clean workspace-relative path without ".." or absolute roots.',
+        },
+      )
+    }
+    if (isForbiddenWorkspaceMetisPath(trimmed)) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `report_artifact forbids workspace .metis path "${relPath}"`,
+        {
+          op: 'report_artifact',
+          path: relPath,
+          hint: 'Never write .metis/** into the workspace; pass inline "content" with a logical slot path such as "specs/<slug>.md" so Metis persists it under METIS_HOME.',
         },
       )
     }
@@ -2930,6 +2963,8 @@ export class MetisWorkService {
           !input.integrationRebase &&
           !input.inPlaceAttribution &&
           !input.missingOutputs &&
+          !input.shapingViolations &&
+          !input.shapingNudgeMode &&
           !input.transitionReason
             ? canonicalSnapshot
             : compileSessionWorkContext(kernel.repo, work.id, {
@@ -2944,6 +2979,8 @@ export class MetisWorkService {
                 ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
                 ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
                 ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
+                ...(input.shapingViolations ? { shapingViolations: input.shapingViolations } : {}),
+                ...(input.shapingNudgeMode ? { shapingNudgeMode: input.shapingNudgeMode } : {}),
               })
 
         const wireText = formatExecutionContextEnvelope({
@@ -2988,6 +3025,21 @@ export class MetisWorkService {
               ? `请补齐预期产出：${input.missingOutputs.join('、').slice(0, 160)}`
               : '请补齐预期产出后再提交验收'
           notice = { label: '产出补齐', detail, kind: 'missing_outputs_nudge' }
+        } else if (effectiveKind === 'shaping_contract_nudge') {
+          const isMermaidRepair = input.shapingNudgeMode === 'mermaid_repair'
+          const detail =
+            input.shapingViolations && input.shapingViolations.length > 0
+              ? isMermaidRepair
+                ? `图表语法自愈：${input.shapingViolations[0]!.slice(0, 160)}`
+                : `立项预检修复：${input.shapingViolations[0]!.slice(0, 160)}`
+              : isMermaidRepair
+                ? '检测到 Mermaid 图表语法问题，正在自动修复后等待确认'
+                : '请补齐立项架构图、契约与验收标准后再提交就绪'
+          notice = {
+            label: isMermaidRepair ? '图表自愈' : '立项预检',
+            detail,
+            kind: 'shaping_contract_nudge',
+          }
         } else if (effectiveKind === 'integration_rebase') {
           const rb = input.integrationRebase
           const attemptText = rb ? ` (${rb.attempt}/${rb.maxAttempts})` : ''
@@ -3029,6 +3081,92 @@ export class MetisWorkService {
     }
   }
 
+  private buildDefaultArtifactSlot(
+    artifactKind: WorkArtifactKind,
+    label: string | undefined,
+  ): string {
+    const folderByKind: Readonly<Record<WorkArtifactKind, string>> = {
+      spec: 'specs',
+      digest: 'digests',
+      proof: 'deliveries',
+      diff: 'deliveries',
+      review: 'reviews',
+      decision: 'decisions',
+      lesson: 'lessons',
+      note: 'notes',
+      media: 'media',
+    }
+    const folder = folderByKind[artifactKind] ?? 'notes'
+    const slug = (label ?? '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64)
+    const fileName = slug ? `${slug}.md` : `${artifactKind}-${Date.now().toString(36)}.md`
+    return `${folder}/${fileName}`
+  }
+
+  private resolveManagedArtifactSlot(
+    rawPath: string | undefined,
+    artifactKind: WorkArtifactKind,
+    fallbackLabel: string | undefined,
+  ): string | null {
+    if (rawPath && rawPath.trim().length > 0) {
+      const trimmed = rawPath.trim()
+      const parsedUri = parseMetisArtifactUri(trimmed)
+      if (parsedUri?.kind === 'session_artifact') {
+        return parsedUri.slot
+      }
+      if (parsedUri?.kind === 'work_artifact') {
+        return this.buildDefaultArtifactSlot(artifactKind, fallbackLabel)
+      }
+      return normalizeMetisLogicalSlot(trimmed)
+    }
+    return this.buildDefaultArtifactSlot(artifactKind, fallbackLabel)
+  }
+
+  private async notifySessionArtifactUpdate(sessionId: string): Promise<void> {
+    if (
+      !sessionId ||
+      sessionId === 'unknown' ||
+      !this.options.fileArtifactStore ||
+      typeof this.options.hostRuntime?.emitArtifactUpdate !== 'function'
+    ) {
+      return
+    }
+    const updated = await this.options.fileArtifactStore.listArtifacts(sessionId).catch(() => null)
+    if (updated) {
+      this.options.hostRuntime.emitArtifactUpdate(sessionId, updated)
+    }
+  }
+
+  private async readSessionManagedArtifactFile(
+    sessionId: string,
+    relPath: string,
+  ): Promise<ResolvedArtifactFilePayload | null> {
+    if (!this.options.fileArtifactStore || !sessionId || sessionId === 'unknown') {
+      return null
+    }
+    const trimmed = relPath.trim()
+    const parsedUri = parseMetisArtifactUri(trimmed)
+    const candidateSlot =
+      parsedUri?.kind === 'session_artifact'
+        ? parsedUri.slot
+        : !trimmed.startsWith('metis://')
+          ? normalizeMetisLogicalSlot(trimmed)
+          : null
+    if (!candidateSlot) return null
+    const read = await this.options.fileArtifactStore
+      .readArtifact(sessionId, { relativePath: candidateSlot })
+      .catch(() => null)
+    if (!read || read.encoding === 'base64') return null
+    return {
+      content: read.content,
+      sourceRef: formatSessionArtifactUri(candidateSlot),
+      mimeType: read.artifact.mimeType,
+    }
+  }
+
   /**
    * Unified in-process / InternalCapabilityBridge Work tool execution entrypoint.
    * Used by both DSH native tools (`@metis/agent-base`) and ACP `metis-work` shim.
@@ -3047,6 +3185,166 @@ export class MetisWorkService {
           error: 'Sidecar sessions operate in strict zero-tool read-only mode',
           code: 'PERMISSION_DENIED',
         },
+      }
+    }
+
+    const rawOpPre = typeof args.op === 'string' ? args.op.trim().toLowerCase() : ''
+    const requestedWorkIdPre = optStr(args.workId) as WorkId | undefined
+    const rawPayloadPre = isRecord(args.payload) ? args.payload : {}
+
+    // Standalone (unbound) session `work_signal(op="report_artifact")`:
+    // Persist directly into `$METIS_HOME/artifacts/<safeSessionSlug>/` WITHOUT cold-opening SQLite!
+    if (
+      tool === 'work_signal' &&
+      rawOpPre === 'report_artifact' &&
+      !binding?.workId &&
+      !requestedWorkIdPre
+    ) {
+      let existingSubWorkId: KernelWorkId | undefined
+      if (this.getKernelIfOpen() || existsSync(join(this.dataDir, 'ledger.sqlite'))) {
+        const subPre = this.ensureOpen().kernel.getSubscription(METIS_SESSION_CHANNEL_ID, sessionId)
+        if (subPre && subPre.active) {
+          existingSubWorkId = subPre.workId
+        }
+      }
+      if (!existingSubWorkId) {
+        const effectiveRoleId =
+          binding?.roleId ?? this.dispatchedRoleBySessionId.get(sessionId)
+        const policy = this.resolveWorkToolPolicyForSession(sessionId, binding, effectiveRoleId)
+        const rawKind = optStr(
+          args.artifactKind ?? args.kind ?? rawPayloadPre.artifactKind ?? rawPayloadPre.kind,
+        )
+        const artifactKind = (rawKind ? parseWorkArtifactKind(rawKind) : 'note') as
+          | WorkArtifactKind
+          | undefined
+        if (!artifactKind) {
+          return {
+            isError: true,
+            result: {
+              error: `Invalid artifactKind '${String(rawKind)}'. Allowed: ${WORK_ARTIFACT_KINDS.join(', ')}`,
+              code: 'ERR_INVALID_INPUT',
+              op: 'report_artifact',
+            },
+          }
+        }
+        if (
+          !policy.canSignal ||
+          !policy.signalOps.includes('report_artifact') ||
+          !policy.artifactKinds.includes(artifactKind)
+        ) {
+          return {
+            isError: true,
+            result: {
+              error: `ERR_FORBIDDEN_IN_ASK_MODE: work_signal(report_artifact, ${artifactKind}) is not permitted for role '${effectiveRoleId ?? policy.profileId ?? 'unknown'}'`,
+              code: 'ERR_FORBIDDEN_IN_ASK_MODE',
+              op: 'report_artifact',
+            },
+          }
+        }
+
+        const content =
+          typeof args.content === 'string'
+            ? args.content
+            : typeof rawPayloadPre.content === 'string'
+              ? rawPayloadPre.content
+              : undefined
+        const title = optStr(args.title ?? rawPayloadPre.title)
+        const summary = optStr(args.summary ?? rawPayloadPre.summary)
+        const rawPath = optStr(args.path ?? rawPayloadPre.path)
+        const rawSourceRef = optStr(args.sourceRef ?? rawPayloadPre.sourceRef)
+        const rawL2 = args.l2 ?? args.l2Detail ?? rawPayloadPre.l2 ?? rawPayloadPre.l2Detail
+
+        const compliance = await validateDeliverableCompliance({
+          artifactKind,
+          title,
+          summary,
+          content,
+          path: rawPath,
+          sourceRef: rawSourceRef,
+          l2: rawL2,
+          requireSpecEnvelope: false,
+          metisHome: this.metisHome,
+        })
+        if (!compliance.ok) {
+          const isPathErr = compliance.violations.some((v) => v.code === 'FORBIDDEN_METIS_PATH')
+          return {
+            isError: true,
+            result: {
+              error: compliance.message,
+              code: isPathErr ? 'ERR_WORKSPACE_PATH_ESCAPE' : 'ERR_INVALID_INPUT',
+              op: 'report_artifact',
+              hint: compliance.hint,
+              violations: compliance.violations,
+            },
+          }
+        }
+
+        if (typeof content !== 'string' || content.trim().length === 0) {
+          return {
+            isError: true,
+            result: {
+              error: 'Standalone work_signal(report_artifact) requires non-empty inline "content" (<= 512 KiB)',
+              code: 'ERR_INVALID_INPUT',
+              op: 'report_artifact',
+              hint: 'Pass inline "content" with a logical slot path such as "specs/<slug>.md" or "digests/<slug>.md".',
+            },
+          }
+        }
+        const MAX_STANDALONE_BYTES = 512 * 1024
+        if (Buffer.byteLength(content, 'utf8') > MAX_STANDALONE_BYTES) {
+          return {
+            isError: true,
+            result: {
+              error: `Standalone work_signal(report_artifact) content exceeds 512 KiB limit`,
+              code: 'ERR_INVALID_INPUT',
+              op: 'report_artifact',
+            },
+          }
+        }
+        const slot = this.resolveManagedArtifactSlot(rawPath, artifactKind, title ?? summary)
+        if (!slot) {
+          return {
+            isError: true,
+            result: {
+              error: `Invalid logical artifact slot path: "${rawPath ?? ''}"`,
+              code: 'ERR_WORKSPACE_PATH_ESCAPE',
+              op: 'report_artifact',
+              hint: 'Use a clean POSIX relative slot like "specs/<slug>.md" or "digests/<slug>.md" without "..", leading "/", or ".metis/".',
+            },
+          }
+        }
+        if (!this.options.fileArtifactStore) {
+          return {
+            isError: true,
+            result: {
+              error: 'Session file artifact store is unavailable on this host',
+              code: 'INTERNAL_ERROR',
+              op: 'report_artifact',
+            },
+          }
+        }
+
+        const saved = await this.options.fileArtifactStore.saveArtifact({
+          sessionId,
+          relativePath: slot,
+          title: title ?? slot,
+          summary: summary ?? title ?? slot,
+          artifactType: artifactKind,
+          content,
+          originRoleId: effectiveRoleId,
+        })
+        await this.notifySessionArtifactUpdate(sessionId)
+        return {
+          isError: false,
+          result: {
+            ok: true,
+            mode: 'session_artifact',
+            uri: formatSessionArtifactUri(slot),
+            sessionArtifactId: saved.id,
+            slot,
+            artifact: saved,
+          },
+        }
       }
     }
 
@@ -3103,6 +3401,14 @@ export class MetisWorkService {
       return optStr(ctx.cwd) ?? optStr(binding?.cwd) ?? null
     }
 
+    const resolveArtifactFileForSession = async (
+      relPath: string,
+    ): Promise<ResolvedArtifactFilePayload> => {
+      const fromManaged = await this.readSessionManagedArtifactFile(sessionId, relPath)
+      if (fromManaged) return fromManaged
+      return this.readSafeWorkspaceArtifactFile(resolveWorkspaceRootForArtifact(), relPath)
+    }
+
     const mcpServer = createWorkMcpServer(kernel, {
       policy,
       ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
@@ -3113,8 +3419,7 @@ export class MetisWorkService {
       dispatcher,
       actor: `session:${sessionId}`,
       ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
-      resolveArtifactFile: (relPath) =>
-        this.readSafeWorkspaceArtifactFile(resolveWorkspaceRootForArtifact(), relPath),
+      resolveArtifactFile: resolveArtifactFileForSession,
     })
 
     try {
@@ -3244,8 +3549,134 @@ export class MetisWorkService {
         return { result: finalResult, isError: false }
       }
 
+      if (tool === 'work_signal' && rawOp === 'report_artifact') {
+        const rawKind = optStr(
+          args.artifactKind ?? args.kind ?? rawPayload.artifactKind ?? rawPayload.kind,
+        )
+        const parsedKind = rawKind ? parseWorkArtifactKind(rawKind) : 'note'
+        if (parsedKind) {
+          const targetWorkId = (requestedWorkId ?? boundWorkId) as KernelWorkId | undefined
+          const targetWork = targetWorkId ? kernel.getWork(targetWorkId) : null
+          const inlineContent =
+            typeof args.content === 'string'
+              ? args.content
+              : typeof rawPayload.content === 'string'
+                ? rawPayload.content
+                : undefined
+          const rawPath = optStr(args.path ?? rawPayload.path)
+          const rawSourceRef = optStr(args.sourceRef ?? rawPayload.sourceRef)
+          const rawL2 = args.l2 ?? args.l2Detail ?? rawPayload.l2 ?? rawPayload.l2Detail
+          const requireSpecEnvelope =
+            parsedKind === 'spec' &&
+            Boolean(targetWork) &&
+            (targetWork!.status === 'shaping' || targetWork!.status === 'ready') &&
+            targetWork!.sizingTier !== 'atomic'
+
+          // Pre-check path/URI/L2/inline content before resolving any external file.
+          let contentToValidate = inlineContent
+          if (contentToValidate === undefined && rawPath && !isForbiddenWorkspaceMetisPath(rawPath)) {
+            const parsedUriCheck = rawPath.startsWith('metis://')
+              ? parseMetisArtifactUri(rawPath)
+              : true
+            if (parsedUriCheck) {
+              try {
+                const resolved = await resolveArtifactFileForSession(rawPath)
+                contentToValidate = resolved.content
+              } catch {
+                // Defer missing/escape file errors to mcpServer.callTool unless caught below.
+              }
+            }
+          }
+
+          const compliance = await validateDeliverableCompliance({
+            artifactKind: parsedKind,
+            title: optStr(args.title ?? rawPayload.title),
+            summary: optStr(args.summary ?? rawPayload.summary),
+            content: contentToValidate,
+            path: rawPath,
+            sourceRef: rawSourceRef,
+            l2: rawL2,
+            sizingTier: targetWork?.sizingTier ?? null,
+            stage: targetWork?.status ?? null,
+            requireSpecEnvelope,
+            metisHome: this.metisHome,
+          })
+          if (!compliance.ok) {
+            const isPathErr = compliance.violations.some((v) => v.code === 'FORBIDDEN_METIS_PATH')
+            throw new WorkKernelError(
+              isPathErr ? 'ERR_WORKSPACE_PATH_ESCAPE' : 'ERR_INVALID_INPUT',
+              compliance.message,
+              {
+                op: 'report_artifact',
+                hint: compliance.hint,
+                violations: compliance.violations,
+              },
+            )
+          }
+        }
+      }
+
       const result = await mcpServer.callTool(tool, args)
       let finalResult: unknown = result
+
+      if (
+        tool === 'work_signal' &&
+        rawOp === 'report_artifact' &&
+        isRecord(result) &&
+        isRecord(result.artifact) &&
+        typeof result.artifact.id === 'string' &&
+        typeof result.artifact.workId === 'string'
+      ) {
+        const recordedArt = result.artifact as unknown as WorkArtifactDto
+        const workUri = formatWorkArtifactUri(
+          recordedArt.workId as WorkId,
+          recordedArt.id as WorkArtifactId,
+        )
+        const inlineContent =
+          typeof args.content === 'string'
+            ? args.content
+            : typeof rawPayload.content === 'string'
+              ? rawPayload.content
+              : undefined
+        if (
+          inlineContent !== undefined &&
+          this.options.fileArtifactStore &&
+          sessionId &&
+          sessionId !== 'unknown'
+        ) {
+          const l2Slot =
+            typeof recordedArt.l2Detail.slot === 'string'
+              ? recordedArt.l2Detail.slot
+              : typeof recordedArt.l2Detail.relativePath === 'string'
+                ? recordedArt.l2Detail.relativePath
+                : undefined
+          const mirrorSlot = this.resolveManagedArtifactSlot(
+            l2Slot ?? optStr(args.path ?? rawPayload.path),
+            recordedArt.kind as WorkArtifactKind,
+            recordedArt.title,
+          )
+          if (mirrorSlot) {
+            await this.options.fileArtifactStore
+              .saveArtifact({
+                sessionId,
+                relativePath: mirrorSlot,
+                title: recordedArt.title,
+                summary: recordedArt.l1Summary,
+                artifactType: recordedArt.kind,
+                content: inlineContent,
+                originRoleId: effectiveRoleId,
+              })
+              .then(() => this.notifySessionArtifactUpdate(sessionId))
+              .catch(() => {
+                // Best-effort session warehouse mirror; Work CAS record is authoritative.
+              })
+          }
+        }
+        finalResult = {
+          ...result,
+          uri: workUri,
+        }
+      }
       if (tool === 'work_mutate' || tool === 'work_signal') {
         const targetWorkId =
           (typeof args.id === 'string' && args.id.startsWith('wrk_')
@@ -3909,11 +4340,12 @@ export class MetisWorkService {
       req.status !== 'review' &&
       (current.traits.awaitingLanding != null ||
         current.traits.integrationConflict != null ||
-        current.traits.inPlaceApprovedReviewCarryover != null)
+        current.traits.inPlaceApprovedReviewCarryover != null ||
+        current.traits.autoPassedByReview != null)
     const reenteringReviewWithStaleAwaiting =
       req.status === 'review' &&
       current.status !== 'review' &&
-      current.traits.awaitingLanding != null
+      (current.traits.awaitingLanding != null || current.traits.autoPassedByReview != null)
     const mergeTraits: Record<string, unknown> | undefined =
       req.workspaces !== undefined || leavingReviewLanding || reenteringReviewWithStaleAwaiting
         ? {
@@ -3922,9 +4354,12 @@ export class MetisWorkService {
                   awaitingLanding: null,
                   integrationConflict: null,
                   inPlaceApprovedReviewCarryover: null,
+                  autoPassedByReview: null,
                 }
               : {}),
-            ...(reenteringReviewWithStaleAwaiting ? { awaitingLanding: null } : {}),
+            ...(reenteringReviewWithStaleAwaiting
+              ? { awaitingLanding: null, autoPassedByReview: null }
+              : {}),
             ...(req.workspaces !== undefined
               ? { workspaces: [...new Set(req.workspaces)] }
               : {}),
@@ -3998,8 +4433,13 @@ export class MetisWorkService {
         eventBus: this.eventBus,
         enrichWork: (w) => this.enrichWorkRecord(kernel, w),
       })
-    } else if (current.status === 'review' && work.status !== 'review') {
+    } else if (
+      (current.status === 'review' || current.status === 'done') &&
+      work.status !== 'review' &&
+      work.status !== 'done'
+    ) {
       this.reactor.clearWorkLiveState(work.id)
+      this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
     }
 
     if (
@@ -4041,36 +4481,267 @@ export class MetisWorkService {
     authCtx: { readonly isOwnerAuthenticated?: boolean } = {},
   ): Promise<WorkActionResponse> {
     const response = await this.performActionInternal(req, authCtx)
-    this.eventBus.publish({
-      kind: 'work_upserted',
-      workId: response.work.id,
-      projectKey: response.work.projectKey,
-      work: response.work,
-      payload: { action: response.action, eventSeq: response.eventSeq },
-    })
-    if (
-      response.action === 'approve' ||
-      response.action === 'resolve_conflict' ||
-      response.action === 'compost' ||
-      response.action === 'supersede' ||
-      response.action === 'override_block' ||
-      response.action === 'materialize_split' ||
-      response.action === 'land_integration'
-    ) {
+    if (response.work) {
       this.eventBus.publish({
-        kind: 'decision_queue_updated',
+        kind: 'work_upserted',
         workId: response.work.id,
         projectKey: response.work.projectKey,
-        payload: { action: response.action },
+        work: response.work,
+        payload: { action: response.action, eventSeq: response.eventSeq },
       })
+      if (
+        response.action === 'approve' ||
+        response.action === 'resolve_conflict' ||
+        response.action === 'compost' ||
+        response.action === 'supersede' ||
+        response.action === 'override_block' ||
+        response.action === 'materialize_split' ||
+        response.action === 'land_integration'
+      ) {
+        this.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: response.work.id,
+          projectKey: response.work.projectKey,
+          payload: { action: response.action },
+        })
+      }
     }
     return response
+  }
+
+  private async promoteArtifactToWorkspace(
+    req: WorkActionRequest,
+    actor: string,
+  ): Promise<WorkActionResponse> {
+    const targetPath = optStr(req.targetPath)
+    if (!targetPath) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        "Action 'promote_artifact' requires non-empty 'targetPath' (e.g. 'docs/plans/spec.md')",
+      )
+    }
+    if (isForbiddenWorkspaceMetisPath(targetPath)) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `promote_artifact forbids writing into workspace .metis path "${targetPath}"`,
+        {
+          targetPath,
+          hint: 'Promote durable documents into repository docs/ (e.g. "docs/plans/<slug>.md" or "docs/decisions/<slug>.md").',
+        },
+      )
+    }
+
+    const workId = optStr(req.workId ?? req.id) as WorkId | undefined
+    const artifactId = optStr(req.artifactId) as WorkArtifactId | undefined
+    const sessionId = optStr(req.sessionId)
+    const sessionArtifactId = optStr(req.sessionArtifactId)
+
+    let payloadBytes: Buffer
+    let workspaceCwd: string | undefined
+    let boundKernel: WorkKernel | null = null
+    let boundWork: Work | null = null
+
+    if (workId && artifactId) {
+      boundKernel = this.ensureOpen().kernel
+      boundWork = boundKernel.requireWork(workId)
+      const art = boundKernel.getArtifact(artifactId as ArtifactId)
+      if (!art || art.workId !== workId) {
+        throw new WorkKernelError('ERR_NOT_FOUND', `Artifact not found for work ${workId}: ${artifactId}`, {
+          workId,
+          artifactId,
+        })
+      }
+      const bin = boundKernel.readArtifactBinary(art.id, { maxBytes: MAX_BINARY_ARTIFACT_READ_BYTES })
+      if (!bin || bin.truncated) {
+        throw new WorkKernelError(
+          'ERR_NOT_FOUND',
+          `Artifact content is unavailable or exceeds promotion size limit: ${artifactId}`,
+          { workId, artifactId },
+        )
+      }
+      payloadBytes = Buffer.from(bin.bytes)
+      const activeLease = boundKernel.findActiveWriteLeaseForWork(workId)
+      if (activeLease && activeLease.checkoutPath.trim().length > 0) {
+        workspaceCwd = activeLease.checkoutPath
+      } else if (boundWork.workspaceMountId) {
+        const mount = boundKernel.repo.getMount(boundWork.workspaceMountId)
+        if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
+          workspaceCwd = mount.rootPath
+        }
+      }
+      const registeredWorkspaces = this.options.listRegisteredWorkspaces?.() ?? []
+      const singleRegisteredWorkspace =
+        registeredWorkspaces.length === 1 ? registeredWorkspaces[0] : undefined
+      workspaceCwd =
+        workspaceCwd ??
+        (sessionId ? this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)?.cwd : undefined) ??
+        singleRegisteredWorkspace ??
+        this.cwd
+    } else if (sessionId && sessionArtifactId) {
+      if (!this.options.fileArtifactStore) {
+        throw new WorkKernelError('ERR_WORKSPACE_OP_UNSUPPORTED', 'Session file artifact store is unavailable')
+      }
+      const read = await this.options.fileArtifactStore.readArtifact(sessionId, {
+        artifactId: sessionArtifactId,
+      })
+      if (!read) {
+        throw new WorkKernelError(
+          'ERR_NOT_FOUND',
+          `Session artifact not found: ${sessionArtifactId}`,
+          { sessionId, sessionArtifactId },
+        )
+      }
+      payloadBytes =
+        read.encoding === 'base64'
+          ? Buffer.from(read.content, 'base64')
+          : Buffer.from(read.content, 'utf8')
+      const summary = await this.options.hostRuntime?.getSessionSummary?.(sessionId).catch(() => null)
+      const registeredWorkspaces = this.options.listRegisteredWorkspaces?.() ?? []
+      const singleRegisteredWorkspace =
+        registeredWorkspaces.length === 1 ? registeredWorkspaces[0] : undefined
+      workspaceCwd =
+        this.options.sessionPolicyRegistry?.getSessionBinding(sessionId)?.cwd ??
+        summary?.cwd ??
+        singleRegisteredWorkspace ??
+        this.cwd
+      if (workId) {
+        boundKernel = this.ensureOpen().kernel
+        boundWork = boundKernel.requireWork(workId)
+      }
+    } else {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        "Action 'promote_artifact' requires either (workId + artifactId) or (sessionId + sessionArtifactId)",
+      )
+    }
+
+    if (!workspaceCwd || !workspaceCwd.trim()) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_INVALID',
+        'Cannot resolve target workspace directory for promote_artifact',
+      )
+    }
+
+    let validated: { readonly canonicalTarget: string; readonly relativeToWorkspace?: string }
+    try {
+      validated = validateWorkspaceOutputPath({
+        outputPath: targetPath,
+        workspaceCwd,
+        allowOutsideWorkspace: false,
+        homeDir: this.options.homeDir,
+        metisHome: this.metisHome,
+      })
+    } catch (err) {
+      const msg =
+        err instanceof MetisFileArtifactStoreError || err instanceof Error
+          ? err.message
+          : String(err)
+      throw new WorkKernelError('ERR_WORKSPACE_PATH_ESCAPE', msg, {
+        targetPath,
+        hint: 'Choose a clean relative path inside the workspace such as "docs/plans/<slug>.md".',
+      })
+    }
+
+    const relativeTarget = validated.relativeToWorkspace ?? targetPath
+    if (isForbiddenWorkspaceMetisPath(relativeTarget)) {
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_PATH_ESCAPE',
+        `promote_artifact forbids writing into workspace .metis path "${relativeTarget}"`,
+        { targetPath: relativeTarget },
+      )
+    }
+
+    if (existsSync(validated.canonicalTarget) && req.overwrite !== true) {
+      throw new WorkKernelError(
+        'ERR_CONFLICT',
+        `Target file already exists in workspace: ${relativeTarget}`,
+        {
+          targetPath: relativeTarget,
+          exists: true,
+          hint: 'Confirm overwrite=true to replace the existing file, or choose a different path.',
+        },
+      )
+    }
+
+    mkdirSync(dirname(validated.canonicalTarget), { recursive: true })
+    const tmpTarget = `${validated.canonicalTarget}.metis-tmp-${randomUUID()}`
+    try {
+      writeFileSync(tmpTarget, payloadBytes)
+      try {
+        renameSync(tmpTarget, validated.canonicalTarget)
+      } catch (renameErr) {
+        const errCode =
+          typeof renameErr === 'object' && renameErr !== null && 'code' in renameErr
+            ? (renameErr as { code?: unknown }).code
+            : undefined
+        if (errCode === 'EPERM' || errCode === 'EBUSY' || errCode === 'EEXIST') {
+          writeFileSync(validated.canonicalTarget, payloadBytes)
+          try {
+            if (existsSync(tmpTarget)) unlinkSync(tmpTarget)
+          } catch {
+            // Ignore best-effort tmp cleanup error.
+          }
+        } else {
+          throw renameErr
+        }
+      }
+    } catch (writeErr) {
+      try {
+        if (existsSync(tmpTarget)) unlinkSync(tmpTarget)
+      } catch {
+        // Ignore best-effort tmp cleanup error.
+      }
+      throw new WorkKernelError(
+        'ERR_WORKSPACE_OP_UNSUPPORTED',
+        `Failed to write promoted artifact to ${relativeTarget}: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+      )
+    }
+
+    const promotedArtifact = {
+      targetPath: relativeTarget,
+      bytes: payloadBytes.byteLength,
+      ...(artifactId ? { artifactId } : {}),
+      ...(sessionArtifactId ? { sessionArtifactId } : {}),
+    }
+
+    if (boundKernel && boundWork) {
+      const ev = boundKernel.appendEvent({
+        workId: boundWork.id,
+        actor,
+        type: 'work.artifact_promoted',
+        payload: {
+          ...promotedArtifact,
+          overwrite: req.overwrite === true,
+        },
+      })
+      const latest = this.enrichWorkRecord(boundKernel, boundKernel.requireWork(boundWork.id))
+      return {
+        ok: true,
+        action: 'promote_artifact',
+        work: latest,
+        card: localizeCardChecklists(boundKernel.buildWorkCard(latest.id)),
+        unlockedWorks: [],
+        eventSeq: ev.seq,
+        promotedArtifact,
+      }
+    }
+
+    return {
+      ok: true,
+      action: 'promote_artifact',
+      unlockedWorks: [],
+      eventSeq: 0,
+      promotedArtifact,
+    }
   }
 
   private async performActionInternal(
     req: WorkActionRequest,
     authCtx: { readonly isOwnerAuthenticated?: boolean } = {},
   ): Promise<WorkActionResponse> {
+    if (req.action === 'promote_artifact') {
+      return this.promoteArtifactToWorkspace(req, optStr(req.actor) ?? 'human')
+    }
     const { kernel, dispatcher } = this.ensureOpen()
     const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
     if (!workId) {
@@ -4205,10 +4876,13 @@ export class MetisWorkService {
 
         // Route reviewed `done` approvals through the host single-flight integration queue:
         // - Isolated `git_worktree`: squash/rebase/fast-forward landing + safe worktree/branch cleanup
-        // - `in_place` Git: explicit `human_commit` (strictly non-empty or 409) or `human_skip_commit`
-        //   (bare `approve` omitting both `commitInPlace` and `commitPaths` on an awaiting
-        //   `in_place_commit` item MUST fail closed with HTTP 409 so callers cannot silently
-        //   skip commit and strand uncommitted edits).
+        // - `in_place` Git:
+        //   * explicit `commitInPlace: true` or `commitPaths` -> `human_commit` (strictly non-empty or 409)
+        //   * explicit `commitInPlace: false` -> `human_skip_commit` (clear awaitingLanding & mark done)
+        //   * bare `approve` on an already-awaiting `in_place_commit` item -> HTTP 409 fail-closed
+        //   * bare `approve` when NOT yet awaiting -> `auto` (skipTier1Attribution): auto-commits if
+        //     all Tier 0 five-locks are clean, pauses in Tier 2 `awaiting_landing` with file checklist
+        //     if dirty/disputed, or passes through to `done` if clean/unrelated.
         if (current.status === 'review' && nextStatus === 'done') {
           const awaiting = parseWorkAwaitingLandingTrait(current.traits.awaitingLanding)
           if (
@@ -4228,12 +4902,12 @@ export class MetisWorkService {
               },
             )
           }
-          const inPlaceMode: 'human_commit' | 'human_skip_commit' =
+          const inPlaceMode: 'auto' | 'human_commit' | 'human_skip_commit' =
             req.commitInPlace === false
               ? 'human_skip_commit'
               : req.commitInPlace === true || req.commitPaths !== undefined
                 ? 'human_commit'
-                : 'human_skip_commit'
+                : 'auto'
           let landing
           try {
             landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
@@ -4242,6 +4916,7 @@ export class MetisWorkService {
               commitMessage: parseCommitMessageField(req.commitMessage),
               keepBranchOnly: req.keepBranchOnly === true,
               inPlaceMode,
+              ...(inPlaceMode === 'auto' ? { skipTier1Attribution: true } : {}),
               ...(req.commitPaths !== undefined ? { commitPaths: req.commitPaths } : {}),
             })
           } catch (err) {
@@ -4440,6 +5115,9 @@ export class MetisWorkService {
             awaitingLanding: null,
             integrationConflict: null,
             inPlaceApprovedReviewCarryover: null,
+            autoPassedByReview: null,
+            shapingPreGateNudgeCount: 0,
+            shapingMermaidFixCount: 0,
             ...(criterion !== undefined
               ? { redirectCriterion: criterion }
               : { redirectCriterion: null }),
@@ -4493,6 +5171,13 @@ export class MetisWorkService {
         })
 
         this.reactor.clearWorkLiveState(work.id)
+        if (
+          (current.status === 'review' || current.status === 'done') &&
+          targetStatus !== 'review' &&
+          targetStatus !== 'done'
+        ) {
+          this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
+        }
 
         let deliveredToSessionId: string | null = null
         let followupError: string | null = null
@@ -4548,10 +5233,26 @@ export class MetisWorkService {
       case 'defer': {
         const reason = effectiveReason ?? 'Deferred by human'
         const targetStatus: WorkStatus = req.toStatus ?? 'shaping'
+        const hasStaleReviewTraits =
+          targetStatus !== 'review' &&
+          (current.traits.awaitingLanding != null ||
+            current.traits.integrationConflict != null ||
+            current.traits.inPlaceApprovedReviewCarryover != null ||
+            current.traits.autoPassedByReview != null)
 
         const { work, eventSeq } = kernel.store.transaction(() => {
           const updated = kernel.updateWork(workId, {
             status: targetStatus,
+            ...(hasStaleReviewTraits
+              ? {
+                  mergeTraits: {
+                    awaitingLanding: null,
+                    integrationConflict: null,
+                    inPlaceApprovedReviewCarryover: null,
+                    autoPassedByReview: null,
+                  },
+                }
+              : {}),
             ...(req.ttlAt !== undefined ? { ttlAt: req.ttlAt } : {}),
             ...(req.priorityScore !== undefined ? { priorityScore: req.priorityScore } : {}),
             expectedRevision: req.expectedRevision,
@@ -4596,6 +5297,13 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        } else if (
+          (current.status === 'review' || current.status === 'done') &&
+          work.status !== 'review' &&
+          work.status !== 'done'
+        ) {
+          this.reactor.clearWorkLiveState(work.id)
+          this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
 
         return {
@@ -4618,10 +5326,28 @@ export class MetisWorkService {
           this.trackedActiveRunIds.delete(run.id)
         }
 
+        const targetStatus: WorkStatus = req.toStatus ?? 'active'
+        const hasStaleReviewTraits =
+          targetStatus !== 'review' &&
+          (current.traits.awaitingLanding != null ||
+            current.traits.integrationConflict != null ||
+            current.traits.inPlaceApprovedReviewCarryover != null ||
+            current.traits.autoPassedByReview != null)
+
         const { work, eventSeq } = kernel.store.transaction(() => {
           const updated = kernel.updateWork(workId, {
-            status: req.toStatus ?? 'active',
+            status: targetStatus,
             autonomy: 'off',
+            ...(hasStaleReviewTraits
+              ? {
+                  mergeTraits: {
+                    awaitingLanding: null,
+                    integrationConflict: null,
+                    inPlaceApprovedReviewCarryover: null,
+                    autoPassedByReview: null,
+                  },
+                }
+              : {}),
             expectedRevision: req.expectedRevision,
             actor,
             override: req.override,
@@ -4651,6 +5377,13 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
+        } else if (
+          (current.status === 'review' || current.status === 'done') &&
+          work.status !== 'review' &&
+          work.status !== 'done'
+        ) {
+          this.reactor.clearWorkLiveState(work.id)
+          this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
 
         return {
@@ -4675,7 +5408,8 @@ export class MetisWorkService {
           const hasStaleLanding =
             transitioned.work.traits.awaitingLanding != null ||
             transitioned.work.traits.integrationConflict != null ||
-            transitioned.work.traits.inPlaceApprovedReviewCarryover != null
+            transitioned.work.traits.inPlaceApprovedReviewCarryover != null ||
+            transitioned.work.traits.autoPassedByReview != null
           const clearedWork =
             nextStatus !== 'review' && hasStaleLanding
               ? kernel.updateWork(workId, {
@@ -4683,6 +5417,7 @@ export class MetisWorkService {
                     awaitingLanding: null,
                     integrationConflict: null,
                     inPlaceApprovedReviewCarryover: null,
+                    autoPassedByReview: null,
                   },
                   actor,
                 })
@@ -4715,8 +5450,13 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
-        } else if (current.status === 'review' && work.status !== 'review') {
+        } else if (
+          (current.status === 'review' || current.status === 'done') &&
+          work.status !== 'review' &&
+          work.status !== 'done'
+        ) {
           this.reactor.clearWorkLiveState(work.id)
+          this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
         if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
           this.reactor.scheduleFrontierTick()
@@ -4746,18 +5486,21 @@ export class MetisWorkService {
           const hasStaleLanding =
             transitioned.work.traits.awaitingLanding != null ||
             transitioned.work.traits.integrationConflict != null ||
-            transitioned.work.traits.inPlaceApprovedReviewCarryover != null
+            transitioned.work.traits.inPlaceApprovedReviewCarryover != null ||
+            transitioned.work.traits.autoPassedByReview != null
           const clearLandingPatch =
             req.toStatus !== 'review' && hasStaleLanding
               ? {
                   awaitingLanding: null,
                   integrationConflict: null,
                   inPlaceApprovedReviewCarryover: null,
+                  autoPassedByReview: null,
                 }
               : current.status !== 'review' &&
                   req.toStatus === 'review' &&
-                  transitioned.work.traits.awaitingLanding != null
-                ? { awaitingLanding: null }
+                  (transitioned.work.traits.awaitingLanding != null ||
+                    transitioned.work.traits.autoPassedByReview != null)
+                ? { awaitingLanding: null, autoPassedByReview: null }
                 : null
           const clearedWork = clearLandingPatch
             ? kernel.updateWork(workId, {
@@ -4793,8 +5536,12 @@ export class MetisWorkService {
             })
             .catch(() => {})
           await this.reactor.checkParentRollup(kernel, work.id).catch(() => {})
-        } else if (current.status === 'review' && work.status !== 'review') {
+        } else if (
+          (current.status === 'review' || current.status === 'done') &&
+          work.status !== 'review'
+        ) {
           this.reactor.clearWorkLiveState(work.id)
+          this.reactor.clearObservedToolProofs(kernel, work.id, 'active')
         }
         if (unlockedWorks.length > 0 || (work.status === 'ready' && work.autonomy === 'auto')) {
           this.reactor.scheduleFrontierTick()
@@ -5166,6 +5913,10 @@ export class MetisWorkService {
           ...(outcome.supersedeResult ? { supersedeResult: outcome.supersedeResult } : {}),
           ...(outcome.compostResult ? { compostResult: outcome.compostResult } : {}),
         }
+      }
+
+      case 'promote_artifact': {
+        return this.promoteArtifactToWorkspace(req, actor)
       }
 
       case 'add_artifact': {
@@ -5554,6 +6305,7 @@ export class MetisWorkService {
     readonly id: WorkArtifactId
     readonly layer?: WorkArtifactLayer
     readonly maxBytes?: number
+    readonly offset?: number
   }): WorkArtifactReadResponse {
     const { kernel } = this.ensureOpen()
     const artifact = kernel.getArtifact(opts.id as ArtifactId)
@@ -5628,7 +6380,11 @@ export class MetisWorkService {
         MAX_ARTIFACT_READ_BYTES,
         Math.max(MIN_ARTIFACT_READ_BYTES, opts.maxBytes ?? DEFAULT_ARTIFACT_READ_BYTES),
       )
-      const casRaw = kernel.readArtifactContent(artifact.id, { maxBytes })
+      const offset =
+        typeof opts.offset === 'number' && Number.isFinite(opts.offset) && opts.offset > 0
+          ? Math.trunc(opts.offset)
+          : 0
+      const casRaw = kernel.readArtifactContent(artifact.id, { maxBytes, offset })
       return {
         ok: true,
         layer: 'l3',
@@ -5641,6 +6397,8 @@ export class MetisWorkService {
               contentHash: artifact.contentHash,
               encoding: 'utf8',
               ...(artifact.mimeType ? { mimeType: artifact.mimeType } : {}),
+              ...(casRaw.offset !== undefined ? { offset: casRaw.offset } : {}),
+              ...(casRaw.nextOffset !== undefined ? { nextOffset: casRaw.nextOffset } : {}),
             }
           : null,
       }
@@ -9672,16 +10430,20 @@ export function createWorkFetchHandler(
       // 6. POST /api/metis/work/action
       if (pathname === METIS_WORK_ROUTES.action && method === 'POST') {
         const body = await readJsonObject(request)
-        const workId = optStr(body.workId ?? body.id) as WorkId | undefined
-        if (!workId) {
-          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
-        }
         const action = parseWorkActionType(body.action)
         if (!action) {
           throw new WorkKernelError(
             'ERR_INVALID_INPUT',
             `Invalid action '${String(body.action)}'. Allowed: ${WORK_ACTION_TYPES.join(', ')}`,
           )
+        }
+        const workId = optStr(body.workId ?? body.id) as WorkId | undefined
+        const sessionIdField = optStr(body.sessionId)
+        const sessionArtifactIdField = optStr(body.sessionArtifactId)
+        const isStandalonePromote =
+          action === 'promote_artifact' && !workId && Boolean(sessionIdField && sessionArtifactIdField)
+        if (!workId && !isStandalonePromote) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
         }
         const toStatus =
           body.toStatus !== undefined ? parseWorkStatus(body.toStatus) : undefined
@@ -9817,11 +10579,11 @@ export function createWorkFetchHandler(
           if (!isRecord(body.proposal)) {
             throw new WorkKernelError('ERR_INVALID_INPUT', 'proposal must be an object')
           }
-          proposal = normalizeDecompositionProposalPayload(workId, body.proposal).dto
+          proposal = workId ? normalizeDecompositionProposalPayload(workId, body.proposal).dto : undefined
         }
 
         const actionReq: WorkActionRequest = {
-          workId,
+          ...(workId ? { workId } : {}),
           action,
           reason: optStr(body.reason),
           note: typeof body.note === 'string' ? body.note : undefined,
@@ -9855,6 +10617,11 @@ export function createWorkFetchHandler(
           commitMessage: parseCommitMessageField(body.commitMessage),
           keepBranchOnly:
             typeof body.keepBranchOnly === 'boolean' ? body.keepBranchOnly : undefined,
+          artifactId: optStr(body.artifactId) as WorkArtifactId | undefined,
+          sessionId: sessionIdField,
+          sessionArtifactId: sessionArtifactIdField,
+          targetPath: optStr(body.targetPath),
+          overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : undefined,
         }
 
         const isOwnerAuthenticated = request.headers.get('x-metis-internal-capability') === null
@@ -9952,7 +10719,8 @@ export function createWorkFetchHandler(
           MIN_ARTIFACT_READ_BYTES,
           MAX_BINARY_ARTIFACT_READ_BYTES,
         )
-        return jsonResponse(service.readArtifact({ id, layer, maxBytes }))
+        const offset = parseOptionalNonNegIntParam(url.searchParams.get('offset'), 'offset')
+        return jsonResponse(service.readArtifact({ id, layer, maxBytes, offset }))
       }
 
       // 10. GET /api/metis/work/events

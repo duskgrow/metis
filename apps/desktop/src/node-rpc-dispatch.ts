@@ -1198,7 +1198,37 @@ async function dispatchWork(
         | WorkId
         | undefined;
       const action = parseWorkActionType(p.action);
-      if (!workId || !action) return invalid("missing_work_action_fields");
+      if (!action) return invalid("missing_work_action_fields");
+      const artifactId = strTrim(p, "artifactId") as WorkArtifactId | undefined;
+      const sessionId = strTrim(p, "sessionId");
+      const sessionArtifactId = strTrim(p, "sessionArtifactId");
+      const isStandalonePromote =
+        action === "promote_artifact" && Boolean(sessionId && sessionArtifactId);
+      if (!workId && !isStandalonePromote) {
+        return invalid("missing_work_action_fields");
+      }
+      let targetPath: string | undefined;
+      if (p.targetPath !== undefined) {
+        if (
+          typeof p.targetPath !== "string" ||
+          /[\x00-\x1f\x7f]/.test(p.targetPath)
+        ) {
+          return invalid("invalid_target_path");
+        }
+        const trimmedTargetPath = p.targetPath.trim();
+        if (!trimmedTargetPath || trimmedTargetPath.length > 512) {
+          return invalid("invalid_target_path");
+        }
+        targetPath = trimmedTargetPath;
+      }
+      if (action === "promote_artifact") {
+        if (!targetPath) return invalid("invalid_target_path");
+        const hasWorkTarget = Boolean(workId && artifactId);
+        const hasSessionTarget = Boolean(sessionId && sessionArtifactId);
+        if (!hasWorkTarget && !hasSessionTarget) {
+          return invalid("missing_promote_artifact_target");
+        }
+      }
       const toStatus = parseWorkStatus(p.toStatus);
       const rating = parseWorkDecayingReviewRating(p.rating);
       const resolution = parseWorkConflictResolution(p.resolution);
@@ -1251,8 +1281,13 @@ async function dispatchWork(
         commitMessage = trimmedMsg.length > 0 ? trimmedMsg : undefined;
       }
       const req: WorkActionRequest = {
-        workId,
+        ...(workId ? { workId } : {}),
         action,
+        ...(artifactId ? { artifactId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(sessionArtifactId ? { sessionArtifactId } : {}),
+        ...(targetPath ? { targetPath } : {}),
+        ...(typeof p.overwrite === "boolean" ? { overwrite: p.overwrite } : {}),
         ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
         ...(typeof p.note === "string" ? { note: p.note } : {}),
         ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
@@ -1399,12 +1434,17 @@ async function dispatchWork(
       if (!artifactId) return invalid("missing_artifact_id");
       const layer = parseWorkArtifactLayer(p.layer);
       const maxBytes = parseIntOpt(p.maxBytes);
+      const offset = parseIntOpt(p.offset);
+      if (p.offset !== undefined && (offset === undefined || offset < 0)) {
+        return invalid("invalid_artifact_offset");
+      }
       try {
         return ok(
           await workClient.readArtifact({
             artifactId,
             ...(layer ? { layer } : {}),
             ...(maxBytes !== undefined ? { maxBytes } : {}),
+            ...(offset !== undefined && offset >= 0 ? { offset } : {}),
           }),
         );
       } catch (error) {

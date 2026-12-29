@@ -409,6 +409,12 @@ export interface EnqueueWorkLandingOptions {
   readonly keepBranchOnly?: boolean
   readonly skipAutoRebase?: boolean
   /**
+   * When true in `inPlaceMode: 'auto'`, skip Tier 1 agent wakeup (`attribution_triggered`)
+   * and proceed directly to Tier 0 five-lock commit or Tier 2 `awaiting_landing` confirmation.
+   * Used for explicit human `approve` so approving never bounces a work back to `active`.
+   */
+  readonly skipTier1Attribution?: boolean
+  /**
    * Settlement mode for `in_place` Git works:
    * - `'auto'`: Tier 0 five-lock auto scoped commit -> Tier 1 bounded attribution -> Tier 2 awaiting_landing
    * - `'human_commit'`: explicit human commit of `commitPaths` (or `preselectedPaths`/`ownPaths`); throws 409 on empty/error
@@ -757,7 +763,9 @@ export class WorkIntegrationQueue {
           blockDetail,
         },
       })
-      const summary = `独立审查已通过，但无法读取工作区 Git 状态，已暂停自动提交等待人工确认`
+      const summaryPrefix =
+        currentWork.traits.autoPassedByReview === true ? '独立审查已通过，' : '原地工作区提交受阻，'
+      const summary = `${summaryPrefix}无法读取工作区 Git 状态，已暂停自动提交等待人工确认`
       this.options.onLiveExecution?.(workId, {
         state: 'awaiting_landing',
         runId: lease?.runId ?? null,
@@ -953,6 +961,7 @@ export class WorkIntegrationQueue {
       : 0
 
     if (
+      opts.skipTier1Attribution !== true &&
       needsTier1Attribution &&
       attrAttempts < this.maxInPlaceAttributionAttempts &&
       currentWork.autonomy !== 'off' &&
@@ -1193,7 +1202,10 @@ export class WorkIntegrationQueue {
           integration: {
             outcome: 'committed_in_place',
             mergeCommitSha: commitRes.commitSha,
-            message: `已自动隔离提交 ${commitRes.filesCommitted.length} 个归属文件`,
+            message:
+              actor === 'human'
+                ? `已隔离提交 ${commitRes.filesCommitted.length} 个归属文件`
+                : `已自动隔离提交 ${commitRes.filesCommitted.length} 个归属文件`,
           },
           work: tx.work,
           unlockedWorks: tx.unlockedWorks,
@@ -1345,16 +1357,18 @@ export class WorkIntegrationQueue {
       ...new Set([...analysis.preExistingDirty, ...analysis.peerOverlap]),
     ].sort()
 
+    const summaryPrefix =
+      currentWork.traits.autoPassedByReview === true ? '独立审查已通过，' : '原地工作区存在未提交改动，'
     const summary =
       awaitingReason === 'hygiene_or_commit_blocked'
-        ? `独立审查已通过，但自动提交被安全门禁拦截（${hygieneOrCommitBlockDetail?.slice(0, 120) ?? '请检查暂存内容'}）`
+        ? `${summaryPrefix}自动提交被安全门禁拦截（${hygieneOrCommitBlockDetail?.slice(0, 120) ?? '请检查暂存内容'}）`
         : awaitingReason === 'post_run_drift'
-          ? `独立审查已通过，检测到 ${analysis.postRunDrifted.length} 个文件在审阅期间发生新改动，已预选 ${preselectedPaths.length} 个纯净文件待确认`
+          ? `${summaryPrefix}检测到 ${analysis.postRunDrifted.length} 个文件在审阅期间发生新改动，已预选 ${preselectedPaths.length} 个纯净文件待确认`
           : awaitingReason === 'mixed_file_overlap'
-            ? `独立审查已通过，存在 ${overlappingPaths.length} 个同文件混改，已预选 ${preselectedPaths.length} 个纯净文件待确认`
+            ? `${summaryPrefix}存在 ${overlappingPaths.length} 个同文件混改，已预选 ${preselectedPaths.length} 个纯净文件待确认`
             : awaitingReason === 'ambiguous_shared_dirty_attribution'
-              ? `独立审查已通过，工作区存在未声明或待核实改动，已预选 ${preselectedPaths.length} 个纯净文件待确认`
-              : `独立审查已通过，共享工作区存在 ${analysis.currentDirtyKeys.size} 个未归因脏文件，请确认提交清单`
+              ? `${summaryPrefix}工作区存在未声明或待核实改动，已预选 ${preselectedPaths.length} 个纯净文件待确认`
+              : `${summaryPrefix}共享工作区存在 ${analysis.currentDirtyKeys.size} 个未归因脏文件，请确认提交清单`
 
     const awaitingTrait: WorkAwaitingInPlaceCommitTraitDto = {
       mode: 'in_place_commit',

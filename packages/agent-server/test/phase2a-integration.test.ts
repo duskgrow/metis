@@ -1465,7 +1465,8 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
     })
 
     try {
-      // 1. Built-in `orchestrator` and `planner` share ONE `agy acp` process in metis-mcp mode
+      // 1. Built-in `orchestrator` (workspace-write) and `planner` (strictly read-only, zero fs.write)
+      //    get distinct normalized AGY tool profiles so planner never receives write_file/edit_file.
       const sOrch = await acpService.createSession({
         driverId: 'agy',
         cwd: workspaceDir,
@@ -1476,19 +1477,24 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
         cwd: workspaceDir,
         roleId: 'planner',
       })
-      const expectedOrchPlannerProfile = computeAgyToolProfileName({
+      const expectedOrchProfile = computeAgyToolProfileName({
         tools: ['read_file', 'write_file', 'edit_file', 'search_web', 'ask_question', 'update_steps'],
         excludeDefaultComponents: false,
       })
-      assert.equal(mock.spawns.length, 1)
-      assert.ok(mock.spawns[0]!.spec.args.includes(expectedOrchPlannerProfile))
+      const expectedPlannerProfile = computeAgyToolProfileName({
+        tools: ['read_file', 'search_web', 'ask_question', 'update_steps'],
+        excludeDefaultComponents: false,
+      })
+      assert.equal(mock.spawns.length, 2)
+      assert.ok(mock.spawns[0]!.spec.args.includes(expectedOrchProfile))
+      assert.ok(mock.spawns[1]!.spec.args.includes(expectedPlannerProfile))
 
-      const orchPlannerReqs = mock.spawns[0]!.requests.filter((r) => r.method === 'session/new')
-      assert.equal(orchPlannerReqs.length, 2)
-      const orchMeta = orchPlannerReqs[0]!.params._meta as {
+      const orchReq = mock.spawns[0]!.requests.find((r) => r.method === 'session/new')!
+      const plannerReq = mock.spawns[1]!.requests.find((r) => r.method === 'session/new')!
+      const orchMeta = orchReq.params._meta as {
         readonly antigravity: { readonly systemPrompt: { readonly append: string } }
       }
-      const plannerMeta = orchPlannerReqs[1]!.params._meta as {
+      const plannerMeta = plannerReq.params._meta as {
         readonly antigravity: { readonly systemPrompt: { readonly append: string } }
       }
       assert.match(orchMeta.antigravity.systemPrompt.append, /orchestrator/)
@@ -1513,10 +1519,10 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
         tools: ['read_file', 'write_file', 'edit_file'],
         excludeDefaultComponents: false,
       })
-      assert.equal(mock.spawns.length, 2)
-      assert.ok(mock.spawns[1]!.spec.args.includes(expectedWorkerProfile))
+      assert.equal(mock.spawns.length, 3)
+      assert.ok(mock.spawns[2]!.spec.args.includes(expectedWorkerProfile))
 
-      const workerReqs = mock.spawns[1]!.requests.filter((r) => r.method === 'session/new')
+      const workerReqs = mock.spawns[2]!.requests.filter((r) => r.method === 'session/new')
       assert.equal(workerReqs.length, 2)
       const meta1 = workerReqs[0]!.params._meta as {
         readonly antigravity: { readonly systemPrompt: { readonly append: string } }
@@ -1531,15 +1537,19 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       // Per-session PreToolUse policies remain strictly isolated by driverSessionId
       const pOrch = JSON.parse(readFileSync(join(policiesDir, 'agy-drv-1.json'), 'utf8')) as {
         readonly roleId: string
+        readonly deniedTools: readonly string[]
         readonly roleWriteAllowRules: readonly unknown[]
       }
       const pPlan = JSON.parse(readFileSync(join(policiesDir, 'agy-drv-2.json'), 'utf8')) as {
         readonly roleId: string
+        readonly deniedTools: readonly string[]
         readonly roleWriteAllowRules: readonly unknown[]
       }
       assert.equal(pOrch.roleId, 'orchestrator')
       assert.equal(pPlan.roleId, 'planner')
-      assert.ok(pPlan.roleWriteAllowRules.length > 0, 'planner scoped write rules must stay isolated')
+      assert.ok(pPlan.deniedTools.includes('write_file'), 'built-in planner must deny write_file')
+      assert.ok(pPlan.deniedTools.includes('edit_file'), 'built-in planner must deny edit_file')
+      assert.equal(pPlan.roleWriteAllowRules.length, 0)
       assert.equal(pOrch.roleWriteAllowRules.length, 0)
       assert.notEqual(sOrch.sessionId, sPlanner.sessionId)
       assert.notEqual(sWorker.sessionId, sSpecialist.sessionId)

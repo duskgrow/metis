@@ -37,6 +37,7 @@ import {
 } from './guards/intake.ts'
 import {
   type AppendEventInput,
+  type ArtifactContentReadResult,
   type CreateArtifactRecordInput,
   type CreateExecutionLeaseInput,
   type CreateRunRecordInput,
@@ -75,7 +76,7 @@ import {
   resetInMemoryCapabilityPacks,
   uninstallCapabilityPack,
 } from './packs.ts'
-import { type CasBinaryReadResult, type CasReadResult, WorkStore } from './ledger/store.ts'
+import { type CasBinaryReadResult, type CasReadOptions, WorkStore } from './ledger/store.ts'
 import type {
   CompiledBootContext,
   MemoryHit,
@@ -862,7 +863,10 @@ export class WorkKernel {
     return this.repo.listArtifacts(filter)
   }
 
-  readArtifactContent(id: ArtifactId, opts?: { readonly maxBytes?: number }): CasReadResult | null {
+  readArtifactContent(
+    id: ArtifactId,
+    opts?: CasReadOptions,
+  ): ArtifactContentReadResult | null {
     return this.repo.readArtifactContent(id, opts)
   }
 

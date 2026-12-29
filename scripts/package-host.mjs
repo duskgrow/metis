@@ -165,10 +165,10 @@ export function readRuntimeDependencies(
     resolveCatalogVersion: (dep) => {
       const escaped = dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const match = new RegExp(
-        `^\\s*(?:["']${escaped}["']|${escaped})\\s*:\\s*["']([^"']+)["']\\s*(?:#.*)?$`,
+        `^\\s*(?:["']${escaped}["']|${escaped})\\s*:\\s*(?:["']([^"']+)["']|([^#\\s][^#]*?))\\s*(?:#.*)?$`,
         'm',
       ).exec(workspaceYaml)
-      return match?.[1]
+      return (match?.[1] ?? match?.[2])?.trim()
     },
   })
 }

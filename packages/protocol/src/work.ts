@@ -387,6 +387,7 @@ export const WORK_ACTION_TYPES = [
   'review_rating',
   'resolve_conflict',
   'add_artifact',
+  'promote_artifact',
   'override_block',
   'materialize_split',
   'reawaken',
@@ -713,83 +714,285 @@ export interface WorkArtifactCasContentDto {
   readonly contentHash: string
   readonly encoding?: 'utf8' | 'base64'
   readonly mimeType?: string
+  /** Optional UTF-8 byte start offset when reading L3 CAS content with pagination. */
+  readonly offset?: number
+  /** Optional next UTF-8 byte offset when `truncated === true` in L3 paged recall. */
+  readonly nextOffset?: number
 }
 
 // ---------------------------------------------------------------------------
-// Structured L2 Artifact Envelopes (Work OS v2.1 Progressive Deliverables)
+// Virtual Artifact URIs & Workspace `.metis/**` Zero-Entropy Path Guards
+// ---------------------------------------------------------------------------
+
+export const METIS_ARTIFACT_URI_SCHEME = 'metis://' as const
+
+export type ParsedMetisArtifactUri =
+  | {
+      readonly kind: 'work_artifact'
+      readonly workId: WorkId
+      readonly artifactId: WorkArtifactId
+      readonly anchor?: string
+    }
+  | {
+      readonly kind: 'session_artifact'
+      readonly slot: string
+      readonly anchor?: string
+    }
+
+const WORK_ID_URI_SEG_RE = /^wrk_[a-z0-9]+$/i
+const ARTIFACT_ID_URI_SEG_RE = /^art_[a-z0-9]+$/i
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+
+/**
+ * Returns `true` when `rawPath` targets any `.metis` directory inside a workspace
+ * (e.g. `.metis`, `.metis/plans/foo.md`, `sub/.metis/bar.md`, `/repo/.metis/x`).
+ * Does NOT flag sibling names such as `.metis-dev/desktop` or virtual `metis://` URIs.
+ */
+export function isForbiddenWorkspaceMetisPath(rawPath: string): boolean {
+  if (typeof rawPath !== 'string') return false
+  const trimmed = rawPath.trim().replace(/^["']+|["']+$/g, '')
+  if (!trimmed || trimmed.startsWith(METIS_ARTIFACT_URI_SCHEME)) return false
+  const normalized = trimmed.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')
+  if (!normalized) return false
+  const segments = normalized.split('/')
+  return segments.some((seg) => seg.trim().toLowerCase() === '.metis')
+}
+
+/**
+ * Normalize and validate a logical relative artifact slot path stored under
+ * `$METIS_HOME/artifacts/<session>/` (POSIX relative, zero traversal, zero `.metis` segments).
+ */
+export function normalizeMetisLogicalSlot(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  let cleaned = raw
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+  if (
+    !cleaned ||
+    cleaned.length > 240 ||
+    CONTROL_CHAR_RE.test(cleaned) ||
+    cleaned.startsWith('/') ||
+    cleaned.endsWith('/') ||
+    /^[A-Za-z]:\//.test(cleaned) ||
+    cleaned.includes('://')
+  ) {
+    return null
+  }
+  const segments = cleaned.split('/')
+  if (segments.length === 0 || segments.length > 10) return null
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.trim() !== seg) {
+      return null
+    }
+    if (seg.toLowerCase() === '.metis') {
+      return null
+    }
+  }
+  cleaned = segments.join('/')
+  return cleaned
+}
+
+/**
+ * Pure, zero-throw parser for canonical Metis virtual artifact URIs:
+ * - `metis://work/<workId>/artifact/<artifactId>[#<anchor>]`
+ * - `metis://session/artifacts/<logicalSlot>[#<anchor>]`
+ */
+export function parseMetisArtifactUri(raw: string): ParsedMetisArtifactUri | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith(METIS_ARTIFACT_URI_SCHEME) || CONTROL_CHAR_RE.test(trimmed)) {
+    return null
+  }
+  const body = trimmed.slice(METIS_ARTIFACT_URI_SCHEME.length)
+  const hashIdx = body.indexOf('#')
+  const pathPart = hashIdx >= 0 ? body.slice(0, hashIdx) : body
+  const rawAnchor = hashIdx >= 0 ? body.slice(hashIdx + 1).trim() : undefined
+  if (rawAnchor !== undefined && CONTROL_CHAR_RE.test(rawAnchor)) {
+    return null
+  }
+  const anchor = rawAnchor && rawAnchor.length > 0 ? rawAnchor : undefined
+
+  if (pathPart.startsWith('work/')) {
+    const segs = pathPart.split('/')
+    if (segs.length !== 4 || segs[0] !== 'work' || segs[2] !== 'artifact') {
+      return null
+    }
+    const workId = segs[1] ?? ''
+    const artifactId = segs[3] ?? ''
+    if (!WORK_ID_URI_SEG_RE.test(workId) || !ARTIFACT_ID_URI_SEG_RE.test(artifactId)) {
+      return null
+    }
+    return {
+      kind: 'work_artifact',
+      workId: workId as WorkId,
+      artifactId: artifactId as WorkArtifactId,
+      ...(anchor ? { anchor } : {}),
+    }
+  }
+
+  if (pathPart.startsWith('session/artifacts/')) {
+    const rawSlot = pathPart.slice('session/artifacts/'.length)
+    if (!rawSlot) return null
+    let decodedSlot = rawSlot
+    if (rawSlot.includes('%')) {
+      try {
+        decodedSlot = decodeURIComponent(rawSlot)
+      } catch {
+        return null
+      }
+    }
+    const slot = normalizeMetisLogicalSlot(decodedSlot)
+    if (!slot) return null
+    return {
+      kind: 'session_artifact',
+      slot,
+      ...(anchor ? { anchor } : {}),
+    }
+  }
+
+  return null
+}
+
+/** Format a canonical Work CAS virtual artifact URI (`metis://work/<workId>/artifact/<artifactId>`). */
+export function formatWorkArtifactUri(
+  workId: WorkId,
+  artifactId: WorkArtifactId,
+  anchor?: string,
+): string {
+  const cleanAnchor = typeof anchor === 'string' ? anchor.trim() : ''
+  return `${METIS_ARTIFACT_URI_SCHEME}work/${workId}/artifact/${artifactId}${cleanAnchor ? `#${cleanAnchor}` : ''}`
+}
+
+/** Format a canonical session-managed virtual artifact URI (`metis://session/artifacts/<logicalSlot>`). */
+export function formatSessionArtifactUri(slot: string, anchor?: string): string {
+  const normalized = normalizeMetisLogicalSlot(slot)
+  if (!normalized) {
+    throw new Error(`Invalid Metis artifact logical slot: ${slot}`)
+  }
+  const cleanAnchor = typeof anchor === 'string' ? anchor.trim() : ''
+  return `${METIS_ARTIFACT_URI_SCHEME}session/artifacts/${normalized}${cleanAnchor ? `#${cleanAnchor}` : ''}`
+}
+
+// ---------------------------------------------------------------------------
+// Structured L2 Artifact Envelopes (Four-Layer Dual-Track Progressive Deliverables)
 // ---------------------------------------------------------------------------
 
 export const WORK_ARTIFACT_L2_ENVELOPE_KINDS = [
   'spec_brief_v1',
+  'spec_brief_v2',
   'delivery_brief_v1',
+  'delivery_brief_v2',
   'review_brief_v1',
+  'review_brief_v2',
+  'research_brief_v1',
+  'decision_brief_v1',
 ] as const
 export type WorkArtifactL2EnvelopeKind = (typeof WORK_ARTIFACT_L2_ENVELOPE_KINDS)[number]
 
+export interface SpecBriefL2Slice {
+  readonly id: string
+  readonly title: string
+  readonly archetype?: 'orchestrator' | 'worker'
+  readonly paths: readonly string[]
+  readonly intent: string
+  readonly verification?: string
+}
+
 export interface SpecBriefL2Decision {
+  readonly id?: string
   readonly topic: string
   readonly decision: string
   readonly tradeoff?: string
+  readonly rejected?: string
 }
 
 export interface SpecBriefL2Envelope {
-  readonly envelopeKind: 'spec_brief_v1'
+  readonly envelopeKind: 'spec_brief_v1' | 'spec_brief_v2'
   readonly goal: string
   readonly sizingTier?: WorkSizingTier
   readonly affectedModules: readonly string[]
   readonly mermaidDiagram?: string
+  readonly algedonicAlerts?: readonly string[]
   readonly keyDecisions: readonly SpecBriefL2Decision[]
+  readonly invariants?: readonly string[]
+  readonly slices?: readonly SpecBriefL2Slice[]
+  readonly catastropheTriggers?: readonly string[]
   readonly nonGoals?: readonly string[]
   readonly blindspots?: readonly string[]
   readonly executionSpecArtifactId?: string
 }
 
 export interface DeliveryBriefL2Cohort {
+  readonly sliceId?: string
   readonly title: string
   readonly intent: string
   readonly paths: readonly string[]
+  readonly insertions?: number
+  readonly deletions?: number
   readonly risk?: 'low' | 'medium' | 'high'
 }
 
 export interface DeliveryBriefL2Verification {
   readonly command: string
   readonly passed: boolean
+  readonly durationMs?: number
   readonly summary: string
+  readonly criterionIds?: readonly string[]
+  readonly proofArtifactId?: WorkArtifactId
+  readonly unverifiedClaim?: boolean
+}
+
+export interface DeliveryBriefL2CommitDraft {
+  readonly subject: string
+  readonly body?: string
 }
 
 export interface DeliveryBriefL2Envelope {
-  readonly envelopeKind: 'delivery_brief_v1'
+  readonly envelopeKind: 'delivery_brief_v1' | 'delivery_brief_v2'
   readonly filesChanged: number
   readonly insertions: number
   readonly deletions: number
+  readonly mermaidDiagram?: string
+  readonly algedonicAlerts?: readonly string[]
   readonly cohorts: readonly DeliveryBriefL2Cohort[]
   readonly verifications: readonly DeliveryBriefL2Verification[]
   readonly deviations?: readonly string[]
   readonly residualRisks?: readonly string[]
+  readonly commitDraft?: DeliveryBriefL2CommitDraft
 }
 
 export interface ReviewBriefL2Criterion {
+  readonly criterionId?: string
   readonly criterion: string
+  readonly kind?: 'acceptance' | 'invariant'
   readonly status: 'verified' | 'attention' | 'failed'
   readonly evidence?: string
+  readonly proofLocation?: string
+  readonly artifactId?: WorkArtifactId
 }
 
 export interface ReviewBriefL2Finding {
+  readonly findingId?: string
   readonly severity: 'critical' | 'major' | 'minor'
   readonly title: string
   readonly location?: string
+  readonly violatedRef?: string
   readonly scenario: string
   readonly fix: string
 }
 
 export interface ReviewBriefL2Envelope {
-  readonly envelopeKind: 'review_brief_v1'
+  readonly envelopeKind: 'review_brief_v1' | 'review_brief_v2'
   readonly verdict: 'approved' | 'changes_requested' | 'ambiguous'
   readonly counts: {
     readonly critical: number
     readonly major: number
     readonly minor: number
   }
+  readonly algedonicAlerts?: readonly string[]
+  readonly mermaidDiagram?: string
   readonly criteriaMatrix: readonly ReviewBriefL2Criterion[]
   readonly findings: readonly ReviewBriefL2Finding[]
   readonly blindspots?: readonly string[]
@@ -797,10 +1000,82 @@ export interface ReviewBriefL2Envelope {
   readonly maxRounds?: number
 }
 
+export interface ResearchBriefL2Finding {
+  readonly claim: string
+  readonly source: string
+  readonly confidence: 'high' | 'medium' | 'low'
+  readonly impact?: string
+}
+
+export interface ResearchBriefL2Envelope {
+  readonly envelopeKind: 'research_brief_v1'
+  readonly question: string
+  readonly conclusion: string
+  readonly mermaidDiagram?: string
+  readonly algedonicAlerts?: readonly string[]
+  readonly findings: readonly ResearchBriefL2Finding[]
+  readonly blindspots?: readonly string[]
+}
+
+export interface DecisionBriefL2Alternative {
+  readonly option: string
+  readonly reasonRejected: string
+}
+
+export interface DecisionBriefL2Envelope {
+  readonly envelopeKind: 'decision_brief_v1'
+  readonly context: string
+  readonly decision: string
+  readonly consequences: readonly string[]
+  readonly alternatives?: readonly DecisionBriefL2Alternative[]
+  readonly algedonicAlerts?: readonly string[]
+}
+
 export type WorkArtifactL2Envelope =
   | SpecBriefL2Envelope
   | DeliveryBriefL2Envelope
   | ReviewBriefL2Envelope
+  | ResearchBriefL2Envelope
+  | DecisionBriefL2Envelope
+
+export function isSpecBriefEnvelope(
+  envelope: WorkArtifactL2Envelope | null | undefined,
+): envelope is SpecBriefL2Envelope {
+  return (
+    envelope?.envelopeKind === 'spec_brief_v1' ||
+    envelope?.envelopeKind === 'spec_brief_v2'
+  )
+}
+
+export function isDeliveryBriefEnvelope(
+  envelope: WorkArtifactL2Envelope | null | undefined,
+): envelope is DeliveryBriefL2Envelope {
+  return (
+    envelope?.envelopeKind === 'delivery_brief_v1' ||
+    envelope?.envelopeKind === 'delivery_brief_v2'
+  )
+}
+
+export function isReviewBriefEnvelope(
+  envelope: WorkArtifactL2Envelope | null | undefined,
+): envelope is ReviewBriefL2Envelope {
+  return (
+    envelope?.envelopeKind === 'review_brief_v1' ||
+    envelope?.envelopeKind === 'review_brief_v2'
+  )
+}
+
+export function isResearchBriefEnvelope(
+  envelope: WorkArtifactL2Envelope | null | undefined,
+): envelope is ResearchBriefL2Envelope {
+  return envelope?.envelopeKind === 'research_brief_v1'
+}
+
+export function isDecisionBriefEnvelope(
+  envelope: WorkArtifactL2Envelope | null | undefined,
+): envelope is DecisionBriefL2Envelope {
+  return envelope?.envelopeKind === 'decision_brief_v1'
+}
 
 function readTrimmedString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -890,8 +1165,9 @@ function readNormalizedPathArray(value: unknown, maxItems = 500): readonly strin
 }
 
 /**
- * Pure, zero-throw parser for structured Work OS v2.1 `artifacts.l2_detail_json`
- * envelopes (`spec_brief_v1`, `delivery_brief_v1`, `review_brief_v1`).
+ * Pure, zero-throw parser for structured Work OS `artifacts.l2_detail_json`
+ * envelopes (`spec_brief_v1/v2`, `delivery_brief_v1/v2`, `review_brief_v1/v2`,
+ * `research_brief_v1`, `decision_brief_v1`).
  * Legacy or malformed objects cleanly return `null` so UI falls back safely.
  */
 export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelope | null {
@@ -899,12 +1175,13 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
   const rec = raw as Record<string, unknown>
   const envelopeKind = readTrimmedString(rec.envelopeKind) ?? readTrimmedString(rec.schema)
 
-  if (envelopeKind === 'spec_brief_v1') {
+  if (envelopeKind === 'spec_brief_v1' || envelopeKind === 'spec_brief_v2') {
     const goal = readTrimmedString(rec.goal) ?? readTrimmedString(rec.summary)
     if (!goal) return null
     const sizingTier = parseWorkSizingTier(rec.sizingTier)
     const affectedModules = readStringArray(rec.affectedModules, 24)
     const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
+    const algedonicAlerts = readStringArray(rec.algedonicAlerts, 16)
     const rawDecisions = Array.isArray(rec.keyDecisions) ? rec.keyDecisions : []
     const keyDecisions: SpecBriefL2Decision[] = []
     for (const d of rawDecisions) {
@@ -913,34 +1190,71 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
       const topic = readTrimmedString(dRec.topic)
       const decision = readTrimmedString(dRec.decision)
       if (!topic || !decision) continue
+      const id = readTrimmedString(dRec.id)
       const tradeoff = readTrimmedString(dRec.tradeoff)
+      const rejected = readTrimmedString(dRec.rejected)
       keyDecisions.push({
+        ...(id ? { id } : {}),
         topic,
         decision,
         ...(tradeoff ? { tradeoff } : {}),
+        ...(rejected ? { rejected } : {}),
       })
       if (keyDecisions.length >= 16) break
     }
+    const invariants = readStringArray(rec.invariants, 24)
+    const rawSlices = Array.isArray(rec.slices) ? rec.slices : []
+    const slices: SpecBriefL2Slice[] = []
+    for (const s of rawSlices) {
+      if (typeof s !== 'object' || s === null || Array.isArray(s)) continue
+      const sRec = s as Record<string, unknown>
+      const id = readTrimmedString(sRec.id)
+      const title = readTrimmedString(sRec.title)
+      const intent = readTrimmedString(sRec.intent)
+      const paths = readStringArray(sRec.paths, 64)
+      if (!id || !title || !intent) continue
+      const archetype =
+        sRec.archetype === 'orchestrator' || sRec.archetype === 'worker'
+          ? sRec.archetype
+          : undefined
+      const verification = readTrimmedString(sRec.verification)
+      slices.push({
+        id,
+        title,
+        ...(archetype ? { archetype } : {}),
+        paths,
+        intent,
+        ...(verification ? { verification } : {}),
+      })
+      if (slices.length >= 24) break
+    }
+    const catastropheTriggers = readStringArray(rec.catastropheTriggers, 16)
     const nonGoals = readStringArray(rec.nonGoals, 16)
     const blindspots = readStringArray(rec.blindspots, 16)
     const executionSpecArtifactId = readTrimmedString(rec.executionSpecArtifactId)
     return {
-      envelopeKind: 'spec_brief_v1',
+      envelopeKind,
       goal,
       ...(sizingTier ? { sizingTier } : {}),
       affectedModules,
       ...(mermaidDiagram ? { mermaidDiagram } : {}),
+      ...(algedonicAlerts.length > 0 ? { algedonicAlerts } : {}),
       keyDecisions,
+      ...(invariants.length > 0 ? { invariants } : {}),
+      ...(slices.length > 0 ? { slices } : {}),
+      ...(catastropheTriggers.length > 0 ? { catastropheTriggers } : {}),
       ...(nonGoals.length > 0 ? { nonGoals } : {}),
       ...(blindspots.length > 0 ? { blindspots } : {}),
       ...(executionSpecArtifactId ? { executionSpecArtifactId } : {}),
     }
   }
 
-  if (envelopeKind === 'delivery_brief_v1') {
+  if (envelopeKind === 'delivery_brief_v1' || envelopeKind === 'delivery_brief_v2') {
     const rawFilesChanged = readFiniteNonNegInt(rec.filesChanged, 0)
     const insertions = readFiniteNonNegInt(rec.insertions, 0)
     const deletions = readFiniteNonNegInt(rec.deletions, 0)
+    const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
+    const algedonicAlerts = readStringArray(rec.algedonicAlerts, 16)
     const rawCohorts = Array.isArray(rec.cohorts) ? rec.cohorts : []
     const cohorts: DeliveryBriefL2Cohort[] = []
     const uniquePaths = new Set<string>()
@@ -963,14 +1277,26 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
         const norm = normalizeProtocolRelativePath(p) ?? p
         uniquePaths.add(norm)
       }
+      const sliceId = readTrimmedString(cRec.sliceId)
+      const cohortIns =
+        typeof cRec.insertions === 'number' && Number.isFinite(cRec.insertions) && cRec.insertions >= 0
+          ? Math.trunc(cRec.insertions)
+          : undefined
+      const cohortDel =
+        typeof cRec.deletions === 'number' && Number.isFinite(cRec.deletions) && cRec.deletions >= 0
+          ? Math.trunc(cRec.deletions)
+          : undefined
       const risk =
         cRec.risk === 'low' || cRec.risk === 'medium' || cRec.risk === 'high'
           ? cRec.risk
           : undefined
       cohorts.push({
+        ...(sliceId ? { sliceId } : {}),
         title,
         intent,
         paths,
+        ...(cohortIns !== undefined ? { insertions: cohortIns } : {}),
+        ...(cohortDel !== undefined ? { deletions: cohortDel } : {}),
         ...(risk ? { risk } : {}),
       })
       if (cohorts.length >= 20) break
@@ -988,33 +1314,68 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
           ? vRec.passed
           : normalizeVerificationOutcome(vRec.outcome ?? vRec.status)
       if (!command || passed === undefined) continue
+      const durationMs =
+        typeof vRec.durationMs === 'number' && Number.isFinite(vRec.durationMs) && vRec.durationMs >= 0
+          ? Math.trunc(vRec.durationMs)
+          : undefined
+      const criterionIds = readStringArray(vRec.criterionIds, 16)
+      const rawProofArtId = readTrimmedString(vRec.proofArtifactId)
+      const proofArtifactId =
+        rawProofArtId && ARTIFACT_ID_URI_SEG_RE.test(rawProofArtId)
+          ? (rawProofArtId as WorkArtifactId)
+          : undefined
+      const unverifiedClaim =
+        typeof vRec.unverifiedClaim === 'boolean' ? vRec.unverifiedClaim : undefined
       verifications.push({
         command,
         passed,
+        ...(durationMs !== undefined ? { durationMs } : {}),
         summary,
+        ...(criterionIds.length > 0 ? { criterionIds } : {}),
+        ...(proofArtifactId ? { proofArtifactId } : {}),
+        ...(unverifiedClaim !== undefined ? { unverifiedClaim } : {}),
       })
       if (verifications.length >= 20) break
     }
     const deviations = readStringArray(rec.deviations, 16)
     const residualRisks = readStringArray(rec.residualRisks, 16)
+    let commitDraft: DeliveryBriefL2CommitDraft | undefined
+    if (
+      typeof rec.commitDraft === 'object' &&
+      rec.commitDraft !== null &&
+      !Array.isArray(rec.commitDraft)
+    ) {
+      const cdRec = rec.commitDraft as Record<string, unknown>
+      const subject = readTrimmedString(cdRec.subject)
+      const body = readTrimmedString(cdRec.body)
+      if (subject) {
+        commitDraft = {
+          subject,
+          ...(body ? { body } : {}),
+        }
+      }
+    }
     const filesChanged =
       rawFilesChanged > 0 ? rawFilesChanged : uniquePaths.size
     if (filesChanged === 0 && cohorts.length === 0 && verifications.length === 0) {
       return null
     }
     return {
-      envelopeKind: 'delivery_brief_v1',
+      envelopeKind,
       filesChanged,
       insertions,
       deletions,
+      ...(mermaidDiagram ? { mermaidDiagram } : {}),
+      ...(algedonicAlerts.length > 0 ? { algedonicAlerts } : {}),
       cohorts,
       verifications,
       ...(deviations.length > 0 ? { deviations } : {}),
       ...(residualRisks.length > 0 ? { residualRisks } : {}),
+      ...(commitDraft ? { commitDraft } : {}),
     }
   }
 
-  if (envelopeKind === 'review_brief_v1') {
+  if (envelopeKind === 'review_brief_v1' || envelopeKind === 'review_brief_v2') {
     const verdict =
       rec.verdict === 'approved' ||
       rec.verdict === 'changes_requested' ||
@@ -1022,6 +1383,8 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
         ? rec.verdict
         : null
     if (!verdict) return null
+    const algedonicAlerts = readStringArray(rec.algedonicAlerts, 16)
+    const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
     const rawFindings = Array.isArray(rec.findings) ? rec.findings : []
     const findings: ReviewBriefL2Finding[] = []
     for (const f of rawFindings) {
@@ -1034,11 +1397,15 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
       const scenario = readTrimmedString(fRec.scenario)
       const fix = readTrimmedString(fRec.fix)
       if (!severity || !title || !scenario || !fix) continue
+      const findingId = readTrimmedString(fRec.findingId)
       const location = readTrimmedString(fRec.location)
+      const violatedRef = readTrimmedString(fRec.violatedRef)
       findings.push({
+        ...(findingId ? { findingId } : {}),
         severity,
         title,
         ...(location ? { location } : {}),
+        ...(violatedRef ? { violatedRef } : {}),
         scenario,
         fix,
       })
@@ -1067,11 +1434,24 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
           ? cRec.status
           : null
       if (!criterion || !status) continue
+      const criterionId = readTrimmedString(cRec.criterionId)
+      const kind =
+        cRec.kind === 'acceptance' || cRec.kind === 'invariant' ? cRec.kind : undefined
       const evidence = readTrimmedString(cRec.evidence)
+      const proofLocation = readTrimmedString(cRec.proofLocation)
+      const rawArtId = readTrimmedString(cRec.artifactId)
+      const artifactId =
+        rawArtId && ARTIFACT_ID_URI_SEG_RE.test(rawArtId)
+          ? (rawArtId as WorkArtifactId)
+          : undefined
       criteriaMatrix.push({
+        ...(criterionId ? { criterionId } : {}),
         criterion,
+        ...(kind ? { kind } : {}),
         status,
         ...(evidence ? { evidence } : {}),
+        ...(proofLocation ? { proofLocation } : {}),
+        ...(artifactId ? { artifactId } : {}),
       })
       if (criteriaMatrix.length >= 24) break
     }
@@ -1085,9 +1465,11 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
         ? Math.trunc(rec.maxRounds)
         : undefined
     return {
-      envelopeKind: 'review_brief_v1',
+      envelopeKind,
       verdict,
       counts,
+      ...(algedonicAlerts.length > 0 ? { algedonicAlerts } : {}),
+      ...(mermaidDiagram ? { mermaidDiagram } : {}),
       criteriaMatrix,
       findings,
       ...(blindspots.length > 0 ? { blindspots } : {}),
@@ -1096,7 +1478,929 @@ export function parseWorkArtifactL2Envelope(raw: unknown): WorkArtifactL2Envelop
     }
   }
 
+  if (envelopeKind === 'research_brief_v1') {
+    const question = readTrimmedString(rec.question)
+    const conclusion = readTrimmedString(rec.conclusion)
+    if (!question || !conclusion) return null
+    const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
+    const algedonicAlerts = readStringArray(rec.algedonicAlerts, 16)
+    const rawFindings = Array.isArray(rec.findings) ? rec.findings : []
+    const findings: ResearchBriefL2Finding[] = []
+    for (const f of rawFindings) {
+      if (typeof f !== 'object' || f === null || Array.isArray(f)) continue
+      const fRec = f as Record<string, unknown>
+      const claim = readTrimmedString(fRec.claim)
+      const source = readTrimmedString(fRec.source)
+      const confRaw = typeof fRec.confidence === 'string' ? fRec.confidence.trim().toLowerCase() : ''
+      const confidence =
+        confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : null
+      if (!claim || !source || !confidence) continue
+      const impact = readTrimmedString(fRec.impact)
+      findings.push({
+        claim,
+        source,
+        confidence,
+        ...(impact ? { impact } : {}),
+      })
+      if (findings.length >= 24) break
+    }
+    const blindspots = readStringArray(rec.blindspots, 16)
+    return {
+      envelopeKind: 'research_brief_v1',
+      question,
+      conclusion,
+      ...(mermaidDiagram ? { mermaidDiagram } : {}),
+      ...(algedonicAlerts.length > 0 ? { algedonicAlerts } : {}),
+      findings,
+      ...(blindspots.length > 0 ? { blindspots } : {}),
+    }
+  }
+
+  if (envelopeKind === 'decision_brief_v1') {
+    const context = readTrimmedString(rec.context)
+    const decision = readTrimmedString(rec.decision)
+    if (!context || !decision) return null
+    const consequences = readStringArray(rec.consequences, 16)
+    const rawAlts = Array.isArray(rec.alternatives) ? rec.alternatives : []
+    const alternatives: DecisionBriefL2Alternative[] = []
+    for (const alt of rawAlts) {
+      if (typeof alt !== 'object' || alt === null || Array.isArray(alt)) continue
+      const aRec = alt as Record<string, unknown>
+      const option = readTrimmedString(aRec.option)
+      const reasonRejected = readTrimmedString(aRec.reasonRejected)
+      if (!option || !reasonRejected) continue
+      alternatives.push({ option, reasonRejected })
+      if (alternatives.length >= 16) break
+    }
+    const algedonicAlerts = readStringArray(rec.algedonicAlerts, 16)
+    return {
+      envelopeKind: 'decision_brief_v1',
+      context,
+      decision,
+      consequences,
+      ...(alternatives.length > 0 ? { alternatives } : {}),
+      ...(algedonicAlerts.length > 0 ? { algedonicAlerts } : {}),
+    }
+  }
+
   return null
+}
+
+// ---------------------------------------------------------------------------
+// Write-Side Strict Deliverable Compliance Validators (T=0 Gate Pure Primitives)
+// ---------------------------------------------------------------------------
+
+export type DeliverableComplianceViolationCode =
+  | 'UNKNOWN_ENVELOPE_KIND'
+  | 'ENVELOPE_KIND_MISMATCH'
+  | 'INVALID_ENVELOPE_SCHEMA'
+  | 'INVALID_COMMIT_SUBJECT'
+  | 'UNCLOSED_CODE_FENCE'
+  | 'MALFORMED_GFM_TABLE'
+  | 'INTERNAL_PROTOCOL_LEAK'
+  | 'FORBIDDEN_METIS_PATH'
+  | 'HOST_PATH_LEAK'
+  | 'INVALID_METIS_URI'
+  | 'MERMAID_HTML_TAG'
+  | 'MERMAID_COMPILE_ERROR'
+
+export interface DeliverableComplianceViolation {
+  readonly code: DeliverableComplianceViolationCode
+  readonly field: string
+  readonly line?: number
+  readonly message: string
+  readonly hint?: string
+}
+
+export interface ExtractedMarkdownMermaidBlock {
+  readonly code: string
+  /** 1-based line number of the opening ```mermaid fence. */
+  readonly fenceLine: number
+  /** 1-based line number of the first code line inside the fence. */
+  readonly codeStartLine: number
+  /** 1-based line number of the closing fence. */
+  readonly endLine: number
+}
+
+const CONVENTIONAL_COMMIT_TYPES: ReadonlySet<string> = new Set([
+  'feat',
+  'fix',
+  'docs',
+  'style',
+  'refactor',
+  'perf',
+  'test',
+  'build',
+  'ci',
+  'chore',
+  'revert',
+])
+const CONVENTIONAL_COMMIT_HEADER_RE = /^([a-z]+)(?:\(([a-z0-9-]+)\))?(!)?: (.+)$/
+const CONVENTIONAL_COMMIT_MAX_LEN = 100
+
+/**
+ * Isomorphic validator matching `scripts/check-commit.mjs` for Conventional Commit
+ * headers (`type(scope)!: pure-ASCII English subject`, <= 100 chars, no trailing period).
+ */
+export function validateConventionalCommitSubject(subject: string): {
+  readonly ok: boolean
+  readonly errors: readonly string[]
+} {
+  const errors: string[] = []
+  if (typeof subject !== 'string') {
+    return { ok: false, errors: ['commit subject must be a string'] }
+  }
+  const normalized = subject.replace(/\r\n/g, '\n')
+  if (normalized.includes('\n')) {
+    errors.push('commit subject must be a single line')
+  }
+  const header = (normalized.split('\n')[0] ?? '').trim()
+  if (!header) {
+    return { ok: false, errors: ['commit header is empty'] }
+  }
+  if (header.length > CONVENTIONAL_COMMIT_MAX_LEN) {
+    errors.push(`header exceeds ${CONVENTIONAL_COMMIT_MAX_LEN} chars (${header.length})`)
+  }
+  const headerCore = header.replace(/ \(#\d+\)$/, '')
+  const match = CONVENTIONAL_COMMIT_HEADER_RE.exec(headerCore)
+  if (!match) {
+    errors.push('header must match `type(scope)!: subject` (lowercase type/scope, optional scope/!)')
+  } else {
+    const [, type, , , subj] = match
+    if (!type || !CONVENTIONAL_COMMIT_TYPES.has(type)) {
+      errors.push(
+        `unsupported commit type \`${type ?? ''}\` (allowed: ${[...CONVENTIONAL_COMMIT_TYPES].join(', ')})`,
+      )
+    }
+    if (!subj || /[^\x20-\x7E]/.test(subj)) {
+      errors.push(
+        'commit header subject must be pure-ASCII English (use the body for Chinese details)',
+      )
+    }
+    if (subj && subj.endsWith('.')) {
+      errors.push('commit subject should not end with a trailing period')
+    }
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/
+const INTERNAL_PROTOCOL_LEAK_RE = /<(?:METIS_EXECUTION_CONTEXT(?:\s|>|$)|ROLE_BOUNDARIES>|TOOL_CALL_MANDATE>)/
+
+function stripInlineCodeSpans(line: string): string {
+  let out = ''
+  let i = 0
+  while (i < line.length) {
+    if (line[i] === '`') {
+      let tickLen = 0
+      while (i + tickLen < line.length && line[i + tickLen] === '`') tickLen += 1
+      const delim = '`'.repeat(tickLen)
+      const closeIdx = line.indexOf(delim, i + tickLen)
+      if (closeIdx >= 0) {
+        out += ' '
+        i = closeIdx + tickLen
+        continue
+      }
+      out += delim
+      i += tickLen
+      continue
+    }
+    out += line[i]
+    i += 1
+  }
+  return out
+}
+
+function splitGfmTableRowCells(rawLine: string): readonly string[] | null {
+  let line = rawLine.trim()
+  if (!line) return null
+  const cells: string[] = []
+  let current = ''
+  let hasUnescapedPipe = false
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i]!
+    if (ch === '\\' && i + 1 < line.length) {
+      current += ch + line[i + 1]!
+      i += 2
+      continue
+    }
+    if (ch === '`') {
+      let tickLen = 0
+      while (i + tickLen < line.length && line[i + tickLen] === '`') tickLen += 1
+      const delim = '`'.repeat(tickLen)
+      const closeIdx = line.indexOf(delim, i + tickLen)
+      if (closeIdx >= 0) {
+        current += line.slice(i, closeIdx + tickLen)
+        i = closeIdx + tickLen
+        continue
+      }
+      current += delim
+      i += tickLen
+      continue
+    }
+    if (ch === '|') {
+      hasUnescapedPipe = true
+      cells.push(current.trim())
+      current = ''
+      i += 1
+      continue
+    }
+    current += ch
+    i += 1
+  }
+  cells.push(current.trim())
+  if (!hasUnescapedPipe) return null
+  if (cells.length > 0 && line.startsWith('|')) {
+    cells.shift()
+  }
+  if (cells.length > 0 && line.endsWith('|') && !line.endsWith('\\|')) {
+    cells.pop()
+  }
+  return cells.length > 0 ? cells : null
+}
+
+function stripLeadingBlockquotePrefix(line: string): { readonly depth: number; readonly content: string } {
+  let rest = line
+  let depth = 0
+  while (/^[ ]{0,3}>/.test(rest)) {
+    rest = rest.replace(/^[ ]{0,3}>[ ]?/, '')
+    depth += 1
+  }
+  return { depth, content: rest }
+}
+
+function isGfmDelimiterRow(cells: readonly string[]): boolean {
+  if (cells.length === 0) return false
+  return cells.every((cell) => /^:?-{1,}:?$/.test(cell))
+}
+
+/**
+ * Extract all top-level ```mermaid / ~~~mermaid fenced code blocks from Markdown
+ * using a CommonMark fence-length-aware state machine (properly ignoring mermaid
+ * snippets nested inside wider ````markdown example blocks).
+ */
+export function extractMarkdownMermaidBlocks(
+  markdown: string,
+): readonly ExtractedMarkdownMermaidBlock[] {
+  if (typeof markdown !== 'string' || markdown.length === 0) return []
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  const blocks: ExtractedMarkdownMermaidBlock[] = []
+
+  let openChar: '`' | '~' | null = null
+  let openLen = 0
+  let inMermaid = false
+  let mermaidFenceLine = 0
+  let mermaidCodeLines: string[] = []
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const lineNo = i + 1
+    if (openChar === null) {
+      const m = FENCE_OPEN_RE.exec(line)
+      if (m) {
+        const marker = m[1]!
+        const info = m[2] ?? ''
+        // CommonMark: backtick fence info string cannot contain backticks.
+        if (marker[0] === '`' && info.includes('`')) {
+          continue
+        }
+        openChar = marker[0] as '`' | '~'
+        openLen = marker.length
+        const lang = info.trim().split(/\s+/)[0]?.toLowerCase() ?? ''
+        inMermaid = lang === 'mermaid'
+        if (inMermaid) {
+          mermaidFenceLine = lineNo
+          mermaidCodeLines = []
+        }
+      }
+      continue
+    }
+
+    const closeMatch = FENCE_CLOSE_RE.exec(line)
+    if (closeMatch && closeMatch[1]![0] === openChar && closeMatch[1]!.length >= openLen) {
+      if (inMermaid) {
+        blocks.push({
+          code: mermaidCodeLines.join('\n'),
+          fenceLine: mermaidFenceLine,
+          codeStartLine: mermaidFenceLine + 1,
+          endLine: lineNo,
+        })
+      }
+      openChar = null
+      openLen = 0
+      inMermaid = false
+      mermaidCodeLines = []
+      continue
+    }
+
+    if (inMermaid) {
+      mermaidCodeLines.push(line)
+    }
+  }
+
+  return blocks
+}
+
+/**
+ * Pure Markdown renderability check executed at write time (`T=0`):
+ * - Rejects null bytes and raw unescaped internal Metis protocol envelope tags
+ * - Rejects unclosed fenced code blocks (with exact opening line number)
+ * - Rejects GFM table header/separator column count mismatches (with exact line number)
+ */
+export function validateMarkdownRenderability(
+  markdown: string,
+  options?: { readonly field?: string },
+): readonly DeliverableComplianceViolation[] {
+  const field = options?.field ?? 'content'
+  if (typeof markdown !== 'string' || markdown.length === 0) return []
+  const violations: DeliverableComplianceViolation[] = []
+
+  if (markdown.includes('\0')) {
+    violations.push({
+      code: 'INTERNAL_PROTOCOL_LEAK',
+      field,
+      message: `${field} contains raw NUL (\\0) byte`,
+      hint: 'Remove control/NUL bytes from Markdown content.',
+    })
+  }
+
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  let openChar: '`' | '~' | null = null
+  let openLen = 0
+  let openLine = 0
+  const outsideFenceLines: boolean[] = new Array(lines.length).fill(false)
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const lineNo = i + 1
+
+    if (openChar === null) {
+      const m = FENCE_OPEN_RE.exec(line)
+      if (m) {
+        const marker = m[1]!
+        const info = m[2] ?? ''
+        if (!(marker[0] === '`' && info.includes('`'))) {
+          openChar = marker[0] as '`' | '~'
+          openLen = marker.length
+          openLine = lineNo
+          continue
+        }
+      }
+      outsideFenceLines[i] = true
+
+      const stripped = stripInlineCodeSpans(line)
+      if (INTERNAL_PROTOCOL_LEAK_RE.test(stripped)) {
+        violations.push({
+          code: 'INTERNAL_PROTOCOL_LEAK',
+          field,
+          line: lineNo,
+          message: `Unescaped internal Metis protocol tag leaked in ${field} at line ${lineNo}`,
+          hint: 'Remove raw <METIS_EXECUTION_CONTEXT>/<ROLE_BOUNDARIES>/<TOOL_CALL_MANDATE> tags or quote them inside inline backticks.',
+        })
+      }
+
+      if (i > 0 && outsideFenceLines[i - 1]) {
+        const curQuote = stripLeadingBlockquotePrefix(line)
+        const prevQuote = stripLeadingBlockquotePrefix(lines[i - 1] ?? '')
+        if (curQuote.depth === prevQuote.depth) {
+          const delimCells = splitGfmTableRowCells(curQuote.content)
+          if (delimCells && isGfmDelimiterRow(delimCells)) {
+            const headerCells = splitGfmTableRowCells(prevQuote.content)
+            if (headerCells && headerCells.length !== delimCells.length) {
+              violations.push({
+                code: 'MALFORMED_GFM_TABLE',
+                field,
+                line: lineNo,
+                message: `GFM table column mismatch at line ${lineNo}: header row (line ${lineNo - 1}) has ${headerCells.length} columns, separator row has ${delimCells.length} columns`,
+                hint: 'Ensure the header row and separator row (`| --- | ... |`) have the exact same column count.',
+              })
+            }
+          }
+        }
+      }
+      continue
+    }
+
+    const closeMatch = FENCE_CLOSE_RE.exec(line)
+    if (closeMatch && closeMatch[1]![0] === openChar && closeMatch[1]!.length >= openLen) {
+      openChar = null
+      openLen = 0
+      openLine = 0
+    }
+  }
+
+  if (openChar !== null) {
+    violations.push({
+      code: 'UNCLOSED_CODE_FENCE',
+      field,
+      line: openLine,
+      message: `Unclosed fenced code block opened with ${openChar.repeat(openLen)} at line ${openLine}`,
+      hint: `Close the fenced code block with ${openChar.repeat(openLen)} before ending the document.`,
+    })
+  }
+
+  return violations
+}
+
+const VALID_ENVELOPE_KIND_SET: ReadonlySet<string> = new Set<string>(WORK_ARTIFACT_L2_ENVELOPE_KINDS)
+
+const ENVELOPE_COMPATIBLE_ARTIFACT_KINDS: Readonly<
+  Record<WorkArtifactL2EnvelopeKind, readonly WorkArtifactKind[]>
+> = {
+  spec_brief_v1: ['spec'],
+  spec_brief_v2: ['spec'],
+  delivery_brief_v1: ['proof', 'diff', 'digest', 'note'],
+  delivery_brief_v2: ['proof', 'diff', 'digest', 'note'],
+  review_brief_v1: ['review'],
+  review_brief_v2: ['review'],
+  research_brief_v1: ['digest', 'note', 'spec'],
+  decision_brief_v1: ['decision', 'note', 'spec'],
+}
+
+export interface StrictL2EnvelopeValidationOptions {
+  readonly artifactKind?: WorkArtifactKind
+  readonly sizingTier?: WorkSizingTier | null
+  readonly stage?: WorkStatus | null
+  /** When `true`, requires a structured `spec_brief_v1/v2` envelope even if `l2` was omitted. */
+  readonly requireSpecEnvelope?: boolean
+}
+
+/**
+ * Write-side strict validator for structured L2 deliverable envelopes (`T=0` gate).
+ * Read-side `parseWorkArtifactL2Envelope` stays tolerant for legacy history;
+ * write-side rejects unknown `envelopeKind` values, missing mandatory renderable
+ * fields, invalid Conventional Commit drafts, and forbidden `.metis/**` paths.
+ */
+export function validateWorkArtifactL2EnvelopeStrict(
+  raw: unknown,
+  options?: StrictL2EnvelopeValidationOptions,
+): readonly DeliverableComplianceViolation[] {
+  const violations: DeliverableComplianceViolation[] = []
+  const requireSpec = options?.requireSpecEnvelope === true
+
+  if (raw === undefined || raw === null) {
+    if (requireSpec) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2',
+        message: 'Structured spec envelope (`spec_brief_v2`) is required for non-atomic spec artifacts',
+        hint: 'Pass l2={ envelopeKind: "spec_brief_v2", goal, sizingTier, affectedModules, mermaidDiagram, keyDecisions, invariants, slices }.',
+      })
+    }
+    return violations
+  }
+
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    violations.push({
+      code: 'INVALID_ENVELOPE_SCHEMA',
+      field: 'l2',
+      message: 'l2 must be a plain JSON object',
+      hint: 'Provide a structured object matching one of the canonical Metis L2 envelope schemas.',
+    })
+    return violations
+  }
+
+  const rec = raw as Record<string, unknown>
+  const rawEnvelopeKind = readTrimmedString(rec.envelopeKind) ?? readTrimmedString(rec.schema)
+  if (!rawEnvelopeKind) {
+    if (requireSpec) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.envelopeKind',
+        message: 'Spec artifact l2 is missing envelopeKind ("spec_brief_v2")',
+        hint: 'Set l2.envelopeKind = "spec_brief_v2" with goal, mermaidDiagram, keyDecisions, invariants, and slices.',
+      })
+    }
+    return violations
+  }
+
+  if (!VALID_ENVELOPE_KIND_SET.has(rawEnvelopeKind)) {
+    violations.push({
+      code: 'UNKNOWN_ENVELOPE_KIND',
+      field: 'l2.envelopeKind',
+      message: `Unknown l2.envelopeKind "${rawEnvelopeKind}"`,
+      hint: `Use one of: ${WORK_ARTIFACT_L2_ENVELOPE_KINDS.join(', ')}.`,
+    })
+    return violations
+  }
+
+  const envelopeKind = rawEnvelopeKind as WorkArtifactL2EnvelopeKind
+  if (options?.artifactKind) {
+    const allowedKinds = ENVELOPE_COMPATIBLE_ARTIFACT_KINDS[envelopeKind]
+    if (!allowedKinds.includes(options.artifactKind)) {
+      violations.push({
+        code: 'ENVELOPE_KIND_MISMATCH',
+        field: 'l2.envelopeKind',
+        message: `l2.envelopeKind "${envelopeKind}" is incompatible with artifactKind "${options.artifactKind}"`,
+        hint: `Expected artifactKind to be one of: ${allowedKinds.join(', ')}.`,
+      })
+    }
+  }
+
+  if (envelopeKind === 'spec_brief_v1' || envelopeKind === 'spec_brief_v2') {
+    const goal = readTrimmedString(rec.goal) ?? readTrimmedString(rec.summary)
+    if (!goal) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.goal',
+        message: `${envelopeKind} requires a non-empty "goal"`,
+        hint: 'Provide a concise 1-sentence goal summarizing the intended outcome.',
+      })
+    }
+
+    const rawDecisions = Array.isArray(rec.keyDecisions) ? rec.keyDecisions : null
+    if (!rawDecisions || rawDecisions.length === 0) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.keyDecisions',
+        message: `${envelopeKind} requires at least 1 entry in "keyDecisions"`,
+        hint: 'Provide keyDecisions: [{ topic, decision, tradeoff }].',
+      })
+    } else {
+      rawDecisions.forEach((d, idx) => {
+        if (typeof d !== 'object' || d === null || Array.isArray(d)) {
+          violations.push({
+            code: 'INVALID_ENVELOPE_SCHEMA',
+            field: `l2.keyDecisions[${idx}]`,
+            message: `keyDecisions[${idx}] must be an object with topic and decision`,
+          })
+          return
+        }
+        const dRec = d as Record<string, unknown>
+        if (!readTrimmedString(dRec.topic) || !readTrimmedString(dRec.decision)) {
+          violations.push({
+            code: 'INVALID_ENVELOPE_SCHEMA',
+            field: `l2.keyDecisions[${idx}]`,
+            message: `keyDecisions[${idx}] requires non-empty "topic" and "decision"`,
+          })
+        }
+      })
+    }
+
+    const effectiveSizing = parseWorkSizingTier(rec.sizingTier) ?? options?.sizingTier ?? undefined
+    const mermaidDiagram = readTrimmedString(rec.mermaidDiagram)
+    if (effectiveSizing !== 'atomic' && !mermaidDiagram) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.mermaidDiagram',
+        message: `${envelopeKind} requires a non-empty "mermaidDiagram" for non-atomic work`,
+        hint: 'Provide a valid Mermaid diagram (e.g. flowchart TB / sequenceDiagram / stateDiagram-v2) or set sizingTier: "atomic" for trivial single-file fixes.',
+      })
+    }
+
+    const affectedModules = readStringArray(rec.affectedModules, 64)
+    for (const mod of affectedModules) {
+      if (isForbiddenWorkspaceMetisPath(mod)) {
+        violations.push({
+          code: 'FORBIDDEN_METIS_PATH',
+          field: 'l2.affectedModules',
+          message: `Forbidden workspace .metis path in affectedModules: "${mod}"`,
+          hint: 'Never reference or write .metis/** inside user repositories.',
+        })
+      }
+    }
+
+    const invariants = readStringArray(rec.invariants, 32)
+    const rawSlices = Array.isArray(rec.slices) ? rec.slices : []
+    const validSliceIds = new Set<string>()
+    let validSliceCount = 0
+    rawSlices.forEach((s, idx) => {
+      if (typeof s !== 'object' || s === null || Array.isArray(s)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.slices[${idx}]`,
+          message: `slices[${idx}] must be an object`,
+        })
+        return
+      }
+      const sRec = s as Record<string, unknown>
+      const id = readTrimmedString(sRec.id)
+      const title = readTrimmedString(sRec.title)
+      const intent = readTrimmedString(sRec.intent)
+      const paths = readStringArray(sRec.paths, 128)
+      if (!id) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.slices[${idx}].id`,
+          message: `slices[${idx}] requires a non-empty "id" (e.g. "S1")`,
+        })
+      } else if (validSliceIds.has(id)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.slices[${idx}].id`,
+          message: `Duplicate slice id "${id}" in l2.slices`,
+          hint: 'Assign a unique id to each execution slice (e.g. S1, S2, S3).',
+        })
+      } else {
+        validSliceIds.add(id)
+      }
+      if (!title || !intent) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.slices[${idx}]`,
+          message: `slices[${idx}] requires non-empty "title" and "intent"`,
+        })
+      }
+      if (paths.length === 0) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.slices[${idx}].paths`,
+          message: `slices[${idx}] requires at least 1 path in "paths"`,
+        })
+      } else {
+        for (const p of paths) {
+          if (isForbiddenWorkspaceMetisPath(p)) {
+            violations.push({
+              code: 'FORBIDDEN_METIS_PATH',
+              field: `l2.slices[${idx}].paths`,
+              message: `Forbidden workspace .metis path in slices[${idx}].paths: "${p}"`,
+              hint: 'Process artifacts belong under METIS_HOME (logical slots), never .metis/** in workspace.',
+            })
+          }
+        }
+      }
+      if (id && title && intent && paths.length > 0) {
+        validSliceCount += 1
+      }
+    })
+
+    if (envelopeKind === 'spec_brief_v2' && invariants.length + validSliceCount < 1) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.invariants',
+        message: 'spec_brief_v2 requires at least 1 invariant in "invariants" or 1 valid slice in "slices"',
+        hint: 'Add non-empty invariants[] and/or slices[{ id, title, paths, intent }].',
+      })
+    }
+    return violations
+  }
+
+  if (envelopeKind === 'delivery_brief_v1' || envelopeKind === 'delivery_brief_v2') {
+    const rawCohorts = Array.isArray(rec.cohorts) ? rec.cohorts : []
+    const rawVerifs = Array.isArray(rec.verifications) ? rec.verifications : []
+    if (rawCohorts.length === 0 && rawVerifs.length === 0) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2',
+        message: `${envelopeKind} requires at least 1 cohort in "cohorts" or 1 entry in "verifications"`,
+        hint: 'Provide cohorts: [{ title, intent, paths }] and/or verifications: [{ command, passed, summary }].',
+      })
+    }
+
+    rawCohorts.forEach((c, idx) => {
+      if (typeof c !== 'object' || c === null || Array.isArray(c)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.cohorts[${idx}]`,
+          message: `cohorts[${idx}] must be an object`,
+        })
+        return
+      }
+      const cRec = c as Record<string, unknown>
+      const title = readTrimmedString(cRec.title) ?? readTrimmedString(cRec.name)
+      const intent =
+        readTrimmedString(cRec.intent) ??
+        readTrimmedString(cRec.summary) ??
+        readTrimmedString(cRec.description)
+      const paths = readStringArray(cRec.paths, 120)
+      const fallbackFiles = paths.length > 0 ? paths : readStringArray(cRec.files, 120)
+      if (!title || !intent || fallbackFiles.length === 0) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.cohorts[${idx}]`,
+          message: `cohorts[${idx}] requires non-empty "title", "intent", and non-empty "paths"`,
+        })
+      }
+      for (const p of fallbackFiles) {
+        if (isForbiddenWorkspaceMetisPath(p)) {
+          violations.push({
+            code: 'FORBIDDEN_METIS_PATH',
+            field: `l2.cohorts[${idx}].paths`,
+            message: `Forbidden workspace .metis path in cohorts[${idx}].paths: "${p}"`,
+            hint: 'Do not deliver .metis/** files into user repositories.',
+          })
+        }
+      }
+    })
+
+    rawVerifs.forEach((v, idx) => {
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.verifications[${idx}]`,
+          message: `verifications[${idx}] must be an object`,
+        })
+        return
+      }
+      const vRec = v as Record<string, unknown>
+      const command = readTrimmedString(vRec.command)
+      const passed =
+        typeof vRec.passed === 'boolean'
+          ? vRec.passed
+          : normalizeVerificationOutcome(vRec.outcome ?? vRec.status)
+      if (!command || passed === undefined) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.verifications[${idx}]`,
+          message: `verifications[${idx}] requires non-empty "command" and boolean "passed"`,
+        })
+      }
+    })
+
+    if (rec.commitDraft !== undefined && rec.commitDraft !== null) {
+      if (typeof rec.commitDraft !== 'object' || Array.isArray(rec.commitDraft)) {
+        violations.push({
+          code: 'INVALID_COMMIT_SUBJECT',
+          field: 'l2.commitDraft',
+          message: 'l2.commitDraft must be an object with a valid "subject"',
+        })
+      } else {
+        const cdRec = rec.commitDraft as Record<string, unknown>
+        const subject = typeof cdRec.subject === 'string' ? cdRec.subject : ''
+        const commitRes = validateConventionalCommitSubject(subject)
+        if (!commitRes.ok) {
+          violations.push({
+            code: 'INVALID_COMMIT_SUBJECT',
+            field: 'l2.commitDraft.subject',
+            message: `Invalid commitDraft.subject: ${commitRes.errors.join('; ')}`,
+            hint: 'Use Conventional Commit format `type(scope): pure-ASCII English subject` (<= 100 chars, no trailing period).',
+          })
+        }
+      }
+    }
+    return violations
+  }
+
+  if (envelopeKind === 'review_brief_v1' || envelopeKind === 'review_brief_v2') {
+    const verdict =
+      rec.verdict === 'approved' ||
+      rec.verdict === 'changes_requested' ||
+      rec.verdict === 'ambiguous'
+        ? rec.verdict
+        : null
+    if (!verdict) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.verdict',
+        message: `${envelopeKind} requires verdict to be "approved", "changes_requested", or "ambiguous"`,
+      })
+    }
+
+    if (rec.criteriaMatrix !== undefined) {
+      if (!Array.isArray(rec.criteriaMatrix)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: 'l2.criteriaMatrix',
+          message: 'criteriaMatrix must be an array',
+        })
+      } else {
+        rec.criteriaMatrix.forEach((c, idx) => {
+          if (typeof c !== 'object' || c === null || Array.isArray(c)) {
+            violations.push({
+              code: 'INVALID_ENVELOPE_SCHEMA',
+              field: `l2.criteriaMatrix[${idx}]`,
+              message: `criteriaMatrix[${idx}] must be an object`,
+            })
+            return
+          }
+          const cRec = c as Record<string, unknown>
+          const criterion = readTrimmedString(cRec.criterion)
+          const status =
+            cRec.status === 'verified' || cRec.status === 'attention' || cRec.status === 'failed'
+              ? cRec.status
+              : null
+          if (!criterion || !status) {
+            violations.push({
+              code: 'INVALID_ENVELOPE_SCHEMA',
+              field: `l2.criteriaMatrix[${idx}]`,
+              message: `criteriaMatrix[${idx}] requires non-empty "criterion" and status ("verified" | "attention" | "failed")`,
+            })
+          }
+        })
+      }
+    }
+
+    const rawFindings = Array.isArray(rec.findings) ? rec.findings : []
+    let validFindingsCount = 0
+    rawFindings.forEach((f, idx) => {
+      if (typeof f !== 'object' || f === null || Array.isArray(f)) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.findings[${idx}]`,
+          message: `findings[${idx}] must be an object`,
+        })
+        return
+      }
+      const fRec = f as Record<string, unknown>
+      const sevRaw = typeof fRec.severity === 'string' ? fRec.severity.trim().toLowerCase() : ''
+      const severity =
+        sevRaw === 'critical' || sevRaw === 'major' || sevRaw === 'minor' ? sevRaw : null
+      const title = readTrimmedString(fRec.title)
+      const scenario = readTrimmedString(fRec.scenario)
+      const fix = readTrimmedString(fRec.fix)
+      if (!severity || !title || !scenario || !fix) {
+        violations.push({
+          code: 'INVALID_ENVELOPE_SCHEMA',
+          field: `l2.findings[${idx}]`,
+          message: `findings[${idx}] requires severity ("critical"|"major"|"minor"), non-empty "title", "scenario", and "fix"`,
+        })
+      } else {
+        validFindingsCount += 1
+      }
+    })
+
+    if (verdict === 'changes_requested' && validFindingsCount < 1) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.findings',
+        message: 'review_brief with verdict="changes_requested" requires at least 1 actionable entry in "findings"',
+        hint: 'Provide findings: [{ severity, title, location?, violatedRef?, scenario, fix }].',
+      })
+    }
+    return violations
+  }
+
+  if (envelopeKind === 'research_brief_v1') {
+    if (!readTrimmedString(rec.question)) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.question',
+        message: 'research_brief_v1 requires a non-empty "question"',
+      })
+    }
+    if (!readTrimmedString(rec.conclusion)) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.conclusion',
+        message: 'research_brief_v1 requires a non-empty "conclusion"',
+      })
+    }
+    const rawFindings = Array.isArray(rec.findings) ? rec.findings : []
+    if (rawFindings.length === 0) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.findings',
+        message: 'research_brief_v1 requires at least 1 evidence row in "findings"',
+        hint: 'Provide findings: [{ claim, source, confidence: "high"|"medium"|"low" }].',
+      })
+    } else {
+      rawFindings.forEach((f, idx) => {
+        if (typeof f !== 'object' || f === null || Array.isArray(f)) {
+          violations.push({
+            code: 'INVALID_ENVELOPE_SCHEMA',
+            field: `l2.findings[${idx}]`,
+            message: `findings[${idx}] must be an object`,
+          })
+          return
+        }
+        const fRec = f as Record<string, unknown>
+        const claim = readTrimmedString(fRec.claim)
+        const source = readTrimmedString(fRec.source)
+        const confRaw =
+          typeof fRec.confidence === 'string' ? fRec.confidence.trim().toLowerCase() : ''
+        const confidence =
+          confRaw === 'high' || confRaw === 'medium' || confRaw === 'low' ? confRaw : null
+        if (!claim || !source || !confidence) {
+          violations.push({
+            code: 'INVALID_ENVELOPE_SCHEMA',
+            field: `l2.findings[${idx}]`,
+            message: `findings[${idx}] requires non-empty "claim", "source", and confidence ("high"|"medium"|"low")`,
+          })
+        }
+      })
+    }
+    return violations
+  }
+
+  if (envelopeKind === 'decision_brief_v1') {
+    if (!readTrimmedString(rec.context)) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.context',
+        message: 'decision_brief_v1 requires a non-empty "context"',
+      })
+    }
+    if (!readTrimmedString(rec.decision)) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.decision',
+        message: 'decision_brief_v1 requires a non-empty "decision"',
+      })
+    }
+    const consequences = readStringArray(rec.consequences, 32)
+    if (consequences.length === 0) {
+      violations.push({
+        code: 'INVALID_ENVELOPE_SCHEMA',
+        field: 'l2.consequences',
+        message: 'decision_brief_v1 requires at least 1 item in "consequences"',
+      })
+    }
+    return violations
+  }
+
+  return violations
 }
 
 /**
@@ -1658,6 +2962,16 @@ export interface WorkActionRequest {
   readonly commitMessage?: string
   /** When `true` on isolated `git_worktree` `approve`, keep the isolated branch without landing into target branch. */
   readonly keepBranchOnly?: boolean
+  /** Work artifact ID to promote into workspace when `action === 'promote_artifact'`. */
+  readonly artifactId?: WorkArtifactId
+  /** Session ID owning a managed file artifact when `action === 'promote_artifact'`. */
+  readonly sessionId?: string
+  /** Session-managed file artifact ID when `action === 'promote_artifact'`. */
+  readonly sessionArtifactId?: string
+  /** Target workspace-relative path (e.g. `docs/plans/foo.md`) when `action === 'promote_artifact'`. */
+  readonly targetPath?: string
+  /** When `true` on `promote_artifact`, overwrite an existing target file instead of returning `409 ERR_CONFLICT`. */
+  readonly overwrite?: boolean
 }
 
 export const WORK_IN_PLACE_DISPUTE_REASONS = [
@@ -1736,7 +3050,7 @@ export function extractAttributedPathsFromArtifactL2(raw: unknown): readonly str
   addMany(rec.files)
 
   const parsed = parseWorkArtifactL2Envelope(rec)
-  if (parsed?.envelopeKind === 'delivery_brief_v1') {
+  if (isDeliveryBriefEnvelope(parsed)) {
     for (const cohort of parsed.cohorts) {
       addMany(cohort.paths)
     }
@@ -1862,14 +3176,22 @@ export interface WorkIntegrationOutcomeDto {
   readonly message?: string
 }
 
+export interface WorkPromotedArtifactDto {
+  readonly targetPath: string
+  readonly bytes: number
+  readonly artifactId?: WorkArtifactId
+  readonly sessionArtifactId?: string
+}
+
 export interface WorkActionResponse {
   readonly ok: true
   readonly action: WorkActionType
-  readonly work: WorkRecordDto
-  readonly card: WorkGlassBoxCardDto
+  readonly work?: WorkRecordDto
+  readonly card?: WorkGlassBoxCardDto
   readonly unlockedWorks: readonly WorkRecordDto[]
   readonly eventSeq: number
   readonly artifact?: WorkArtifactDto
+  readonly promotedArtifact?: WorkPromotedArtifactDto
   readonly supersedeResult?: WorkSupersedeResultDto
   readonly compostResult?: WorkCompostResultDto
   readonly inheritResult?: WorkInheritResultDto
@@ -1927,6 +3249,7 @@ export interface WorkArtifactReadQuery {
   readonly artifactId?: WorkArtifactId
   readonly layer?: WorkArtifactLayer
   readonly maxBytes?: number
+  readonly offset?: number
 }
 
 export interface WorkArtifactReadResponse {

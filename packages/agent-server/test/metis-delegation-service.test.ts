@@ -1170,22 +1170,56 @@ describe('MetisDelegationService', () => {
       assert.equal(writerOk.isError, undefined)
       assert.equal(hostRuntime.createdRequests.length, 1)
 
-      // 5. planner with explicit .metis/plans/** & docs/** allow rules succeeds on docs/diagram.png and .metis/plans/spec.md
-      const plannerDocsOk = await service.callTool(
+      // 5. Built-in planner is strictly read-only (zero workspace fs.write): rejects BOTH docs/ and .metis/plans/ output_path
+      const plannerDocsDenied = await service.callTool(
         { sessionId: 'sess-planner', cwd: workspace },
         'agent_spawn',
         { role: 'explorer', prompt: 'draft diagram', output_path: 'docs/diagram.png' },
       )
-      assert.equal(plannerDocsOk.isError, undefined)
-      assert.equal(hostRuntime.createdRequests.length, 2)
+      assert.equal(plannerDocsDenied.isError, true)
+      assert.equal(hostRuntime.createdRequests.length, 1)
 
-      const plannerPlansOk = await service.callTool(
+      const plannerPlansDenied = await service.callTool(
         { sessionId: 'sess-planner', cwd: workspace },
         'agent_spawn',
         { role: 'explorer', prompt: 'draft plan', output_path: '.metis/plans/spec.md' },
       )
-      assert.equal(plannerPlansOk.isError, undefined)
-      assert.equal(hostRuntime.createdRequests.length, 3)
+      assert.equal(plannerPlansDenied.isError, true)
+      assert.equal(hostRuntime.createdRequests.length, 1)
+
+      // 6. Custom scoped docs-writer role succeeds on docs/diagram.png and rejects src/app.ts
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'scoped-docs-writer',
+          name: 'Scoped Docs Writer',
+          description: 'Allows docs/** output_path only',
+          capabilities: ['fs.read', 'fs.write', 'agents.delegate'],
+          permissions: {
+            sandbox: 'read-only',
+            defaults: { 'fs.read': 'allow' },
+            rules: [
+              { capability: 'fs.write', effect: 'allow', match: { paths: ['docs/**'] } },
+              { capability: 'fs.write', effect: 'deny', match: { paths: ['**'] } },
+            ],
+          },
+          delegation: { allow: ['explorer'], maxDepth: 1 },
+          prompt: 'Scoped docs writer.',
+        },
+      })
+      sessionMetaStore.set({
+        sessionId: 'sess-scoped-docs',
+        roleId: 'scoped-docs-writer',
+        cwd: workspace,
+        delegationDepth: 0,
+      })
+      const scopedDocsOk = await service.callTool(
+        { sessionId: 'sess-scoped-docs', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'draft diagram', output_path: 'docs/diagram.png' },
+      )
+      assert.equal(scopedDocsOk.isError, undefined)
+      assert.equal(hostRuntime.createdRequests.length, 2)
     } finally {
       safeRemoveTree(root)
     }

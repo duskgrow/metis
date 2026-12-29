@@ -3,6 +3,7 @@ import {
   buildFtsMatchQuery,
   canUseFtsTrigram,
   type CasBinaryReadResult,
+  type CasReadOptions,
   type CasReadResult,
   escapeLikeTerm,
   SHA256_HEX_RE,
@@ -187,6 +188,7 @@ export interface UpdateRunRecordInput {
 }
 
 export interface CreateArtifactRecordInput {
+  readonly id?: ArtifactId
   readonly workId: WorkId
   readonly runId?: RunId | null
   readonly kind: ArtifactKind
@@ -203,6 +205,12 @@ export interface CreateArtifactRecordInput {
   readonly byteLength?: number | null
   readonly encoding?: ArtifactEncoding | null
   readonly sourceRef?: string | null
+}
+
+export interface ArtifactContentReadResult extends CasReadResult {
+  readonly contentHash: string
+  readonly encoding: ArtifactEncoding
+  readonly mimeType?: string
 }
 
 export interface CreateExecutionLeaseInput {
@@ -1647,7 +1655,10 @@ export class WorkRepo {
         }
       }
 
-      const id = this.idGen.next('art') as ArtifactId
+      if (input.id !== undefined && (!input.id.startsWith('art_') || input.id.length <= 4)) {
+        throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid artifact id '${input.id}'`)
+      }
+      const id = input.id ?? (this.idGen.next('art') as ArtifactId)
       const now = this.store.clock.nowIso()
       this.store.run(
         `INSERT INTO artifacts (
@@ -1744,10 +1755,20 @@ export class WorkRepo {
     return this.getArtifact(id)!
   }
 
-  readArtifactContent(id: ArtifactId, opts?: { readonly maxBytes?: number }): CasReadResult | null {
+  readArtifactContent(
+    id: ArtifactId,
+    opts?: CasReadOptions,
+  ): ArtifactContentReadResult | null {
     const artifact = this.getArtifact(id)
     if (!artifact) return null
-    return this.store.readCasBlob(artifact.contentHash, opts)
+    const cas = this.store.readCasBlob(artifact.contentHash, opts)
+    if (!cas) return null
+    return {
+      ...cas,
+      contentHash: artifact.contentHash,
+      encoding: artifact.encoding ?? 'utf8',
+      ...(artifact.mimeType ? { mimeType: artifact.mimeType } : {}),
+    }
   }
 
   readArtifactBinary(

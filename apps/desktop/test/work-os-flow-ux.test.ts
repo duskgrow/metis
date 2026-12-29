@@ -1760,3 +1760,170 @@ test("Review regressions: ConversationPane opens WorkStageDrawer for bound wrk_*
     restore();
   }
 });
+
+test("S4 MetisWorkCard: preserves metis:// URIs with Chinese managed labels and renders v2/research/decision L2 envelopes", async () => {
+  // 1. resolveWorkArtifactFilePath preserves valid metis:// virtual URIs intact
+  assert.equal(
+    resolveWorkArtifactFilePath({
+      sourceRef: "metis://work/wrk_abc123/artifact/art_xyz789",
+    }),
+    "metis://work/wrk_abc123/artifact/art_xyz789",
+  );
+  assert.equal(
+    resolveWorkArtifactFilePath({
+      l2Detail: { path: "metis://session/artifacts/plans/s4.md" },
+    }),
+    "metis://session/artifacts/plans/s4.md",
+  );
+
+  // 2. Interactive MetisWorkCard renders natural Chinese managed-artifact action labels and fires onOpenFile
+  const { doc, restore } = installMiniDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const openedFiles: string[] = [];
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          "div",
+          null,
+          React.createElement(MetisWorkCard, {
+            tool: {
+              id: "s4-report-spec-v2",
+              name: "work_signal",
+              toolKind: "mcp",
+              mcpServer: "metis-work",
+              mcpTool: "work_signal",
+              summary: "report_artifact",
+              status: "done",
+              durationMs: 12,
+              inputPreview: JSON.stringify({ op: "report_artifact", artifactKind: "spec" }),
+              outputPreview: JSON.stringify({
+                artifact: {
+                  id: "art_s4specv2",
+                  kind: "spec",
+                  title: "S4 虚拟制品仓方案",
+                  sourceRef: "metis://work/wrk_s4flow/artifact/art_s4specv2",
+                  l2Detail: {
+                    envelopeKind: "spec_brief_v2",
+                    goal: "零宿主路径泄漏",
+                    affectedModules: ["apps/desktop"],
+                    keyDecisions: [{ topic: "路由", decision: "metis:// 虚拟寻址" }],
+                    slices: [
+                      {
+                        id: "S4",
+                        title: "Desktop 视图",
+                        paths: ["apps/desktop/renderer/App.tsx"],
+                        intent: "路由拦截",
+                      },
+                    ],
+                  },
+                },
+              }),
+            },
+            isExpanded: true,
+            onToggle: () => {},
+            onOpenFile: (ref) => openedFiles.push(ref.rawPath),
+          }),
+          React.createElement(MetisWorkCard, {
+            tool: {
+              id: "s4-report-research",
+              name: "work_signal",
+              toolKind: "mcp",
+              mcpServer: "metis-work",
+              mcpTool: "work_signal",
+              summary: "report_artifact",
+              status: "done",
+              durationMs: 8,
+              inputPreview: JSON.stringify({ op: "report_artifact", artifactKind: "note" }),
+              outputPreview: JSON.stringify({
+                artifact: {
+                  id: "art_research_1",
+                  kind: "digest",
+                  title: "架构调研简报",
+                  sourceRef: "metis://session/artifacts/research/uri-audit.md",
+                  l2Detail: {
+                    envelopeKind: "research_brief_v1",
+                    question: "是否存在路径泄漏",
+                    conclusion: "未发现真实宿主机路径拼接",
+                    findings: [
+                      {
+                        claim: "仅暴露逻辑槽位",
+                        source: "packages/protocol/src/work.ts:802",
+                        confidence: "high",
+                      },
+                    ],
+                  },
+                },
+              }),
+            },
+            isExpanded: true,
+            onToggle: () => {},
+            onOpenFile: (ref) => openedFiles.push(ref.rawPath),
+          }),
+          React.createElement(MetisWorkCard, {
+            tool: {
+              id: "s4-report-decision",
+              name: "work_signal",
+              toolKind: "mcp",
+              mcpServer: "metis-work",
+              mcpTool: "work_signal",
+              summary: "report_artifact",
+              status: "done",
+              durationMs: 6,
+              inputPreview: JSON.stringify({ op: "report_artifact", artifactKind: "decision" }),
+              outputPreview: JSON.stringify({
+                artifact: {
+                  id: "art_decision_1",
+                  kind: "decision",
+                  title: "ADR 沉淀策略",
+                  l2Detail: {
+                    envelopeKind: "decision_brief_v1",
+                    context: "避免污染用户仓",
+                    decision: "仅通过用户显式点击沉淀至 docs/",
+                    consequences: ["零 .metis/plans 残留"],
+                    alternatives: [
+                      { option: "自动落盘", reasonRejected: "产生脏工作树" },
+                    ],
+                  },
+                },
+              }),
+            },
+            isExpanded: true,
+            onToggle: () => {},
+            onOpenFile: (ref) => openedFiles.push(ref.rawPath),
+          }),
+        ),
+      );
+    });
+
+    const text = container.textContent ?? "";
+    assert.ok(text.includes("查看托管方案"));
+    assert.ok(text.includes("查看托管产物"));
+    assert.ok(text.includes("切片 1 组"));
+    assert.ok(text.includes("调研简报"));
+    assert.ok(text.includes("未发现真实宿主机路径拼接"));
+    assert.ok(text.includes("决策记录"));
+    assert.ok(text.includes("仅通过用户显式点击沉淀至 docs/"));
+
+    const links = Array.from(
+      container.querySelectorAll('[data-testid="tool-file-link"]'),
+    ) as HTMLButtonElement[];
+    assert.equal(links.length, 2);
+    await act(async () => {
+      links[0]!.click();
+      links[1]!.click();
+    });
+    assert.deepEqual(openedFiles, [
+      "metis://work/wrk_s4flow/artifact/art_s4specv2",
+      "metis://session/artifacts/research/uri-audit.md",
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});

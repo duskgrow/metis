@@ -2167,4 +2167,167 @@ describe('in_place Three-Tier Landing Gate, Attribution & Smart Preselection', (
       safeRemoveTree(tempDir)
     }
   })
+
+  it('bare human approve on in_place review item never silently skips dirty edits: auto-commits clean Tier 0, holds disputed Tier 2 without Tier 1 bounce, passes clean/unrelated through, and honors commitInPlace: false', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-inplace-human-approve-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const repoDir = join(tempDir, 'repo')
+    initTempGitRepo(repoDir)
+
+    const { service, sessions } = createInPlaceTestHarness(repoDir, metisHome)
+    try {
+      // 1. Clean Tier 0 after review changes_requested (awaitingLanding is null):
+      //    bare human `approve` MUST auto-commit scoped ownPaths instead of silently skipping!
+      const workClean = (
+        await service.createItem({
+          title: 'Human approve clean Tier 0 commit',
+          status: 'active',
+          autonomy: 'observe',
+          cwd: repoDir,
+          skipDedup: true,
+        })
+      ).body.work
+      const dispClean = await service.dispatchWork({
+        workId: workClean.id,
+        cwd: repoDir,
+        roleId: 'orchestrator',
+        isolation: 'in_place',
+      })
+      const sessClean = sessions.get(dispClean.sessionId)!
+      writeFileSync(join(repoDir, 'src', 'human-approved.ts'), 'export const ok = 1\n', 'utf8')
+      sessClean.events.push({
+        seq: 1,
+        kind: 'tool_call',
+        toolName: 'write_file',
+        input: { Path: 'src/human-approved.ts' },
+      })
+      await service.callTool({ sessionId: dispClean.sessionId, cwd: repoDir }, 'work_signal', {
+        op: 'stage_ready',
+        workId: workClean.id,
+        targetStage: 'review',
+        summary: 'Ready for human approve',
+      })
+      sessClean.state = 'idle'
+      await service.getReactor().processSessionChange(dispClean.sessionId)
+      assert.equal(service.getItem(workClean.id).work.status, 'review')
+      assert.equal(service.getItem(workClean.id).work.traits.awaitingLanding ?? null, null)
+
+      const approvedClean = await service.performAction({
+        workId: workClean.id,
+        action: 'approve',
+      })
+      assert.equal(approvedClean.work.status, 'done')
+      assert.equal(approvedClean.integrationResult?.outcome, 'committed_in_place')
+      assert.deepEqual(
+        git(repoDir, ['show', '--name-only', '--pretty=format:', 'HEAD'])
+          .split(/\r?\n/)
+          .filter(Boolean),
+        ['src/human-approved.ts'],
+      )
+      assert.equal(git(repoDir, ['status', '--porcelain']), '')
+      const cleanEvents = service.getKernel().listEvents({ workId: workClean.id })
+      assert.equal(
+        cleanEvents.some((e) => e.type === 'work.in_place_commit_skipped'),
+        false,
+        'bare human approve on dirty clean-attribution item must NOT emit work.in_place_commit_skipped',
+      )
+
+      // 2. Disputed Tier 2 (pre-existing dirty file + clean file, awaitingLanding is null):
+      //    bare human `approve` MUST hold in review (`awaiting_landing`, NO Tier 1 bounce to active!),
+      //    emit honest non-autoPassed copy, reject 2nd bare approve with 409, and honor `commitInPlace: false`.
+      writeFileSync(join(repoDir, 'src', 'index.ts'), 'export const preDirty = true\n', 'utf8')
+      const workDisputed = (
+        await service.createItem({
+          title: 'Human approve disputed Tier 2 hold',
+          status: 'active',
+          autonomy: 'observe',
+          cwd: repoDir,
+          skipDedup: true,
+        })
+      ).body.work
+      const dispDisputed = await service.dispatchWork({
+        workId: workDisputed.id,
+        cwd: repoDir,
+        roleId: 'orchestrator',
+        isolation: 'in_place',
+      })
+      const sessDisputed = sessions.get(dispDisputed.sessionId)!
+      writeFileSync(join(repoDir, 'src', 'index.ts'), 'export const preDirty = "edited"\n', 'utf8')
+      writeFileSync(join(repoDir, 'src', 'clean-disputed.ts'), 'export const clean = 2\n', 'utf8')
+      sessDisputed.events.push(
+        { seq: 1, kind: 'tool_call', toolName: 'edit_file', input: { Path: 'src/index.ts' } },
+        { seq: 2, kind: 'tool_call', toolName: 'write_file', input: { Path: 'src/clean-disputed.ts' } },
+      )
+      await service.callTool({ sessionId: dispDisputed.sessionId, cwd: repoDir }, 'work_signal', {
+        op: 'stage_ready',
+        workId: workDisputed.id,
+        targetStage: 'review',
+        summary: 'Disputed ready',
+      })
+      sessDisputed.state = 'idle'
+      await service.getReactor().processSessionChange(dispDisputed.sessionId)
+      assert.equal(service.getItem(workDisputed.id).work.status, 'review')
+
+      const heldRes = await service.performAction({
+        workId: workDisputed.id,
+        action: 'approve',
+      })
+      assert.equal(heldRes.work.status, 'review', 'Disputed dirty tree must hold in review on bare human approve')
+      assert.equal(heldRes.integrationResult?.outcome, 'awaiting_landing')
+      assert.equal(
+        heldRes.integrationResult?.message?.includes('独立审查已通过'),
+        false,
+        'Human-approved non-autoPassed awaiting message must not falsely claim independent review passed',
+      )
+      const awaitingDisputed = parseWorkAwaitingLandingTrait(heldRes.work.traits.awaitingLanding)
+      assert.equal(awaitingDisputed?.mode, 'in_place_commit')
+      assert.equal(awaitingDisputed?.autoPassedByReview, false)
+      assert.deepEqual(awaitingDisputed?.preselectedPaths, ['src/clean-disputed.ts'])
+      assert.ok(
+        awaitingDisputed?.disputedFiles.some(
+          (d) => d.path === 'src/index.ts' && d.reason === 'pre_existing_dirty',
+        ),
+      )
+
+      // 2nd bare approve now rejects fail-closed with 409
+      await assert.rejects(
+        () => service.performAction({ workId: workDisputed.id, action: 'approve' }),
+        (err: unknown) =>
+          err instanceof WorkHttpError &&
+          err.status === 409 &&
+          err.code === 'IN_PLACE_COMMIT_CONFIRMATION_REQUIRED',
+      )
+
+      // Explicit `commitInPlace: false` still skips commit cleanly and marks done
+      const skippedRes = await service.performAction({
+        workId: workDisputed.id,
+        action: 'approve',
+        commitInPlace: false,
+      })
+      assert.equal(skippedRes.work.status, 'done')
+      assert.equal(skippedRes.work.traits.awaitingLanding ?? null, null)
+      assert.ok(git(repoDir, ['status', '--porcelain']).includes('src/clean-disputed.ts'))
+
+      // 3. Unrelated dirty files only (0 attributed files for this Work) -> passthrough to done
+      const workUnrelated = (
+        await service.createItem({
+          title: 'Human approve clean passthrough with unrelated dirty tree',
+          status: 'review',
+          autonomy: 'observe',
+          cwd: repoDir,
+          skipDedup: true,
+        })
+      ).body.work
+      const passRes = await service.performAction({
+        workId: workUnrelated.id,
+        action: 'approve',
+      })
+      assert.equal(passRes.work.status, 'done')
+      assert.equal(passRes.integrationResult, undefined)
+      assert.ok(git(repoDir, ['status', '--porcelain']).includes('src/clean-disputed.ts'))
+    } finally {
+      service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
 })

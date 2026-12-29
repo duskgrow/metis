@@ -96,7 +96,7 @@ export function extractWorkWorkspaces(work: WorkRecordDto): string[] {
 }
 
 export function isWorkSpecLocked(work: WorkRecordDto): boolean {
-  return work.traits.specLockedByUser === true;
+  return work.traits.specLocked === true || work.traits.specLockedByUser === true;
 }
 
 export function formatWorkEventHuman(evt: WorkEventDto): string {

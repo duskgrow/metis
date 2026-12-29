@@ -86,14 +86,11 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     assert.equal(planner.permissions.sandbox, 'read-only')
-    assert.ok(planner.capabilities.includes('fs.write'))
+    assert.equal(planner.capabilities.includes('fs.write'), false)
     assert.equal(planner.capabilities.includes('terminal.exec'), false)
     assert.equal(planner.capabilities.includes('metis.config'), false)
     assert.equal(planner.capabilities.includes('work.mutate'), false)
-    assert.equal(planner.permissions.rules?.length, 2)
-    assert.deepEqual(planner.permissions.rules?.[0]?.match?.paths, ['.metis/plans/**', 'docs/**'])
-    assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
-    assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
+    assert.equal(planner.permissions.rules?.length ?? 0, 0)
     assert.deepEqual(planner.delegation?.allow, ['explorer'])
     assert.equal(planner.delegation?.allowedSubagents, undefined)
     assert.equal(planner.delegation?.maxDepth, 1)

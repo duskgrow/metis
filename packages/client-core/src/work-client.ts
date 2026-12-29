@@ -338,6 +338,8 @@ export function buildWorkArtifactPath(query: WorkArtifactReadQuery): string {
   if (layer) params.set('layer', layer)
   const maxBytes = positiveInt(query.maxBytes)
   if (maxBytes !== undefined) params.set('maxBytes', String(maxBytes))
+  const offset = nonNegativeInt(query.offset)
+  if (offset !== undefined) params.set('offset', String(offset))
   return appendQuery(METIS_WORK_ROUTES.artifact, params)
 }
 
@@ -551,7 +553,6 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
     },
 
     async performAction(req: WorkActionRequest): Promise<WorkActionResponse> {
-      const workId = requireNonEmptyField(req.workId ?? req.id, 'workId', 'performAction') as WorkId
       const rawAction = requireNonEmptyField(req.action, 'action', 'performAction')
       const action = parseWorkActionType(rawAction)
       if (!action) {
@@ -559,11 +560,19 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
           `metis-work-client: performAction requires action to be one of ${WORK_ACTION_TYPES.join(' | ')}`,
         )
       }
+      const rawWorkId = nonEmptyString(req.workId ?? req.id) as WorkId | undefined
+      const isStandalonePromote =
+        action === 'promote_artifact' &&
+        !rawWorkId &&
+        Boolean(nonEmptyString(req.sessionId) && nonEmptyString(req.sessionArtifactId))
+      const workId = isStandalonePromote
+        ? undefined
+        : (requireNonEmptyField(rawWorkId, 'workId', 'performAction') as WorkId)
       const { criterion: rawCriterion, dispatchFollowup, ...rest } = req
       const criterion = nonEmptyString(rawCriterion)
       const payload: WorkActionRequest = {
         ...rest,
-        workId,
+        ...(workId ? { workId } : {}),
         action,
         ...(criterion !== undefined ? { criterion } : {}),
         ...(typeof dispatchFollowup === 'boolean' ? { dispatchFollowup } : {}),

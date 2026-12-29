@@ -411,7 +411,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
         'deny',
       )
 
-      // 3. Planner scoped write_file: .metis/plans/** and docs/** allowed, src/** denied
+      // 3. Built-in planner is strictly read-only: denies ALL workspace writes (.metis/plans/**, docs/**, src/**)
       assert.equal(
         runHookShimSubprocess(policiesDir, {
           rootConversationId: 'conv-planner-1',
@@ -421,7 +421,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
             args: { Path: join(workspaceDir, '.metis/plans/wave-2a.md') },
           },
         }).decision,
-        'allow',
+        'deny',
       )
       assert.equal(
         runHookShimSubprocess(policiesDir, {
@@ -432,7 +432,51 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
             args: { Path: join(workspaceDir, 'docs/design/architecture.md') },
           },
         }).decision,
+        'deny',
+      )
+      // 3b. Custom scoped docs-writer role allows docs/** and denies src/**
+      const docsWriterRole: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'docs-writer',
+        name: 'Docs Writer',
+        description: 'Scoped docs writer',
+        source: 'user',
+        capabilities: ['fs.read', 'fs.write'],
+        permissions: {
+          sandbox: 'read-only',
+          defaults: { 'fs.read': 'allow' },
+          rules: [
+            { capability: 'fs.write', effect: 'allow', match: { paths: ['docs/**'] } },
+            { capability: 'fs.write', effect: 'deny', match: { paths: ['**'] } },
+          ],
+        },
+        prompt: 'Docs writer.',
+      }
+      const compiledDocsWriter = compiler.compileRole(docsWriterRole, {
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      })
+      compiledDocsWriter.writeSessionPolicy('conv-docs-writer-1', workspaceDir)
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-docs-writer-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'edit_file',
+            args: { Path: join(workspaceDir, 'docs/design/architecture.md') },
+          },
+        }).decision,
         'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-docs-writer-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'write_file',
+            args: { Path: join(workspaceDir, 'src/app.ts') },
+          },
+        }).decision,
+        'deny',
       )
       assert.equal(
         runHookShimSubprocess(policiesDir, {

@@ -291,5 +291,49 @@ describe('Work OS v2 Hardening Regressions (work-core P0/P1/P2)', () => {
 
     // Verify disk path was genuinely used
     assert.ok(join(dataDir, 'artifacts').length > 0)
+
+    // 5. S2: UTF-8 offset pagination across disk-backed CAS reassembles mixed CJK + emoji + ASCII losslessly
+    const mixedContent = `${'中文测试🚀ASCII_12345|'.repeat(120)}END_MARKER`
+    const pagedArt = kernel.recordArtifact({
+      workId: work.id,
+      kind: 'spec',
+      title: 'Paged UTF-8 Spec',
+      content: mixedContent,
+      mimeType: 'text/markdown',
+    })
+    let cursor: number | undefined = 0
+    let rebuilt = ''
+    let chunkCount = 0
+    while (cursor !== undefined) {
+      const chunk = kernel.readArtifactContent(pagedArt.id, { offset: cursor, maxBytes: 73 })
+      assert.ok(chunk)
+      assert.equal(chunk.contentHash, pagedArt.contentHash)
+      assert.equal(chunk.encoding, 'utf8')
+      assert.equal(chunk.mimeType, 'text/markdown')
+      assert.equal(chunk.offset, cursor)
+      assert.equal(chunk.content.includes('\uFFFD'), false)
+      assert.ok(Buffer.byteLength(chunk.content, 'utf8') <= 73)
+      rebuilt += chunk.content
+      chunkCount += 1
+      if (chunk.truncated) {
+        assert.equal(chunk.nextOffset, cursor + Buffer.byteLength(chunk.content, 'utf8'))
+        cursor = chunk.nextOffset
+      } else {
+        assert.equal(chunk.nextOffset, undefined)
+        cursor = undefined
+      }
+      assert.ok(chunkCount < 500)
+    }
+    assert.equal(rebuilt, mixedContent)
+
+    // Reading at or past EOF returns empty string with truncated=false and no nextOffset
+    const eofRead = kernel.readArtifactContent(pagedArt.id, {
+      offset: Buffer.byteLength(mixedContent, 'utf8') + 100,
+      maxBytes: 64,
+    })
+    assert.ok(eofRead)
+    assert.equal(eofRead.content, '')
+    assert.equal(eofRead.truncated, false)
+    assert.equal(eofRead.nextOffset, undefined)
   })
 })

@@ -356,7 +356,7 @@ describe('Work OS v2.1 M3: VCS-Agnostic Settlement, Merge-Base Diff & Single-Fli
       toolProofs: [{ label: 'pnpm test', status: 'passed', summary: 'ok' }],
     })
     assert.ok(harvested.diffArtifact)
-    assert.equal(harvested.diffArtifact.l2Detail.envelopeKind, 'delivery_brief_v1')
+    assert.equal(harvested.diffArtifact.l2Detail.envelopeKind, 'delivery_brief_v2')
     const cohorts = harvested.diffArtifact.l2Detail.cohorts as Array<{ title: string; risk: string }>
     assert.equal(cohorts[0]?.title, 'packages/protocol')
     assert.equal(cohorts[0]?.risk, 'high')
@@ -589,7 +589,7 @@ describe('Work OS v2.1 M3: VCS-Agnostic Settlement, Merge-Base Diff & Single-Fli
       actor: 'system:test',
     })
     assert.ok(harvested.diffArtifact, 'merge-base diff must be harvested even after checkpoint commit')
-    assert.equal(harvested.diffArtifact!.l2Detail.envelopeKind, 'delivery_brief_v1')
+    assert.equal(harvested.diffArtifact!.l2Detail.envelopeKind, 'delivery_brief_v2')
 
     kernel.transitionWork(work.id, 'review', { actor: 'system:test' })
     const queue = new WorkIntegrationQueue({ leaseCoordinator })
@@ -1523,7 +1523,7 @@ describe('Work OS v2.1 M3: VCS-Agnostic Settlement, Merge-Base Diff & Single-Fli
       toolProofs: [{ label: 'pnpm test', status: 'passed', summary: 'ok' }],
     })
     assert.ok(harvested.diffArtifact)
-    assert.equal(harvested.diffArtifact.l2Detail.envelopeKind, 'delivery_brief_v1')
+    assert.equal(harvested.diffArtifact.l2Detail.envelopeKind, 'delivery_brief_v2')
     const cohorts = harvested.diffArtifact.l2Detail.cohorts as Array<{
       title: string
       risk: string

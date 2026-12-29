@@ -36,6 +36,7 @@
     "@metis/protocol": "workspace:*",
     "@metis/work-core": "workspace:*",
     "it-ws": "catalog:",
+    "pele": "catalog:",
     "ws": "catalog:"
   },
   "devDependencies": {

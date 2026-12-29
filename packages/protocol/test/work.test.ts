@@ -2,8 +2,19 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   extractAttributedPathsFromArtifactL2,
+  extractMarkdownMermaidBlocks,
+  formatSessionArtifactUri,
+  formatWorkArtifactUri,
+  isDecisionBriefEnvelope,
+  isDeliveryBriefEnvelope,
+  isForbiddenWorkspaceMetisPath,
+  isResearchBriefEnvelope,
+  isReviewBriefEnvelope,
+  isSpecBriefEnvelope,
   METIS_WORK_ROUTES,
+  normalizeMetisLogicalSlot,
   normalizeWorkL1Summary,
+  parseMetisArtifactUri,
   parseWorkAcceptanceCheckVerdict,
   parseWorkActionType,
   parseWorkArtifactKind,
@@ -18,9 +29,13 @@ import {
   parseWorkLiveExecutionState,
   parseWorkSizingTier,
   parseWorkStopReason,
+  validateConventionalCommitSubject,
+  validateMarkdownRenderability,
+  validateWorkArtifactL2EnvelopeStrict,
   WORK_ACCEPTANCE_CHECK_VERDICTS,
   WORK_ACTION_TYPES,
   WORK_ARTIFACT_KINDS,
+  WORK_ARTIFACT_L2_ENVELOPE_KINDS,
   type WorkAcceptanceCheckDto,
   type WorkActionRequest,
   type WorkActionResponse,
@@ -270,5 +285,265 @@ describe('Work OS v2 M1 Protocol Contracts', () => {
     }
     assert.deepEqual(actionReq.commitPaths, ['src/mod-0.ts'])
     assert.equal(outcome.outcome, 'attribution_triggered')
+  })
+
+  it('parses and formats metis:// virtual URIs and detects forbidden workspace .metis paths', () => {
+    assert.ok(WORK_ACTION_TYPES.includes('promote_artifact'))
+    assert.equal(parseWorkActionType('PROMOTE_ARTIFACT'), 'promote_artifact')
+
+    const workUri = formatWorkArtifactUri('wrk_abc123', 'art_xyz789', 'sec-2')
+    assert.equal(workUri, 'metis://work/wrk_abc123/artifact/art_xyz789#sec-2')
+    assert.deepEqual(parseMetisArtifactUri(workUri), {
+      kind: 'work_artifact',
+      workId: 'wrk_abc123',
+      artifactId: 'art_xyz789',
+      anchor: 'sec-2',
+    })
+    assert.deepEqual(parseMetisArtifactUri('metis://work/wrk_1/artifact/art_2'), {
+      kind: 'work_artifact',
+      workId: 'wrk_1',
+      artifactId: 'art_2',
+    })
+
+    const sessionUri = formatSessionArtifactUri('./specs\\my-plan.md', 'L12')
+    assert.equal(sessionUri, 'metis://session/artifacts/specs/my-plan.md#L12')
+    assert.deepEqual(parseMetisArtifactUri(sessionUri), {
+      kind: 'session_artifact',
+      slot: 'specs/my-plan.md',
+      anchor: 'L12',
+    })
+
+    // Malformed / hostile URIs rejected safely
+    assert.equal(parseMetisArtifactUri(''), null)
+    assert.equal(parseMetisArtifactUri('https://example.com'), null)
+    assert.equal(parseMetisArtifactUri('metis://work/bad/artifact/art_1'), null)
+    assert.equal(parseMetisArtifactUri('metis://work/wrk_1/artifact/bad'), null)
+    assert.equal(parseMetisArtifactUri('metis://work/wrk_1/artifact/art_1/extra'), null)
+    assert.equal(parseMetisArtifactUri('metis://session/artifacts/'), null)
+    assert.equal(parseMetisArtifactUri('metis://session/artifacts/../escape.md'), null)
+    assert.equal(parseMetisArtifactUri('metis://session/artifacts/%2e%2e/escape.md'), null)
+    assert.equal(parseMetisArtifactUri('metis://session/artifacts/.metis/plans/x.md'), null)
+    assert.equal(parseMetisArtifactUri('metis://session/artifacts/bad%ZZ.md'), null)
+
+    assert.equal(normalizeMetisLogicalSlot('digests/research.md'), 'digests/research.md')
+    assert.equal(normalizeMetisLogicalSlot('/etc/passwd'), null)
+    assert.equal(normalizeMetisLogicalSlot('C:\\temp\\a.md'), null)
+    assert.equal(normalizeMetisLogicalSlot('.metis/plans/a.md'), null)
+
+    // Forbidden workspace .metis path guard
+    assert.equal(isForbiddenWorkspaceMetisPath('.metis'), true)
+    assert.equal(isForbiddenWorkspaceMetisPath('.metis/plans/spec.md'), true)
+    assert.equal(isForbiddenWorkspaceMetisPath('./.metis/plans/spec.md'), true)
+    assert.equal(isForbiddenWorkspaceMetisPath('sub/.METIS/plans/spec.md'), true)
+    assert.equal(isForbiddenWorkspaceMetisPath('/repo/.metis/plans/spec.md'), true)
+    assert.equal(isForbiddenWorkspaceMetisPath('C:\\repo\\.metis\\plans\\spec.md'), true)
+    // Safe non-.metis paths and virtual URIs must NOT be falsely flagged
+    assert.equal(isForbiddenWorkspaceMetisPath('.metis-dev/desktop/state.json'), false)
+    assert.equal(isForbiddenWorkspaceMetisPath('docs/metis-guide.md'), false)
+    assert.equal(isForbiddenWorkspaceMetisPath('specs/plan.md'), false)
+    assert.equal(isForbiddenWorkspaceMetisPath('metis://work/wrk_1/artifact/art_1'), false)
+  })
+
+  it('parses all five four-layer L2 envelopes (v1 & v2) tolerantly on read', () => {
+    assert.deepEqual(WORK_ARTIFACT_L2_ENVELOPE_KINDS, [
+      'spec_brief_v1',
+      'spec_brief_v2',
+      'delivery_brief_v1',
+      'delivery_brief_v2',
+      'review_brief_v1',
+      'review_brief_v2',
+      'research_brief_v1',
+      'decision_brief_v1',
+    ])
+
+    const specV2 = parseWorkArtifactL2Envelope({
+      envelopeKind: 'spec_brief_v2',
+      goal: 'Zero workspace pollution via METIS_HOME virtual artifacts',
+      sizingTier: 'milestone',
+      affectedModules: ['packages/protocol', 'packages/work-core'],
+      mermaidDiagram: 'flowchart TB\n  A --> B',
+      algedonicAlerts: ['Revokes planner workspace fs.write'],
+      keyDecisions: [
+        { id: 'D1', topic: 'Storage', decision: 'METIS_HOME CAS', tradeoff: 'Promote explicitly', rejected: '.metis/plans' },
+      ],
+      invariants: ['I-1 zero .metis writes'],
+      slices: [
+        { id: 'S1', title: 'Protocol', archetype: 'orchestrator', paths: ['packages/protocol/src/work.ts'], intent: 'Contracts', verification: 'pnpm --filter @metis/protocol test' },
+      ],
+      catastropheTriggers: ['SQLite schema > 4'],
+    })
+    assert.ok(isSpecBriefEnvelope(specV2))
+    assert.equal(specV2.envelopeKind, 'spec_brief_v2')
+    assert.equal(specV2.invariants?.length, 1)
+    assert.equal(specV2.slices?.[0]?.id, 'S1')
+    assert.equal(specV2.keyDecisions[0]?.rejected, '.metis/plans')
+    assert.equal(specV2.algedonicAlerts?.[0], 'Revokes planner workspace fs.write')
+
+    const deliveryV2 = parseWorkArtifactL2Envelope({
+      envelopeKind: 'delivery_brief_v2',
+      filesChanged: 2,
+      insertions: 80,
+      deletions: 10,
+      algedonicAlerts: ['Unverified command detected'],
+      cohorts: [
+        { sliceId: 'S1', title: 'Protocol', intent: 'Add envelopes', paths: ['packages/protocol/src/work.ts'], insertions: 80, deletions: 10, risk: 'medium' },
+      ],
+      verifications: [
+        { command: 'pnpm --filter @metis/protocol test', passed: true, durationMs: 420, summary: 'passed', criterionIds: ['AC-1'], proofArtifactId: 'art_p1', unverifiedClaim: false },
+      ],
+      commitDraft: { subject: 'feat(protocol): add four-layer artifact envelopes', body: '中文说明' },
+    })
+    assert.ok(isDeliveryBriefEnvelope(deliveryV2))
+    assert.equal(deliveryV2.envelopeKind, 'delivery_brief_v2')
+    assert.equal(deliveryV2.cohorts[0]?.sliceId, 'S1')
+    assert.equal(deliveryV2.verifications[0]?.proofArtifactId, 'art_p1')
+    assert.equal(deliveryV2.commitDraft?.subject, 'feat(protocol): add four-layer artifact envelopes')
+    assert.deepEqual(extractAttributedPathsFromArtifactL2(deliveryV2), ['packages/protocol/src/work.ts'])
+
+    const reviewV2 = parseWorkArtifactL2Envelope({
+      envelopeKind: 'review_brief_v2',
+      verdict: 'changes_requested',
+      algedonicAlerts: ['Touches permission boundaries'],
+      criteriaMatrix: [
+        { criterionId: 'AC-1', criterion: 'Zero .metis writes', kind: 'invariant', status: 'failed', evidence: 'Still allowed', proofLocation: 'packages/agent-server/src/roles.ts:165', artifactId: 'art_r1' },
+      ],
+      findings: [
+        { findingId: 'F-1', severity: 'critical', title: 'Planner still writes workspace', location: 'packages/agent-server/src/roles.ts:165', violatedRef: 'AC-1', scenario: 'Calling write_file', fix: 'Remove fs.write' },
+      ],
+      blindspots: ['Visual contrast in light theme'],
+    })
+    assert.ok(isReviewBriefEnvelope(reviewV2))
+    assert.equal(reviewV2.envelopeKind, 'review_brief_v2')
+    assert.equal(reviewV2.criteriaMatrix[0]?.criterionId, 'AC-1')
+    assert.equal(reviewV2.criteriaMatrix[0]?.proofLocation, 'packages/agent-server/src/roles.ts:165')
+    assert.equal(reviewV2.findings[0]?.violatedRef, 'AC-1')
+
+    const research = parseWorkArtifactL2Envelope({
+      envelopeKind: 'research_brief_v1',
+      question: 'Where do .metis/plans files originate?',
+      conclusion: 'Built-in planner role rules + prompt directives',
+      findings: [{ claim: 'roles.ts allows .metis/plans/**', source: 'packages/agent-server/src/roles.ts:162', confidence: 'high', impact: 'pollutes repo' }],
+      blindspots: ['User custom overrides'],
+    })
+    assert.ok(isResearchBriefEnvelope(research))
+    assert.equal(research.findings.length, 1)
+
+    const decision = parseWorkArtifactL2Envelope({
+      envelopeKind: 'decision_brief_v1',
+      context: 'Need zero-entropy repo storage',
+      decision: 'Store all process artifacts under METIS_HOME with metis:// URIs',
+      consequences: ['Clean git worktree', 'Explicit promote_artifact to docs/'],
+      alternatives: [{ option: 'Keep .metis/plans', reasonRejected: 'Pollutes user git status' }],
+    })
+    assert.ok(isDecisionBriefEnvelope(decision))
+    assert.equal(decision.alternatives?.length, 1)
+  })
+
+  it('enforces write-side strict L2 envelope, commit subject, Mermaid extraction, and Markdown renderability rules', () => {
+    // Conventional Commit subject check
+    assert.equal(validateConventionalCommitSubject('feat(protocol): add virtual artifact URIs').ok, true)
+    assert.equal(validateConventionalCommitSubject('feat(protocol): add virtual artifact URIs.').ok, false)
+    assert.equal(validateConventionalCommitSubject('feat(protocol): 中文标题不允许').ok, false)
+    assert.equal(validateConventionalCommitSubject('bogus(protocol): bad type').ok, false)
+    assert.equal(validateConventionalCommitSubject(`feat(scope): ${'a'.repeat(100)}`).ok, false)
+
+    // Unknown envelopeKind rejected strictly
+    const unknownViolations = validateWorkArtifactL2EnvelopeStrict({ envelopeKind: 'spec_brief' })
+    assert.equal(unknownViolations[0]?.code, 'UNKNOWN_ENVELOPE_KIND')
+
+    // Non-atomic spec_brief_v2 missing mermaid / invariants / duplicate slice id / .metis path
+    const badSpec = validateWorkArtifactL2EnvelopeStrict(
+      {
+        envelopeKind: 'spec_brief_v2',
+        goal: 'Test',
+        keyDecisions: [{ topic: 't', decision: 'd' }],
+        slices: [
+          { id: 'S1', title: 'A', paths: ['.metis/plans/a.md'], intent: 'bad' },
+          { id: 'S1', title: 'B', paths: [], intent: 'dup' },
+        ],
+      },
+      { artifactKind: 'spec', sizingTier: 'milestone' },
+    )
+    assert.ok(badSpec.some((v) => v.field === 'l2.mermaidDiagram'))
+    assert.ok(badSpec.some((v) => v.code === 'FORBIDDEN_METIS_PATH'))
+    assert.ok(badSpec.some((v) => v.message.includes('Duplicate slice id')))
+
+    // Atomic spec_brief_v2 does NOT require mermaidDiagram
+    const okAtomicSpec = validateWorkArtifactL2EnvelopeStrict(
+      {
+        envelopeKind: 'spec_brief_v2',
+        goal: 'Fix typo',
+        sizingTier: 'atomic',
+        keyDecisions: [{ topic: 'Scope', decision: 'Single file' }],
+        invariants: ['No behavior change'],
+      },
+      { artifactKind: 'spec', sizingTier: 'atomic' },
+    )
+    assert.deepEqual(okAtomicSpec, [])
+
+    // delivery_brief_v2 commitDraft validation
+    const badDelivery = validateWorkArtifactL2EnvelopeStrict(
+      {
+        envelopeKind: 'delivery_brief_v2',
+        cohorts: [{ title: 'Core', intent: 'Update', paths: ['src/a.ts'] }],
+        verifications: [{ command: 'pnpm test', passed: true, summary: 'ok' }],
+        commitDraft: { subject: 'fix: 中文提交说明.' },
+      },
+      { artifactKind: 'proof' },
+    )
+    assert.ok(badDelivery.some((v) => v.code === 'INVALID_COMMIT_SUBJECT'))
+
+    // review_brief_v2 changes_requested MUST include findings
+    const emptyRejectReview = validateWorkArtifactL2EnvelopeStrict(
+      {
+        envelopeKind: 'review_brief_v2',
+        verdict: 'changes_requested',
+        criteriaMatrix: [{ criterion: 'AC-1', status: 'failed' }],
+        findings: [],
+      },
+      { artifactKind: 'review' },
+    )
+    assert.ok(emptyRejectReview.some((v) => v.field === 'l2.findings'))
+
+    // Markdown renderability checks: unclosed fence, GFM table mismatch, protocol leak
+    const badMd = [
+      '# Title',
+      '| Col A | Col B |',
+      '| --- | --- | --- |',
+      '| 1 | 2 |',
+      'Raw <METIS_EXECUTION_CONTEXT kind="x"> leak',
+      'Safe inline `<METIS_EXECUTION_CONTEXT>` mention',
+      '```ts',
+      'const x = 1',
+    ].join('\n')
+    const mdViolations = validateMarkdownRenderability(badMd)
+    assert.ok(mdViolations.some((v) => v.code === 'MALFORMED_GFM_TABLE' && v.line === 3))
+    assert.ok(mdViolations.some((v) => v.code === 'INTERNAL_PROTOCOL_LEAK' && v.line === 5))
+    assert.equal(
+      mdViolations.some((v) => v.code === 'INTERNAL_PROTOCOL_LEAK' && v.line === 6),
+      false,
+      'inline code backticks must not falsely trigger INTERNAL_PROTOCOL_LEAK',
+    )
+    assert.ok(mdViolations.some((v) => v.code === 'UNCLOSED_CODE_FENCE' && v.line === 7))
+
+    // Fence-length-aware Mermaid extraction ignores nested examples inside ````markdown
+    const mdWithNested = [
+      '````markdown',
+      '```mermaid',
+      'flowchart LR',
+      '  NESTED --> IGNORED',
+      '```',
+      '````',
+      '',
+      '```mermaid',
+      'flowchart TB',
+      '  REAL --> EXTRACTED',
+      '```',
+    ].join('\n')
+    const blocks = extractMarkdownMermaidBlocks(mdWithNested)
+    assert.equal(blocks.length, 1)
+    assert.equal(blocks[0]?.fenceLine, 8)
+    assert.equal(blocks[0]?.codeStartLine, 9)
+    assert.equal(blocks[0]?.code, 'flowchart TB\n  REAL --> EXTRACTED')
   })
 })

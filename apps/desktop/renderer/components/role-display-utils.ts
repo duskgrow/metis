@@ -322,7 +322,7 @@ export const MATCH_FIELD_OPTIONS: ReadonlyArray<{
   readonly placeholder: string;
 }> = [
   { id: "commands", label: "命令匹配", placeholder: "例如：pnpm test*, git status*" },
-  { id: "paths", label: "路径匹配", placeholder: "例如：.metis/plans/**, docs/**" },
+  { id: "paths", label: "路径匹配", placeholder: "例如：docs/**, packages/protocol/**" },
   { id: "targetRoles", label: "目标角色", placeholder: "例如：explorer, reviewer" },
   { id: "configOps", label: "配置操作", placeholder: "例如：write_role, write_env" },
   { id: "workOps", label: "任务操作", placeholder: "例如：create, transition" },

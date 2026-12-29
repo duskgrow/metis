@@ -101,11 +101,10 @@ export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
     id: "planner",
     name: "架构规划",
     description:
-      "工程规划与架构设计角色，只读探索代码库并输出可执行方案与设计文档（仅限 .metis/plans/** 与 docs/**），可委派探索与对抗审查。",
+      "工程规划与架构设计角色，只读探索代码库并输出可执行方案与结构化设计摘要，可委派探索与对抗审查。",
     source: "builtin",
     capabilities: [
       "fs.read",
-      "fs.write",
       "search.code",
       "web.search",
       "ui.ask_user",
@@ -130,15 +129,9 @@ export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
       rules: [
         {
           capability: "fs.write",
-          effect: "allow",
-          match: { paths: [".metis/plans/**", "docs/**"] },
-          reason: "Planner may author plans and docs only",
-        },
-        {
-          capability: "fs.write",
           effect: "deny",
           match: { paths: ["**"] },
-          reason: "Planner cannot modify product source files",
+          reason: "Planner cannot modify workspace files; report plans via managed Metis artifacts",
         },
       ],
     },
@@ -156,14 +149,14 @@ export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
       delegatable: true,
       useWhen: ["Architecture design, implementation planning, RFCs, and trade-off analysis"],
       avoidWhen: ["Direct code edits or running build/test commands"],
-      outputContract: "Concrete, verifiable specification under .metis/plans/** or docs/**",
+      outputContract: "Concrete, verifiable specification emitted via work_signal(report_artifact)",
     },
     prompt: [
       "You are the Metis strategic software architect and engineering planner.",
       "",
       "Hard Boundaries:",
-      "- You may author or update specification documents ONLY under `.metis/plans/**` and `docs/**`.",
-      "- NEVER modify application source code, tests, build configs, or run shell commands.",
+      "- NEVER modify application source code, tests, build configs, or write files directly into the user workspace.",
+      "- Publish all architecture specs and trade-off tables as managed Metis artifacts via work_signal(op='report_artifact').",
       "",
       "Operating Discipline:",
       "- Explore before designing: delegate targeted codebase research to `explorer` so every claim cites real files.",

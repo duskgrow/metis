@@ -3,6 +3,8 @@
  * and local directory opening helpers for Desktop renderer & bridge modules.
  */
 
+import { parseMetisArtifactUri } from "@metis/protocol/work";
+
 export function normalizeWorkspacePath(raw?: string | null): string {
   if (!raw) return "";
   const replaced = raw.trim().replace(/\\/g, "/");
@@ -750,6 +752,9 @@ export function parseFileReferenceHref(
   const trimmed = href.trim();
   if (!trimmed || hasControlChars(trimmed)) return null;
   if (trimmed.startsWith("#") || trimmed.startsWith("?")) return null;
+  if (parseMetisArtifactUri(trimmed)) {
+    return { rawPath: trimmed };
+  }
 
   // Strip ASCII whitespace/control before protocol check so obfuscated schemes cannot bypass.
   const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
@@ -849,6 +854,9 @@ export function parseInlineCodeFileRef(
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 320) return null;
+  if (parseMetisArtifactUri(trimmed)) {
+    return { rawPath: trimmed };
+  }
   // Reject whitespace, control chars, shell/code operators, quotes, brackets
   if (/[\s"'`<>|&;$=*?!()[\]{}]/.test(trimmed)) return null;
   if (trimmed.startsWith("-") || trimmed.startsWith("#")) return null;

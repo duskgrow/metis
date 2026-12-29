@@ -1728,7 +1728,7 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
     // M2 regression: [STAGE_DIRECTIVE] 480B budget preserves full tail of reviewer,
     // integration_rebase (with long branch name), and shaping+epic directives without truncation.
     assert.ok(
-      reviewerCtx.text.includes('l2={envelopeKind:"review_brief_v1",...}).'),
+      reviewerCtx.text.includes('l2={envelopeKind:"review_brief_v2",...}).'),
       'reviewer STAGE_DIRECTIVE tail must not be truncated',
     )
     const rebaseCtx = compileSessionWorkContext(kernel.repo, created.work.id, {
@@ -1825,5 +1825,385 @@ describe('Phase 2A Ultra-Slim 4-Verb Local MCP Server & Stdio Transport', () => 
       false,
       'explicit archetype=worker must NOT receive blind reviewer audit directive',
     )
+  })
+
+  it('S2: compiles [EXECUTION_CONTRACT] Tangle projection, handles shaping_contract_nudge, supports update_spec in ready, logical slot report_artifact, and L3 offset pagination', async (t) => {
+    const cleanup = createLifoCleanup(t)
+    const dataDir = createTempDir(cleanup)
+    const kernel = createWorkKernel({
+      dataDir,
+      clock: createTestClock('2026-12-29T01:00:00.000Z'),
+      idGen: createSequentialIdGen(),
+    })
+    cleanup.add(() => kernel.close())
+
+    // 1. Planner shaping + ready update_spec, rejected in active and when specLocked
+    const work = (
+      await kernel.createWork({
+        title: 'S2 Virtual Artifacts & Tangle Projection',
+        status: 'shaping',
+        livingSpec: `${'Core architectural summary detailing dual-track virtual artifact flow. '.repeat(25)}END_OF_SPEC`,
+        acceptance: ['[AC-1] Zero .metis writes', '[AC-2] Lossless L3 paging'],
+        actor: 'human',
+      })
+    ).work
+
+    const plannerServer = createWorkMcpServer(kernel, {
+      role: 'planner',
+      boundWorkId: work.id,
+      actor: 'mcp:session:planner-s2',
+    })
+
+    // Planner directive in shaping references managed logical slot & spec_brief_v2 (no workspace path wording)
+    const shapingCtx = compileSessionWorkContext(kernel.repo, work.id, {
+      roleId: 'planner',
+      archetype: 'planner',
+      kind: 'work_snapshot',
+    })
+    assert.ok(shapingCtx.text.includes('path="specs/<slug>.md"'))
+    assert.ok(shapingCtx.text.includes('envelopeKind:"spec_brief_v2"'))
+
+    // update_spec allowed in 'shaping'
+    const updShaping = (await plannerServer.callTool('work_signal', {
+      op: 'update_spec',
+      livingSpec: `${'Shaping living spec v1. '.repeat(45)}TAIL_V1`,
+    })) as { work: { livingSpec: string } }
+    assert.ok(updShaping.work.livingSpec.includes('TAIL_V1'))
+
+    // report_artifact with logical slot strips metis://session/artifacts/ prefix, records slot/relativePath, and sets metis://work/<workId>/artifact/<artId>
+    const longMultiByteSpec = Array.from(
+      { length: 400 },
+      (_, idx) => `第${idx}节：ASCII-segment-${idx} 🚀 中文与符号验证\n`,
+    ).join('')
+    const reportedSpec = (await plannerServer.callTool('work_signal', {
+      op: 'report_artifact',
+      artifactKind: 'spec',
+      title: 'S2 Execution Spec',
+      path: 'metis://session/artifacts/specs/s2-virtual-artifacts.md',
+      summary: 'Spec v2 with execution contract',
+      content: longMultiByteSpec,
+      l2: {
+        envelopeKind: 'spec_brief_v2',
+        goal: 'Implement METIS_HOME virtual artifacts and Tangle execution contract',
+        affectedModules: ['packages/work-core'],
+        keyDecisions: [{ topic: 'Paging', decision: 'Reuse afterSeq as UTF-8 byte offset' }],
+        invariants: [
+          'I-1: Zero workspace .metis/** writes',
+          'I-2: SQLite SCHEMA_VERSION stays 4',
+          'I-3: MCP tool schema 0 B delta',
+        ],
+        slices: [
+          {
+            id: 'S1',
+            title: 'Protocol',
+            paths: ['packages/protocol/src/work.ts'],
+            intent: 'Add metis:// URI helpers and v2 envelopes',
+          },
+          {
+            id: 'S2',
+            title: 'Work Core',
+            paths: ['packages/work-core/src/scheduler/context.ts', 'packages/work-core/src/mcp/server.ts'],
+            intent: 'Compile EXECUTION_CONTRACT and paginate L3 CAS recall',
+          },
+        ],
+        catastropheTriggers: ['Stop immediately if SCHEMA_VERSION > 4 or MCP > 2350 B'],
+      },
+    })) as {
+      artifact: {
+        id: string
+        sourceRef: string
+        l2Detail: Record<string, unknown>
+      }
+      event: { payload: Record<string, unknown> }
+    }
+
+    assert.equal(reportedSpec.artifact.l2Detail.slot, 'specs/s2-virtual-artifacts.md')
+    assert.equal(reportedSpec.artifact.l2Detail.relativePath, 'specs/s2-virtual-artifacts.md')
+    assert.equal(
+      reportedSpec.artifact.sourceRef,
+      `metis://work/${work.id}/artifact/${reportedSpec.artifact.id}`,
+    )
+    assert.equal(
+      reportedSpec.event.payload.sourceRef,
+      `metis://work/${work.id}/artifact/${reportedSpec.artifact.id}`,
+    )
+
+    // .metis/** logical slots MUST be rejected with ERR_WORKSPACE_PATH_ESCAPE
+    for (const forbiddenPath of [
+      '.metis/plans/leak.md',
+      'nested/.metis/spec.md',
+      'metis://session/artifacts/.metis/plans/leak.md',
+      '../outside/escape.md',
+    ]) {
+      await assert.rejects(
+        () =>
+          plannerServer.callTool('work_signal', {
+            op: 'report_artifact',
+            artifactKind: 'spec',
+            path: forbiddenPath,
+            content: '# Should be blocked',
+            summary: 'Forbidden path test',
+          }),
+        (err: unknown) =>
+          err instanceof WorkKernelError && err.code === 'ERR_WORKSPACE_PATH_ESCAPE',
+        `report_artifact must reject forbidden slot '${forbiddenPath}' with ERR_WORKSPACE_PATH_ESCAPE`,
+      )
+    }
+
+    // 2. Tangle [EXECUTION_CONTRACT] projection + [LIVING_SPEC] slimming <= 720 B + total <= 3,600 B
+    const orchCtx = compileSessionWorkContext(kernel.repo, work.id, {
+      roleId: 'orchestrator',
+      archetype: 'orchestrator',
+      kind: 'work_snapshot',
+    })
+    assert.ok(orchCtx.sections.includes('EXECUTION_CONTRACT'))
+    assert.ok(orchCtx.text.includes('I-1: Zero workspace .metis/** writes'))
+    assert.ok(orchCtx.text.includes('S1 [packages/protocol/src/work.ts]'))
+    assert.ok(orchCtx.text.includes('catastropheTriggers:'))
+    assert.ok(
+      orchCtx.text.includes(
+        `L3 spec: work_recall(op="artifact", targetId="${reportedSpec.artifact.id}", layer="l3", maxBytes=32768)`,
+      ),
+    )
+    assert.ok(
+      orchCtx.byteLength <= DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES,
+      `compiled context (${orchCtx.byteLength} B) must stay <= ${DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES} B`,
+    )
+    // Verify [LIVING_SPEC] block itself is slimmed <= 720 B when [EXECUTION_CONTRACT] is emitted
+    const livingSpecMatch = /\[LIVING_SPEC\]\n([\s\S]*?)(?=\n\[[A-Z0-9_]+\]\n|$)/.exec(orchCtx.text)
+    assert.ok(livingSpecMatch)
+    assert.ok(
+      Buffer.byteLength(`[LIVING_SPEC]\n${livingSpecMatch[1]}`, 'utf8') <= 720,
+      'LIVING_SPEC must be slimmed to <= 720 B when EXECUTION_CONTRACT is emitted',
+    )
+
+    // Blind reviewer gets objective invariants ONLY (never slices/catastropheTriggers/handoff prose)
+    const reviewerCtx = compileSessionWorkContext(kernel.repo, work.id, {
+      roleId: 'reviewer',
+      archetype: 'reviewer',
+      kind: 'work_snapshot',
+      handoffSummary: 'AUTHOR_PROSE_MUST_NOT_APPEAR',
+    })
+    assert.ok(reviewerCtx.sections.includes('EXECUTION_CONTRACT'))
+    assert.ok(reviewerCtx.text.includes('I-1: Zero workspace .metis/** writes'))
+    assert.equal(reviewerCtx.text.includes('catastropheTriggers:'), false)
+    assert.equal(reviewerCtx.text.includes('S1 [packages/protocol/src/work.ts]'), false)
+    assert.equal(reviewerCtx.text.includes('AUTHOR_PROSE_MUST_NOT_APPEAR'), false)
+    assert.ok(reviewerCtx.byteLength <= DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES)
+
+    // 3. shaping_contract_nudge emits [SHAPING_VIOLATIONS], bounded directive, and envelope round-trip
+    const nudgeCtx = compileSessionWorkContext(kernel.repo, work.id, {
+      roleId: 'planner',
+      archetype: 'planner',
+      kind: 'shaping_contract_nudge',
+      shapingViolations: ['Missing Mermaid architecture diagram', 'Missing keyDecisions tradeoffs'],
+    })
+    assert.ok(nudgeCtx.sections.includes('SHAPING_VIOLATIONS'))
+    assert.ok(nudgeCtx.sections.includes('STAGE_DIRECTIVE'))
+    assert.ok(nudgeCtx.text.includes('Missing Mermaid architecture diagram'))
+    assert.ok(nudgeCtx.text.includes('Missing keyDecisions tradeoffs'))
+    assert.ok(nudgeCtx.text.includes('envelopeKind:"spec_brief_v2"'))
+    assert.ok(nudgeCtx.text.includes('targetStage="ready").'))
+    assert.ok(nudgeCtx.byteLength <= DEFAULT_SESSION_WORK_CONTEXT_MAX_BYTES)
+
+    const wrappedNudge = formatExecutionContextEnvelope({
+      kind: 'shaping_contract_nudge',
+      workId: work.id,
+      stage: work.status,
+      revision: work.revision,
+      role: 'planner',
+      body: nudgeCtx.text,
+    })
+    const parsedNudge = parseExecutionContextEnvelope(wrappedNudge)
+    assert.equal(parsedNudge?.kind, 'shaping_contract_nudge')
+    assert.equal(parsedNudge?.workId, work.id)
+
+    // 4. update_spec permitted in 'ready' (while unlocked), rejected when specLocked, rejected in 'active'
+    kernel.transitionWork(work.id, 'ready')
+    const updReady = (await plannerServer.callTool('work_signal', {
+      op: 'update_spec',
+      livingSpec: 'Refined ready-stage spec before execution handoff.',
+    })) as { work: { livingSpec: string } }
+    assert.equal(updReady.work.livingSpec, 'Refined ready-stage spec before execution handoff.')
+
+    kernel.updateWork(work.id, { lockSpec: true, actor: 'human' })
+    await assert.rejects(
+      () =>
+        plannerServer.callTool('work_signal', {
+          op: 'update_spec',
+          livingSpec: 'Locked ready spec overwrite must fail',
+        }),
+      (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+    )
+    kernel.updateWork(work.id, { lockSpec: false, actor: 'human' })
+
+    kernel.transitionWork(work.id, 'active')
+    await assert.rejects(
+      () =>
+        plannerServer.callTool('work_signal', {
+          op: 'update_spec',
+          livingSpec: 'Active-stage planner update_spec must fail',
+        }),
+      (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+    )
+
+    // 5. work_recall(artifact, layer="l3") offset pagination via afterSeq & offset reassembles UTF-8 losslessly
+    const defaultSpecRecall = (await plannerServer.callTool('work_recall', {
+      op: 'artifact',
+      targetId: reportedSpec.artifact.id,
+      layer: 'l3',
+    })) as {
+      cas: {
+        content: string
+        truncated: boolean
+        totalBytes: number
+        contentHash: string
+        encoding: string
+        mimeType?: string
+        offset: number
+        nextOffset?: number
+      }
+    }
+    assert.equal(defaultSpecRecall.cas.offset, 0)
+    assert.equal(defaultSpecRecall.cas.encoding, 'utf8')
+    assert.equal(defaultSpecRecall.cas.mimeType, 'text/markdown')
+    assert.equal(defaultSpecRecall.cas.totalBytes, Buffer.byteLength(longMultiByteSpec, 'utf8'))
+    assert.equal(defaultSpecRecall.cas.content, longMultiByteSpec, 'spec default 32 KiB cap reads entire <32KiB spec cleanly')
+    assert.equal(defaultSpecRecall.cas.truncated, false)
+    assert.equal(defaultSpecRecall.cas.nextOffset, undefined)
+
+    // Now paginate with small chunks (1000 B) via afterSeq (0-byte MCP schema reuse!)
+    let reassembled = ''
+    let nextOffset: number | undefined = 0
+    let pages = 0
+    while (nextOffset !== undefined) {
+      const page = (await plannerServer.callTool('work_recall', {
+        op: 'artifact',
+        targetId: reportedSpec.artifact.id,
+        layer: 'l3',
+        maxBytes: 1_000,
+        afterSeq: nextOffset,
+      })) as {
+        cas: {
+          content: string
+          truncated: boolean
+          totalBytes: number
+          offset: number
+          nextOffset?: number
+        }
+      }
+      assert.equal(page.cas.content.includes('\uFFFD'), false, `page ${pages} must not split UTF-8 codepoints`)
+      assert.equal(page.cas.offset, nextOffset)
+      reassembled += page.cas.content
+      pages += 1
+      if (page.cas.truncated) {
+        assert.ok(
+          typeof page.cas.nextOffset === 'number' && page.cas.nextOffset > nextOffset,
+          'truncated page must advance nextOffset strictly',
+        )
+        nextOffset = page.cas.nextOffset
+      } else {
+        assert.equal(page.cas.nextOffset, undefined)
+        nextOffset = undefined
+      }
+      assert.ok(pages < 100, 'pagination loop must terminate cleanly')
+    }
+    assert.ok(pages > 5)
+    assert.equal(reassembled, longMultiByteSpec, 'L3 offset pagination must reassemble multi-byte UTF-8 losslessly')
+  })
+
+  it('Rework regressions (F-3, F-5, F-8): stamps metis://work/ without path, keeps Beat 1 Mermaid repair from ordering stage_ready, and prevents L3 pagination stalls', async (t) => {
+    const cleanup = createLifoCleanup(t)
+    const dataDir = createTempDir(cleanup)
+    const kernel = createWorkKernel({
+      dataDir,
+      clock: createTestClock('2026-12-29T02:00:00.000Z'),
+      idGen: createSequentialIdGen(),
+    })
+    cleanup.add(() => kernel.close())
+
+    const created = await kernel.createWork({
+      title: 'Work-Core Rework Regressions',
+      status: 'shaping',
+      acceptance: ['All regressions fixed'],
+      actor: 'human',
+    })
+    const plannerServer = createWorkMcpServer(kernel, {
+      role: 'planner',
+      boundWorkId: created.work.id,
+      actor: 'mcp:planner',
+    })
+
+    // F-3: Bound inline report_artifact WITHOUT optional path still stamps metis://work/<workId>/artifact/<id>
+    const noPathSpec = (await plannerServer.callTool('work_signal', {
+      op: 'report_artifact',
+      artifactKind: 'spec',
+      title: 'Pathless Spec',
+      content: '🚀你好世界🚀',
+      l2: {
+        envelopeKind: 'spec_brief_v2',
+        goal: 'Test pathless virtual URI',
+        affectedModules: ['packages/work-core'],
+        keyDecisions: [{ topic: 'URI', decision: 'Always stamp metis://work/' }],
+        invariants: ['Zero duplicate bridge mirrors'],
+      },
+    })) as { artifact: { id: string; sourceRef: string | null } }
+    assert.equal(
+      noPathSpec.artifact.sourceRef,
+      `metis://work/${created.work.id}/artifact/${noPathSpec.artifact.id}`,
+    )
+
+    // F-8: work_recall(l3) with maxBytes < 4 clamps to >= 4 so multi-byte pagination never stalls,
+    // and raw store.readCasBlob(maxBytes=2) omits nextOffset rather than looping on offset===nextOffset.
+    let reassembled = ''
+    let cursor: number | undefined = 0
+    let guard = 0
+    while (cursor !== undefined) {
+      const page = (await plannerServer.callTool('work_recall', {
+        op: 'artifact',
+        targetId: noPathSpec.artifact.id,
+        layer: 'l3',
+        maxBytes: 1,
+        afterSeq: cursor,
+      })) as { cas: { content: string; truncated: boolean; offset: number; nextOffset?: number } }
+      assert.equal(page.cas.content.includes('\uFFFD'), false)
+      reassembled += page.cas.content
+      guard += 1
+      assert.ok(guard < 20, 'L3 pagination with maxBytes=1 must terminate without stalling')
+      if (page.cas.truncated) {
+        assert.ok(typeof page.cas.nextOffset === 'number' && page.cas.nextOffset > cursor)
+        cursor = page.cas.nextOffset
+      } else {
+        cursor = undefined
+      }
+    }
+    assert.equal(reassembled, '🚀你好世界🚀')
+
+    const emojiBlob = kernel.store.writeCasBlob('🚀你好')
+    const tinyRead = kernel.store.readCasBlob(emojiBlob.contentHash, { maxBytes: 2, offset: 0 })
+    assert.ok(tinyRead)
+    assert.equal(tinyRead.content, '')
+    assert.equal(tinyRead.truncated, true)
+    assert.equal(tinyRead.nextOffset, undefined, 'readCasBlob must never emit stalled nextOffset === offset')
+
+    // Mid-codepoint offset (byte 1 inside 4-byte 🚀) with maxBytes=4 advances past 🚀 into 你
+    const midRead = kernel.store.readCasBlob(emojiBlob.contentHash, { maxBytes: 4, offset: 1 })
+    assert.ok(midRead)
+    assert.equal(midRead.content, '你')
+    assert.equal(midRead.offset, 4)
+    assert.equal(midRead.nextOffset, 7)
+
+    // F-5: Beat 1 conversational Mermaid repair directive MUST NOT command stage_ready(ready)
+    const beat1Ctx = compileSessionWorkContext(kernel.repo, created.work.id, {
+      roleId: 'planner',
+      archetype: 'planner',
+      kind: 'shaping_contract_nudge',
+      shapingNudgeMode: 'mermaid_repair',
+      shapingViolations: ['Mermaid block #1 contains forbidden HTML tag "<br>"'],
+    })
+    assert.ok(beat1Ctx.text.includes('[SHAPING_VIOLATIONS]'))
+    assert.ok(beat1Ctx.text.includes('* Mermaid block #1 contains forbidden HTML tag "<br>"'))
+    assert.ok(beat1Ctx.text.includes('DO NOT call work_signal(op="stage_ready", targetStage="ready")'))
+    assert.ok(beat1Ctx.text.includes('work_signal(op="needs_input"'))
   })
 })

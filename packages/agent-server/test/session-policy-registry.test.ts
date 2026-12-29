@@ -230,10 +230,44 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       assert.match(sections[0]!.content, /<TOOL_CALL_MANDATE>/)
       assert.match(sections[1]!.content, /<ROLE_BOUNDARIES>/)
 
-      // Planner apply_patch touching both allowed docs/ and disallowed src/ fails closed (deny)
+      // Built-in planner is strictly read-only: write/edit/apply_patch AND bash are denied
       registry.bindSessionRole('dsh-planner', { roleId: 'planner', cwd })
       assert.equal(
         provider.evaluateTool('dsh-planner', {
+          name: 'apply_patch',
+          arguments: {
+            patch: ['*** Begin Patch', '*** Update File: docs/spec.md', '*** End Patch'].join('\n'),
+          },
+        })?.decision,
+        'deny',
+      )
+      const plannerDenied = provider.getDeniedToolNames('dsh-planner') ?? []
+      assert.ok(plannerDenied.includes('write'))
+      assert.ok(plannerDenied.includes('bash'))
+
+      // Scoped custom role apply_patch touching both allowed docs/ and disallowed src/ fails closed (deny),
+      // while docs-only patch is allowed
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'scoped-docs-writer',
+          name: 'Scoped Docs Writer',
+          description: 'Allows docs/** only',
+          capabilities: ['fs.read', 'fs.write'],
+          permissions: {
+            sandbox: 'read-only',
+            defaults: { 'fs.read': 'allow' },
+            rules: [
+              { capability: 'fs.write', effect: 'allow', match: { paths: ['docs/**'] } },
+              { capability: 'fs.write', effect: 'deny', match: { paths: ['**'] } },
+            ],
+          },
+          prompt: 'Scoped docs writer.',
+        },
+      })
+      registry.bindSessionRole('dsh-scoped-docs', { roleId: 'scoped-docs-writer', cwd })
+      assert.equal(
+        provider.evaluateTool('dsh-scoped-docs', {
           name: 'apply_patch',
           arguments: {
             patch: [
@@ -247,7 +281,7 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         'deny',
       )
       assert.equal(
-        provider.evaluateTool('dsh-planner', {
+        provider.evaluateTool('dsh-scoped-docs', {
           name: 'apply_patch',
           arguments: {
             patch: ['*** Begin Patch', '*** Update File: docs/spec.md', '*** End Patch'].join('\n'),
@@ -255,10 +289,9 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         })?.decision,
         'allow',
       )
-      // Planner keeps write/edit/apply_patch visible so scoped writes to docs/** work, while bash is hidden
-      const plannerDenied = provider.getDeniedToolNames('dsh-planner') ?? []
-      assert.equal(plannerDenied.includes('write'), false)
-      assert.ok(plannerDenied.includes('bash'))
+      const scopedDocsDenied = provider.getDeniedToolNames('dsh-scoped-docs') ?? []
+      assert.equal(scopedDocsDenied.includes('write'), false)
+      assert.ok(scopedDocsDenied.includes('bash'))
 
       // Default role with destructive work_mutate op -> ask_strict
       registry.bindSessionRole('dsh-default', { roleId: 'default', cwd })
@@ -339,16 +372,24 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         'deny',
       )
 
-      // Planner allows .metis/plans/spec.md and docs/guide.md, denies src/app.ts
+      // Built-in planner denies ALL workspace writes (.metis/plans/spec.md, docs/guide.md, src/app.ts)
       assert.equal(
         provider.evaluateTool('dsh-planner', {
           name: 'write',
           arguments: { path: join(cwd, '.metis/plans/spec.md') },
         })?.decision,
-        'allow',
+        'deny',
       )
       assert.equal(
         provider.evaluateTool('dsh-planner', {
+          name: 'write',
+          arguments: { path: join(cwd, 'docs/guide.md') },
+        })?.decision,
+        'deny',
+      )
+      // Scoped docs-writer allows docs/guide.md and denies src/app.ts
+      assert.equal(
+        provider.evaluateTool('dsh-scoped-docs', {
           name: 'write',
           arguments: { path: join(cwd, 'docs/guide.md') },
         })?.decision,
@@ -450,17 +491,43 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         })?.decision,
         'deny',
       )
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'scoped-docs-c3',
+          name: 'Scoped Docs C3',
+          description: 'Allows docs/** only for C3 test',
+          capabilities: ['fs.read', 'fs.write'],
+          permissions: {
+            sandbox: 'read-only',
+            defaults: { 'fs.read': 'allow' },
+            rules: [
+              { capability: 'fs.write', effect: 'allow', match: { paths: ['docs/**'] } },
+              { capability: 'fs.write', effect: 'deny', match: { paths: ['**'] } },
+            ],
+          },
+          prompt: 'Scoped docs C3.',
+        },
+      })
+      registry.bindSessionRole('dsh-scoped-docs-c3', { roleId: 'scoped-docs-c3', cwd })
       assert.equal(
-        provider.evaluateTool('dsh-planner-c3', {
+        provider.evaluateTool('dsh-scoped-docs-c3', {
           name: 'move_file',
           arguments: { source: join(cwd, 'docs/a.md'), destination: join(cwd, 'docs/b.md') },
         })?.decision,
         'allow',
       )
       assert.equal(
-        provider.evaluateTool('dsh-planner-c3', {
+        provider.evaluateTool('dsh-scoped-docs-c3', {
           name: 'move_file',
           arguments: { source: join(cwd, 'docs/a.md'), destination: join(cwd, 'src/b.ts') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'move_file',
+          arguments: { source: join(cwd, 'docs/a.md'), destination: join(cwd, 'docs/b.md') },
         })?.decision,
         'deny',
       )

@@ -150,6 +150,10 @@ export interface WorkItemHomeViewProps {
   readonly onAskMetis?: (work: WorkRecordDto) => void;
   readonly onUpdated?: () => Promise<void> | void;
   readonly refreshSeq?: number;
+  readonly externalFocusedArtifact?: {
+    readonly artifactId: WorkArtifactId;
+    readonly nonce: number;
+  } | null;
 }
 
 const RUN_KIND_LABEL: Readonly<Record<WorkRunKind, string>> = {
@@ -220,6 +224,7 @@ export function WorkItemHomeView({
   onAskMetis,
   onUpdated,
   refreshSeq = 0,
+  externalFocusedArtifact = null,
 }: WorkItemHomeViewProps) {
   const { bridge, snapshot } = useMetisBridge();
   const effectiveRolesCatalog = useMemo<readonly WorkRoleCatalogItem[]>(
@@ -249,11 +254,19 @@ export function WorkItemHomeView({
     readonly criterion: string | null;
   }>({ open: false, mode: "active", criterion: null });
 
-  // Jump-to-artifact focus from acceptance evidence links
+  // Jump-to-artifact focus from acceptance evidence links or metis:// virtual URIs
   const [focusedArt, setFocusedArt] = useState<{
     readonly id: WorkArtifactId;
     readonly nonce: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (!externalFocusedArtifact) return;
+    setFocusedArt((prev) => ({
+      id: externalFocusedArtifact.artifactId,
+      nonce: Math.max((prev?.nonce ?? 0) + 1, externalFocusedArtifact.nonce),
+    }));
+  }, [externalFocusedArtifact]);
 
   // Delayed mount inline picker
   const [mountPickerOpen, setMountPickerOpen] = useState(false);
@@ -1787,6 +1800,8 @@ export function WorkItemHomeView({
     return (
       <WorkSpecSection
         key="spec"
+        nodeId={nodeId}
+        effectiveCwd={effectiveWorkCwd}
         work={work}
         artifacts={detail?.artifacts}
         fallbackProse={card?.l2.rationale || work.summary || ""}

@@ -871,11 +871,20 @@ test("M2: DEFAULT_MOCK_ROLES matches the 5 canonical backend-agnostic built-in r
 
   const plannerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
   assert.equal(plannerRole.permissions.sandbox, "read-only");
-  assert.ok(
+  assert.equal(
     plannerRole.capabilities.includes("fs.write"),
-    "planner built-in role must include fs.write capability gated by path rules",
+    false,
+    "planner built-in role must NOT include workspace fs.write capability",
   );
-  assert.equal(plannerRole.permissions.rules?.length, 2);
+  assert.equal(
+    plannerRole.permissions.rules?.some(
+      (rule) =>
+        rule.effect === "allow" &&
+        rule.match?.paths?.some((p) => p.includes(".metis")),
+    ),
+    false,
+    "planner built-in role must NOT allow writing .metis/** workspace paths",
+  );
   assert.deepEqual(plannerRole.delegation?.allow, ["explorer", "reviewer"]);
 
   const workerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "worker")!;

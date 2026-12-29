@@ -1,3 +1,4 @@
+import { isForbiddenWorkspaceMetisPath } from "@metis/protocol/work";
 import type {
   BridgePendingInteractionDto,
   CapabilityPackDto,
@@ -101,6 +102,7 @@ interface MockWorkDataset {
   nextSeq: number;
   nextStreamSeq: number;
   nextId: number;
+  promotedPaths: Set<string>;
 }
 
 function buildWorkspaceCapabilities(
@@ -2209,9 +2211,38 @@ function createRichMockDataset(): MockWorkDataset {
       depAnchors: [],
       freshness: "fresh",
       l1Summary: "收敛老节点 HTTP 404 判定边界与桌面端零假数据原则",
-      l2Detail: { section: "shaping" },
+      l2Detail: {
+        envelopeKind: "spec_brief_v2",
+        goal: "收敛老节点 HTTP 404 静默降级边界并保证 live 运行态零假数据注入",
+        sizingTier: "milestone",
+        affectedModules: ["apps/desktop/src", "apps/desktop/renderer"],
+        keyDecisions: [
+          {
+            topic: "404 降级判定",
+            decision: "仅 HTTP 404 且无业务错误码时降级为 supported:false",
+            tradeoff: "精确区分老节点路由缺失与正常 ERR_NOT_FOUND",
+            rejected: "对所有 404 一刀切降级",
+          },
+        ],
+        invariants: [
+          "live Electron 运行时严禁在离线或未配置状态下伪造假主机或假事项",
+        ],
+        slices: [
+          {
+            id: "S1",
+            title: "IPC 网关 404 判定与转发",
+            archetype: "worker",
+            paths: [
+              "apps/desktop/src/node-rpc-dispatch.ts",
+              "apps/desktop/src/ipc-contract.ts",
+            ],
+            intent: "精准区分老节点路由 404 与业务 ERR_NOT_FOUND",
+            verification: "pnpm --filter @metis/desktop test",
+          },
+        ],
+      },
       stage: "shaping",
-      originRoleId: "orchestrator",
+      originRoleId: "planner",
       mimeType: "text/markdown",
       encoding: "utf8",
       createdAt: "2026-12-20T09:15:00.000Z",
@@ -2262,7 +2293,46 @@ function createRichMockDataset(): MockWorkDataset {
       depAnchors: [],
       freshness: "fresh",
       l1Summary: "深浅双主题 × 1440/960 视口 0 溢出、0 console error",
-      l2Detail: { passed: true, viewports: ["1440x900", "960x720"] },
+      l2Detail: {
+        envelopeKind: "delivery_brief_v2",
+        filesChanged: 3,
+        insertions: 148,
+        deletions: 26,
+        cohorts: [
+          {
+            sliceId: "S1",
+            title: "Work IPC 分发与降级边界",
+            intent: "接入 16 条 Work IPC 通道与老节点 404 静默降级",
+            paths: [
+              "apps/desktop/src/node-rpc-dispatch.ts",
+              "apps/desktop/src/ipc-contract.ts",
+            ],
+            insertions: 112,
+            deletions: 18,
+            risk: "medium",
+          },
+          {
+            title: "双视口渲染自检",
+            intent: "确认深浅双主题与窄窗零横向溢出",
+            paths: ["apps/desktop/renderer/styles/work-os-shell.css"],
+            insertions: 36,
+            deletions: 8,
+            risk: "low",
+          },
+        ],
+        verifications: [
+          {
+            command: "pnpm run verify:ui",
+            passed: true,
+            summary: "1440×900 与 960×720 双视口零溢出",
+            criterionIds: ["AC-1", "AC-3"],
+          },
+        ],
+        commitDraft: {
+          subject: "feat(desktop): wire Work OS IPC channels with legacy 404 fallback",
+          body: "精确区分老节点 HTTP 404 路由缺失与业务 ERR_NOT_FOUND。",
+        },
+      },
       stage: "review",
       originRoleId: "worker",
       mimeType: "text/markdown",
@@ -2279,7 +2349,30 @@ function createRichMockDataset(): MockWorkDataset {
       depAnchors: [],
       freshness: "fresh",
       l1Summary: "只读审校通过：404 路由降级与 ERR_NOT_FOUND 边界清晰，无残留模拟数据",
-      l2Detail: { verdict: "pass", findings: 0, reviewer: "reviewer" },
+      l2Detail: {
+        envelopeKind: "review_brief_v2",
+        verdict: "approved",
+        counts: { critical: 0, major: 0, minor: 0 },
+        criteriaMatrix: [
+          {
+            criterionId: "AC-1",
+            criterion: "老节点 404 静默降级不阻塞会话",
+            status: "verified",
+            evidence: "node-rpc-dispatch 单测通过",
+            proofLocation: "apps/desktop/src/node-rpc-dispatch.ts:1196",
+          },
+          {
+            criterionId: "AC-2",
+            criterion: "深浅双主题与窄窗零溢出",
+            status: "attention",
+            evidence: "待人工实机复核截图",
+            proofLocation: "metis://session/artifacts/verify-ui/work-bridge-1440.png",
+          },
+        ],
+        findings: [],
+        round: 1,
+        maxRounds: 3,
+      },
       stage: "review",
       originRoleId: "reviewer",
       mimeType: "text/markdown",
@@ -2645,6 +2738,7 @@ function createRichMockDataset(): MockWorkDataset {
     nextSeq: 11,
     nextStreamSeq: 1,
     nextId: 100,
+    promotedPaths: new Set<string>(),
   };
 }
 
@@ -2676,6 +2770,7 @@ function createEmptyMockDataset(): MockWorkDataset {
     nextSeq: 1,
     nextStreamSeq: 1,
     nextId: 1,
+    promotedPaths: new Set<string>(),
   };
 }
 
@@ -3611,6 +3706,69 @@ export function createMockWorkActions(
     async performWorkAction(nodeId, req: WorkActionRequest) {
       const ds = ensureDataset(nodeId);
       if (!ds) return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点暂不支持 Metis Work OS" };
+
+      if (req.action === "promote_artifact") {
+        const cleanTarget = (req.targetPath ?? "")
+          .trim()
+          .replace(/\\/g, "/")
+          .replace(/^(?:\.\/)+/, "");
+        if (
+          !cleanTarget ||
+          cleanTarget.startsWith("/") ||
+          /^[A-Za-z]:\//.test(cleanTarget) ||
+          cleanTarget.split("/").some((s) => !s || s === "." || s === "..") ||
+          isForbiddenWorkspaceMetisPath(cleanTarget)
+        ) {
+          return {
+            ok: false,
+            code: "ERR_INVALID_INPUT",
+            error: "目标路径无效或禁止写入 .metis 目录",
+          };
+        }
+        const conflictKey = cleanTarget.toLowerCase();
+        if (ds.promotedPaths.has(conflictKey) && req.overwrite !== true) {
+          return {
+            ok: false,
+            code: "ERR_CONFLICT",
+            error: `目标文件已存在：${cleanTarget}`,
+          };
+        }
+        const art = req.artifactId
+          ? ds.artifacts.find((a) => a.id === req.artifactId)
+          : undefined;
+        const content = art
+          ? (ds.artifactContents[art.id] ?? art.l1Summary ?? art.title)
+          : `# Promoted Artifact\n\nTarget: ${cleanTarget}\n`;
+        const bytes = new TextEncoder().encode(content).byteLength;
+        ds.promotedPaths.add(conflictKey);
+        const workId = req.workId ?? req.id;
+        const matchedWork = workId
+          ? ds.works.find((w) => w.id === workId)
+          : undefined;
+        const eventSeq = ds.nextSeq++;
+        const response: WorkActionResponse = {
+          ok: true,
+          action: "promote_artifact",
+          ...(matchedWork
+            ? {
+                work: enrichWorkRecord(matchedWork, ds),
+                card: buildCardForWork(matchedWork, ds),
+              }
+            : {}),
+          unlockedWorks: [],
+          eventSeq,
+          promotedArtifact: {
+            targetPath: cleanTarget,
+            bytes,
+            ...(req.artifactId ? { artifactId: req.artifactId } : {}),
+            ...(req.sessionArtifactId
+              ? { sessionArtifactId: req.sessionArtifactId }
+              : {}),
+          },
+        };
+        return { ok: true, result: response };
+      }
+
       const workId = req.workId ?? req.id;
       const idx = ds.works.findIndex((w) => w.id === workId);
       if (idx === -1) return { ok: false, code: "ERR_NOT_FOUND", error: `Work not found: ${workId}` };
@@ -4113,6 +4271,29 @@ export function createMockWorkActions(
         typeof art.byteLength === "number" && art.byteLength >= 0
           ? art.byteLength
           : new TextEncoder().encode(text).byteLength;
+      const offset =
+        typeof query.offset === "number" &&
+        Number.isFinite(query.offset) &&
+        query.offset > 0
+          ? Math.trunc(query.offset)
+          : 0;
+      const maxBytes =
+        typeof query.maxBytes === "number" &&
+        Number.isFinite(query.maxBytes) &&
+        query.maxBytes > 0
+          ? Math.trunc(query.maxBytes)
+          : undefined;
+      let slicedContent = text;
+      let truncated = false;
+      let nextOffset: number | undefined;
+      if (layer === "l3" && encoding === "utf8" && (offset > 0 || maxBytes !== undefined)) {
+        const enc = new TextEncoder().encode(text);
+        const start = Math.min(offset, enc.byteLength);
+        const end = maxBytes !== undefined ? Math.min(enc.byteLength, start + maxBytes) : enc.byteLength;
+        slicedContent = new TextDecoder().decode(enc.slice(start, end));
+        truncated = end < enc.byteLength;
+        if (truncated) nextOffset = end;
+      }
       const data: WorkArtifactReadResponse = {
         ok: true,
         layer,
@@ -4120,12 +4301,14 @@ export function createMockWorkActions(
         cas:
           layer === "l3"
             ? {
-                content: text,
-                truncated: false,
+                content: slicedContent,
+                truncated,
                 totalBytes,
                 contentHash: art.contentHash,
                 encoding,
                 mimeType,
+                ...(offset > 0 ? { offset } : {}),
+                ...(nextOffset !== undefined ? { nextOffset } : {}),
               }
             : null,
       };

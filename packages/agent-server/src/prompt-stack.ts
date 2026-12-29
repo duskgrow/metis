@@ -430,6 +430,14 @@ function buildLayer2BRuntimeBoundaries(
   }
 
   if (origin !== 'sidecar') {
+    const artifactLines: string[] = [
+      '<ARTIFACT_PROTOCOL>',
+      '- Persist specs, digests, deliveries, and reviews via `work_signal(op="report_artifact", path="<logical-slot>", content=..., l2=...)` (e.g. `specs/<slug>.md`) and cite them via `metis://` URIs.',
+      '- NEVER write `.metis/**` into any repository or guess host state paths.',
+      '</ARTIFACT_PROTOCOL>',
+    ]
+    blocks.push(artifactLines.join('\n'))
+
     const skillLines: string[] = [
       '<SKILL_PROTOCOL>',
       '- Authoritative skills for your role appear in `<available_skills>` inside `<METIS_EXECUTION_CONTEXT>`; ignore any legacy engine `<skills>` blocks.',

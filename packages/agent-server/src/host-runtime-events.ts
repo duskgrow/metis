@@ -132,6 +132,29 @@ function extractExecutionContextBodyLine(body: string, prefix: string): string |
   return undefined
 }
 
+function extractExecutionContextSectionBullet(
+  body: string,
+  sectionHeader: string,
+  bulletPrefix: string,
+): string | undefined {
+  let inSection = false
+  for (const rawLine of body.split('\n')) {
+    const trimmed = rawLine.trim()
+    if (trimmed === sectionHeader) {
+      inSection = true
+      continue
+    }
+    if (inSection && /^\[[A-Z0-9_]+\]$/.test(trimmed)) {
+      break
+    }
+    if (inSection && trimmed.startsWith(bulletPrefix)) {
+      const rest = trimmed.slice(bulletPrefix.length).trim()
+      if (rest.length > 0) return rest
+    }
+  }
+  return undefined
+}
+
 function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelope): {
   readonly label: string
   readonly detail: string
@@ -161,6 +184,22 @@ function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelo
         ? `请补齐预期产出：${missing.slice(0, 160)}`
         : '请补齐预期产出后再次提交验收'
       return { label: '产出补齐', detail }
+    }
+    case 'shaping_contract_nudge': {
+      const firstViolation =
+        extractExecutionContextSectionBullet(parsed.body, '[SHAPING_VIOLATIONS]', '* ') ??
+        extractExecutionContextSectionBullet(parsed.body, '[SHAPING_VIOLATIONS]', '- ')
+      const isMermaidRepair =
+        parsed.body.includes('Conversational Mermaid syntax check failed') ||
+        (firstViolation ? /\bmermaid\b/i.test(firstViolation) : false)
+      const detail = firstViolation
+        ? isMermaidRepair
+          ? `图表语法自愈：${firstViolation.slice(0, 160)}`
+          : `立项预检修复：${firstViolation.slice(0, 160)}`
+        : isMermaidRepair
+          ? '检测到 Mermaid 图表语法问题，正在自动修复后等待确认'
+          : '请补齐立项架构图、契约与验收标准后再提交就绪'
+      return { label: isMermaidRepair ? '图表自愈' : '立项预检', detail }
     }
     case 'integration_rebase': {
       const conflicts = extractExecutionContextBodyLine(parsed.body, 'conflicts:')
@@ -5457,6 +5496,9 @@ export function normalizeDshEventsToMetis(
                   parsedExec.kind === 'work_transition' ||
                   parsedExec.kind === 'review_feedback' ||
                   parsedExec.kind === 'missing_outputs_nudge' ||
+                  parsedExec.kind === 'shaping_contract_nudge' ||
+                  parsedExec.kind === 'integration_rebase' ||
+                  parsedExec.kind === 'in_place_attribution' ||
                   parsedExec.kind === 'skill_invocation'
                 if (shouldEmitNotice) {
                   const notice = formatExecutionContextSystemNotice(parsedExec)

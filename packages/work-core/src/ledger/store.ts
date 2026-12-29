@@ -40,10 +40,17 @@ export interface CasWriteResult {
   readonly byteLength: number
 }
 
+export interface CasReadOptions {
+  readonly maxBytes?: number
+  readonly offset?: number
+}
+
 export interface CasReadResult {
   readonly content: string
   readonly truncated: boolean
   readonly totalBytes: number
+  readonly offset: number
+  readonly nextOffset?: number
 }
 
 export interface CasBinaryReadResult {
@@ -429,7 +436,13 @@ export class WorkStore {
   private readCasSlice(
     contentHash: string,
     maxBytes?: number,
-  ): { readonly buf: Buffer; readonly totalBytes: number; readonly truncated: boolean } | null {
+    offset?: number,
+  ): {
+    readonly buf: Buffer
+    readonly totalBytes: number
+    readonly offset: number
+    readonly truncated: boolean
+  } | null {
     this.assertOpen()
     if (!SHA256_HEX_RE.test(contentHash)) {
       throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid CAS content hash: ${contentHash}`)
@@ -439,19 +452,29 @@ export class WorkStore {
       maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes >= 0
         ? Math.trunc(maxBytes)
         : undefined
+    const rawOffset =
+      offset !== undefined && Number.isFinite(offset) && offset >= 0 ? Math.trunc(offset) : 0
 
     if (this.memoryCas !== null) {
       const full = this.memoryCas.get(contentHash)
       if (!full) return null
       const totalBytes = full.byteLength
-      if (cap !== undefined && totalBytes > cap) {
+      const startOffset = Math.min(rawOffset, totalBytes)
+      const remaining = totalBytes - startOffset
+      if (cap !== undefined && remaining > cap) {
         return {
-          buf: full.subarray(0, cap),
+          buf: full.subarray(startOffset, startOffset + cap),
           totalBytes,
+          offset: startOffset,
           truncated: true,
         }
       }
-      return { buf: full, totalBytes, truncated: false }
+      return {
+        buf: startOffset > 0 ? full.subarray(startOffset) : full,
+        totalBytes,
+        offset: startOffset,
+        truncated: false,
+      }
     }
 
     const targetPath = join(this.dataDir, 'artifacts', contentHash.slice(0, 2), contentHash)
@@ -465,42 +488,81 @@ export class WorkStore {
 
     try {
       const totalBytes = fstatSync(fd).size
-      const truncated = cap !== undefined && totalBytes > cap
-      const bytesToRead = truncated ? cap! : totalBytes
+      const startOffset = Math.min(rawOffset, totalBytes)
+      const remaining = totalBytes - startOffset
+      const truncated = cap !== undefined && remaining > cap
+      const bytesToRead = truncated ? cap! : remaining
       if (bytesToRead === 0) {
-        return { buf: Buffer.alloc(0), totalBytes, truncated }
+        return { buf: Buffer.alloc(0), totalBytes, offset: startOffset, truncated }
       }
       const out = Buffer.allocUnsafe(bytesToRead)
-      let offset = 0
-      while (offset < bytesToRead) {
-        const bytesRead = readSync(fd, out, offset, bytesToRead - offset, offset)
+      let readPos = 0
+      while (readPos < bytesToRead) {
+        const bytesRead = readSync(fd, out, readPos, bytesToRead - readPos, startOffset + readPos)
         if (bytesRead <= 0) break
-        offset += bytesRead
+        readPos += bytesRead
       }
-      const buf = offset === bytesToRead ? out : out.subarray(0, offset)
-      return { buf, totalBytes, truncated }
+      const buf = readPos === bytesToRead ? out : out.subarray(0, readPos)
+      return { buf, totalBytes, offset: startOffset, truncated }
     } finally {
       closeSync(fd)
     }
   }
 
-  readCasBlob(contentHash: string, opts?: { readonly maxBytes?: number }): CasReadResult | null {
-    const slice = this.readCasSlice(contentHash, opts?.maxBytes)
+  readCasBlob(contentHash: string, opts?: CasReadOptions): CasReadResult | null {
+    let slice = this.readCasSlice(contentHash, opts?.maxBytes, opts?.offset)
     if (!slice) return null
 
-    const safeBuf = slice.truncated ? trimIncompleteUtf8Tail(slice.buf) : slice.buf
+    let leadSkip = 0
+    if (slice.offset > 0) {
+      while (
+        leadSkip < 3 &&
+        leadSkip < slice.buf.byteLength &&
+        (slice.buf[leadSkip]! & 0xc0) === 0x80
+      ) {
+        leadSkip += 1
+      }
+    }
+    let effectiveOffset = slice.offset + leadSkip
+    let alignedBuf = leadSkip > 0 ? slice.buf.subarray(leadSkip) : slice.buf
+    let safeBuf = slice.truncated ? trimIncompleteUtf8Tail(alignedBuf) : alignedBuf
+
+    // If a mid-codepoint leadSkip caused a valid >= 4 B window to trim to 0 bytes, retry once
+    // from the aligned codepoint start within the exact same `opts.maxBytes` cap.
+    if (
+      leadSkip > 0 &&
+      safeBuf.byteLength === 0 &&
+      slice.truncated &&
+      effectiveOffset < slice.totalBytes &&
+      (opts?.maxBytes === undefined || opts.maxBytes >= 4)
+    ) {
+      const retrySlice = this.readCasSlice(contentHash, opts?.maxBytes, effectiveOffset)
+      if (retrySlice) {
+        slice = retrySlice
+        effectiveOffset = retrySlice.offset
+        alignedBuf = retrySlice.buf
+        safeBuf = retrySlice.truncated ? trimIncompleteUtf8Tail(alignedBuf) : alignedBuf
+      }
+    }
+
+    const nextOffset = effectiveOffset + safeBuf.byteLength
+    const truncated = slice.truncated || nextOffset < slice.totalBytes
+    const canAdvance = truncated && nextOffset > slice.offset
+
     return {
       content: safeBuf.toString('utf8'),
-      truncated: slice.truncated,
+      truncated,
       totalBytes: slice.totalBytes,
+      offset: effectiveOffset,
+      ...(canAdvance ? { nextOffset } : {}),
     }
   }
 
   readCasBlobBinary(
     contentHash: string,
-    opts?: { readonly maxBytes?: number },
+    opts?: { readonly maxBytes?: number; readonly offset?: number },
   ): CasBinaryReadResult | null {
-    const slice = this.readCasSlice(contentHash, opts?.maxBytes)
+    const slice = this.readCasSlice(contentHash, opts?.maxBytes, opts?.offset)
     if (!slice) return null
 
     return {

@@ -1731,10 +1731,17 @@ export function ConversationPane({
             );
             return;
           }
+          if (res.code === "IN_PLACE_COMMIT_CONFIRMATION_REQUIRED" && !workDockOpen) {
+            onOpenWorkDock?.();
+          }
           emitInfoToast(res.error ?? "事项操作失败，请稍后重试");
           return;
         }
-        emitInfoToast(opts?.successMessage ?? "事项状态已更新");
+        const integrationRes = res.result?.integrationResult;
+        if (integrationRes?.outcome === "awaiting_landing" && !workDockOpen) {
+          onOpenWorkDock?.();
+        }
+        emitInfoToast(integrationRes?.message ?? opts?.successMessage ?? "事项状态已更新");
         await refreshLinkedWorkAfterAction(sessionHostId);
       } finally {
         setThreadWorkBusy(false);
@@ -1744,10 +1751,12 @@ export function ConversationPane({
       bridge,
       effectiveLinkedWork,
       effectiveLinkedWorkCard,
+      onOpenWorkDock,
       onRequestWorkFriction,
       refreshLinkedWorkAfterAction,
       sessionHostId,
       threadWorkBusy,
+      workDockOpen,
     ],
   );
 
