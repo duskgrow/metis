@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -62,11 +62,58 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       assert.equal(g2.grants.length, 1)
       assert.equal(g2.grant.label, 'Run npm test (updated)')
 
-      // Reload from disk normalizes legacy 'default' alias to canonical 'orchestrator' without persisting ephemeral grants
+      // Reload from disk normalizes legacy 'default' alias to canonical 'orchestrator'
+      // and restores persisted MetisSessionGrant entries (Invariant I8).
       const reloaded = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
       assert.equal(reloaded.getSessionBinding('dsh-1')?.roleId, 'orchestrator')
       assert.equal(reloaded.getSessionBinding('dsh-1')?.cwd, cwd)
-      assert.deepEqual(reloaded.listGrants('dsh-1'), [])
+      assert.equal(reloaded.listGrants('dsh-1').length, 1)
+      assert.equal(reloaded.listGrants('dsh-1')[0]?.label, 'Run npm test (updated)')
+
+      // Persisted grants still obey Global Baseline deny / ask_strict redlines
+      const strictEval = reloaded.evaluateSessionTool('dsh-1', {
+        capability: 'terminal.exec',
+        command: 'git push --force origin main',
+      })
+      assert.equal(strictEval?.effectiveDecision, 'ask_strict')
+      const denyEval = reloaded.evaluateSessionTool('dsh-1', {
+        capability: 'fs.read',
+        path: join(cwd, '.env'),
+      })
+      assert.equal(denyEval?.effectiveDecision, 'deny')
+
+      // Archiving a session clears persisted grants immediately
+      assert.equal(reloaded.onSessionArchived('dsh-1'), true)
+      const afterArchive = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      assert.deepEqual(afterArchive.listGrants('dsh-1'), [])
+
+      // Deleting a session also clears persisted grants and drops malformed grants fail-closed
+      afterArchive.addGrant('dsh-2', {
+        capability: 'terminal.exec',
+        scopeKey: 'pnpm test',
+        label: 'Run pnpm test',
+        match: { commands: ['pnpm test*'] },
+      })
+      const metaPath = join(metisHome, 'sessions-meta.json')
+      const rawMeta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+        version: 1
+        sessions: Record<string, Record<string, unknown>>
+      }
+      rawMeta.sessions['dsh-2'] = {
+        ...(rawMeta.sessions['dsh-2'] ?? {}),
+        grants: [
+          ...((rawMeta.sessions['dsh-2']?.grants as unknown[]) ?? []),
+          { id: 'bad-grant', capability: 'bogus.cap', scopeKey: '', label: '' },
+        ],
+      }
+      writeFileSync(metaPath, JSON.stringify(rawMeta, null, 2), 'utf8')
+      const afterCorruptGrant = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      assert.equal(afterCorruptGrant.listGrants('dsh-2').length, 1)
+      assert.equal(afterCorruptGrant.listGrants('dsh-2')[0]?.scopeKey, 'pnpm test')
+
+      afterCorruptGrant.markSessionDeleted('dsh-2')
+      const afterDelete = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      assert.deepEqual(afterDelete.listGrants('dsh-2'), [])
     } finally {
       safeRemoveTree(metisHome)
     }

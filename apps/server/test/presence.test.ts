@@ -9,14 +9,22 @@ import {
   SERVER_PRESENCE_TMP_FILENAME,
   createSighupShutdownHandler,
   ensureServerPresence,
+  readServerPresence,
   removeServerPresence,
   resolveNodeKind,
   resolveServerPresenceConfig,
   serverPresencePath,
+  updateServerPresenceDraining,
   writeServerPresence,
   type ServerPresenceContext,
   type ServerPresenceFile,
 } from "../dist/presence.js";
+import {
+  captureProcessSignalListeners,
+  installGracefulShutdownSignals,
+  type GracefulShutdownProcessLike,
+  type GracefulShutdownSignal,
+} from "../dist/launcher.js";
 
 interface FakeContext {
   readonly ctx: ServerPresenceContext;
@@ -388,6 +396,188 @@ test("no presence file is written when the origin never binds", async () => {
       0,
       "nothing to clean up when nothing was written",
     );
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("updateServerPresenceDraining enforces PID ownership and atomically toggles draining flag", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-presence-drain-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    writeServerPresence(metisHome, {
+      nodeId: "node-drain",
+      pid: 7777,
+      host: "127.0.0.1",
+      port: 4790,
+      kind: "persistent",
+      ownerDeviceId: null,
+      hubUrl: null,
+      version: METIS_VERSION,
+      startedAt: "2026-12-28T12:00:00.000Z",
+    });
+
+    // Wrong PID must NOT touch server.json
+    assert.equal(updateServerPresenceDraining(metisHome, 9999, true), false);
+    assert.equal(readServerPresence(metisHome)?.draining, undefined);
+
+    // Owner PID atomically sets draining=true
+    assert.equal(updateServerPresenceDraining(metisHome, 7777, true), true);
+    assert.equal(readServerPresence(metisHome)?.draining, true);
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("installGracefulShutdownSignals removes post-boot upstream listeners, runs drain->shutdown->cleanup->exit(0), and force-exits on double SIGTERM", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-signal-drain-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    writeServerPresence(metisHome, {
+      nodeId: "node-sig",
+      pid: 5555,
+      host: "127.0.0.1",
+      port: 4790,
+      kind: "persistent",
+      ownerDeviceId: null,
+      hubUrl: null,
+      version: METIS_VERSION,
+      startedAt: "2026-12-28T12:00:00.000Z",
+    });
+
+    const createFakeProc = (pid: number) => {
+      const map = new Map<GracefulShutdownSignal, Array<(...args: unknown[]) => void>>([
+        ["SIGTERM", []],
+        ["SIGINT", []],
+        ["SIGHUP", []],
+      ]);
+      const proc: GracefulShutdownProcessLike & {
+        emit(sig: GracefulShutdownSignal): void;
+      } = {
+        pid,
+        listeners(sig) {
+          return [...(map.get(sig) ?? [])];
+        },
+        removeListener(sig, fn) {
+          const arr = map.get(sig) ?? [];
+          const idx = arr.indexOf(fn);
+          if (idx !== -1) arr.splice(idx, 1);
+          return proc;
+        },
+        on(sig, fn) {
+          (map.get(sig) ?? []).push(fn);
+          return proc;
+        },
+        emit(sig) {
+          for (const fn of [...(map.get(sig) ?? [])]) fn();
+        },
+      };
+      return proc;
+    };
+
+    // Case 1: Single SIGTERM drains, calls runtime shutdown, removes server.json, exits 0
+    const proc1 = createFakeProc(5555);
+    let preBootCalled = 0;
+    let upstreamBypassCalled = 0;
+    proc1.on("SIGTERM", () => {
+      preBootCalled += 1;
+    });
+    const preBoot = captureProcessSignalListeners(proc1, ["SIGTERM", "SIGINT", "SIGHUP"]);
+    // Simulate upstream runProfile() registering a SIGTERM listener that would bypass drain
+    proc1.on("SIGTERM", () => {
+      upstreamBypassCalled += 1;
+    });
+
+    const steps: string[] = [];
+    const exitCodes: number[] = [];
+    let drainStateListener: ((s: { readonly draining: boolean }) => void) | undefined;
+    const uninstall1 = installGracefulShutdownSignals({
+      targetProcess: proc1,
+      preBootListeners: preBoot,
+      metisHome,
+      expectedPid: 5555,
+      lifecycleCoordinator: {
+        subscribeDrainStateChange: (l) => {
+          drainStateListener = l;
+          return () => {
+            drainStateListener = undefined;
+          };
+        },
+        drainAndPark: async (opts) => {
+          steps.push(`drain:${opts?.reason ?? ""}`);
+          drainStateListener?.({ draining: true });
+          assert.equal(readServerPresence(metisHome)?.draining, true);
+        },
+      },
+      shutdownRuntime: async (code) => {
+        steps.push(`shutdown:${code}`);
+      },
+      io: {
+        log: () => {},
+        error: () => {},
+        exit: (code) => {
+          exitCodes.push(code);
+          steps.push(`exit:${code}`);
+        },
+      },
+    });
+
+    proc1.emit("SIGTERM");
+    await new Promise((r) => setTimeout(r, 30));
+    uninstall1();
+
+    assert.equal(preBootCalled, 1, "pre-boot listeners must remain intact");
+    assert.equal(upstreamBypassCalled, 0, "post-boot upstream SIGTERM listener must be removed");
+    assert.deepEqual(steps, ["drain:SIGTERM", "shutdown:0", "exit:0"]);
+    assert.deepEqual(exitCodes, [0]);
+    assert.equal(existsSync(serverPresencePath(metisHome)), false);
+
+    // Case 2: Second SIGTERM during in-flight drain forces immediate exit(143)
+    writeServerPresence(metisHome, {
+      nodeId: "node-sig-2",
+      pid: 6666,
+      host: "127.0.0.1",
+      port: 4791,
+      kind: "persistent",
+      ownerDeviceId: null,
+      hubUrl: null,
+      version: METIS_VERSION,
+      startedAt: "2026-12-28T12:00:00.000Z",
+    });
+    const proc2 = createFakeProc(6666);
+    const exitCodes2: number[] = [];
+    let resolveNeverDrain!: () => void;
+    let exitAfterDrainHook: (() => void) | undefined;
+    const uninstall2 = installGracefulShutdownSignals({
+      targetProcess: proc2,
+      metisHome,
+      expectedPid: 6666,
+      lifecycleCoordinator: {
+        setExitAfterDrainHandler: (fn) => {
+          exitAfterDrainHook = fn;
+        },
+        drainAndPark: () =>
+          new Promise<void>((resolve) => {
+            resolveNeverDrain = resolve;
+          }),
+      },
+      io: {
+        log: () => {},
+        error: () => {},
+        exit: (code) => exitCodes2.push(code),
+      },
+    });
+
+    proc2.emit("SIGTERM");
+    // HTTP exitAfterDrain firing while SIGTERM already owns drain must be a safe no-op (not forced 143!)
+    exitAfterDrainHook?.();
+    assert.deepEqual(exitCodes2, []);
+    // Real second SIGTERM forces immediate exit(143)
+    proc2.emit("SIGTERM");
+    assert.deepEqual(exitCodes2, [143]);
+    assert.equal(existsSync(serverPresencePath(metisHome)), false);
+    resolveNeverDrain();
+    uninstall2();
   } finally {
     safeRemoveTree(tempDir);
   }

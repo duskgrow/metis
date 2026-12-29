@@ -165,6 +165,8 @@ export const WORK_STOP_REASONS = [
   'blocked_external',
   'superseded',
   'composted',
+  'host_draining_parked',
+  'host_restart_interrupted',
 ] as const
 export type WorkStopReason = (typeof WORK_STOP_REASONS)[number]
 

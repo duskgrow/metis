@@ -222,6 +222,16 @@ function formatExecutionContextSystemNotice(parsed: ParsedExecutionContextEnvelo
         : '清理临时文件并明确声明本事项交付路径'
       return { label: '归因清理', detail }
     }
+    case 'host_restart_recovery': {
+      const header = extractExecutionContextBodyLine(parsed.body, 'hostRestartRecovery(')
+      const isPlanned = header?.includes('cause=planned_drain') ?? false
+      return {
+        label: isPlanned ? '重启续跑' : '崩溃自愈',
+        detail: isPlanned
+          ? `宿主优雅重启后自动续跑${stageLabel ? `（${stageLabel}）` : ''}`
+          : `宿主异常重启后自动对账续跑${stageLabel ? `（${stageLabel}）` : ''}`,
+      }
+    }
     case 'work_delta':
     case 'work_snapshot': {
       const parts = [

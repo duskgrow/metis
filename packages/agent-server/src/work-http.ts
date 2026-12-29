@@ -155,6 +155,7 @@ import {
   type WorkHygieneResponse,
   type WorkId,
   type WorkIntakeTriageMetadataDto,
+  type WorkStopReason,
   type WorkLensQuery,
   type WorkLensResponse,
   type WorkLifeCheckInRequest,
@@ -209,6 +210,7 @@ import {
   type IdGen,
   type IntakeClassifier,
   type IntakeMatchSummary,
+  type LeaseId,
   type McpToolDefinition,
   type McpVerb,
   type ResolvedArtifactFilePayload,
@@ -243,6 +245,7 @@ import {
   type PreparedTurnExecutionContext,
   type WorkSessionExecutionBridge,
 } from './host-runtime.ts'
+import type { HostLifecycleCoordinator } from './host-lifecycle-coordinator.ts'
 import {
   appendNixProfileFallbackPaths,
   expandHostCwd,
@@ -291,7 +294,12 @@ import {
   type MetisHostDshSessionPolicy,
   type MetisHostRuntimeLike,
 } from './work-executor-driver.ts'
-import { WorkLeaseCoordinator, type WorkLeaseGitServiceLike } from './work-leases.ts'
+import {
+  captureInPlaceGitBaseline,
+  updateInPlaceLeaseAttributionState,
+  WorkLeaseCoordinator,
+  type WorkLeaseGitServiceLike,
+} from './work-leases.ts'
 import {
   WorkInPlaceCommitError,
   WorkIntegrationQueue,
@@ -299,6 +307,9 @@ import {
 } from './work-integration-queue.ts'
 import {
   WorkLifecycleReactor,
+  type BootRecoveryCandidate,
+  type BootRecoveryDelegationOutcome,
+  type BootRecoveryResult,
   type ReactorTimerFunctions,
 } from './work-reactor.ts'
 
@@ -364,6 +375,11 @@ export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
   getDefaultModelConfig?(): HostDefaultModelResponse
   deleteSession?(req: { readonly sessionId: string; readonly force?: boolean }): Promise<unknown>
+  cancelSessionForDrain?(sessionId: string): Promise<unknown>
+  resumeSessionQueueAfterRecovery?(
+    sessionId: string,
+    recoveredOk: boolean,
+  ): Promise<boolean> | boolean
   sendSystemExecutionTurn?(
     sessionId: string,
     input: HostSystemExecutionTurnInput,
@@ -572,11 +588,16 @@ export interface MetisWorkServiceOptions {
   readonly sidecarHub?: SidecarStreamHub
   readonly hygieneIntervalMs?: number
   readonly cascadeDelayMs?: number
+  readonly bootFrontierDelayMs?: number
   readonly maxAutoConcurrency?: number
   readonly maxAutoRework?: number
   readonly maxConsecutiveErrors?: number
   readonly maxAutoNudges?: number
   readonly autoReviewEnabled?: boolean
+  readonly captureWorkspaceDirtySummary?: (
+    work: Work,
+    checkoutPath: string,
+  ) => Promise<string | undefined> | string | undefined
   readonly listActiveCheckoutFiles?: (
     work: Work,
     checkoutPath: string,
@@ -1608,10 +1629,8 @@ export class MetisWorkService {
   private readonly dispatchedRoleBySessionId = new Map<string, string>()
   private readonly routerBatchListeners = new Set<(item: RouterBatchItem) => void>()
   private lastNotifiedRouterBatchSeq = 0
-  private orphanDelegationRunsReconciled = false
-  private orphanDelegationRunsReconcileInFlight: Promise<void> | null = null
-  private staleRunsReconciledOnOpen = false
-  private staleRunsReconcileInFlight: Promise<number> | null = null
+  private bootRecoveryCompleted = false
+  private bootRecoveryInFlight: Promise<BootRecoveryResult> | null = null
   private readonly pendingTriageTimers = new Set<ReturnType<typeof setImmediate>>()
   private readonly pendingTriageControllers = new Set<AbortController>()
   private ownedEnvSettingsStore: EnvSettingsStore | null = null
@@ -1695,7 +1714,17 @@ export class MetisWorkService {
       maxAutoConcurrency: options.maxAutoConcurrency,
       hygieneIntervalMs: options.hygieneIntervalMs,
       cascadeDelayMs: options.cascadeDelayMs,
+      bootFrontierDelayMs: options.bootFrontierDelayMs,
       autoReviewEnabled: options.autoReviewEnabled,
+      stateFilePath: join(this.dataDir, 'runtime-state.json'),
+      onRecoveryRunStarted: (runId) => {
+        this.trackedActiveRunIds.add(runId)
+      },
+      onRecoveryRunSettled: (runId) => {
+        this.trackedActiveRunIds.delete(runId)
+      },
+      isRunProtected: (runId) => this.trackedActiveRunIds.has(runId),
+      captureWorkspaceDirtySummary: options.captureWorkspaceDirtySummary,
       listActiveCheckoutFiles: options.listActiveCheckoutFiles,
       resolvePrimarySessionId: (boundSids, liveSessionById, allSessionsById) =>
         resolvePrimaryTopLevelSessionId(boundSids, liveSessionById ?? new Map(), {
@@ -2069,23 +2098,261 @@ export class MetisWorkService {
    * Zero-side-effect invariant: returns `0` immediately without opening or creating
    * `ledger.sqlite` when the ledger file does not exist on disk and kernel is closed.
    */
+  /**
+   * Reconcile stale runs on open by delegating directly to single-flight
+   * `runBootRecovery()` (F2: eliminates legacy `active -> ready` race ahead of R0–R3).
+   */
   async reconcileStaleRunsOnOpen(): Promise<number> {
-    if (this.disposed || this.staleRunsReconciledOnOpen) return 0
-    const ledgerPath = join(this.dataDir, 'ledger.sqlite')
-    if (!this.kernel && !existsSync(ledgerPath)) {
+    const res = await this.runBootRecovery()
+    return res.reconciledRuns
+  }
+
+  private async reconcileOrphanDelegationRunsOnce(): Promise<void> {
+    if (this.bootRecoveryCompleted || this.disposed) return
+    await this.runBootRecovery().catch(() => {
+      // Best-effort startup recovery; never break Work bridge reads.
+    })
+  }
+
+  /** Freeze Autopilot frontier dispatching purely in memory during planned host drain. */
+  pauseAutopilotForDrain(): void {
+    this.reactor.pauseForDrain()
+  }
+
+  /** Stop starting new Git landing ops while letting in-flight landings finish atomically. */
+  pauseIntegrationQueueNewEnqueues(): void {
+    this.integrationQueue.pauseNewDequeues()
+  }
+
+  /** Return count of currently executing in-flight Git landing operations. */
+  getActiveIntegrationCount(): number {
+    return this.integrationQueue.getActiveCount()
+  }
+
+  /** Return whether the host Work layer has entered graceful drain pause (F15 / F18). */
+  isDrainPaused(): boolean {
+    return this.reactor.isDrainPaused() || this.integrationQueue.isDrainPaused()
+  }
+
+  /**
+   * Return count of unsettled Work execution / settlement units (reactor session
+   * settlement queues, unsettled non-delegation `running` Work Runs in SQLite, or
+   * in-flight `trackedActiveRunIds` such as `pending:dispatch`) so graceful drain
+   * waits for short-turn settlement before disposing SQLite (F7).
+   *
+   * Note (F15): `delegation:*` Runs are excluded here once their child session is idle
+   * because `MetisDelegationService.pauseForDrain()` intentionally defers closing them
+   * until `hasUnsettledRunningRuns() -> parkActiveRunsForDrain()` parks them cleanly for
+   * post-restart parent wakeup (while live running child sessions are already counted by
+   * `acpService.countActiveSessions()` / `hostRuntime.listSessions()`).
+   */
+  getPendingWorkSettlementCount(): number {
+    if (this.disposed) return 0
+    const pendingSettlements = this.reactor.getPendingSettlementCount()
+    const nonDelegationRunningRuns = this.kernel
+      ? this.kernel
+          .listRuns({ statuses: ['running'], limit: 200 })
+          .filter((r) => !r.executorId.startsWith('delegation:')).length
+      : 0
+    return Math.max(pendingSettlements, nonDelegationRunningRuns, this.trackedActiveRunIds.size)
+  }
+
+  /** Return whether any unsettled `running` Work Runs remain in SQLite before dispose (F7 / I5). */
+  hasUnsettledRunningRuns(): boolean {
+    if (this.disposed || this.kernel === null) return false
+    return this.kernel.listRuns({ statuses: ['running'], limit: 1 }).length > 0
+  }
+
+  /** Subscribe to reactor settlement completions during graceful drain (F7). */
+  subscribeSettlementChange(listener: () => void): () => void {
+    return this.reactor.subscribeSettlementChange(listener)
+  }
+
+  /** Wait until all in-flight Git landing operations complete or `timeoutMs` elapses. */
+  waitForIntegrationIdle(timeoutMs: number): Promise<boolean> {
+    return this.integrationQueue.waitForIdle(timeoutMs)
+  }
+
+  /**
+   * Cleanly park all currently `running` Runs BEFORE `dispose()` runs (Invariant I5),
+   * recording `status = 'parked'`, `stopReason = 'host_draining_parked'`, removing them
+   * from `trackedActiveRunIds`, capturing best-effort dirty fingerprints for `in_place`
+   * leases, and stopping bound sessions WITHOUT clearing persisted `promptQueue`.
+   */
+  async parkActiveRunsForDrain(reason: WorkStopReason = 'host_draining_parked'): Promise<number> {
+    if (this.disposed || this.kernel === null) {
       return 0
     }
-    if (this.staleRunsReconcileInFlight) {
-      return this.staleRunsReconcileInFlight
+    const kernel = this.kernel
+    const runningRuns = kernel.listRuns({ statuses: ['running'], limit: 200 })
+    if (runningRuns.length === 0) {
+      return 0
     }
 
-    const task = (async (): Promise<number> => {
-      const { kernel } = this.ensureOpen(true)
-      const runningRuns = kernel.listRuns({ statuses: ['running'] })
-      if (runningRuns.length === 0) {
-        this.staleRunsReconciledOnOpen = true
-        return 0
+    const sessionsToStop = new Set<string>()
+    let parkedCount = 0
+
+    // Pre-capture in_place dirty fingerprints concurrently under ONE shared 2.5s budget
+    // (deduplicated by checkoutPath) so N slow repositories can never exceed TimeoutStopSec=45s (I2).
+    const inPlaceTargets: Array<{ readonly leaseId: LeaseId; readonly checkoutPath: string }> = []
+    const uniqueCheckoutPaths = new Set<string>()
+    for (const run of runningRuns) {
+      if (this.disposed) break
+      if (run.executorId.startsWith('delegation:') || !run.workId) continue
+      const activeLease =
+        (run.leaseId ? kernel.getLease(run.leaseId) : null) ??
+        kernel.findActiveWriteLeaseForWork(run.workId)
+      if (
+        activeLease &&
+        activeLease.isolationKind === 'none' &&
+        activeLease.checkoutPath &&
+        activeLease.checkoutPath.trim().length > 0
+      ) {
+        const cleanPath = activeLease.checkoutPath.trim()
+        inPlaceTargets.push({ leaseId: activeLease.id, checkoutPath: cleanPath })
+        uniqueCheckoutPaths.add(cleanPath)
       }
+    }
+
+    if (uniqueCheckoutPaths.size > 0 && !this.disposed) {
+      const capturedByPath = new Map<string, Awaited<ReturnType<typeof captureInPlaceGitBaseline>>>()
+      let sharedBudgetTimer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.all(
+            [...uniqueCheckoutPaths].map(async (checkoutPath) => {
+              try {
+                const snap = await captureInPlaceGitBaseline(checkoutPath)
+                if (snap) {
+                  capturedByPath.set(checkoutPath, snap)
+                }
+              } catch {
+                // Best-effort fingerprint capture during drain.
+              }
+            }),
+          ),
+          new Promise<void>((resolveTimeout) => {
+            sharedBudgetTimer = setTimeout(resolveTimeout, 2_500)
+            sharedBudgetTimer.unref?.()
+          }),
+        ])
+      } finally {
+        if (sharedBudgetTimer !== undefined) clearTimeout(sharedBudgetTimer)
+      }
+
+      for (const target of inPlaceTargets) {
+        if (this.disposed) break
+        const snapshot = capturedByPath.get(target.checkoutPath)
+        if (snapshot) {
+          try {
+            updateInPlaceLeaseAttributionState(kernel, target.leaseId, {
+              runEndDirtyFingerprints: snapshot.dirtyFingerprints,
+            })
+          } catch {
+            // Best-effort fingerprint persistence during drain.
+          }
+        }
+      }
+    }
+
+    for (const run of runningRuns) {
+      if (this.disposed) break
+      const isDelegation = run.executorId.startsWith('delegation:')
+      const boundSessionId = run.executorId.startsWith('session:')
+        ? run.executorId.slice('session:'.length).trim()
+        : run.executorId.startsWith('audit:reviewer:')
+          ? run.executorId.slice('audit:reviewer:'.length).trim()
+          : isDelegation
+            ? run.executorId.split(':').slice(2).join(':').trim()
+            : ''
+
+      let parked = false
+      kernel.store.transaction(() => {
+        const fresh = kernel.getRun(run.id)
+        if (!fresh || fresh.status !== 'running') return
+        kernel.updateRun(run.id, {
+          status: 'parked',
+          stopReason: reason,
+          summary: 'Parked cleanly for planned host restart',
+        })
+        kernel.appendEvent({
+          workId: fresh.workId,
+          runId: fresh.id,
+          actor: 'system:drain',
+          type: 'run.parked_for_drain',
+          payload: {
+            reason,
+            previousExecutorId: fresh.executorId,
+          },
+        })
+        parked = true
+      })
+
+      // Invariant I5: remove from trackedActiveRunIds so subsequent dispose() will NOT
+      // call dispatcher.stopRun(runId, 'abort') and overwrite 'parked' -> 'cancelled'.
+      this.trackedActiveRunIds.delete(run.id)
+
+      if (parked) {
+        parkedCount += 1
+        this.eventBus.publish({
+          kind: 'run_updated',
+          workId: run.workId,
+          runId: run.id,
+          payload: { status: 'parked', stopReason: reason },
+        })
+      }
+      if (boundSessionId) {
+        sessionsToStop.add(boundSessionId)
+      }
+    }
+
+    if (sessionsToStop.size > 0 && this.options.hostRuntime) {
+      await Promise.all(
+        [...sessionsToStop].map(async (sid) => {
+          try {
+            if (typeof this.options.hostRuntime?.cancelSessionForDrain === 'function') {
+              await this.options.hostRuntime.cancelSessionForDrain(sid)
+            } else if (typeof this.options.hostRuntime?.cancelSession === 'function') {
+              await this.options.hostRuntime.cancelSession({ sessionId: sid })
+            }
+          } catch {
+            // Best-effort stop during drain; dispose() will terminate remaining child processes.
+          }
+        }),
+      )
+    }
+
+    return parkedCount
+  }
+
+  /**
+   * Proactive startup boot reconciliation & R0–R3 graded self-healing.
+   *
+   * Zero-side-effect invariant: returns immediately with zero disk writes when
+   * `$METIS_HOME/work/ledger.sqlite` does not yet exist on disk.
+   */
+  async runBootRecovery(): Promise<BootRecoveryResult> {
+    const empty: BootRecoveryResult = {
+      reconciledRuns: 0,
+      recoveredWorks: 0,
+      circuitBrokenWorks: 0,
+      r0Enqueued: 0,
+      r1Relaunched: 0,
+      r2Resumed: 0,
+    }
+    if (this.disposed || this.bootRecoveryCompleted) {
+      return empty
+    }
+    const ledgerPath = join(this.dataDir, 'ledger.sqlite')
+    if (!this.kernel && !existsSync(ledgerPath)) {
+      return empty
+    }
+    if (this.bootRecoveryInFlight) {
+      return this.bootRecoveryInFlight
+    }
+
+    const task = (async (): Promise<BootRecoveryResult> => {
+      const { kernel } = this.ensureOpen(true)
 
       let liveSessionMap: Map<string, HostSessionSummary> | null = null
       const loadLiveSessionMap = async (): Promise<Map<string, HostSessionSummary>> => {
@@ -2102,130 +2369,159 @@ export class MetisWorkService {
         return liveSessionMap
       }
 
-      let reconciled = 0
-      for (const run of runningRuns) {
-        if (this.disposed) break
-        if (this.trackedActiveRunIds.has(run.id)) continue
+      const inspectSession = async (sid: string): Promise<HostSessionSummary | null> => {
+        if (typeof this.options.hostRuntime?.getSessionSummary === 'function') {
+          return this.options.hostRuntime.getSessionSummary(sid).catch(() => null)
+        }
+        if (typeof this.options.hostRuntime?.listSessions === 'function') {
+          const map = await loadLiveSessionMap()
+          return map.get(sid) ?? null
+        }
+        return null
+      }
 
-        let isStale = run.executorId === 'pending:dispatch'
-        if (!isStale && run.executorId.startsWith('session:')) {
-          const boundSessionId = run.executorId.slice('session:'.length).trim()
+      const candidates: BootRecoveryCandidate[] = []
+      const candidateRuns = kernel.listRuns({ statuses: ['running', 'parked'], limit: 200 })
+      for (const run of candidateRuns) {
+        if (this.disposed) break
+        if (!run.workId) continue
+        if (this.trackedActiveRunIds.has(run.id)) continue
+        if (run.executorId.startsWith('delegation:')) continue
+
+        if (run.status === 'parked') {
+          if (run.stopReason !== 'host_draining_parked') continue
+          const isAudit = run.executorId.startsWith('audit:reviewer:') || run.kind === 'audit'
+          const isSession = run.executorId.startsWith('session:')
+          const boundSessionId = isAudit
+            ? run.executorId.startsWith('audit:reviewer:')
+              ? run.executorId.slice('audit:reviewer:'.length).trim() || null
+              : null
+            : isSession
+              ? run.executorId.slice('session:'.length).trim() || null
+              : null
+          candidates.push({
+            workId: run.workId,
+            run,
+            cause: 'planned_drain',
+            executorKind: isAudit
+              ? 'audit'
+              : isSession
+                ? 'session'
+                : run.executorId === 'pending:dispatch'
+                  ? 'pending_dispatch'
+                  : 'other',
+            boundSessionId,
+          })
+          continue
+        }
+
+        // `run.status === 'running'`: Invariant I4 (idle session is ALWAYS stale!)
+        let isStale = false
+        let executorKind: BootRecoveryCandidate['executorKind'] =
+          run.executorId === 'pending:dispatch' ? 'pending_dispatch' : 'other'
+        let boundSessionId: string | null = null
+
+        if (run.executorId.startsWith('session:') || run.executorId.startsWith('audit:reviewer:')) {
+          const isAudit = run.executorId.startsWith('audit:reviewer:')
+          executorKind = isAudit ? 'audit' : 'session'
+          boundSessionId = isAudit
+            ? run.executorId.slice('audit:reviewer:'.length).trim() || null
+            : run.executorId.slice('session:'.length).trim() || null
           if (!boundSessionId) {
             isStale = true
-          } else if (typeof this.options.hostRuntime?.getSessionSummary === 'function') {
-            const summary = await this.options.hostRuntime
-              .getSessionSummary(boundSessionId)
-              .catch(() => null)
-            if (!summary || summary.archived || summary.state === 'error') {
-              isStale = true
-            }
-          } else if (typeof this.options.hostRuntime?.listSessions === 'function') {
-            const liveMap = await loadLiveSessionMap()
-            const summary = liveMap.get(boundSessionId)
-            if (!summary || summary.archived || summary.state === 'error') {
-              isStale = true
-            }
           } else {
-            isStale = true
-          }
-        }
-        if (!isStale) continue
-
-        let rolledBackWork: Work | undefined
-        kernel.store.transaction(() => {
-          if (this.trackedActiveRunIds.has(run.id)) return
-          const freshRun = kernel.getRun(run.id)
-          if (!freshRun || freshRun.status !== 'running') return
-          kernel.updateRun(run.id, {
-            status: 'failed',
-            summary: 'host_restart_interrupted',
-          })
-          kernel.appendEvent({
-            workId: freshRun.workId,
-            runId: freshRun.id,
-            actor: 'system:reconcile',
-            type: 'run.reconciled',
-            payload: {
-              reason: 'host_restart_interrupted',
-              previousExecutorId: freshRun.executorId,
-            },
-          })
-          reconciled += 1
-
-          if (freshRun.workId) {
-            const work = kernel.getWork(freshRun.workId)
-            if (work && work.status === 'active') {
-              const otherRunning = kernel
-                .listRuns({ workId: work.id, statuses: ['running'] })
-                .some((other) => other.id !== freshRun.id)
-              if (!otherRunning) {
-                rolledBackWork = kernel.transitionWork(work.id, 'ready', {
-                  reason: 'host_restart_interrupted',
-                  actor: 'system:reconcile',
-                }).work
-              }
+            const summary = await inspectSession(boundSessionId)
+            const isLiveSession =
+              summary !== null &&
+              !summary.archived &&
+              (summary.state === 'running' ||
+                summary.state === 'approval' ||
+                summary.state === 'question')
+            if (!isLiveSession) {
+              isStale = true
             }
           }
-        })
+        } else {
+          // Non-session host executor runs (e.g. `pending:dispatch`, `metis-host` askWork runs,
+          // or custom host runs not tracked in `trackedActiveRunIds`) have no surviving
+          // in-process executor after a host restart/crash and must be reconciled stale (F14).
+          isStale = true
+        }
 
-        this.eventBus.publish({
-          kind: 'run_updated',
+        if (!isStale) continue
+        candidates.push({
           workId: run.workId,
-          runId: run.id,
-          payload: { status: 'failed', reason: 'host_restart_interrupted' },
+          run,
+          cause: 'crash',
+          executorKind,
+          boundSessionId,
         })
-        if (rolledBackWork) {
-          this.eventBus.publish({
-            kind: 'work_upserted',
-            workId: rolledBackWork.id,
-            projectKey: rolledBackWork.projectKey,
-            work: rolledBackWork,
-            payload: { reason: 'host_restart_interrupted' },
-          })
-        }
       }
 
-      this.staleRunsReconciledOnOpen = true
-      return reconciled
+      const delegationOutcomes = await reconcileOrphanDelegationRunsDetailed({
+        kernel,
+        inspectSessionSummary: inspectSession,
+        inspectSessionEvents:
+          typeof this.options.hostRuntime?.getSessionEvents === 'function'
+            ? async (childSid) => {
+                // F9: Paginate forward via sinceSeq until !hasMore (bounded at 50 pages) so
+                // long sessions with >200 events inspect their TRUE tail rather than head slice.
+                const PAGE_LIMIT = 500
+                const MAX_PAGES = 50
+                const TAIL_WINDOW = 250
+                let sinceSeq = 0
+                const tail: unknown[] = []
+                for (let page = 0; page < MAX_PAGES; page += 1) {
+                  const res = await this.options.hostRuntime!
+                    .getSessionEvents!({ sessionId: childSid, sinceSeq, limit: PAGE_LIMIT })
+                    .catch(() => null)
+                  const batch = Array.isArray(res?.events) ? res.events : []
+                  if (batch.length > 0) {
+                    tail.push(...batch)
+                    if (tail.length > TAIL_WINDOW) {
+                      tail.splice(0, tail.length - TAIL_WINDOW)
+                    }
+                  }
+                  const hasMore = res?.hasMore === true
+                  const nextCursor =
+                    typeof res?.lastSeq === 'number' && Number.isFinite(res.lastSeq)
+                      ? res.lastSeq
+                      : (() => {
+                          let maxSeq = sinceSeq
+                          for (const item of batch) {
+                            if (isRecord(item) && typeof item.seq === 'number' && item.seq > maxSeq) {
+                              maxSeq = item.seq
+                            }
+                          }
+                          return maxSeq
+                        })()
+                  if (!hasMore || batch.length === 0 || nextCursor <= sinceSeq) {
+                    break
+                  }
+                  sinceSeq = nextCursor
+                }
+                return tail
+              }
+            : undefined,
+        resolveParentSessionId: (childSid) =>
+          this.options.sessionPolicyRegistry?.getSessionBinding(childSid)?.parentSessionId,
+        isDisposed: () => this.disposed,
+      })
+
+      const result = await this.reactor.executeBootRecovery(kernel, {
+        candidates,
+        delegationOutcomes,
+      })
+      this.bootRecoveryCompleted = true
+      return result
     })().finally(() => {
-      if (this.staleRunsReconcileInFlight === task) {
-        this.staleRunsReconcileInFlight = null
+      if (this.bootRecoveryInFlight === task) {
+        this.bootRecoveryInFlight = null
       }
     })
 
-    this.staleRunsReconcileInFlight = task
+    this.bootRecoveryInFlight = task
     return task
-  }
-
-  private async reconcileOrphanDelegationRunsOnce(kernel: WorkKernel): Promise<void> {
-    if (this.orphanDelegationRunsReconciled || this.disposed) return
-    if (this.orphanDelegationRunsReconcileInFlight) {
-      await this.orphanDelegationRunsReconcileInFlight
-      return
-    }
-    const task = reconcileOrphanDelegationRuns({
-      kernel,
-      inspectSessionSummary: async (childSid) => {
-        if (typeof this.options.hostRuntime?.getSessionSummary !== 'function') {
-          return null
-        }
-        return await this.options.hostRuntime.getSessionSummary(childSid).catch(() => null)
-      },
-      isDisposed: () => this.disposed,
-    })
-      .then(() => {
-        this.orphanDelegationRunsReconciled = true
-      })
-      .catch(() => {
-        // Best-effort startup cleanup; never break Work bridge reads.
-      })
-      .finally(() => {
-        if (this.orphanDelegationRunsReconcileInFlight === task) {
-          this.orphanDelegationRunsReconcileInFlight = null
-        }
-      })
-    this.orphanDelegationRunsReconcileInFlight = task
-    await task
   }
 
   /** Return a snapshot of queued router batch items without eagerly opening SQLite. */
@@ -2402,8 +2698,8 @@ export class MetisWorkService {
 
     this.kernel = kernel
     this.dispatcher = dispatcher
-    if (!skipReconcile && existedBeforeOpen && !this.staleRunsReconciledOnOpen) {
-      void this.reconcileStaleRunsOnOpen().catch(() => {})
+    if (!skipReconcile && existedBeforeOpen && !this.bootRecoveryCompleted) {
+      void this.runBootRecovery().catch(() => {})
     }
     return { kernel, dispatcher }
   }
@@ -3002,6 +3298,7 @@ export class MetisWorkService {
           !input.reviewFeedback &&
           !input.integrationRebase &&
           !input.inPlaceAttribution &&
+          !input.restartRecovery &&
           !input.missingOutputs &&
           !input.shapingViolations &&
           !input.shapingNudgeMode &&
@@ -3018,6 +3315,7 @@ export class MetisWorkService {
                 ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
                 ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
                 ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
+                ...(input.restartRecovery ? { restartRecovery: input.restartRecovery } : {}),
                 ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
                 ...(input.shapingViolations ? { shapingViolations: input.shapingViolations } : {}),
                 ...(input.shapingNudgeMode ? { shapingNudgeMode: input.shapingNudgeMode } : {}),
@@ -3096,6 +3394,14 @@ export class MetisWorkService {
               ? `归因清理${attemptText} · 待甄别：${attr.undeclaredPaths.join('、').slice(0, 140)}`
               : `归因清理${attemptText} · 请清理临时文件并补报交付清单`
           notice = { label: '归因清理', detail, kind: 'in_place_attribution' }
+        } else if (effectiveKind === 'host_restart_recovery') {
+          const rec = input.restartRecovery
+          const label = rec?.cause === 'planned_drain' ? '重启续跑' : '崩溃自愈'
+          const detail =
+            rec?.cause === 'planned_drain'
+              ? `优雅重启后自动续跑 (${rec.interruptedStage})`
+              : `异常重启后自动对账续跑 (${rec?.interruptedStage ?? compiled.stage} ${rec?.attempt ?? 1}/${rec?.maxAttempts ?? 2})`
+          notice = { label, detail, kind: 'host_restart_recovery' }
         } else if (input.forceKind === 'work_snapshot') {
           notice = {
             label: '事项上下文',
@@ -4948,6 +5254,14 @@ export class MetisWorkService {
               : req.commitInPlace === true || req.commitPaths !== undefined
                 ? 'human_commit'
                 : 'auto'
+          if (this.integrationQueue.isDrainPaused()) {
+            throw new WorkHttpError(
+              503,
+              'SERVER_DRAINING',
+              '服务正在优雅重启排空中，已暂缓新的验收合流，请待重启完成后重试',
+              { workId, action: 'approve' },
+            )
+          }
           let landing
           try {
             landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
@@ -4964,6 +5278,15 @@ export class MetisWorkService {
               throw new WorkHttpError(409, err.code, err.message, err.details)
             }
             throw err
+          }
+
+          if (landing.deferredForDrain) {
+            throw new WorkHttpError(
+              503,
+              'SERVER_DRAINING',
+              '服务正在优雅重启排空中，已暂缓新的验收合流，请待重启完成后重试',
+              { workId, action: 'approve' },
+            )
           }
 
           if (
@@ -5102,6 +5425,13 @@ export class MetisWorkService {
       }
 
       case 'redirect': {
+        if (this.isDrainPaused()) {
+          throw new WorkHttpError(
+            503,
+            'SERVER_DRAINING',
+            'Metis Server 正在优雅重启排空中，请稍后重试重定向操作',
+          )
+        }
         if (req.toStatus !== undefined && !ALLOWED_REDIRECT_TARGET_STATUSES.has(req.toStatus)) {
           throw new WorkKernelError(
             'ERR_INVALID_INPUT',
@@ -6154,6 +6484,14 @@ export class MetisWorkService {
                 req.commitPaths !== undefined
               ? 'human_commit'
               : undefined
+        if (this.integrationQueue.isDrainPaused()) {
+          throw new WorkHttpError(
+            503,
+            'SERVER_DRAINING',
+            '服务正在优雅重启排空中，已暂缓新的合流操作，请待重启完成后重试',
+            { workId, action: 'land_integration' },
+          )
+        }
         let landing
         try {
           landing = await this.integrationQueue.enqueueLanding(kernel, workId, {
@@ -6170,6 +6508,14 @@ export class MetisWorkService {
             throw new WorkHttpError(409, err.code, err.message, err.details)
           }
           throw err
+        }
+        if (landing.deferredForDrain) {
+          throw new WorkHttpError(
+            503,
+            'SERVER_DRAINING',
+            '服务正在优雅重启排空中，已暂缓新的合流操作，请待重启完成后重试',
+            { workId, action: 'land_integration' },
+          )
         }
         if (
           inPlaceMode === 'human_commit' &&
@@ -6479,6 +6825,13 @@ export class MetisWorkService {
   }
 
   async askWork(req: WorkAskRequest): Promise<WorkAskResponse> {
+    if (this.isDrainPaused()) {
+      throw new WorkHttpError(
+        503,
+        'SERVER_DRAINING',
+        'Metis Server 正在优雅重启排空中，请稍后发起事项提问',
+      )
+    }
     const { kernel, dispatcher } = this.ensureOpen()
     const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
     if (!workId) {
@@ -7111,7 +7464,7 @@ export class MetisWorkService {
     opts: { readonly projectKey?: string; readonly includeTerminal?: boolean } = {},
   ): Promise<WorkBridgeResponse> {
     const { kernel } = this.ensureOpen()
-    await this.reconcileOrphanDelegationRunsOnce(kernel)
+    await this.reconcileOrphanDelegationRunsOnce()
     const nowIso = kernel.clock.nowIso()
     const nowMs = kernel.clock.nowMs()
 
@@ -10151,6 +10504,9 @@ function parseQueryBool(raw: string | null): boolean | undefined {
  */
 export function createWorkFetchHandler(
   service: MetisWorkService,
+  options?: {
+    readonly lifecycleCoordinator?: HostLifecycleCoordinator
+  },
 ): (request: Request) => Promise<Response> {
   const allowedMethodsByPath = new Map<string, ReadonlySet<string>>(
     METIS_WORK_ROUTE_DEFS.map((def) => [def.path, new Set(def.methods)]),
@@ -10485,6 +10841,10 @@ export function createWorkFetchHandler(
         if (!workId && !isStandalonePromote) {
           throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
         }
+        if (action === 'approve' || action === 'land_integration' || action === 'redirect') {
+          const drainDenied = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+          if (drainDenied) return drainDenied
+        }
         const toStatus =
           body.toStatus !== undefined ? parseWorkStatus(body.toStatus) : undefined
         if (body.toStatus !== undefined && !toStatus) {
@@ -10788,6 +11148,8 @@ export function createWorkFetchHandler(
 
       // 11. POST /api/metis/work/ask
       if (pathname === METIS_WORK_ROUTES.ask && method === 'POST') {
+        const drainDenied = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+        if (drainDenied) return drainDenied
         const body = await readJsonObject(request)
         const workId = optStr(body.workId ?? body.id) as WorkId | undefined
         const question = optStr(body.question)
@@ -11121,6 +11483,8 @@ export function createWorkFetchHandler(
 
       // 24. POST /api/metis/work/dispatch
       if (pathname === METIS_WORK_ROUTES.dispatch && method === 'POST') {
+        const drainingRes = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+        if (drainingRes) return drainingRes
         const body = await readJsonObject(request, {
           maxBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
         })
@@ -11297,6 +11661,8 @@ export function createWorkFetchHandler(
 
       // 28. POST /api/metis/work/sidecar/ask (202 Accepted)
       if (pathname === METIS_WORK_ROUTES.sidecarAsk && method === 'POST') {
+        const drainingRes = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+        if (drainingRes) return drainingRes
         const body = await readJsonObject(request, {
           maxBytes: MAX_WORK_HTTP_MULTIMODAL_BODY_BYTES,
         })
@@ -11591,6 +11957,14 @@ export function attachDelegationWorkLifecycleSync(options: {
       if (!runId) return
       const run = kernel.getRun(runId)
       if (!run) return
+      // F15: Never overwrite drain-parked delegation Runs or close delegation Runs
+      // while host drain has suppressed parent auto-wakeup delivery.
+      if (
+        workService.isDrainPaused() ||
+        (run.status === 'parked' && run.stopReason === 'host_draining_parked')
+      ) {
+        return
+      }
       const workId = ((event.workId ?? sub?.workId ?? run.workId) || null) as KernelWorkId | null
 
       const publishDelegationBusUpdate = (status: string): void => {
@@ -11714,29 +12088,121 @@ export function attachDelegationWorkLifecycleSync(options: {
   })
 }
 
-/**
- * Reconcile zombie `status = 'running'` `delegation:*` Runs against live runtime
- * session state after a host restart (used by both `MetisWorkService` on first
- * bridge load and `MetisChiefService` startup reconciliation).
- */
-export async function reconcileOrphanDelegationRuns(options: {
+function didDelegatedSessionCompleteCleanly(events: readonly unknown[]): boolean {
+  if (!Array.isArray(events) || events.length === 0) return false
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const raw = events[i]
+    if (!isRecord(raw)) continue
+    const ev = isRecord(raw.event) ? raw.event : raw
+    const kind = typeof ev.kind === 'string' ? ev.kind : ''
+    if (kind === 'system_notice') {
+      const code = typeof ev.code === 'string' ? ev.code : ''
+      if (code === 'HOST_RESTART_INTERRUPTED') return false
+      continue
+    }
+    if (kind === 'state_change' || kind === 'state_update') {
+      const state = typeof ev.state === 'string' ? ev.state.trim().toLowerCase() : ''
+      // Only a trailing transition to 'idle' (or metadata-only state_change without state) is benign;
+      // any running/approval/question/error transition after turn_complete means a subsequent turn did not finish.
+      if (state.length > 0 && state !== 'idle') {
+        return false
+      }
+      continue
+    }
+    if (
+      kind === 'usage' ||
+      kind === 'usage_update' ||
+      kind === 'telemetry' ||
+      kind === 'cursor_update' ||
+      kind === 'artifact_update' ||
+      kind === 'available_commands' ||
+      kind === 'quota_update' ||
+      kind === 'plan_update' ||
+      kind === 'compaction_update' ||
+      kind === 'command_receipt' ||
+      kind === 'permission_resolved' ||
+      kind === 'question_resolved'
+    ) {
+      continue
+    }
+    if (kind === 'turn_complete' || kind === 'turn_done') {
+      // Normalized MetisTurnCompleteEvent carries optional `error`; any non-empty error fails closed (F9).
+      if (typeof ev.error === 'string' && ev.error.trim().length > 0) {
+        return false
+      }
+      if (ev.error !== undefined && ev.error !== null && typeof ev.error !== 'string') {
+        return false
+      }
+      const stopReason = typeof ev.stopReason === 'string' ? ev.stopReason.trim().toLowerCase() : ''
+      if (
+        stopReason === 'cancelled' ||
+        stopReason === 'error' ||
+        stopReason === 'refusal' ||
+        stopReason === 'interrupted' ||
+        stopReason === 'host_restart_interrupted' ||
+        stopReason === 'host_draining_parked'
+      ) {
+        return false
+      }
+      return stopReason === '' || stopReason === 'end_turn' || stopReason === 'completed'
+    }
+    // Fail-closed (F9): ANY conversational, streaming, tool, approval/question, subagent, or error
+    // event appearing after the last turn_complete means the latest turn was interrupted mid-flight!
+    if (
+      kind === 'user_message' ||
+      kind === 'assistant_delta' ||
+      kind === 'assistant_message' ||
+      kind === 'thinking_delta' ||
+      kind === 'permission_request' ||
+      kind === 'question_request' ||
+      kind === 'tool_call' ||
+      kind === 'subagent' ||
+      kind === 'message_chunk' ||
+      kind === 'turn_error' ||
+      kind === 'error' ||
+      kind === 'turn_cancelled'
+    ) {
+      return false
+    }
+  }
+  return false
+}
+
+export async function reconcileOrphanDelegationRunsDetailed(options: {
   readonly kernel: WorkKernel
   readonly inspectSessionSummary: (childSessionId: string) => Promise<HostSessionSummary | null>
+  readonly inspectSessionEvents?: (childSessionId: string) => Promise<readonly unknown[]>
+  readonly resolveParentSessionId?: (childSessionId: string) => string | undefined
   readonly isDisposed?: () => boolean
-}): Promise<number> {
-  const { kernel, inspectSessionSummary, isDisposed } = options
-  const runningRuns = kernel.listRuns({ statuses: ['running'], limit: 200 })
+}): Promise<BootRecoveryDelegationOutcome[]> {
+  const {
+    kernel,
+    inspectSessionSummary,
+    inspectSessionEvents,
+    resolveParentSessionId,
+    isDisposed,
+  } = options
+  const candidateRuns = kernel.listRuns({ statuses: ['running', 'parked'], limit: 200 })
   const summaryCache = new Map<string, HostSessionSummary | null>()
-  let reconciledCount = 0
-  for (const run of runningRuns) {
+  const outcomes: BootRecoveryDelegationOutcome[] = []
+  for (const run of candidateRuns) {
     if (isDisposed?.()) break
     if (!run.executorId.startsWith('delegation:')) continue
+    if (run.status === 'parked' && run.stopReason !== 'host_draining_parked') continue
+    const cause: 'planned_drain' | 'crash' =
+      run.status === 'parked' && run.stopReason === 'host_draining_parked'
+        ? 'planned_drain'
+        : 'crash'
     const parts = run.executorId.split(':')
+    const roleId = parts[1]?.trim() || 'worker'
     const childSid = parts.slice(2).join(':').trim()
     let targetRunStatus: 'completed' | 'failed' | 'cancelled' = 'cancelled'
-    let targetSummary = 'Interrupted by host restart'
+    let targetSummary =
+      cause === 'planned_drain'
+        ? 'Interrupted by planned host restart'
+        : 'Interrupted by host restart'
+    let summary: HostSessionSummary | null = null
     if (childSid) {
-      let summary: HostSessionSummary | null
       if (summaryCache.has(childSid)) {
         summary = summaryCache.get(childSid) ?? null
       } else {
@@ -11744,6 +12210,7 @@ export async function reconcileOrphanDelegationRuns(options: {
         summaryCache.set(childSid, summary)
       }
       if (
+        run.status === 'running' &&
         summary &&
         !summary.archived &&
         (summary.state === 'running' ||
@@ -11759,21 +12226,67 @@ export async function reconcileOrphanDelegationRuns(options: {
         summary &&
         !summary.archived &&
         summary.state === 'idle' &&
-        (summary.lastSeq ?? 0) > 0
+        typeof inspectSessionEvents === 'function'
       ) {
-        targetRunStatus = 'completed'
-        targetSummary = 'Completed before host restart'
+        // Fail-closed (F3 / F9 / F15): NEVER assume `idle && lastSeq > 0` means completed.
+        // Require positive proof of a clean terminal `turn_complete(end_turn)` with no
+        // restart-interruption notice, cancelled stopReason, error, or trailing active turn.
+        // Checked for both `crash` and `planned_drain` so a short delegated child that
+        // finished cleanly during drain (with parent wakeup deferred) reconciles as `completed`.
+        const childEvents = await inspectSessionEvents(childSid).catch(() => [] as readonly unknown[])
+        if (didDelegatedSessionCompleteCleanly(childEvents)) {
+          targetRunStatus = 'completed'
+          targetSummary = 'Completed before host restart'
+        }
       }
     }
     try {
       kernel.updateRun(run.id, {
         status: targetRunStatus,
+        stopReason:
+          targetRunStatus === 'completed'
+            ? 'completed'
+            : cause === 'planned_drain'
+              ? 'host_draining_parked'
+              : 'host_restart_interrupted',
         summary: truncateDelegationRunSummary(targetSummary, 500),
       })
-      reconciledCount += 1
+      const parentSessionId =
+        (childSid ? resolveParentSessionId?.(childSid) : undefined) ??
+        summary?.parentSessionId
+      outcomes.push({
+        runId: run.id,
+        workId: run.workId,
+        ...(parentSessionId ? { parentSessionId } : {}),
+        childSessionId: childSid || run.id,
+        roleId,
+        ...(summary?.title ? { title: summary.title } : {}),
+        status:
+          targetRunStatus === 'completed'
+            ? 'completed'
+            : targetRunStatus === 'failed'
+              ? 'error'
+              : 'cancelled',
+        excerpt: targetSummary,
+        cause,
+      })
     } catch {
       // Best-effort startup run cleanup.
     }
   }
-  return reconciledCount
+  return outcomes
+}
+
+/**
+ * Reconcile zombie `status = 'running'` `delegation:*` Runs against live runtime
+ * session state after a host restart (used by both `MetisWorkService` on first
+ * bridge load and `MetisChiefService` startup reconciliation).
+ */
+export async function reconcileOrphanDelegationRuns(options: {
+  readonly kernel: WorkKernel
+  readonly inspectSessionSummary: (childSessionId: string) => Promise<HostSessionSummary | null>
+  readonly isDisposed?: () => boolean
+}): Promise<number> {
+  const outcomes = await reconcileOrphanDelegationRunsDetailed(options)
+  return outcomes.length
 }

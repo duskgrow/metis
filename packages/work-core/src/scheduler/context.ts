@@ -1199,6 +1199,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'shaping_contract_nudge',
   'integration_rebase',
   'in_place_attribution',
+  'host_restart_recovery',
 ] as const
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
@@ -1230,6 +1231,25 @@ export interface SessionWorkInPlaceAttributionInput {
   readonly peerWorks?: ReadonlyArray<{ readonly id: string; readonly title: string }>
 }
 
+export interface SessionWorkRestartRecoverySubagentOutcome {
+  readonly childSessionId: string
+  readonly roleId: string
+  readonly title?: string
+  readonly status: 'completed' | 'error' | 'cancelled'
+  readonly excerpt?: string
+}
+
+export interface SessionWorkRestartRecoveryInput {
+  readonly cause: 'planned_drain' | 'crash'
+  readonly interruptedStage: 'shaping' | 'active' | 'review'
+  readonly previousRunId: string
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly workspaceDirtySummary?: string
+  readonly subagentOutcomes?: readonly SessionWorkRestartRecoverySubagentOutcome[]
+  readonly preserveShapingBeat1Guard?: boolean
+}
+
 export interface CompileSessionWorkContextOptions {
   readonly roleId?: string | null
   readonly archetype?: string | null
@@ -1241,6 +1261,7 @@ export interface CompileSessionWorkContextOptions {
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
+  readonly restartRecovery?: SessionWorkRestartRecoveryInput
   readonly missingOutputs?: readonly string[]
   readonly shapingViolations?: readonly string[]
   readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
@@ -1344,6 +1365,18 @@ function buildStageDirective(
     const attr = opts.inPlaceAttribution
     const attemptLabel = attr ? `${attr.attempt}/${attr.maxAttempts}` : '1/1'
     return `In-place attribution & cleanup round ${attemptLabel}: inspect git status/diff for the listed dirty files, delete any temporary debug/scratch files YOU created (NEVER delete or revert files belonging to the human or concurrent peer works), report ALL real deliverable file paths for this work via work_signal(op="report_artifact", artifactKind="proof", title="Delivery Brief", l2={envelopeKind:"delivery_brief_v2", cohorts:[{title,intent,paths:[...]}], verifications:[...]}), then call work_signal(op="stage_ready", targetStage="review").`
+  }
+
+  if (kind === 'host_restart_recovery') {
+    const rec = opts.restartRecovery
+    const causeLabel = rec?.cause === 'planned_drain' ? 'planned host restart (drain & park)' : 'unexpected host crash/restart'
+    const attemptLabel = rec ? `${rec.attempt}/${rec.maxAttempts}` : '1/2'
+    const stageLabel = rec?.interruptedStage ?? work.status
+    const shapingGuard =
+      stageLabel === 'shaping' && rec?.preserveShapingBeat1Guard
+        ? ' IMPORTANT: This work is in shaping alignment; do NOT skip human confirmation or emit stage_ready(targetStage="ready") until the human has confirmed the design/decisions.'
+        : ''
+    return `Host restart recovery (${causeLabel}, interruptedStage=${stageLabel}, attempt ${attemptLabel}): FIRST verify real workspace state via git status / git diff or checking target files before taking further actions; NEVER blindly re-run destructive commands or duplicate already-completed side effects.${shapingGuard}`
   }
 
   let baseDirective: string
@@ -1717,6 +1750,45 @@ export function compileSessionWorkContext(
     }
   }
 
+  const restartRecoveryLines: string[] = []
+  if (opts.restartRecovery) {
+    const rec = opts.restartRecovery
+    restartRecoveryLines.push(
+      `hostRestartRecovery(cause=${rec.cause}, interruptedStage=${rec.interruptedStage}, previousRunId=${rec.previousRunId}, attempt=${rec.attempt}/${rec.maxAttempts})`,
+    )
+    if (rec.workspaceDirtySummary && rec.workspaceDirtySummary.trim().length > 0) {
+      const dirtyLines = rec.workspaceDirtySummary
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .slice(0, 25)
+      if (dirtyLines.length > 0) {
+        restartRecoveryLines.push('workspaceDirtySummary:')
+        for (const line of dirtyLines) {
+          restartRecoveryLines.push(`  ${truncateUtf8(line, 120)}`)
+        }
+      }
+    }
+    if (rec.subagentOutcomes && rec.subagentOutcomes.length > 0) {
+      restartRecoveryLines.push('subagentOutcomes:')
+      for (const child of rec.subagentOutcomes.slice(0, 8)) {
+        const titlePart = child.title ? ` (${truncateUtf8(collapseWhitespace(child.title), 48)})` : ''
+        const excerptPart = child.excerpt
+          ? ` — ${truncateUtf8(collapseWhitespace(child.excerpt), 96)}`
+          : ''
+        restartRecoveryLines.push(
+          `  - ${child.childSessionId} [${child.roleId}] status=${child.status}${titlePart}${excerptPart}`,
+        )
+      }
+    }
+    if (rec.interruptedStage === 'shaping' && rec.preserveShapingBeat1Guard) {
+      restartRecoveryLines.push(
+        'guard: preserve_shaping_beat1_confirmation (do NOT emit stage_ready before human approval)',
+      )
+    }
+  }
+
   // 4. ARTIFACTS_L1 (blind reviewer receives ONLY objective evidence kinds: spec/diff/proof/review)
   const visibleArtifacts = blindReviewerMode
     ? freshArtifacts.filter(
@@ -1838,6 +1910,16 @@ export function compileSessionWorkContext(
             heading: 'EXECUTION_CONTRACT',
             body: executionContractBody,
             maxBytes: executionContractBudget,
+            essential: true,
+          },
+        ]
+      : []),
+    ...(restartRecoveryLines.length > 0
+      ? [
+          {
+            heading: 'HOST_RESTART_RECOVERY',
+            body: restartRecoveryLines.join('\n'),
+            maxBytes: 960,
             essential: true,
           },
         ]

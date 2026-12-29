@@ -147,7 +147,7 @@ $METIS_HOME/work/
 ### 5.1 同构协议与精确路径 HTTP API
 
 - **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）与 `@metis/protocol/fast-model`（`packages/protocol/src/fast-model.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，由 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 与 `createMetisRuntimeClient(transport)`，复用 `RuntimeJsonTransport`。
-- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，首次打开既有账本时惰性执行 `reconcileStaleRunsOnOpen` 将重启残留的 `pending:dispatch` 与崩溃孤儿 `running` `Run` 收敛为 `failed` 并将无活跃运行的 `active` 事项安全回退至 `ready`，宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库）；全部 **32 条 `METIS_WORK_ROUTES`** 与 **2 条 `METIS_RUNTIME_ROUTES` 快模型路由**均强制 `owner` 鉴权与 `Cache-Control: no-store`。
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 保持空 `METIS_HOME` 零副作用懒打开；若 `$METIS_HOME/work/ledger.sqlite` 已存在，宿主就绪后主动触发启动对账与 R0–R3 分级自愈（兼在首次懒打开路径通过 `reconcileStaleRunsOnOpen` 严格识别含 `state === 'idle'` 在内的陈旧僵尸 `Run`），宿主优雅退出时经 `HostLifecycleCoordinator` 先清洁挂起长任务再全量 `await dispose` 关闭数据库；全部 **32 条 `METIS_WORK_ROUTES`**、**2 条 `METIS_RUNTIME_ROUTES` 快模型路由**与 **`GET/POST /api/metis/runtime/drain`** 均强制 `owner` 鉴权与 `Cache-Control: no-store`。
 
 #### A. Work OS 账本、自驱引擎与便签路由（`METIS_WORK_ROUTES`，32 条）
 
@@ -185,7 +185,18 @@ $METIS_HOME/work/
 | `POST /api/metis/work/sidecar/cancel` | 经 `AbortController.abort('user_cancelled')` 即时中止生成中的便签问答轮次 |
 | `GET /api/metis/work/sidecar/events` | 长轮询独立 `SidecarStreamHub`（`>= 50 ms` 块合并推送 `delta` / `completed` / `cancelled` / `error`），零挤占账本事件总线 |
 | `POST /api/metis/work/sidecar/promote` | 单事务将便签问答线程原子沉淀为正式 `Work` + CAS `note` `Artifact` 并写回 `sidecar_threads.promoted_work_id` |
-| `GET / POST /api/metis/work/autopilot` | 查询 Autopilot 调度状态（启停、暂停原因、活跃自动运行数/并发上限、最近巡检与调度时间戳），或一键暂停/恢复全局自动前沿调度 |
+| `GET / POST /api/metis/work/autopilot` | 查询 Autopilot 调度状态（启停、暂停原因、活跃自动运行数/并发上限、最近巡检与调度时间戳），或一键暂停/恢复全局自动前沿调度（人工偏好原子持久化于 `$METIS_HOME/work/runtime-state.json`，优雅排空停机绝不覆写） |
+
+### 5.1.1 宿主重启与崩溃自愈（R0–R3 分级恢复与连续崩溃熔断）
+
+在不升级 `ledger.sqlite` Schema v4 的前提下，Work OS 将计划内优雅重启与计划外崩溃统一纳入确定性账本自愈闭环：
+
+1. **计划内双阶排空（`HostLifecycleCoordinator`）**：收到 `SIGTERM`/`SIGINT`（`systemd` `KillMode=mixed` + `TimeoutStopSec=45s`）或 `POST /api/metis/runtime/drain` 后，立即置 `draining = true`、内存冻结 Autopilot 新派单（不覆写 `runtime-state.json`）、暂缓新合流并向外部写入入口返回 `503 SERVER_DRAINING`（`Retry-After: 5`）；在默认 `25s` 排空窗内放行短回合与在途 Git 合流原子落库，超期长任务在 `dispose()` 之前统一写入 `status: 'parked', stopReason: 'host_draining_parked'`（捕获原地脏指纹并保留会话 `promptQueue`），最后在 `10s` 宽限内按序 `await` 释放全部宿主服务。
+2. **启动期四级分级自愈（R0–R3）**：新进程就绪且 `ledger.sqlite` 已存在时，主动对账所有 `running` / `parked(host_draining_parked)` 主 `Run`（修复旧版对重启后 `state === 'idle'` 会话僵尸 `Run` 的漏判）与孤儿 `delegation:*` 子 `Run`：
+   - **R0（0-Token 合流续跑）**：`review` 阶段已具备新鲜 `approved` 独立审查且无 `awaiting_landing` 阻塞的事项直接重入 `WorkIntegrationQueue`；
+   - **R1（只读自动重跑）**：`review` 中断的独立 `reviewer` 盲审与只读 `explorer` 事项自动重拉零写风险执行；
+   - **R2（原会话对账续跑）**：`active` 执行中事项、`shaping` 中断的活跃 `planner` 运行以及因异步子代理中断而沉睡的父会话，优先复用原绑定会话与原 `ExecutionLease`，0-Token 采集工作区脏文件差异与子代理终态清单，派发 `<METIS_EXECUTION_CONTEXT kind="host_restart_recovery">`（`shaping` 阶段附加 Beat 1 人类确认护栏；若 ACP 引擎 `session/resume` 降级新建则自动注入 `<= 6 KiB` 历史恢复摘要），恢复回合正常完成后自动放行该会话暂停中的 `promptQueue`；
+   - **R3（连续崩溃熔断与人工把关）**：`host_draining_parked` 计划排空永不计入崩溃次数；非计划异常崩溃在 `10 min` 滑窗内连续达 `>= 2` 次立即熔断转入 `awaiting_human`（`stopReason: 'host_restart_interrupted'`）并保持 `promptQueue` 暂停（`recovery_failed`），待人工核实后一键「手动继续」；`shaping` 讨论等待态与非 Work 独立聊天会话仅闭合悬空工具卡片与中断提示，不静默后台续跑。
 
 #### B. L1 快模型运行时路由（`METIS_RUNTIME_ROUTES` 新增 2 条）
 

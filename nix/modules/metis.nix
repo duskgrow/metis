@@ -232,6 +232,11 @@ in
         # engine child processes or non-delegated hosts; main-process OOM still
         # exits with SIGKILL and triggers Restart=on-failure.
         OOMPolicy = "continue";
+        # Send SIGTERM only to metis-server (MainPID) so active ACP child engines
+        # can finish short turns during the 25s drain window before systemd sweeps
+        # the whole cgroup at TimeoutStopSec.
+        KillMode = "mixed";
+        TimeoutStopSec = "45s";
       }
       // {
         path = [

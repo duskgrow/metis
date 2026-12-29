@@ -75,6 +75,8 @@ describe('Work OS v2 M1 Protocol Contracts', () => {
     assert.equal(parseWorkLiveExecutionState('awaiting_human'), 'awaiting_human')
     assert.equal(parseWorkStopReason('ready_for_review'), 'ready_for_review')
     assert.equal(parseWorkStopReason('blocked_external'), 'blocked_external')
+    assert.equal(parseWorkStopReason('host_draining_parked'), 'host_draining_parked')
+    assert.equal(parseWorkStopReason('HOST_RESTART_INTERRUPTED'), 'host_restart_interrupted')
 
     assert.equal(parseWorkSizingTier('milestone'), 'milestone')
     assert.equal(parseWorkEdgeSource('hotspot'), 'hotspot')

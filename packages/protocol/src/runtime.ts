@@ -51,6 +51,7 @@ export const METIS_RUNTIME_ROUTES = {
   defaultModel: '/api/metis/runtime/default-model',
   fastModel: '/api/metis/runtime/fast-model',
   fastSlots: '/api/metis/runtime/fast-slots',
+  runtimeDrain: '/api/metis/runtime/drain',
   engineAuthStatus: '/api/metis/runtime/auth/status',
   engineAuthenticate: '/api/metis/runtime/auth/login',
   engineLogout: '/api/metis/runtime/auth/logout',
@@ -469,6 +470,7 @@ export const WORK_EXECUTION_CONTEXT_KINDS = [
   'shaping_contract_nudge',
   'integration_rebase',
   'in_place_attribution',
+  'host_restart_recovery',
 ] as const
 
 export type WorkExecutionContextKind = (typeof WORK_EXECUTION_CONTEXT_KINDS)[number]
@@ -576,6 +578,8 @@ export interface HostSessionSummary {
   readonly asOfSeq?: number
   readonly queuedCount?: number
   readonly queuedMessages?: readonly HostQueuedMessageItem[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
   readonly tier?: string
   readonly configOptions?: readonly HostSessionConfigOption[]
   readonly availableCommands?: readonly HostSlashCommandDescriptor[]
@@ -1265,6 +1269,7 @@ export type HostSessionQueueAction =
   | { readonly kind: 'remove' }
   | { readonly kind: 'steer' }
   | { readonly kind: 'edit'; readonly text: string }
+  | { readonly kind: 'resume_queue' }
 
 export interface HostSessionQueueUpdateRequest {
   readonly sessionId: string
@@ -1278,6 +1283,23 @@ export interface HostSessionQueueUpdateResponse {
   readonly removed?: boolean
   readonly queuedCount?: number
   readonly queuedMessages?: readonly HostQueuedMessageItem[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
+}
+
+export interface HostDrainRequest {
+  readonly timeoutMs?: number
+  readonly reason?: string
+  readonly exitAfterDrain?: boolean
+}
+
+export interface HostDrainResponse {
+  readonly ok: true
+  readonly state: 'idle' | 'draining' | 'parked' | 'drained'
+  readonly activeSessions: number
+  readonly activeIntegrations: number
+  readonly parkedRuns: number
+  readonly startedAt?: string
 }
 
 export interface HostSessionCancelRequest {
@@ -4481,6 +4503,8 @@ export interface HostSessionEventsResponse {
   readonly artifacts?: readonly MetisSessionArtifact[]
   readonly queuedCount?: number
   readonly queuedMessages?: readonly HostQueuedMessageItem[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
   readonly capabilities?: HostRuntimeCapabilities
   readonly session?: HostSessionSummary
   readonly engine?: HostSessionEventsEngineSummary

@@ -205,6 +205,7 @@ export type ElectronSessionActions = Pick<
   | "stopRun"
   | "stopSession"
   | "removeQueuedMessage"
+  | "resumeQueuedMessages"
   | "sendPrompt"
   | "sendMessage"
   | "setPermissionMode"
@@ -2839,6 +2840,37 @@ export function createElectronSessionActions(
         queuedMap[sessionId] = prev;
         if (target) target.queuedCount = prev.length;
         recordError(res, "移除排队消息失败");
+      }
+    },
+    async resumeQueuedMessages(sessionId) {
+      const queuedMap = state.queuedMessagesBySession ?? {};
+      const queued = queuedMap[sessionId] ?? [];
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const prevPaused = target?.queuePaused;
+      const prevReason = target?.queuePausedReason;
+      if (target) {
+        target.queuePaused = false;
+        target.queuePausedReason = undefined;
+      }
+      emit();
+
+      const nodeId = nodeIdFor(sessionId);
+      if (!nodeId || !api.sessions?.updateQueue) return;
+      const headItemId = queued[0]?.id ?? "";
+      const res = await safeInvoke(() =>
+        api.sessions?.updateQueue?.({
+          nodeId,
+          sessionId,
+          itemId: headItemId,
+          action: { kind: "resume_queue" },
+        }),
+      );
+      if (!res?.ok) {
+        if (target) {
+          target.queuePaused = prevPaused;
+          target.queuePausedReason = prevReason;
+        }
+        recordError(res, "继续发送排队消息失败");
       }
     },
     async sendPrompt(sessionId, text, mode) {

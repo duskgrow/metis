@@ -27,6 +27,7 @@ export interface ServerPresenceFile {
   readonly hubUrl: string | null;
   readonly version: string;
   readonly startedAt: string;
+  readonly draining?: boolean;
 }
 
 /** Duck-typed cordis root context surface the launcher needs (no dsh imports). */
@@ -130,6 +131,7 @@ export function readServerPresence(metisHome: string): ServerPresenceFile | null
       hubUrl: typeof raw.hubUrl === "string" ? raw.hubUrl : null,
       version: typeof raw.version === "string" ? raw.version : "",
       startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
+      ...(typeof raw.draining === "boolean" ? { draining: raw.draining } : {}),
     };
   } catch {
     return null;
@@ -186,6 +188,23 @@ export function removeServerPresence(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return false;
   }
+}
+
+/**
+ * Atomically update the `draining` flag on `<METIS_HOME>/host/server.json`
+ * ONLY when the file belongs to `expectedPid`.
+ */
+export function updateServerPresenceDraining(
+  metisHome: string,
+  expectedPid: number = process.pid,
+  draining: boolean = true,
+): boolean {
+  const existing = readServerPresence(metisHome);
+  if (!existing || existing.pid !== expectedPid) return false;
+  return writeServerPresence(metisHome, {
+    ...existing,
+    draining,
+  });
 }
 
 /**

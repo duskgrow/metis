@@ -15,9 +15,10 @@ import {
   type InitializeMetisDefaultWorkspaceResult,
 } from "@metis/dsh-adapter";
 import {
-  createSighupShutdownHandler,
   ensureServerPresence,
+  removeServerPresence,
   resolveServerPresenceConfig,
+  updateServerPresenceDraining,
   waitForServerOrigin,
   type MetisNodeKind,
   type ResolvedServerPresenceConfig,
@@ -343,6 +344,215 @@ export async function finalizeServerReadiness(
  * Boot a Metis Server instance backed by an isolated underlying runtime under
  * `$METIS_HOME/host` so host `~/.dsh` and `~/.agents` are never touched.
  */
+export type GracefulShutdownSignal = "SIGTERM" | "SIGINT" | "SIGHUP";
+
+export interface GracefulShutdownProcessLike {
+  readonly pid: number;
+  listeners(signal: GracefulShutdownSignal): readonly ((...args: unknown[]) => void)[];
+  removeListener(signal: GracefulShutdownSignal, listener: (...args: unknown[]) => void): unknown;
+  on(signal: GracefulShutdownSignal, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface GracefulShutdownCoordinatorLike {
+  drainAndPark(opts?: {
+    readonly timeoutMs?: number;
+    readonly reason?: string;
+  }): Promise<unknown>;
+  subscribeDrainStateChange?: (
+    listener: (state: { readonly draining: boolean; readonly startedAt?: string }) => void,
+  ) => () => void;
+  setExitAfterDrainHandler?: (handler: (() => void) | undefined) => void;
+}
+
+export interface InstallGracefulShutdownSignalsOptions {
+  readonly targetProcess?: GracefulShutdownProcessLike;
+  readonly preBootListeners?: ReadonlyMap<
+    GracefulShutdownSignal,
+    readonly ((...args: unknown[]) => void)[]
+  >;
+  readonly metisHome: string;
+  readonly expectedPid?: number;
+  readonly lifecycleCoordinator?: GracefulShutdownCoordinatorLike;
+  readonly shutdownRuntime?: (code: number) => unknown;
+  readonly includeSighup?: boolean;
+  readonly sighupDrainTimeoutMs?: number;
+  readonly runtimeShutdownTimeoutMs?: number;
+  readonly removePresence?: (metisHome: string, expectedPid: number) => boolean;
+  readonly updatePresenceDraining?: (
+    metisHome: string,
+    expectedPid: number,
+    draining: boolean,
+  ) => boolean;
+  readonly io?: {
+    readonly log?: (line: string) => void;
+    readonly error?: (line: string) => void;
+    readonly exit: (code: number) => void;
+  };
+}
+
+export function captureProcessSignalListeners(
+  targetProcess: Pick<GracefulShutdownProcessLike, "listeners"> = process as unknown as GracefulShutdownProcessLike,
+  signals: readonly GracefulShutdownSignal[] = ["SIGTERM", "SIGINT", "SIGHUP"],
+): ReadonlyMap<GracefulShutdownSignal, readonly ((...args: unknown[]) => void)[]> {
+  const captured = new Map<GracefulShutdownSignal, readonly ((...args: unknown[]) => void)[]>();
+  for (const sig of signals) {
+    captured.set(sig, [...targetProcess.listeners(sig)]);
+  }
+  return captured;
+}
+
+function forceExitCodeForSignal(signal: GracefulShutdownSignal): number {
+  if (signal === "SIGINT") return 130;
+  if (signal === "SIGTERM") return 143;
+  return 129;
+}
+
+/**
+ * Take over SIGTERM / SIGINT (and SIGHUP for ephemeral nodes) after upstream
+ * `runProfile()` boots without importing any DSH internals (ADR 0002):
+ * - Removes listeners added during `runProfile()` so they cannot bypass draining.
+ * - First signal runs `lifecycleCoordinator.drainAndPark()`, then `booted.shutdown(0)`
+ *   with a bounded fallback timeout, cleans `server.json`, and exits 0.
+ * - A second signal received while draining forces immediate presence cleanup + exit.
+ */
+export function installGracefulShutdownSignals(
+  options: InstallGracefulShutdownSignalsOptions,
+): () => void {
+  const targetProcess =
+    options.targetProcess ?? (process as unknown as GracefulShutdownProcessLike);
+  const expectedPid = options.expectedPid ?? targetProcess.pid;
+  const signals: GracefulShutdownSignal[] = options.includeSighup
+    ? ["SIGTERM", "SIGINT", "SIGHUP"]
+    : ["SIGTERM", "SIGINT"];
+  const sighupDrainTimeoutMs = options.sighupDrainTimeoutMs ?? 5_000;
+  const runtimeShutdownTimeoutMs = options.runtimeShutdownTimeoutMs ?? 5_000;
+  const removePresence = options.removePresence ?? removeServerPresence;
+  const updateDraining = options.updatePresenceDraining ?? updateServerPresenceDraining;
+  const io = options.io ?? {
+    log: (line: string) => console.log(line),
+    error: (line: string) => console.error(line),
+    exit: (code: number) => process.exit(code),
+  };
+
+  if (options.preBootListeners) {
+    for (const sig of signals) {
+      const pre = new Set(options.preBootListeners.get(sig) ?? []);
+      for (const listener of [...targetProcess.listeners(sig)]) {
+        if (!pre.has(listener)) {
+          targetProcess.removeListener(sig, listener);
+        }
+      }
+    }
+  }
+
+  let draining = false;
+  let forceExited = false;
+
+  const unsubscribeDrainState = options.lifecycleCoordinator?.subscribeDrainStateChange?.(
+    ({ draining: isDraining }) => {
+      try {
+        updateDraining(options.metisHome, expectedPid, isDraining);
+      } catch {
+        // Best-effort presence flag update.
+      }
+    },
+  );
+
+  const finishGracefulShutdown = async (label: string): Promise<void> => {
+    if (forceExited) return;
+
+    if (typeof options.shutdownRuntime === "function") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => options.shutdownRuntime!(0)),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(0, runtimeShutdownTimeoutMs));
+            timer.unref?.();
+          }),
+        ]);
+      } catch (error) {
+        io.error?.(
+          `[metis-server] runtime shutdown failed on ${label}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+
+    if (forceExited) return;
+
+    try {
+      removePresence(options.metisHome, expectedPid);
+    } catch {
+      // Best-effort presence removal.
+    }
+    io.exit(0);
+  };
+
+  const handleSignal = (signal: GracefulShutdownSignal): void => {
+    if (draining) {
+      if (forceExited) return;
+      forceExited = true;
+      io.error?.(
+        `[metis-server] received second ${signal} during graceful drain; forcing immediate exit`,
+      );
+      try {
+        removePresence(options.metisHome, expectedPid);
+      } catch {
+        // Ignore cleanup errors on forced exit.
+      }
+      io.exit(forceExitCodeForSignal(signal));
+      return;
+    }
+
+    draining = true;
+    io.log?.(`[metis-server] received ${signal}; starting graceful drain...`);
+    void (async () => {
+      try {
+        await options.lifecycleCoordinator?.drainAndPark({
+          reason: signal,
+          ...(signal === "SIGHUP" ? { timeoutMs: sighupDrainTimeoutMs } : {}),
+        });
+      } catch (error) {
+        io.error?.(
+          `[metis-server] drain failed on ${signal}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      await finishGracefulShutdown(signal);
+    })();
+  };
+
+  const installedHandlers = new Map<GracefulShutdownSignal, (...args: unknown[]) => void>();
+  for (const sig of signals) {
+    const handler = (): void => handleSignal(sig);
+    installedHandlers.set(sig, handler);
+    targetProcess.on(sig, handler);
+  }
+
+  options.lifecycleCoordinator?.setExitAfterDrainHandler?.(() => {
+    // Idempotent HTTP exitAfterDrain hook: if a real OS signal already owns shutdown,
+    // no-op instead of masquerading as a second SIGTERM and forcing exit(143).
+    if (draining || forceExited) return;
+    draining = true;
+    io.log?.("[metis-server] HTTP drain completed with exitAfterDrain; shutting down...");
+    void finishGracefulShutdown("http_drain");
+  });
+
+  return () => {
+    for (const [sig, handler] of installedHandlers) {
+      targetProcess.removeListener(sig, handler);
+    }
+    installedHandlers.clear();
+    unsubscribeDrainState?.();
+    options.lifecycleCoordinator?.setExitAfterDrainHandler?.(undefined);
+  };
+}
+
 export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   const metisHome = options.metisHome
     ? resolve(options.metisHome)
@@ -438,6 +648,11 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   );
   console.log(`[metis-server] profile dir: ${profileDir}`);
 
+  const preBootSignalListeners = captureProcessSignalListeners(
+    process as unknown as GracefulShutdownProcessLike,
+    ["SIGTERM", "SIGINT", "SIGHUP"],
+  );
+
   const booted = await runtime.runProfile({
     environment: runtime.loadLayeredEnv("metis-server"),
     profile: "metis-server",
@@ -449,19 +664,25 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     args: webArgs,
   });
 
-  if (presence.kind === "ephemeral") {
-    const shutdown = booted.shutdown as
-      { readonly shutdown?: (code: number) => unknown } | undefined;
-    if (typeof shutdown?.shutdown === "function") {
-      process.once(
-        "SIGHUP",
-        createSighupShutdownHandler(() => shutdown.shutdown!(0), {
-          error: (line) => console.error(line),
-          exit: (code) => process.exit(code),
-        }),
-      );
-    }
-  }
+  const bootedCtx = booted.ctx as ServerPresenceContext & Record<string, unknown>;
+  const lifecycleCoordinator = (
+    typeof bootedCtx?.get === "function"
+      ? bootedCtx.get("metisLifecycleCoordinator")
+      : bootedCtx?.metisLifecycleCoordinator
+  ) as GracefulShutdownCoordinatorLike | undefined;
+  const shutdown = booted.shutdown as
+    | { readonly shutdown?: (code: number) => unknown }
+    | undefined;
+
+  installGracefulShutdownSignals({
+    preBootListeners: preBootSignalListeners,
+    metisHome: isolated.metisHome,
+    lifecycleCoordinator,
+    ...(typeof shutdown?.shutdown === "function"
+      ? { shutdownRuntime: (code: number) => shutdown.shutdown!(code) }
+      : {}),
+    includeSighup: presence.kind === "ephemeral",
+  });
 
   // ADR 0010: announce this node once presence & default workspace are ready.
   await finalizeServerReadiness({

@@ -80,4 +80,6 @@ export interface NodeHealthSnapshot {
   readonly metisVersion: string
   readonly dshVersion: string
   readonly uptimeSec: number
+  readonly draining?: boolean
+  readonly drainStartedAt?: string
 }

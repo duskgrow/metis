@@ -5125,6 +5125,29 @@ export function applyMetisSessionEventsToDesktopState(
       changed = true;
     }
   }
+  const nextQueuePaused =
+    response.queuePaused ?? respSession?.queuePaused;
+  const nextQueuePausedReason =
+    response.queuePausedReason ?? respSession?.queuePausedReason;
+  if (session && nextQueuePaused !== undefined) {
+    if (session.queuePaused !== nextQueuePaused) {
+      session.queuePaused = nextQueuePaused;
+      changed = true;
+    }
+    const resolvedReason = nextQueuePaused ? nextQueuePausedReason : undefined;
+    if (session.queuePausedReason !== resolvedReason) {
+      session.queuePausedReason = resolvedReason;
+      changed = true;
+    }
+  } else if (
+    session &&
+    session.queuePaused &&
+    ((session.queuedCount ?? 0) === 0 || respSession?.queuedCount !== undefined)
+  ) {
+    session.queuePaused = false;
+    session.queuePausedReason = undefined;
+    changed = true;
+  }
 
   const effectiveTiming =
     response.subagentTiming ??

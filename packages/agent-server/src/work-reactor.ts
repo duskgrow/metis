@@ -1,5 +1,6 @@
-import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   extractAttributedPathsFromArtifactL2,
   extractMarkdownMermaidBlocks,
@@ -30,6 +31,7 @@ import {
   METIS_SESSION_CHANNEL_ID,
   type Run,
   type RunId,
+  type SessionWorkRestartRecoverySubagentOutcome,
   type Work,
   type WorkEvent,
   type WorkId,
@@ -83,6 +85,53 @@ export const DEFAULT_MAX_AUTO_NUDGES = 1
 export const DEFAULT_MAX_AUTO_CONCURRENCY = 2
 export const DEFAULT_HYGIENE_INTERVAL_MS = 15 * 60 * 1000
 export const DEFAULT_CASCADE_DELAY_MS = 1_500
+export const CRASH_RECOVERY_WINDOW_MS = 10 * 60 * 1000
+export const MAX_CONSECUTIVE_CRASH_RECOVERIES = 2
+export const DEFAULT_BOOT_FRONTIER_DELAY_MS = 3_000
+
+export interface PersistedWorkRuntimeState {
+  readonly version: 1
+  readonly autopilotPaused: boolean
+  readonly autopilotPausedReason: string | null
+  readonly autopilotPausedAt: string | null
+}
+
+export interface WorkHostRestartRecoveryTrait {
+  readonly consecutiveRestarts: number
+  readonly lastCrashAtMs: number
+  readonly lastRecoveryAtMs: number
+  readonly lastCause: 'planned_drain' | 'crash'
+  readonly circuitTripped?: boolean
+}
+
+export interface BootRecoveryDelegationOutcome {
+  readonly runId: RunId
+  readonly workId: WorkId | null
+  readonly parentSessionId?: string
+  readonly childSessionId: string
+  readonly roleId: string
+  readonly title?: string
+  readonly status: 'completed' | 'error' | 'cancelled'
+  readonly excerpt?: string
+  readonly cause: 'planned_drain' | 'crash'
+}
+
+export interface BootRecoveryCandidate {
+  readonly workId: WorkId
+  readonly run: Run
+  readonly cause: 'planned_drain' | 'crash'
+  readonly executorKind: 'session' | 'audit' | 'pending_dispatch' | 'other'
+  readonly boundSessionId: string | null
+}
+
+export interface BootRecoveryResult {
+  readonly reconciledRuns: number
+  readonly recoveredWorks: number
+  readonly circuitBrokenWorks: number
+  readonly r0Enqueued: number
+  readonly r1Relaunched: number
+  readonly r2Resumed: number
+}
 
 export interface ReactorHostRuntimeLike extends MetisHostRuntimeLike {
   listSessions?(): Promise<{ readonly sessions?: readonly HostSessionSummary[] }>
@@ -91,6 +140,10 @@ export interface ReactorHostRuntimeLike extends MetisHostRuntimeLike {
     sessionId: string,
     input: HostSystemExecutionTurnInput,
   ): Promise<unknown>
+  resumeSessionQueueAfterRecovery?(
+    sessionId: string,
+    recoveredOk: boolean,
+  ): Promise<boolean> | boolean
 }
 
 export interface ReactorTimerFunctions {
@@ -123,7 +176,16 @@ export interface WorkLifecycleReactorOptions {
   readonly maxAutoConcurrency?: number
   readonly hygieneIntervalMs?: number
   readonly cascadeDelayMs?: number
+  readonly bootFrontierDelayMs?: number
   readonly autoReviewEnabled?: boolean
+  readonly stateFilePath?: string
+  readonly onRecoveryRunStarted?: (runId: RunId) => void
+  readonly onRecoveryRunSettled?: (runId: RunId) => void
+  readonly isRunProtected?: (runId: RunId) => boolean
+  readonly captureWorkspaceDirtySummary?: (
+    work: Work,
+    checkoutPath: string,
+  ) => Promise<string | undefined> | string | undefined
   readonly listActiveCheckoutFiles?: (
     work: Work,
     checkoutPath: string,
@@ -719,7 +781,9 @@ export class WorkLifecycleReactor {
   private readonly maxAutoNudges: number
   private readonly maxAutoConcurrency: number
   private readonly cascadeDelayMs: number
+  private readonly bootFrontierDelayMs: number
   private readonly autoReviewEnabled: boolean
+  private readonly stateFilePath?: string
   private readonly timers: ReactorTimerFunctions
 
   private unsubscribeSessionBus: (() => void) | null = null
@@ -730,6 +794,7 @@ export class WorkLifecycleReactor {
   private autopilotPaused = false
   private autopilotPausedReason: string | null = null
   private autopilotPausedAt: string | null = null
+  private drainPaused = false
   private lastHygieneAt: string | null = null
   private lastSchedulerTickAt: string | null = null
   private readonly inFlightAutopilotWorkIds = new Set<WorkId>()
@@ -742,6 +807,7 @@ export class WorkLifecycleReactor {
   private readonly nudgeCountByRunId = new Map<string, number>()
   private readonly auditMetaByRunId = new Map<RunId, PendingAuditMeta>()
   private readonly auditLaunchInFlight = new Set<WorkId>()
+  private readonly recoveryRunIds = new Set<RunId>()
   private readonly lastHandledWorkEventSeqByRunId = new Map<RunId, number>()
   private readonly lastHandledWorkEventSeqByWorkId = new Map<WorkId, number>()
   private readonly sessionEventCursorBySessionId = new Map<string, SessionEventCursor>()
@@ -749,6 +815,7 @@ export class WorkLifecycleReactor {
   private readonly inPlaceBaselineByRunId = new Map<RunId, InPlaceGitBaselineSnapshot>()
   private readonly observedToolProofsByWorkStage = new Map<string, ObservedToolProofEntry[]>()
   private readonly terminalCommandByTaskIdBySessionId = new Map<string, Map<string, string>>()
+  private readonly settlementListeners = new Set<() => void>()
 
   constructor(options: WorkLifecycleReactorOptions) {
     this.options = options
@@ -764,7 +831,12 @@ export class WorkLifecycleReactor {
       options.maxAutoConcurrency ?? DEFAULT_MAX_AUTO_CONCURRENCY,
     )
     this.cascadeDelayMs = Math.max(0, options.cascadeDelayMs ?? DEFAULT_CASCADE_DELAY_MS)
+    this.bootFrontierDelayMs = Math.max(
+      0,
+      options.bootFrontierDelayMs ?? DEFAULT_BOOT_FRONTIER_DELAY_MS,
+    )
     this.autoReviewEnabled = options.autoReviewEnabled !== false
+    this.stateFilePath = options.stateFilePath
     this.timers = {
       setTimeout:
         options.timers?.setTimeout ?? ((fn, ms) => globalThis.setTimeout(fn, ms)),
@@ -813,6 +885,7 @@ export class WorkLifecycleReactor {
     this.nudgeCountByRunId.clear()
     this.auditMetaByRunId.clear()
     this.auditLaunchInFlight.clear()
+    this.recoveryRunIds.clear()
     this.inFlightAutopilotWorkIds.clear()
     this.lastHandledWorkEventSeqByRunId.clear()
     this.lastHandledWorkEventSeqByWorkId.clear()
@@ -823,6 +896,32 @@ export class WorkLifecycleReactor {
     this.terminalCommandByTaskIdBySessionId.clear()
     this.autopilotTickInFlight = null
     this.autopilotRescheduleRequested = false
+    this.settlementListeners.clear()
+  }
+
+  /** Number of in-flight reactor session settlements or active autopilot ticks (F7 drain visibility). */
+  getPendingSettlementCount(): number {
+    return this.sessionQueues.size + (this.autopilotTickInFlight ? 1 : 0)
+  }
+
+  /** Subscribe to settlement completions so HostLifecycleCoordinator can wake immediately during drain. */
+  subscribeSettlementChange(listener: () => void): () => void {
+    if (this.disposed) return () => {}
+    this.settlementListeners.add(listener)
+    return () => {
+      this.settlementListeners.delete(listener)
+    }
+  }
+
+  private notifySettlementChanged(): void {
+    if (this.settlementListeners.size === 0) return
+    for (const listener of [...this.settlementListeners]) {
+      try {
+        listener()
+      } catch {
+        // Isolate listener failures.
+      }
+    }
   }
 
   /** Record a run-start `in_place` Git baseline snapshot for attributed diff harvesting. */
@@ -836,7 +935,15 @@ export class WorkLifecycleReactor {
   // Autopilot Status & Controls
   // -------------------------------------------------------------------------
 
+  private runtimeStateLoaded = false
+
+  private ensureRuntimeStateLoaded(): void {
+    if (this.runtimeStateLoaded) return
+    this.reloadPersistedRuntimeState()
+  }
+
   getAutopilotStatus(): WorkAutopilotStatusDto {
+    this.ensureRuntimeStateLoaded()
     const kernel = this.options.getKernelIfOpen()
     let activeAutoRuns = this.inFlightAutopilotWorkIds.size
     if (kernel) {
@@ -864,10 +971,77 @@ export class WorkLifecycleReactor {
     }
   }
 
+  /**
+   * Read persisted Autopilot pause preference from `$METIS_HOME/work/runtime-state.json`
+   * if it already exists on disk (read-only; NEVER creates files on a clean home).
+   */
+  reloadPersistedRuntimeState(): void {
+    this.runtimeStateLoaded = true
+    const filePath = this.stateFilePath
+    if (!filePath || !existsSync(filePath)) return
+    try {
+      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+      if (!raw || typeof raw !== 'object') return
+      if (typeof raw.autopilotPaused === 'boolean') {
+        this.autopilotPaused = raw.autopilotPaused
+        this.autopilotPausedReason =
+          raw.autopilotPaused && typeof raw.autopilotPausedReason === 'string'
+            ? raw.autopilotPausedReason
+            : null
+        this.autopilotPausedAt =
+          raw.autopilotPaused && typeof raw.autopilotPausedAt === 'string'
+            ? raw.autopilotPausedAt
+            : null
+      }
+    } catch {
+      // Fail-safe: ignore corrupt runtime-state.json and keep in-memory default.
+    }
+  }
+
+  private persistRuntimeState(): void {
+    const filePath = this.stateFilePath
+    if (!filePath) return
+    const payload: PersistedWorkRuntimeState = {
+      version: 1,
+      autopilotPaused: this.autopilotPaused,
+      autopilotPausedReason: this.autopilotPausedReason,
+      autopilotPausedAt: this.autopilotPausedAt,
+    }
+    try {
+      mkdirSync(dirname(filePath), { recursive: true })
+      const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      })
+      renameSync(tmpPath, filePath)
+    } catch {
+      // Best-effort atomic persistence.
+    }
+  }
+
+  /**
+   * Freeze Autopilot frontier dispatching purely in memory during planned host drain.
+   * NEVER mutates `this.autopilotPaused` or overwrites `work/runtime-state.json` (Spec D.1).
+   */
+  pauseForDrain(): void {
+    this.drainPaused = true
+    this.autopilotRescheduleRequested = false
+    if (this.frontierTimer !== null) {
+      this.timers.clearTimeout(this.frontierTimer)
+      this.frontierTimer = null
+    }
+  }
+
+  isDrainPaused(): boolean {
+    return this.drainPaused
+  }
+
   setAutopilotPaused(
     paused: boolean,
     opts: { readonly reason?: string; readonly actor?: string } = {},
   ): WorkAutopilotStatusDto {
+    this.runtimeStateLoaded = true
     this.autopilotPaused = paused
     if (paused) {
       this.autopilotPausedReason = opts.reason?.trim() || null
@@ -882,6 +1056,8 @@ export class WorkLifecycleReactor {
       this.autopilotPausedAt = null
     }
 
+    this.persistRuntimeState()
+
     const status = this.getAutopilotStatus()
     this.options.eventBus.publish({
       kind: 'work_upserted',
@@ -892,7 +1068,7 @@ export class WorkLifecycleReactor {
       },
     })
 
-    if (!paused) {
+    if (!paused && !this.drainPaused) {
       this.scheduleFrontierTick(0)
     }
     return status
@@ -903,7 +1079,8 @@ export class WorkLifecycleReactor {
    * `unlockDownstreamWorks` or hygiene reawakening).
    */
   scheduleFrontierTick(delayMs: number = this.cascadeDelayMs): void {
-    if (this.disposed || this.autopilotPaused) return
+    this.ensureRuntimeStateLoaded()
+    if (this.disposed || this.autopilotPaused || this.drainPaused) return
     if (this.frontierTimer !== null) {
       this.timers.clearTimeout(this.frontierTimer)
       this.frontierTimer = null
@@ -927,7 +1104,8 @@ export class WorkLifecycleReactor {
    * are available and review backpressure is not tripped.
    */
   async runAutopilotTick(): Promise<readonly WorkId[]> {
-    if (this.disposed || this.autopilotPaused) return []
+    this.ensureRuntimeStateLoaded()
+    if (this.disposed || this.autopilotPaused || this.drainPaused) return []
     if (!this.options.hostRuntime) return []
     if (this.autopilotTickInFlight) {
       this.autopilotRescheduleRequested = true
@@ -938,17 +1116,23 @@ export class WorkLifecycleReactor {
       if (this.autopilotTickInFlight === task) {
         this.autopilotTickInFlight = null
       }
-      if (this.autopilotRescheduleRequested && !this.disposed && !this.autopilotPaused) {
+      if (
+        this.autopilotRescheduleRequested &&
+        !this.disposed &&
+        !this.autopilotPaused &&
+        !this.drainPaused
+      ) {
         this.autopilotRescheduleRequested = false
         this.scheduleFrontierTick(0)
       }
+      this.notifySettlementChanged()
     })
     this.autopilotTickInFlight = task
     return task
   }
 
   private async executeAutopilotTick(): Promise<readonly WorkId[]> {
-    if (this.disposed || this.autopilotPaused) return []
+    if (this.disposed || this.autopilotPaused || this.drainPaused) return []
     if (!this.options.hostRuntime) return []
     const kernel = this.resolveOpenKernelPassive()
     if (!kernel) return []
@@ -963,7 +1147,7 @@ export class WorkLifecycleReactor {
     const dispatched: WorkId[] = []
     const frontier = kernel.getReadyFrontier({ limit: 30 })
     for (const entry of frontier) {
-      if (this.disposed || this.autopilotPaused) break
+      if (this.disposed || this.autopilotPaused || this.drainPaused) break
       const statusNow = this.getAutopilotStatus()
       if (statusNow.activeAutoRuns >= this.maxAutoConcurrency) break
 
@@ -1005,6 +1189,9 @@ export class WorkLifecycleReactor {
           }
         }
 
+        if (this.disposed || this.autopilotPaused || this.drainPaused) {
+          break
+        }
         await this.options.dispatchWorkForAutopilot(work)
         dispatched.push(work.id)
       } catch {
@@ -1297,6 +1484,7 @@ export class WorkLifecycleReactor {
     this.nudgeCountByRunId.delete(runId)
     this.lastHandledWorkEventSeqByRunId.delete(runId)
     this.inPlaceBaselineByRunId.delete(runId)
+    this.options.onRecoveryRunSettled?.(runId)
   }
 
   private setLiveExecution(workId: WorkId, live: WorkLiveExecutionDto): void {
@@ -1324,6 +1512,40 @@ export class WorkLifecycleReactor {
     return this.integrationQueueRef ?? this.options.integrationQueue ?? null
   }
 
+  private isRunParkedForDrain(kernel: WorkKernel, runId: string | null | undefined): boolean {
+    if (!runId) return false
+    const fresh = kernel.getRun(runId as never)
+    return fresh?.status === 'parked' && fresh.stopReason === 'host_draining_parked'
+  }
+
+  private markDeferredReviewEvalForDrain(kernel: WorkKernel, work: Work): void {
+    if (work.traits.deferredReviewEvalForDrain === true) return
+    try {
+      kernel.updateWork(work.id, {
+        mergeTraits: { deferredReviewEvalForDrain: true },
+        actor: 'system:drain',
+      })
+    } catch {
+      // Best-effort persistence so boot recovery resumes deferred review/rework handoff.
+    }
+  }
+
+  private clearDeferredReviewEvalForDrain(
+    kernel: WorkKernel,
+    work: Work,
+    actor = 'system:reactor',
+  ): void {
+    if (work.traits.deferredReviewEvalForDrain !== true) return
+    try {
+      kernel.updateWork(work.id, {
+        mergeTraits: { deferredReviewEvalForDrain: null },
+        actor,
+      })
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
   /**
    * Wake the original `orchestrator` session in its isolated worktree to rebase
    * onto `targetBranch` and re-run verification tests (bounded by Refinery attempts).
@@ -1331,11 +1553,11 @@ export class WorkLifecycleReactor {
   async triggerIntegrationRebaseTurn(
     input: TriggerIntegrationRebaseInput,
   ): Promise<TriggerIntegrationRebaseResult> {
-    if (!this.options.hostRuntime?.sendSystemExecutionTurn) {
+    if (this.drainPaused || !this.options.hostRuntime?.sendSystemExecutionTurn) {
       return { ok: false }
     }
     const targetSessionId = await this.selectExecutionSessionForRework(input.kernel, input.work)
-    if (!targetSessionId) {
+    if (this.drainPaused || !targetSessionId) {
       return { ok: false }
     }
     const rebaseRun = input.kernel.startRun({
@@ -1403,11 +1625,11 @@ export class WorkLifecycleReactor {
   async triggerInPlaceAttributionTurn(
     input: TriggerInPlaceAttributionInput,
   ): Promise<TriggerInPlaceAttributionResult> {
-    if (!this.options.hostRuntime?.sendSystemExecutionTurn) {
+    if (this.drainPaused || !this.options.hostRuntime?.sendSystemExecutionTurn) {
       return { ok: false }
     }
     const targetSessionId = await this.selectExecutionSessionForRework(input.kernel, input.work)
-    if (!targetSessionId) {
+    if (this.drainPaused || !targetSessionId) {
       return { ok: false }
     }
     const attrRun = input.kernel.startRun({
@@ -1505,6 +1727,7 @@ export class WorkLifecycleReactor {
         if (this.sessionQueues.get(key) === next) {
           this.sessionQueues.delete(key)
         }
+        this.notifySettlementChanged()
       })
     this.sessionQueues.set(key, next)
   }
@@ -1546,6 +1769,19 @@ export class WorkLifecycleReactor {
     pruneMapCapacity(this.lastSessionState)
 
     const activeRun = this.findRunForSession(kernel, work.id, sessionId, sub?.runId ?? null)
+
+    // F19: Delegated subagent sessions/runs (`delegation:*`) are owned exclusively by
+    // `MetisDelegationService` + `attachDelegationWorkLifecycleSync` (and during drain must
+    // remain unsettled for `parkActiveRunsForDrain` + post-restart `reconcileOrphanDelegationRunsDetailed`).
+    const isDelegatedSubagent =
+      summary.origin === 'subagent' ||
+      policyBinding?.origin === 'subagent' ||
+      Boolean(summary.parentSessionId) ||
+      Boolean(policyBinding?.parentSessionId) ||
+      Boolean(activeRun?.executorId.startsWith('delegation:'))
+    if (isDelegatedSubagent) {
+      return
+    }
 
     if (summary.state === 'running') {
       await this.handleSessionRunning(kernel, work, sessionId, roleId, activeRun, prevState)
@@ -1639,6 +1875,15 @@ export class WorkLifecycleReactor {
     existingRun: Run | null,
     prevState: string | undefined,
   ): Promise<void> {
+    // F8: Never fabricate ghost `running` Runs or reset crash counters once host drain has begun
+    // or for Runs already cleanly parked with `host_draining_parked` (preserves Invariant I3 & I5).
+    if (
+      this.drainPaused ||
+      existingRun?.executorId.startsWith('delegation:') ||
+      (existingRun?.status === 'parked' && existingRun.stopReason === 'host_draining_parked')
+    ) {
+      return
+    }
     let run = existingRun
     let updatedWork = work
 
@@ -1647,6 +1892,14 @@ export class WorkLifecycleReactor {
     const isAsk = run?.kind === 'ask' || archetype === 'explorer'
     const isReadOnlyRole = this.isReadOnlyRoleId(roleId)
     const isNonExecutionReadOnly = isReadOnlyRole && work.status !== 'shaping'
+
+    // If a human/manual prompt starts a fresh non-recovery turn, clear any prior crash-loop state.
+    const isRecoveryRun =
+      run !== null &&
+      (this.recoveryRunIds.has(run.id) || run.summary.startsWith('host_restart_recovery:'))
+    if (!isRecoveryRun && !isAudit) {
+      updatedWork = this.resetHostRestartCrashCounterIfNeeded(kernel, updatedWork, 'human')
+    }
 
     if (!run || run.status !== 'running') {
       let activeLease =
@@ -1681,6 +1934,9 @@ export class WorkLifecycleReactor {
             activeLease = acquired.lease
           }
         }
+      }
+      if (this.drainPaused || this.isRunParkedForDrain(kernel, run?.id)) {
+        return
       }
       if (run && run.status === 'paused') {
         run = kernel.updateRun(run.id, {
@@ -1856,6 +2112,14 @@ export class WorkLifecycleReactor {
     activeRun: Run | null,
     prevState: string | undefined,
   ): Promise<void> {
+    // Never overwrite drain-parked runs or fabricate error runs while the host is draining (F4 / I5).
+    if (
+      this.drainPaused ||
+      activeRun?.executorId.startsWith('delegation:') ||
+      (activeRun?.status === 'parked' && activeRun.stopReason === 'host_draining_parked')
+    ) {
+      return
+    }
     // Avoid double-counting if we already processed this exact error state and the run is already failed.
     if (prevState === 'error' && (!activeRun || activeRun.status === 'failed')) {
       return
@@ -1899,7 +2163,15 @@ export class WorkLifecycleReactor {
       combinedText.trim().slice(0, 300) ||
       (stopReason === 'quota_exceeded' ? 'Model quota exceeded' : 'Session execution error')
 
-    let failedRun = activeRun
+    const freshRunAfterAwait = activeRun ? kernel.getRun(activeRun.id) : null
+    if (
+      this.drainPaused ||
+      (freshRunAfterAwait?.status === 'parked' &&
+        freshRunAfterAwait.stopReason === 'host_draining_parked')
+    ) {
+      return
+    }
+    let failedRun = freshRunAfterAwait ?? activeRun
     if (failedRun && failedRun.status !== 'failed') {
       failedRun = kernel.updateRun(failedRun.id, {
         status: 'failed',
@@ -2054,6 +2326,15 @@ export class WorkLifecycleReactor {
         payload: { reason: 'andon_consecutive_errors', consecutiveErrorCount: nextCount },
       })
     }
+
+    const wasRecoveryRun =
+      this.recoveryRunIds.delete(failedRun.id) ||
+      failedRun.summary.startsWith('host_restart_recovery:')
+    if (wasRecoveryRun) {
+      await Promise.resolve(
+        this.options.hostRuntime?.resumeSessionQueueAfterRecovery?.(sessionId, false),
+      ).catch(() => {})
+    }
   }
 
   private async handleSessionIdle(
@@ -2064,11 +2345,62 @@ export class WorkLifecycleReactor {
     activeRun: Run | null,
     prevState: string | undefined,
   ): Promise<void> {
+    // Ignore delegated subagent runs (F19) and idle notifications caused by planned drain parking.
+    if (
+      activeRun?.executorId.startsWith('delegation:') ||
+      (activeRun?.status === 'parked' && activeRun.stopReason === 'host_draining_parked')
+    ) {
+      return
+    }
     // Only settle when there is an active `running` run or we transitioned from `running` -> `idle`.
     if (!activeRun || activeRun.status !== 'running') {
       if (prevState !== 'running') return
       return
     }
+
+    const isRecoveryRun =
+      this.recoveryRunIds.has(activeRun.id) ||
+      activeRun.summary.startsWith('host_restart_recovery:')
+
+    try {
+      await this.handleSessionIdleCore(kernel, work, sessionId, roleId, activeRun)
+    } finally {
+      const settledRun = kernel.getRun(activeRun.id)
+      const latestWork = kernel.getWork(work.id)
+      if (settledRun && settledRun.status !== 'running') {
+        const succeededNormally =
+          settledRun.status !== 'failed' &&
+          settledRun.status !== 'cancelled' &&
+          settledRun.stopReason !== 'error' &&
+          settledRun.stopReason !== 'user_paused' &&
+          settledRun.stopReason !== 'host_restart_interrupted' &&
+          settledRun.stopReason !== 'host_draining_parked'
+        if (succeededNormally && latestWork) {
+          this.resetHostRestartCrashCounterIfNeeded(kernel, latestWork, 'system:reactor')
+        }
+        if (isRecoveryRun) {
+          this.recoveryRunIds.delete(activeRun.id)
+          this.options.onRecoveryRunSettled?.(activeRun.id)
+          if (!this.drainPaused) {
+            await Promise.resolve(
+              this.options.hostRuntime?.resumeSessionQueueAfterRecovery?.(
+                sessionId,
+                succeededNormally,
+              ),
+            ).catch(() => {})
+          }
+        }
+      }
+    }
+  }
+
+  private async handleSessionIdleCore(
+    kernel: WorkKernel,
+    work: Work,
+    sessionId: string,
+    roleId: string | null,
+    activeRun: Run,
+  ): Promise<void> {
 
     // Mirror any session file artifacts into Work ledger before evaluating outputs.
     await this.options.artifactBridge
@@ -2158,6 +2490,9 @@ export class WorkLifecycleReactor {
       )
     }
 
+    if (this.isRunParkedForDrain(kernel, activeRun.id)) {
+      return
+    }
     const blockerSignal = recentWorkEvents.find(
       (ev) =>
         ev.type === 'andon.raised' ||
@@ -2228,6 +2563,7 @@ export class WorkLifecycleReactor {
       }
 
       if (
+        !this.drainPaused &&
         !stageReadySignal &&
         lastAssistantText.trim().length > 0 &&
         extractMarkdownMermaidBlocks(lastAssistantText).length > 0 &&
@@ -2237,7 +2573,10 @@ export class WorkLifecycleReactor {
         const mermaidViolations = await validateMarkdownMermaidBlocks(lastAssistantText, {
           field: 'assistant_reply',
         }).catch(() => [])
-        if (mermaidViolations.length > 0) {
+        if (this.isRunParkedForDrain(kernel, activeRun.id)) {
+          return
+        }
+        if (!this.drainPaused && mermaidViolations.length > 0) {
           advanceTurnWatermarks(allSessionEvents)
           this.pruneSettledRunTracking(activeRun.id)
           const violationMessages = mermaidViolations.map(
@@ -2367,6 +2706,7 @@ export class WorkLifecycleReactor {
         if (!preGate.ok) {
           const prevNudgeCount = Number(shapingWork.traits.shapingPreGateNudgeCount) || 0
           if (
+            !this.drainPaused &&
             prevNudgeCount < 1 &&
             typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
           ) {
@@ -2545,7 +2885,12 @@ export class WorkLifecycleReactor {
           const missingOutputs = this.findMissingExpectedOutputs(kernel, work, checkoutPath)
           if (missingOutputs.length > 0) {
             const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
-            if (nudgesUsed < this.maxAutoNudges && work.autonomy !== 'off' && this.options.hostRuntime) {
+            if (
+              !this.drainPaused &&
+              nudgesUsed < this.maxAutoNudges &&
+              work.autonomy !== 'off' &&
+              this.options.hostRuntime
+            ) {
               advanceTurnWatermarks(allSessionEvents)
               this.nudgeCountByRunId.set(activeRun.id, nudgesUsed + 1)
               pruneMapCapacity(this.nudgeCountByRunId)
@@ -2648,6 +2993,9 @@ export class WorkLifecycleReactor {
               this.clearObservedToolProofs(kernel, work.id, 'active')
             }
           }
+          if (this.isRunParkedForDrain(kernel, activeRun.id)) {
+            return
+          }
           kernel.updateRun(activeRun.id, {
             status: 'completed',
             stopReason: 'ready_for_review',
@@ -2743,6 +3091,7 @@ export class WorkLifecycleReactor {
         if (missingOutputs.length > 0) {
           const nudgesUsed = this.nudgeCountByRunId.get(activeRun.id) ?? 0
           if (
+            !this.drainPaused &&
             nudgesUsed < this.maxAutoNudges &&
             work.autonomy !== 'off' &&
             this.options.hostRuntime
@@ -2986,10 +3335,13 @@ export class WorkLifecycleReactor {
           })
           .catch(() => ({ diffArtifact: null, proofArtifact: null }))
 
+        if (this.isRunParkedForDrain(kernel, activeRun.id)) {
+          return
+        }
+
         if (harvested.proofArtifact) {
           this.clearObservedToolProofs(kernel, work.id, 'active', effectiveLease)
         }
-
         // Tier 1 Pre-Review Attribution & Cleanup Gate (`active -> review`, bounded <= 1 attempt):
         // Catch undeclared shell-generated dirty files or unattributed new working-tree deltas
         // BEFORE spawning an independent reviewer so temp files are cleaned and deliverables declared once.
@@ -3054,6 +3406,7 @@ export class WorkLifecycleReactor {
           ? Math.max(0, Math.floor(priorAttrAttempts))
           : 0
         if (
+          !this.drainPaused &&
           needsPreReviewAttribution &&
           inPlacePreReviewAnalysis &&
           safeAttrAttempts < MAX_IN_PLACE_ATTRIBUTION_ATTEMPTS &&
@@ -3823,6 +4176,9 @@ export class WorkLifecycleReactor {
     if (this.disposed) return
     const work = kernel.getWork(workId)
     if (!work || work.status !== 'review') return
+    if (!this.drainPaused) {
+      this.clearDeferredReviewEvalForDrain(kernel, work)
+    }
 
     // Hard invariant: never clobber `liveExecution` or spawn a redundant reviewer while
     // waiting on explicit human `in_place_commit` confirmation.
@@ -3990,13 +4346,21 @@ export class WorkLifecycleReactor {
         },
       })
       const reworkCount = Number(work.traits.autoReworkCount ?? 0)
-      const targetSid =
+      const eligibleForPreGateRework =
         work.autonomy !== 'off' &&
         reworkCount < this.maxAutoRework &&
-        this.options.hostRuntime?.sendSystemExecutionTurn
+        Boolean(this.options.hostRuntime?.sendSystemExecutionTurn)
+      if (this.drainPaused && eligibleForPreGateRework) {
+        this.markDeferredReviewEvalForDrain(kernel, work)
+      }
+      const targetSid =
+        !this.drainPaused && eligibleForPreGateRework
           ? await this.selectExecutionSessionForRework(kernel, work)
           : null
-      if (targetSid && this.options.hostRuntime?.sendSystemExecutionTurn) {
+      if (this.drainPaused && eligibleForPreGateRework) {
+        this.markDeferredReviewEvalForDrain(kernel, work)
+      }
+      if (!this.drainPaused && targetSid && this.options.hostRuntime?.sendSystemExecutionTurn) {
         const nextRound = reworkCount + 1
         const bounced = kernel.store.transaction(() => {
           kernel.updateWork(work.id, {
@@ -4111,7 +4475,7 @@ export class WorkLifecycleReactor {
 
     // `sizingTier === 'atomic'` lightweight fast-track: low-risk reversible micro-changes
     // with real passing L0 test proofs and small diff (<= 5 files) skip heavyweight reviewer spawn.
-    if (work.sizingTier === 'atomic' && work.autonomy !== 'off') {
+    if (!this.drainPaused && work.sizingTier === 'atomic' && work.autonomy !== 'off') {
       const atomicFastTracked = await this.tryFastTrackAndParentRollup(kernel, work.id)
       if (atomicFastTracked) {
         return
@@ -4119,7 +4483,16 @@ export class WorkLifecycleReactor {
     }
 
     // Check if an eligible planned child already has passing proof & auto-review is disabled.
-    if (!this.autoReviewEnabled || !this.options.hostRuntime) {
+    if (this.drainPaused || !this.autoReviewEnabled || !this.options.hostRuntime) {
+      if (this.drainPaused) {
+        if (
+          work.autonomy !== 'off' ||
+          (this.autoReviewEnabled && Boolean(this.options.hostRuntime))
+        ) {
+          this.markDeferredReviewEvalForDrain(kernel, work)
+        }
+        return
+      }
       await this.tryFastTrackAndParentRollup(kernel, work.id)
       return
     }
@@ -4147,9 +4520,9 @@ export class WorkLifecycleReactor {
     work: Work,
     reviewedRunId: RunId | null,
     snapshotKey: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const hostRuntime = this.options.hostRuntime
-    if (!hostRuntime) return
+    if (!hostRuntime) return false
 
     const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
     let leaseId: string | null = null
@@ -4243,6 +4616,7 @@ export class WorkLifecycleReactor {
           mode: 'send',
         })
       }
+      return true
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       if (auditRun) {
@@ -4303,6 +4677,7 @@ export class WorkLifecycleReactor {
           payload: { status: 'failed', kind: 'audit', stopReason: 'error', liveExecution: live },
         })
       }
+      return false
     }
   }
 
@@ -4323,6 +4698,9 @@ export class WorkLifecycleReactor {
       (ev) => ev.type === 'signal.report_artifact',
     )
     const sessionEvents = await this.fetchRecentSessionEvents(sessionId)
+    if (this.isRunParkedForDrain(kernel, auditRun.id)) {
+      return
+    }
     const assistantText = sessionEvents
       .filter(isAssistantMessageEvent)
       .map(extractTextFromSessionEvent)
@@ -4604,6 +4982,11 @@ export class WorkLifecycleReactor {
       return
     }
 
+    if (this.drainPaused) {
+      this.markDeferredReviewEvalForDrain(kernel, work)
+      return
+    }
+
     const parsedBrief = parseWorkArtifactL2Envelope(reviewArtifact.l2Detail)
     const findings =
       isReviewBriefEnvelope(parsedBrief) && parsedBrief.findings.length > 0
@@ -4621,6 +5004,10 @@ export class WorkLifecycleReactor {
           : reviewArtifact.l1Summary
 
     const targetSessionId = await this.selectExecutionSessionForRework(kernel, work)
+    if (this.drainPaused) {
+      this.markDeferredReviewEvalForDrain(kernel, work)
+      return
+    }
     const canSendToExisting = Boolean(
       targetSessionId &&
         (this.options.hostRuntime?.sendSystemExecutionTurn || this.options.hostRuntime?.sendPrompt),
@@ -5005,12 +5392,20 @@ export class WorkLifecycleReactor {
     }
 
     const integrationQueue = this.getIntegrationQueue()
+    // Never finalize or release leases for an unmerged Work while host is draining (F1):
+    // leave it cleanly in `review` so post-restart R0 0-Token boot recovery lands it safely.
+    if (this.drainPaused || integrationQueue?.isDrainPaused()) {
+      return false
+    }
     if (integrationQueue) {
       const landed = await integrationQueue.enqueueLanding(kernel, work.id, {
         actor: hasPassingReview ? 'system:auto_pass' : 'system:fast_track',
         reason: hasPassingReview ? 'independent_review_approved' : 'planned_child_verified_fast_track',
         inPlaceMode: 'auto',
       })
+      if (landed.deferredForDrain) {
+        return false
+      }
       if (landed.integration.outcome !== 'passthrough') {
         if (
           landed.integration.outcome === 'landed' ||
@@ -5115,5 +5510,754 @@ export class WorkLifecycleReactor {
       }
     }
     return rolledUp
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot-Time Graded Self-Healing (R0–R3) & Crash-Loop Circuit Breaker
+  // -------------------------------------------------------------------------
+
+  private parseHostRestartRecoveryTrait(work: Work): WorkHostRestartRecoveryTrait | null {
+    const raw = work.traits.hostRestartRecovery
+    if (!raw || typeof raw !== 'object') return null
+    const rec = raw as Record<string, unknown>
+    const consecutiveRestarts =
+      typeof rec.consecutiveRestarts === 'number' &&
+      Number.isFinite(rec.consecutiveRestarts) &&
+      rec.consecutiveRestarts >= 0
+        ? Math.floor(rec.consecutiveRestarts)
+        : 0
+    const lastCrashAtMs =
+      typeof rec.lastCrashAtMs === 'number' && Number.isFinite(rec.lastCrashAtMs)
+        ? rec.lastCrashAtMs
+        : 0
+    const lastRecoveryAtMs =
+      typeof rec.lastRecoveryAtMs === 'number' && Number.isFinite(rec.lastRecoveryAtMs)
+        ? rec.lastRecoveryAtMs
+        : 0
+    const lastCause = rec.lastCause === 'planned_drain' ? 'planned_drain' : 'crash'
+    return {
+      consecutiveRestarts,
+      lastCrashAtMs,
+      lastRecoveryAtMs,
+      lastCause,
+      ...(rec.circuitTripped === true ? { circuitTripped: true } : {}),
+    }
+  }
+
+  private resetHostRestartCrashCounterIfNeeded(
+    kernel: WorkKernel,
+    work: Work,
+    actor: string,
+  ): Work {
+    const trait = this.parseHostRestartRecoveryTrait(work)
+    if (!trait || (trait.consecutiveRestarts === 0 && !trait.circuitTripped)) {
+      return work
+    }
+    try {
+      return kernel.updateWork(work.id, {
+        mergeTraits: {
+          hostRestartRecovery: {
+            ...trait,
+            consecutiveRestarts: 0,
+            circuitTripped: false,
+          },
+        },
+        actor,
+      })
+    } catch {
+      return work
+    }
+  }
+
+  private async captureRecoveryWorkspaceDirtySummary(
+    kernel: WorkKernel,
+    work: Work,
+    primaryRun: Run | null,
+  ): Promise<string | undefined> {
+    const activeLease =
+      (primaryRun?.leaseId ? kernel.getLease(primaryRun.leaseId) : null) ??
+      kernel.findActiveWriteLeaseForWork(work.id) ??
+      kernel.listLeases({ workId: work.id, status: 'active', limit: 4 })[0] ??
+      null
+    const mount = work.workspaceMountId ? kernel.repo.getMount(work.workspaceMountId) : null
+    const checkoutPath =
+      (activeLease?.checkoutPath && activeLease.checkoutPath.trim().length > 0
+        ? activeLease.checkoutPath.trim()
+        : null) ??
+      (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0
+        ? mount.rootPath.trim()
+        : null)
+    if (!checkoutPath) return undefined
+
+    if (typeof this.options.captureWorkspaceDirtySummary === 'function') {
+      try {
+        return await this.options.captureWorkspaceDirtySummary(work, checkoutPath)
+      } catch {
+        return undefined
+      }
+    }
+
+    if (!isInitializedGitCheckout(checkoutPath)) {
+      return undefined
+    }
+
+    try {
+      const files = await Promise.race([
+        listGitCheckoutModifiedFiles(checkoutPath),
+        new Promise<readonly string[]>((resolveTimeout) => {
+          const t = setTimeout(() => resolveTimeout([]), 2_000)
+          t.unref?.()
+        }),
+      ])
+      if (files.length === 0) return 'Working tree clean (no modified/untracked files).'
+      const scoped =
+        work.status === 'shaping'
+          ? files.filter(
+              (f) => f.startsWith('.metis/plans/') || f.startsWith('docs/'),
+            )
+          : files
+      const chosen = scoped.length > 0 ? scoped : files
+      const shown = chosen.slice(0, 25)
+      const suffix =
+        chosen.length > shown.length ? `\n... (+${chosen.length - shown.length} more files)` : ''
+      return `${shown.join('\n')}${suffix}`
+    } catch {
+      return undefined
+    }
+  }
+
+  private async resolveRecoverableSessionId(
+    kernel: WorkKernel,
+    work: Work,
+    candidates: readonly BootRecoveryCandidate[],
+    delegations: readonly BootRecoveryDelegationOutcome[],
+    liveSessionById: ReadonlyMap<string, HostSessionSummary>,
+  ): Promise<string | null> {
+    const isUsable = async (sid: string | null | undefined): Promise<boolean> => {
+      if (!sid) return false
+      const cached = liveSessionById.get(sid)
+      if (cached) return !cached.archived
+      const inspected = await this.inspectSessionSummary(sid)
+      return Boolean(inspected && !inspected.archived)
+    }
+
+    for (const candidate of candidates) {
+      if (candidate.executorKind === 'session' && (await isUsable(candidate.boundSessionId))) {
+        return candidate.boundSessionId!
+      }
+    }
+    for (const child of delegations) {
+      if (await isUsable(child.parentSessionId)) {
+        return child.parentSessionId!
+      }
+    }
+
+    const subs = kernel.listSubscriptions({
+      workId: work.id,
+      channelId: METIS_SESSION_CHANNEL_ID,
+      activeOnly: true,
+    })
+    const boundSids = subs.map((s) => s.threadKey.trim()).filter((sid) => sid.length > 0)
+    if (boundSids.length > 0 && typeof this.options.resolvePrimarySessionId === 'function') {
+      const primary = this.options.resolvePrimarySessionId(
+        boundSids,
+        liveSessionById,
+        liveSessionById,
+      )
+      if (await isUsable(primary)) return primary!
+    }
+    for (const sid of boundSids) {
+      if (await isUsable(sid)) return sid
+    }
+    return null
+  }
+
+  /**
+   * Execute R0–R3 graded boot self-healing after server startup:
+   * - R0: 0-Token re-enqueue of approved `review` works into `WorkIntegrationQueue`
+   * - R1: Zero-write-risk auto-relaunch of interrupted independent `reviewer` audits & read-only `explorer` works
+   * - R2: Original-session forensic reconciliation resume for `active` (`orchestrator`),
+   *       actively-running `shaping` (`planner`, with Beat 1 guard), and idle parents whose
+   *       async `delegation:*` children were interrupted
+   * - R3: Crash-loop circuit breaker (>= 2 consecutive crashes within 10 min -> `awaiting_human`),
+   *       while `planned_drain` NEVER increments crash counters (Invariant I3)
+   */
+  async executeBootRecovery(
+    kernel: WorkKernel,
+    input: {
+      readonly candidates: readonly BootRecoveryCandidate[]
+      readonly delegationOutcomes: readonly BootRecoveryDelegationOutcome[]
+    },
+  ): Promise<BootRecoveryResult> {
+    this.reloadPersistedRuntimeState()
+
+    let reconciledRuns = input.delegationOutcomes.length
+    let recoveredWorks = 0
+    let circuitBrokenWorks = 0
+    let r0Enqueued = 0
+    let r1Relaunched = 0
+    let r2Resumed = 0
+
+    if (this.disposed) {
+      return {
+        reconciledRuns,
+        recoveredWorks,
+        circuitBrokenWorks,
+        r0Enqueued,
+        r1Relaunched,
+        r2Resumed,
+      }
+    }
+
+    const candidatesByWorkId = new Map<WorkId, BootRecoveryCandidate[]>()
+    for (const candidate of input.candidates) {
+      const list = candidatesByWorkId.get(candidate.workId) ?? []
+      list.push(candidate)
+      candidatesByWorkId.set(candidate.workId, list)
+    }
+
+    const delegationsByWorkId = new Map<WorkId, BootRecoveryDelegationOutcome[]>()
+    for (const outcome of input.delegationOutcomes) {
+      if (!outcome.workId) continue
+      const list = delegationsByWorkId.get(outcome.workId) ?? []
+      list.push(outcome)
+      delegationsByWorkId.set(outcome.workId, list)
+    }
+
+    const liveSessionById = new Map<string, HostSessionSummary>()
+    if (typeof this.options.hostRuntime?.listSessions === 'function') {
+      const listed = await this.options.hostRuntime
+        .listSessions()
+        .catch(() => ({ sessions: [] as readonly HostSessionSummary[] }))
+      for (const s of listed.sessions ?? []) {
+        liveSessionById.set(s.sessionId, s)
+      }
+    }
+
+    // Step 1 (R0 + F20 drain-deferred review/rework handoff):
+    // 0-Token landing queue recovery for approved `review` works without awaiting_landing,
+    // plus resuming `evaluateWorkInReview()` for short turns that completed `active -> review`
+    // or `review(changes_requested)` during the 25s drain window.
+    const reviewWorks = kernel.listWorks({ statuses: ['review'], limit: 200 })
+    const r0HandledWorkIds = new Set<WorkId>()
+    for (const reviewWork of reviewWorks) {
+      if (this.disposed) break
+      if (parseWorkAwaitingLandingTrait(reviewWork.traits.awaitingLanding) !== null) {
+        continue
+      }
+      const hasLiveRunningRun = kernel
+        .listRuns({ workId: reviewWork.id, statuses: ['running'], limit: 10 })
+        .some(
+          (r) =>
+            !candidatesByWorkId.get(reviewWork.id)?.some((c) => c.run.id === r.id) &&
+            !r.executorId.startsWith('delegation:'),
+        )
+      if (hasLiveRunningRun) continue
+
+      const landedOrEnqueued = await this.tryFastTrackAndParentRollup(kernel, reviewWork.id).catch(
+        () => false,
+      )
+      if (landedOrEnqueued) {
+        this.clearDeferredReviewEvalForDrain(kernel, reviewWork, 'system:boot_recovery')
+        r0Enqueued += 1
+        recoveredWorks += 1
+        r0HandledWorkIds.add(reviewWork.id)
+        continue
+      }
+
+      // F20: Resume drain-deferred review/rework evaluation ONLY for works without interrupted
+      // candidates/delegations (preserving R3 crash-loop breaker for crashed audits).
+      if (
+        candidatesByWorkId.has(reviewWork.id) ||
+        delegationsByWorkId.has(reviewWork.id) ||
+        reviewWork.traits.integrationConflict != null ||
+        reviewWork.autonomy === 'off'
+      ) {
+        continue
+      }
+      const restartTrait = this.parseHostRestartRecoveryTrait(reviewWork)
+      if (restartTrait?.circuitTripped === true) {
+        continue
+      }
+
+      const hasExplicitDeferredFlag = reviewWork.traits.deferredReviewEvalForDrain === true
+      let hasUnreviewedReadyExec = false
+      if (!hasExplicitDeferredFlag && this.autoReviewEnabled && this.options.hostRuntime) {
+        const latestExec =
+          kernel
+            .listRuns({ workId: reviewWork.id, kind: 'execute', limit: 20 })
+            .find((r) => !r.executorId.startsWith('delegation:')) ??
+          (reviewWork.traits.researchOnly === true
+            ? kernel
+                .listRuns({ workId: reviewWork.id, kind: 'ask', limit: 20 })
+                .find((r) => !r.executorId.startsWith('delegation:'))
+            : undefined) ??
+          null
+        if (
+          latestExec &&
+          latestExec.status === 'completed' &&
+          latestExec.stopReason === 'ready_for_review'
+        ) {
+          const workerSessionId = resolveWorkerSessionIdForRun(latestExec)
+          const snapshotKey = this.computeReviewSnapshotKey(kernel, reviewWork.id, latestExec.id)
+          const freshReviews = kernel.listArtifacts({
+            workId: reviewWork.id,
+            kinds: ['review'],
+            freshness: 'fresh',
+            limit: 20,
+          })
+          const hasMatchingReview = Boolean(
+            freshReviews.find((art) =>
+              isValidIndependentMachineReview(art, {
+                resolvedExecRunId: latestExec.id,
+                workerSessionId,
+                snapshotKey,
+                resolveRoleArchetype: (rid) => this.resolveRoleArchetype(rid),
+              }),
+            ) ?? this.findCarriedOverApprovedReview(kernel, reviewWork, freshReviews, workerSessionId),
+          )
+          const hasAuditAfterExec = kernel
+            .listRuns({ workId: reviewWork.id, kind: 'audit', limit: 10 })
+            .some((audit) => audit.startedAt >= (latestExec.endedAt ?? latestExec.startedAt))
+          hasUnreviewedReadyExec = !hasMatchingReview && !hasAuditAfterExec
+        }
+      }
+
+      if (hasExplicitDeferredFlag || hasUnreviewedReadyExec) {
+        if (hasExplicitDeferredFlag) {
+          this.clearDeferredReviewEvalForDrain(kernel, reviewWork, 'system:boot_recovery')
+        }
+        const beforeRunCount = kernel.listRuns({ workId: reviewWork.id, limit: 50 }).length
+        const beforeStatus = kernel.getWork(reviewWork.id)?.status
+        await this.evaluateWorkInReview(kernel, reviewWork.id).catch(() => {})
+        const afterRunCount = kernel.listRuns({ workId: reviewWork.id, limit: 50 }).length
+        const afterStatus = kernel.getWork(reviewWork.id)?.status
+        if (afterRunCount > beforeRunCount || afterStatus !== beforeStatus) {
+          r1Relaunched += 1
+          recoveredWorks += 1
+          r0HandledWorkIds.add(reviewWork.id)
+        }
+      }
+    }
+
+    // Step 2–4: Process all Works that have interrupted main runs or interrupted delegation children.
+    const affectedWorkIds = new Set<WorkId>([
+      ...candidatesByWorkId.keys(),
+      ...delegationsByWorkId.keys(),
+    ])
+
+    const nowMs = this.clock.nowMs()
+
+    for (const workId of affectedWorkIds) {
+      if (this.disposed) break
+      const workCandidates = candidatesByWorkId.get(workId) ?? []
+      const workDelegations = delegationsByWorkId.get(workId) ?? []
+
+      const closeCandidateRuns = (
+        status: 'failed' | 'rotated',
+        stopReason: WorkStopReason,
+        summary: string,
+      ): void => {
+        for (const candidate of workCandidates) {
+          if (this.options.isRunProtected?.(candidate.run.id)) continue
+          this.auditMetaByRunId.delete(candidate.run.id)
+          const fresh = kernel.getRun(candidate.run.id)
+          if (!fresh || (fresh.status !== 'running' && fresh.status !== 'parked')) {
+            continue
+          }
+          let updated = false
+          kernel.store.transaction(() => {
+            if (this.options.isRunProtected?.(candidate.run.id)) return
+            const locked = kernel.getRun(candidate.run.id)
+            if (!locked || (locked.status !== 'running' && locked.status !== 'parked')) return
+            kernel.updateRun(candidate.run.id, {
+              status,
+              stopReason,
+              summary,
+            })
+            kernel.appendEvent({
+              workId: candidate.workId,
+              runId: candidate.run.id,
+              actor: 'system:boot_recovery',
+              type: 'run.reconciled',
+              payload: {
+                reason: stopReason,
+                cause: candidate.cause,
+                previousExecutorId: candidate.run.executorId,
+              },
+            })
+            updated = true
+          })
+          if (!updated) continue
+          reconciledRuns += 1
+          this.options.eventBus.publish({
+            kind: 'run_updated',
+            workId: candidate.workId,
+            runId: candidate.run.id,
+            payload: { status, stopReason },
+          })
+        }
+      }
+
+      const work = kernel.getWork(workId)
+      if (!work || isTerminalWorkStatus(work.status) || r0HandledWorkIds.has(workId)) {
+        closeCandidateRuns('failed', 'host_restart_interrupted', 'host_restart_interrupted')
+        continue
+      }
+
+      const hasCrash =
+        workCandidates.some((c) => c.cause === 'crash') ||
+        workDelegations.some((d) => d.cause === 'crash')
+      const cause: 'planned_drain' | 'crash' = hasCrash ? 'crash' : 'planned_drain'
+      const closedStatus: 'failed' | 'rotated' =
+        cause === 'planned_drain' ? 'rotated' : 'failed'
+      const closedStopReason: WorkStopReason =
+        cause === 'planned_drain' ? 'host_draining_parked' : 'host_restart_interrupted'
+
+      const primaryCandidate =
+        workCandidates.find((c) => c.executorKind === 'session') ??
+        workCandidates.find((c) => c.executorKind === 'audit') ??
+        workCandidates[0] ??
+        null
+
+      if (
+        (work.status !== 'review' && work.status !== 'active' && work.status !== 'shaping') ||
+        (workDelegations.length === 0 &&
+          workCandidates.length > 0 &&
+          workCandidates.every((c) => c.executorKind === 'other'))
+      ) {
+        closeCandidateRuns(closedStatus, closedStopReason, closedStopReason)
+        continue
+      }
+
+      // Crash-loop circuit breaker (Invariant I3: planned_drain NEVER increments consecutiveRestarts).
+      const prevTrait = this.parseHostRestartRecoveryTrait(work)
+      let crashAttempt = prevTrait?.consecutiveRestarts ?? 0
+      let circuitTripped = false
+      if (cause === 'crash') {
+        const withinWindow =
+          prevTrait !== null &&
+          prevTrait.lastCrashAtMs > 0 &&
+          nowMs - prevTrait.lastCrashAtMs <= CRASH_RECOVERY_WINDOW_MS
+        crashAttempt = withinWindow ? prevTrait.consecutiveRestarts + 1 : 1
+        circuitTripped = crashAttempt >= MAX_CONSECUTIVE_CRASH_RECOVERIES
+        kernel.updateWork(work.id, {
+          mergeTraits: {
+            hostRestartRecovery: {
+              consecutiveRestarts: crashAttempt,
+              lastCrashAtMs: nowMs,
+              lastRecoveryAtMs: nowMs,
+              lastCause: 'crash',
+              circuitTripped,
+            } satisfies WorkHostRestartRecoveryTrait,
+          },
+          actor: 'system:boot_recovery',
+        })
+      } else {
+        kernel.updateWork(work.id, {
+          mergeTraits: {
+            hostRestartRecovery: {
+              consecutiveRestarts: prevTrait?.consecutiveRestarts ?? 0,
+              lastCrashAtMs: prevTrait?.lastCrashAtMs ?? 0,
+              lastRecoveryAtMs: nowMs,
+              lastCause: 'planned_drain',
+              circuitTripped: false,
+            } satisfies WorkHostRestartRecoveryTrait,
+          },
+          actor: 'system:boot_recovery',
+        })
+      }
+
+      if (circuitTripped) {
+        closeCandidateRuns(
+          'failed',
+          'host_restart_interrupted',
+          'Crash-loop circuit breaker tripped (>= 2 consecutive crashes within 10 min)',
+        )
+        const primarySessionId = await this.resolveRecoverableSessionId(
+          kernel,
+          work,
+          workCandidates,
+          workDelegations,
+          liveSessionById,
+        )
+        const policyBinding = primarySessionId
+          ? this.options.sessionPolicyRegistry?.getSessionBinding(primarySessionId)
+          : undefined
+        const summary =
+          '该事项在 10 分钟内连续遭遇宿主异常重启，已自动暂停防死循环，请核实后手动继续'
+        const live: WorkLiveExecutionDto = {
+          state: 'awaiting_human',
+          runId: primaryCandidate?.run.id ?? null,
+          sessionId: primarySessionId,
+          roleId: policyBinding?.roleId ?? null,
+          stage: work.status,
+          stopReason: 'host_restart_interrupted',
+          summary,
+          updatedAt: this.clock.nowIso(),
+        }
+        this.setLiveExecution(work.id, live)
+        const latestWork = kernel.getWork(work.id) ?? work
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: latestWork.id,
+          projectKey: latestWork.projectKey,
+          work: latestWork,
+          payload: {
+            reason: 'host_restart_circuit_breaker',
+            stopReason: 'host_restart_interrupted',
+            liveExecution: live,
+          },
+        })
+        this.options.eventBus.publish({
+          kind: 'decision_queue_updated',
+          workId: latestWork.id,
+          projectKey: latestWork.projectKey,
+          payload: {
+            reason: 'host_restart_circuit_breaker',
+            consecutiveRestarts: crashAttempt,
+          },
+        })
+        if (primarySessionId) {
+          await Promise.resolve(
+            this.options.hostRuntime?.resumeSessionQueueAfterRecovery?.(primarySessionId, false),
+          ).catch(() => {})
+        }
+        circuitBrokenWorks += 1
+        continue
+      }
+
+      // R1: `review` stage with interrupted independent reviewer audit -> relaunch read-only reviewer.
+      if (work.status === 'review') {
+        closeCandidateRuns(
+          closedStatus,
+          closedStopReason,
+          `boot_recovery_relaunch_review:${cause}`,
+        )
+        const hasAuditCandidate = workCandidates.some(
+          (c) => c.executorKind === 'audit' || c.run.kind === 'audit',
+        )
+        if (hasAuditCandidate && this.autoReviewEnabled && this.options.hostRuntime) {
+          const latestExecRun =
+            kernel
+              .listRuns({ workId: work.id, kind: 'execute', limit: 10 })
+              .find((r) => !r.executorId.startsWith('delegation:')) ?? null
+          const snapshotKey = this.computeReviewSnapshotKey(
+            kernel,
+            work.id,
+            latestExecRun?.id ?? null,
+          )
+          const launched = await this.launchIndependentReviewerAudit(
+            kernel,
+            work,
+            latestExecRun?.id ?? null,
+            snapshotKey,
+          ).catch(() => false)
+          if (launched) {
+            r1Relaunched += 1
+            recoveredWorks += 1
+          }
+        }
+        continue
+      }
+
+      // R1 (read-only explorer) & R2 (`active` orchestrator / `shaping` running planner / async delegation parent).
+      closeCandidateRuns(closedStatus, closedStopReason, `boot_recovery:${cause}`)
+
+      const primarySessionId = await this.resolveRecoverableSessionId(
+        kernel,
+        work,
+        workCandidates,
+        workDelegations,
+        liveSessionById,
+      )
+      const policyBinding = primarySessionId
+        ? this.options.sessionPolicyRegistry?.getSessionBinding(primarySessionId)
+        : undefined
+      const roleId = policyBinding?.roleId ?? (work.status === 'shaping' ? 'planner' : 'orchestrator')
+      const archetype = this.resolveRoleArchetype(roleId)
+      const isReadOnlyExplorer =
+        archetype === 'explorer' || work.traits.researchOnly === true
+
+      const workspaceDirtySummary = await this.captureRecoveryWorkspaceDirtySummary(
+        kernel,
+        work,
+        primaryCandidate?.run ?? null,
+      )
+      const subagentOutcomes: SessionWorkRestartRecoverySubagentOutcome[] = workDelegations.map(
+        (d) => ({
+          childSessionId: d.childSessionId,
+          roleId: d.roleId,
+          ...(d.title ? { title: d.title } : {}),
+          status: d.status,
+          ...(d.excerpt ? { excerpt: d.excerpt } : {}),
+        }),
+      )
+
+      if (
+        primarySessionId &&
+        typeof this.options.hostRuntime?.sendSystemExecutionTurn === 'function'
+      ) {
+        const leaseId =
+          primaryCandidate?.run.leaseId ??
+          kernel.findActiveWriteLeaseForWork(work.id)?.id ??
+          null
+        const recoveryRun = kernel.store.transaction(() => {
+          const started = kernel.startRun({
+            workId: work.id,
+            kind: primaryCandidate?.run.kind ?? (isReadOnlyExplorer ? 'ask' : 'execute'),
+            executorId: `session:${primarySessionId}`,
+            status: 'running',
+            leaseId: leaseId as never,
+            stage: work.status,
+            summary: `host_restart_recovery:${cause}`,
+          })
+          kernel.bindSessionToWork(primarySessionId, work.id, {
+            runId: started.id,
+            mode: isReadOnlyExplorer ? 'ask_only' : 'direct',
+            actor: 'system:boot_recovery',
+          })
+          return started
+        })
+        this.recoveryRunIds.add(recoveryRun.id)
+        this.options.onRecoveryRunStarted?.(recoveryRun.id)
+
+        try {
+          await this.options.hostRuntime.sendSystemExecutionTurn(primarySessionId, {
+            kind: 'host_restart_recovery',
+            workId: work.id,
+            noticeLabel: cause === 'planned_drain' ? '重启续跑' : '崩溃自愈',
+            noticeDetail:
+              cause === 'planned_drain'
+                ? '宿主优雅重启后自动续跑原会话'
+                : '宿主异常重启后自动对账续跑原会话',
+            restartRecovery: {
+              cause,
+              interruptedStage: work.status,
+              previousRunId:
+                primaryCandidate?.run.id ?? workDelegations[0]?.runId ?? recoveryRun.id,
+              attempt: cause === 'crash' ? Math.max(1, crashAttempt) : 1,
+              maxAttempts: MAX_CONSECUTIVE_CRASH_RECOVERIES,
+              ...(workspaceDirtySummary ? { workspaceDirtySummary } : {}),
+              ...(subagentOutcomes.length > 0 ? { subagentOutcomes } : {}),
+              ...(work.status === 'shaping' ? { preserveShapingBeat1Guard: true } : {}),
+            },
+          })
+
+          const liveState: WorkLiveExecutionState =
+            work.status === 'shaping' ? 'discussing' : 'running'
+          const live: WorkLiveExecutionDto = {
+            state: liveState,
+            runId: recoveryRun.id,
+            sessionId: primarySessionId,
+            roleId,
+            stage: work.status,
+            stopReason: null,
+            summary:
+              cause === 'planned_drain'
+                ? '宿主优雅重启后已自动续跑'
+                : '宿主重启后已自动恢复对账执行',
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(work.id, live)
+          this.options.eventBus.publish({
+            kind: 'run_updated',
+            workId: work.id,
+            runId: recoveryRun.id,
+            sessionId: primarySessionId,
+            projectKey: work.projectKey,
+            payload: { status: 'running', reason: 'host_restart_recovery', liveExecution: live },
+          })
+          this.options.eventBus.publish({
+            kind: 'work_upserted',
+            workId: work.id,
+            runId: recoveryRun.id,
+            sessionId: primarySessionId,
+            projectKey: work.projectKey,
+            work: kernel.getWork(work.id) ?? work,
+            payload: { reason: 'host_restart_recovery', liveExecution: live },
+          })
+          if (isReadOnlyExplorer) {
+            r1Relaunched += 1
+          } else {
+            r2Resumed += 1
+          }
+          recoveredWorks += 1
+        } catch (err) {
+          this.recoveryRunIds.delete(recoveryRun.id)
+          this.options.onRecoveryRunSettled?.(recoveryRun.id)
+          const errMsg = err instanceof Error ? err.message : String(err)
+          kernel.updateRun(recoveryRun.id, {
+            status: 'failed',
+            stopReason: 'host_restart_interrupted',
+            summary: `host_restart_recovery_failed: ${errMsg.slice(0, 200)}`,
+          })
+          await Promise.resolve(
+            this.options.hostRuntime?.resumeSessionQueueAfterRecovery?.(primarySessionId, false),
+          ).catch(() => {})
+          const live: WorkLiveExecutionDto = {
+            state: 'awaiting_human',
+            runId: recoveryRun.id,
+            sessionId: primarySessionId,
+            roleId,
+            stage: work.status,
+            stopReason: 'host_restart_interrupted',
+            summary: `自动续跑失败：${errMsg.slice(0, 160)}`,
+            updatedAt: this.clock.nowIso(),
+          }
+          this.setLiveExecution(work.id, live)
+          this.options.eventBus.publish({
+            kind: 'decision_queue_updated',
+            workId: work.id,
+            projectKey: work.projectKey,
+            payload: { reason: 'host_restart_recovery_failed' },
+          })
+        }
+      } else if (work.status === 'active') {
+        const rolled = kernel.transitionWork(work.id, 'ready', {
+          reason: closedStopReason,
+          actor: 'system:boot_recovery',
+        }).work
+        this.options.eventBus.publish({
+          kind: 'work_upserted',
+          workId: rolled.id,
+          projectKey: rolled.projectKey,
+          work: rolled,
+          payload: { reason: closedStopReason },
+        })
+        if (
+          rolled.autonomy === 'auto' &&
+          !this.autopilotPaused &&
+          !this.drainPaused &&
+          this.options.hostRuntime
+        ) {
+          try {
+            await this.options.dispatchWorkForAutopilot(rolled)
+            if (isReadOnlyExplorer) {
+              r1Relaunched += 1
+            } else {
+              r2Resumed += 1
+            }
+            recoveredWorks += 1
+          } catch {
+            // Left safely in `ready` for manual or next frontier dispatch.
+          }
+        }
+      }
+    }
+
+    // Step 5: Wake up Autopilot frontier scheduling if user has not paused Autopilot.
+    if (!this.autopilotPaused && !this.drainPaused && !this.disposed) {
+      this.scheduleFrontierTick(this.bootFrontierDelayMs)
+    }
+
+    return {
+      reconciledRuns,
+      recoveredWorks,
+      circuitBrokenWorks,
+      r0Enqueued,
+      r1Relaunched,
+      r2Resumed,
+    }
   }
 }

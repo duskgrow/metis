@@ -43,6 +43,13 @@ EnvironmentFile=-%h/.config/metis/hub.env
 # the second-line defense for external engine children or non-delegated hosts;
 # main-process OOM still exits with SIGKILL and triggers Restart=on-failure.
 OOMPolicy=continue
+# Send SIGTERM only to metis-server (MainPID) so active ACP child engines can
+# finish short turns during the drain window; SIGKILL sweeps the whole cgroup
+# if shutdown exceeds TimeoutStopSec.
+KillMode=mixed
+TimeoutStopSec=45s
+# Optional graceful drain window before parking long-running tasks (ms, default 25000):
+# Environment=METIS_DRAIN_TIMEOUT_MS=25000
 Restart=on-failure
 RestartSec=5
 

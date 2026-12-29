@@ -253,6 +253,35 @@ export const WORK_LIVE_EXECUTION_LABEL: Readonly<
   failed: "执行失败",
 };
 
+export function formatWorkStopReasonLabel(
+  reason: string | null | undefined,
+): string | null {
+  switch (reason) {
+    case "host_draining_parked":
+      return "服务重启已挂起";
+    case "host_restart_interrupted":
+      return "重启中断待继续";
+    case "user_paused":
+      return "人工已暂停";
+    case "needs_input":
+      return "等待补充输入";
+    case "waiting_approval":
+      return "等待人工审批";
+    case "awaiting_landing":
+      return "待主工作区落盘";
+    case "merge_conflict":
+      return "合入冲突";
+    case "stalled":
+      return "执行停滞";
+    case "quota_exceeded":
+      return "额度耗尽";
+    case "blocked_external":
+      return "外部阻塞";
+    default:
+      return null;
+  }
+}
+
 /** Binary media preview byte budget aligned with backend `MAX_BINARY_ARTIFACT_READ_BYTES`. */
 export const MEDIA_ARTIFACT_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
 

@@ -429,6 +429,12 @@ export interface EnqueueWorkLandingResult {
   readonly work: Work
   readonly unlockedWorks: readonly Work[]
   readonly eventSeq: number
+  /**
+   * True when the host entered graceful drain before this landing could start.
+   * Callers MUST NOT treat this as a non-Git `passthrough` no-op (never mark unmerged
+   * Git works `done` or release leases; leave in `review` for R0 boot recovery).
+   */
+  readonly deferredForDrain?: boolean
 }
 
 function isInitializedGitDirectory(dirPath: string): boolean {
@@ -494,6 +500,9 @@ export class WorkIntegrationQueue {
   private readonly maxInPlaceAttributionAttempts: number
   private readonly mountChains = new Map<string, Promise<unknown>>()
   private readonly recentLandedByMount = new Map<string, string>()
+  private drainPaused = false
+  private activeCount = 0
+  private readonly idleWaiters = new Set<() => void>()
 
   constructor(options: WorkIntegrationQueueOptions) {
     this.options = options
@@ -508,9 +517,72 @@ export class WorkIntegrationQueue {
     )
   }
 
-  private runSerialized<T>(mountKey: string, task: () => Promise<T>): Promise<T> {
+  /** Freeze new landing operations during planned host drain while allowing in-flight Git ops to finish. */
+  pauseNewDequeues(): void {
+    this.drainPaused = true
+  }
+
+  isDrainPaused(): boolean {
+    return this.drainPaused
+  }
+
+  getActiveCount(): number {
+    return this.activeCount
+  }
+
+  async waitForIdle(timeoutMs: number): Promise<boolean> {
+    if (this.activeCount === 0) return true
+    if (timeoutMs <= 0) return false
+    return await new Promise<boolean>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onIdle = (): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        this.idleWaiters.delete(onIdle)
+        resolve(true)
+      }
+      this.idleWaiters.add(onIdle)
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        this.idleWaiters.delete(onIdle)
+        resolve(this.activeCount === 0)
+      }, Math.max(1, Math.trunc(timeoutMs)))
+      timer.unref?.()
+    })
+  }
+
+  private notifyIdleWaitersIfDrained(): void {
+    if (this.activeCount !== 0 || this.idleWaiters.size === 0) return
+    for (const waiter of [...this.idleWaiters]) {
+      try {
+        waiter()
+      } catch {
+        // Ignore waiter errors.
+      }
+    }
+  }
+
+  private runSerialized<T>(
+    mountKey: string,
+    task: () => Promise<T>,
+    onPausedBeforeStart?: () => T,
+  ): Promise<T> {
     const prev = this.mountChains.get(mountKey) ?? Promise.resolve()
-    const next = prev.catch(() => {}).then(task)
+    const next = prev.catch(() => {}).then(async () => {
+      if (this.drainPaused && onPausedBeforeStart) {
+        return onPausedBeforeStart()
+      }
+      this.activeCount += 1
+      try {
+        return await task()
+      } finally {
+        this.activeCount = Math.max(0, this.activeCount - 1)
+        this.notifyIdleWaitersIfDrained()
+      }
+    })
     const tracked = next
       .catch(() => {})
       .finally(() => {
@@ -532,6 +604,15 @@ export class WorkIntegrationQueue {
     opts: EnqueueWorkLandingOptions = {},
   ): Promise<EnqueueWorkLandingResult> {
     const initialWork = kernel.requireWork(workId)
+    if (this.drainPaused) {
+      return {
+        integration: { outcome: 'passthrough' },
+        work: initialWork,
+        unlockedWorks: [],
+        eventSeq: 0,
+        deferredForDrain: true,
+      }
+    }
     const mount = initialWork.workspaceMountId
       ? kernel.repo.getMount(initialWork.workspaceMountId)
       : null
@@ -567,8 +648,16 @@ export class WorkIntegrationQueue {
       }
 
       const mountKey = mount.id
-      return this.runSerialized(mountKey, () =>
-        this.executeSerializedLanding(kernel, workId, mount.id, mount.rootPath, opts),
+      return this.runSerialized(
+        mountKey,
+        () => this.executeSerializedLanding(kernel, workId, mount.id, mount.rootPath, opts),
+        () => ({
+          integration: { outcome: 'passthrough' },
+          work: kernel.getWork(workId) ?? initialWork,
+          unlockedWorks: [],
+          eventSeq: 0,
+          deferredForDrain: true,
+        }),
       )
     }
 
@@ -612,8 +701,16 @@ export class WorkIntegrationQueue {
           eventSeq: 0,
         }
       }
-      return this.runSerialized(mount.id, () =>
-        this.executeSerializedInPlaceLanding(kernel, workId, mount.id, checkoutPath, opts),
+      return this.runSerialized(
+        mount.id,
+        () => this.executeSerializedInPlaceLanding(kernel, workId, mount.id, checkoutPath, opts),
+        () => ({
+          integration: { outcome: 'passthrough' },
+          work: kernel.getWork(workId) ?? initialWork,
+          unlockedWorks: [],
+          eventSeq: 0,
+          deferredForDrain: true,
+        }),
       )
     }
 

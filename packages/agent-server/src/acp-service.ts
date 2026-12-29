@@ -327,6 +327,7 @@ export type AcpServiceErrorCode =
   | 'UNSUPPORTED_TYPE'
   | 'UNSUPPORTED_OPERATION'
   | 'ARTIFACT_READ_FAILED'
+  | 'SERVER_DRAINING'
 
 export type AcpTrackedSessionState =
   | AcpSessionState
@@ -624,6 +625,8 @@ export interface AcpSessionSummary {
   readonly lastSeq: number
   readonly queuedCount?: number
   readonly queuedMessages?: readonly HostQueuedMessageItem[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: AcpSubagentMode
@@ -641,6 +644,15 @@ export interface AcpSessionSummary {
   readonly mcpServerNames?: readonly string[]
   readonly artifactCount?: number
   readonly artifacts?: readonly MetisSessionArtifact[]
+}
+
+export interface PersistedQueuedAcpPromptEntry {
+  readonly id: string
+  readonly previewText: string
+  readonly text?: string
+  readonly createdAt: number
+  readonly idempotencyKey?: string
+  readonly workId?: string
 }
 
 export interface PersistedAcpSessionFile {
@@ -699,6 +711,11 @@ export interface PersistedAcpSessionFile {
   readonly slimVersion?: 2
   /** Cached cold-session indicator for whether a user/delegated prompt has been recorded. */
   readonly hasPriorUserMessage?: boolean
+  readonly promptQueue?: readonly PersistedQueuedAcpPromptEntry[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
+  readonly interruptedByRestartAtMs?: number
+  readonly pendingRestartClosure?: boolean
   readonly nextSeq: number
   readonly events: readonly AcpSessionEventEnvelope[]
 }
@@ -1019,6 +1036,12 @@ interface TrackedSession {
   promptDispatchInFlight?: boolean
   activeLaunchAbort?: AbortController
   readonly promptQueue: QueuedAcpPromptEntry[]
+  queuePaused?: boolean
+  queuePausedReason?: 'host_restart' | 'recovery_failed'
+  wasInterruptedByRestart?: boolean
+  interruptedByRestartAtMs?: number
+  pendingRestartClosure?: boolean
+  pendingTranscriptRecoveryDigest?: boolean
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
   readonly pendingElicitations: Map<string, PendingElicitationEntry>
   readonly compactionSummaryBuffers: Map<string, string>
@@ -3515,9 +3538,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   >()
   private readonly detachedMcpTerminalTaskIds = new Map<string, Set<string>>()
   private readonly detachPolicyChangeListener?: () => void
+  private static readonly HOST_DRAIN_ABORT_REASON = 'host_drain'
   private persistedLoaded = false
   private persistedLoadPromise?: Promise<void>
   private disposed = false
+  private drainQueuesPaused = false
   private readonly dirtySessions = new Set<string>()
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly respawningSessions = new Map<string, Promise<void>>()
@@ -4476,7 +4501,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       subagentCanCancel: tracked.subagentCanCancel,
       pendingPermissionIds: Array.from(tracked.pendingPermissions.keys()),
       queuedCount: tracked.promptQueue.length,
-      queuedMessageIds: tracked.promptQueue.map((entry) => `${entry.id}:${entry.previewText}`),
+      queuedMessageIds: [
+        ...tracked.promptQueue.map((entry) => `${entry.id}:${entry.previewText}`),
+        ...(tracked.queuePaused
+          ? [`__paused:${tracked.queuePausedReason ?? 'host_restart'}`]
+          : []),
+      ],
       latestCursorId: tracked.latestCursorId,
       historyRevision: tracked.historyRevision,
       artifacts: tracked.artifacts,
@@ -4875,6 +4905,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (
         tracked.activePrompts > 0 ||
         tracked.state === 'running' ||
+        tracked.state === 'requires_action' ||
         tracked.state === 'waiting_permission' ||
         tracked.state === 'waiting_elicitation' ||
         liveSession?.running === true
@@ -6759,10 +6790,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return '[附件]'
   }
 
+  /**
+   * Freeze automatic promptQueue draining in memory during host graceful shutdown.
+   * Queued user prompts stay intact and remain persisted for post-restart recovery.
+   */
+  pauseQueuesForDrain(): void {
+    this.drainQueuesPaused = true
+  }
+
   private drainPromptQueueIfIdle(tracked: TrackedSession): boolean {
     if (
       this.disposed ||
+      this.drainQueuesPaused ||
       tracked.archived ||
+      tracked.queuePaused ||
       !this.trackedSessions.has(tracked.sessionId) ||
       tracked.promptDispatchInFlight ||
       tracked.activePrompts > 0 ||
@@ -6773,8 +6814,57 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       return false
     }
     const nextEntry = tracked.promptQueue.shift()!
+    this.scheduleSessionFlush(tracked.sessionId)
     this.launchPromptAsync(tracked, nextEntry.params, nextEntry.internalOpts, false)
     return true
+  }
+
+  /** Pause or unpause promptQueue auto-drain for a session (used by restart recovery). */
+  setPromptQueuePaused(
+    sessionId: string,
+    paused: boolean,
+    reason?: 'host_restart' | 'recovery_failed',
+  ): boolean {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return false
+    if (paused && tracked.promptQueue.length === 0) {
+      tracked.queuePaused = false
+      tracked.queuePausedReason = undefined
+      return false
+    }
+    tracked.queuePaused = paused
+    tracked.queuePausedReason = paused ? (reason ?? 'host_restart') : undefined
+    this.scheduleSessionFlush(sessionId)
+    this.eventBus.notify(sessionId)
+    this.notifyCatalogSessionState(tracked)
+    return true
+  }
+
+  /** Unpause a restart-paused promptQueue and immediately begin draining if idle. */
+  resumePromptQueueIfIdle(sessionId: string): boolean {
+    if (this.disposed || this.drainQueuesPaused) return false
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return false
+    const hadPaused = tracked.queuePaused === true
+    tracked.queuePaused = false
+    tracked.queuePausedReason = undefined
+    if (hadPaused || tracked.promptQueue.length > 0) {
+      this.scheduleSessionFlush(sessionId)
+      this.eventBus.notify(sessionId)
+      this.notifyCatalogSessionState(tracked)
+    }
+    return this.drainPromptQueueIfIdle(tracked)
+  }
+
+  /** Count non-archived sessions currently executing an in-flight turn or waiting on interaction. */
+  countActiveSessions(): number {
+    let active = 0
+    for (const tracked of this.trackedSessions.values()) {
+      if (!tracked.archived && this.isTrackedSessionBusy(tracked)) {
+        active += 1
+      }
+    }
+    return active
   }
 
   private launchPromptAsync(
@@ -6935,7 +7025,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     const isActivelyBusy = this.isTrackedSessionBusy(tracked)
+    const isExternalUserPrompt = !internalOpts?.promptOrigin || internalOpts.promptOrigin === 'user'
+    let unpausedQueue = false
+    if (isExternalUserPrompt && tracked.queuePaused) {
+      // Explicit new user prompt automatically unpauses any restart-paused queue (F16).
+      tracked.queuePaused = false
+      tracked.queuePausedReason = undefined
+      unpausedQueue = true
+      this.scheduleSessionFlush(params.sessionId)
+    }
+    const bypassPausedQueueForSystemRecovery =
+      !isActivelyBusy &&
+      tracked.queuePaused === true &&
+      internalOpts?.promptOrigin === 'system_execution'
     const shouldEnqueue =
+      !bypassPausedQueueForSystemRecovery &&
       internalOpts?.promptOrigin !== 'delegation_wakeup' &&
       (isActivelyBusy || tracked.promptQueue.length > 0)
     if (shouldEnqueue) {
@@ -6947,6 +7051,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (existing) {
           if (!isActivelyBusy) {
             this.drainPromptQueueIfIdle(tracked)
+          }
+          if (unpausedQueue) {
+            this.eventBus.notify(params.sessionId)
+            this.notifyCatalogSessionState(tracked)
           }
           return { accepted: true, queued: true, queueItemId: existing.id }
         }
@@ -6968,11 +7076,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       tracked.promptQueue.push(queuedEntry)
       tracked.lastActivityMs = createdAtMs
+      this.scheduleSessionFlush(params.sessionId)
       if (!isActivelyBusy) {
         // Recover any previously stranded queue head while preserving FIFO order.
         this.drainPromptQueueIfIdle(tracked)
       }
       this.eventBus.notify(params.sessionId)
+      this.notifyCatalogSessionState(tracked)
       return { accepted: true, queued: true, queueItemId: entryId }
     }
 
@@ -6996,16 +7106,45 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '当前引擎不支持运行中插话（Steer）',
       )
     }
+    if (params.action.kind === 'resume_queue') {
+      if (this.drainQueuesPaused) {
+        throw new AcpServiceError(
+          503,
+          'SERVER_DRAINING',
+          '服务正在重启排空中，请稍后继续发送排队消息',
+        )
+      }
+      tracked.queuePaused = false
+      tracked.queuePausedReason = undefined
+      this.drainPromptQueueIfIdle(tracked)
+      this.scheduleSessionFlush(params.sessionId)
+      this.eventBus.notify(params.sessionId)
+      this.notifyCatalogSessionState(tracked)
+      const queuedMessages = this.summarizePromptQueue(tracked)
+      return {
+        ok: true,
+        sessionId: params.sessionId,
+        queuedCount: queuedMessages.length,
+        queuedMessages,
+        queuePaused: false,
+      }
+    }
     const idx = tracked.promptQueue.findIndex((entry) => entry.id === params.itemId)
     if (params.action.kind === 'remove') {
       if (idx !== -1) {
         const [removed] = tracked.promptQueue.splice(idx, 1)
+        if (tracked.promptQueue.length === 0) {
+          tracked.queuePaused = false
+          tracked.queuePausedReason = undefined
+        }
         try {
           removed?.internalOpts?.onAsyncFailure?.()
         } catch {
           // Best-effort rollback hook.
         }
+        this.scheduleSessionFlush(params.sessionId)
         this.eventBus.notify(params.sessionId)
+        this.notifyCatalogSessionState(tracked)
       }
       const queuedMessages = this.summarizePromptQueue(tracked)
       return {
@@ -7014,6 +7153,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         removed: idx !== -1,
         queuedCount: queuedMessages.length,
         queuedMessages,
+        ...(tracked.queuePaused && queuedMessages.length > 0
+          ? {
+              queuePaused: true,
+              ...(tracked.queuePausedReason ? { queuePausedReason: tracked.queuePausedReason } : {}),
+            }
+          : { queuePaused: false }),
       }
     }
     if (params.action.kind === 'edit') {
@@ -7030,7 +7175,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           blocks: [{ type: 'text', text: nextText }],
           contentParts: undefined,
         }
+        this.scheduleSessionFlush(params.sessionId)
         this.eventBus.notify(params.sessionId)
+        this.notifyCatalogSessionState(tracked)
       }
       const queuedMessages = this.summarizePromptQueue(tracked)
       return {
@@ -7038,6 +7185,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         sessionId: params.sessionId,
         queuedCount: queuedMessages.length,
         queuedMessages,
+        ...(tracked.queuePaused && queuedMessages.length > 0
+          ? {
+              queuePaused: true,
+              ...(tracked.queuePausedReason ? { queuePausedReason: tracked.queuePausedReason } : {}),
+            }
+          : { queuePaused: false }),
       }
     }
     throw new AcpServiceError(400, 'INVALID_REQUEST', 'Unsupported queue action')
@@ -7149,6 +7302,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         userContentParts.some((part) => part.type !== 'text') ||
         userContentParts.length > 1
       const turnStartTs = this.now()
+      const preTurnEventCount = tracked.events.length
       if (internalOpts?.promptOrigin === 'delegation_wakeup') {
         this.appendTrackedEvent(
           tracked,
@@ -7229,6 +7383,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       const turnStartSeq = tracked.nextSeq
       tracked.state = 'running'
+      // Starting a new turn clears prior restart-interruption markers so a subsequent crash
+      // on this new turn will still close dangling tools and emit a fresh notice (F5).
+      tracked.interruptedByRestartAtMs = undefined
+      tracked.wasInterruptedByRestart = false
       this.notifyCatalogSessionState(tracked)
       this.appendTrackedEvent(
         tracked,
@@ -7246,6 +7404,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       let promptError: { readonly code: number; readonly message: string } | undefined
       const onAbort = (): void => {
         try {
+          if (params.signal?.reason === MetisAcpService.HOST_DRAIN_ABORT_REASON) {
+            // Triggered by host graceful drain: preserve promptQueue intact and never clear it.
+            if (tracked.promptQueue.length > 0) {
+              tracked.queuePaused = true
+              tracked.queuePausedReason = 'host_restart'
+            }
+            if (params.signal !== tracked.activeLaunchAbort?.signal) {
+              this.supervisor.cancelSession(params.sessionId)
+            }
+            return
+          }
+          if (params.signal === tracked.activeLaunchAbort?.signal) {
+            // cancelSession() already cleared/paused the queue and cancels the supervisor turn.
+            return
+          }
           this.cancelSession(params.sessionId)
         } catch {
           // Best-effort cancellation when caller signal aborts.
@@ -7256,6 +7429,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       let quotaErrorBypassTriggered = false
       try {
         const initialRolePreamble = tracked.pendingInitialRolePrompt
+        let transcriptRecoveryDigest: string | undefined
+        if (tracked.pendingTranscriptRecoveryDigest) {
+          const builtDigest = buildCompactTranscriptRecoveryDigest(
+            tracked.events.slice(0, preTurnEventCount),
+            6_144,
+          )
+          if (builtDigest.length > 0) {
+            transcriptRecoveryDigest = builtDigest
+          } else {
+            tracked.pendingTranscriptRecoveryDigest = false
+          }
+        }
         const executionContextWireText = internalOpts?.executionContextWireText?.trim()
         const wirePrefixText = internalOpts?.wirePrefixText?.trim()
         let wireBlocks: readonly AcpPromptBlock[] = blocks
@@ -7263,6 +7448,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (internalOpts?.promptOrigin === 'system_execution') {
           const sysParts: string[] = []
           if (initialRolePreamble) sysParts.push(initialRolePreamble)
+          if (transcriptRecoveryDigest) sysParts.push(transcriptRecoveryDigest)
           if (executionContextWireText) {
             sysParts.push(executionContextWireText)
           } else if (userText.trim()) {
@@ -7272,6 +7458,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         } else {
           const wirePrefixParts: string[] = []
           if (initialRolePreamble) wirePrefixParts.push(initialRolePreamble)
+          if (transcriptRecoveryDigest) wirePrefixParts.push(transcriptRecoveryDigest)
           if (executionContextWireText) wirePrefixParts.push(executionContextWireText)
           if (wirePrefixText) wirePrefixParts.push(wirePrefixText)
 
@@ -7333,6 +7520,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         )
         if (initialRolePreamble) {
           tracked.pendingInitialRolePrompt = undefined
+        }
+        if (transcriptRecoveryDigest) {
+          tracked.pendingTranscriptRecoveryDigest = false
         }
         promptStopReason = res.stopReason
         tracked.lastTelemetry = res.telemetry
@@ -7898,14 +8088,34 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return tracked.configOptions
   }
 
-  cancelSession(sessionId: string): void {
+  cancelSession(sessionId: string, opts?: { readonly preserveQueue?: boolean }): void {
     const tracked = this.trackedSessions.get(sessionId)
-    const clearedQueue = tracked ? this.clearPromptQueue(tracked) : false
-    if (clearedQueue) {
-      this.eventBus.notify(sessionId)
+    let clearedQueue = false
+    if (tracked) {
+      if (opts?.preserveQueue) {
+        if (tracked.promptQueue.length > 0) {
+          tracked.queuePaused = true
+          tracked.queuePausedReason = 'host_restart'
+        }
+        try {
+          this.flushSessionNow(tracked)
+        } catch {
+          // Best-effort flush before stopping active turn during drain.
+        }
+      } else {
+        clearedQueue = this.clearPromptQueue(tracked)
+        if (clearedQueue) {
+          this.scheduleSessionFlush(sessionId)
+          this.eventBus.notify(sessionId)
+          this.notifyCatalogSessionState(tracked)
+        }
+      }
     }
     const hadInFlightLaunch = Boolean(tracked?.promptDispatchInFlight)
-    tracked?.activeLaunchAbort?.abort()
+    const launchAbort = tracked?.activeLaunchAbort
+    if (launchAbort && !launchAbort.signal.aborted) {
+      launchAbort.abort(opts?.preserveQueue ? MetisAcpService.HOST_DRAIN_ABORT_REASON : 'user_cancel')
+    }
     if (tracked?.origin === 'subagent') {
       if (!tracked.subagentCanCancel) {
         throw new AcpServiceError(
@@ -7917,7 +8127,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     const cancelled = this.supervisor.cancelSession(sessionId)
     if (!cancelled) {
-      if (clearedQueue || hadInFlightLaunch) return
+      if (clearedQueue || hadInFlightLaunch || (opts?.preserveQueue && Boolean(tracked))) return
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
     }
   }
@@ -8872,6 +9082,22 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       clearTimeout(timer)
     }
     this.flushTimers.clear()
+    for (const [sessionId, tracked] of this.trackedSessions.entries()) {
+      const isBusyAtShutdown =
+        tracked.state === 'running' ||
+        tracked.state === 'requires_action' ||
+        tracked.state === 'waiting_permission' ||
+        tracked.state === 'waiting_elicitation' ||
+        tracked.activePrompts > 0 ||
+        tracked.pendingPermissions.size > 0 ||
+        tracked.pendingElicitations.size > 0
+      if (isBusyAtShutdown) {
+        tracked.pendingRestartClosure = true
+        this.dirtySessions.add(sessionId)
+      } else if (tracked.promptQueue.length > 0) {
+        this.dirtySessions.add(sessionId)
+      }
+    }
     for (const sessionId of [...this.dirtySessions]) {
       const tracked = this.trackedSessions.get(sessionId)
       if (tracked) {
@@ -9087,6 +9313,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const previousDriverSessionId = tracked.driverSessionId
       let session: Awaited<ReturnType<AcpSupervisor['resumeSession']>>['session']
       let created: Awaited<ReturnType<AcpSupervisor['resumeSession']>>['created']
+      let wasResumed = true
       try {
         const resumed = await this.supervisor.resumeSession(tracked.sessionId, driver, {
           cwd: tracked.cwd,
@@ -9108,11 +9335,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         })
         session = resumed.session
         created = resumed.created
+        wasResumed = resumed.resumed
       } catch (err) {
         if (preparedResumeMcp.issuedCapabilityToken) {
           await this.cleanupSessionCapabilities(tracked.sessionId)
         }
         throw err
+      }
+
+      if (!wasResumed && (this.hasPriorUserMessage(tracked) || tracked.persistedEventCount > 0)) {
+        // Invariant I6: Never silently send a continuation prompt into a blank session/new context.
+        tracked.pendingTranscriptRecoveryDigest = true
       }
 
       let wroteNewPolicy = false
@@ -11372,6 +11605,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     } else {
       tracked.state = 'requires_action'
     }
+    this.scheduleSessionFlush(sessionKey)
     this.notifyCatalogSessionState(tracked)
     return new Promise<AcpPermissionResponse>((resolve) => {
       tracked.pendingPermissions.set(requestId, {
@@ -12021,6 +12255,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       lastSeq: tracked.nextSeq - 1,
       queuedCount: tracked.promptQueue.length,
       queuedMessages: this.summarizePromptQueue(tracked),
+      ...(tracked.promptQueue.length > 0
+        ? tracked.queuePaused
+          ? {
+              queuePaused: true,
+              ...(tracked.queuePausedReason ? { queuePausedReason: tracked.queuePausedReason } : {}),
+            }
+          : { queuePaused: false }
+        : {}),
       ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(tracked.parentSessionId ? { parentSessionId: tracked.parentSessionId } : {}),
       ...(tracked.subagentMode ? { subagentMode: tracked.subagentMode } : {}),
@@ -12566,7 +12808,42 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     tracked.eventsLoaded = true
     tracked.eventsDirtyWhileCold = false
-    tracked.persistedEventCount = merged.length
+    if (tracked.pendingRestartClosure) {
+      tracked.pendingRestartClosure = false
+      const closedCount = closeDanglingToolCallsForRestart(tracked.events)
+      const alreadyHasNotice = tracked.events.some(
+        (env) =>
+          env.event.kind === 'system_notice' &&
+          env.event.code === 'HOST_RESTART_INTERRUPTED' &&
+          tracked.interruptedByRestartAtMs !== undefined &&
+          env.timestamp === tracked.interruptedByRestartAtMs,
+      )
+      if (!alreadyHasNotice) {
+        const nowTs = this.now()
+        tracked.interruptedByRestartAtMs = nowTs
+        const detail =
+          closedCount > 0
+            ? `服务重启导致上一轮执行中断，${closedCount} 个未完成工具调用已标记为失败；你可以继续对话或核对工作区状态。`
+            : '服务重启导致上一轮执行中断；你可以继续对话或核对工作区状态。'
+        tracked.events.push({
+          seq: tracked.nextSeq++,
+          timestamp: nowTs,
+          event: {
+            kind: 'system_notice',
+            sessionId: tracked.sessionId,
+            label: 'host_restart_interrupted',
+            title: '服务重启导致本轮中断',
+            detail,
+            severity: 'warning',
+            code: 'HOST_RESTART_INTERRUPTED',
+          },
+        })
+      }
+      tracked.eventsDirty = true
+      this.dirtySessions.add(tracked.sessionId)
+      this.scheduleSessionFlush(tracked.sessionId)
+    }
+    tracked.persistedEventCount = tracked.events.length
     tracked.persistedCompactedUpToSeq = Math.max(
       tracked.persistedCompactedUpToSeq,
       tracked.compactedUpToSeq,
@@ -13022,9 +13299,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       driverName: tracked.driverName,
       cwd: tracked.cwd,
       ...(tracked.title ? { title: tracked.title } : {}),
-      ...(tracked.origin === 'subagent' && tracked.state === 'error'
-        ? { state: 'error' as const }
-        : {}),
+      ...(tracked.state === 'running' ||
+      tracked.state === 'requires_action' ||
+      tracked.state === 'waiting_permission' ||
+      tracked.state === 'waiting_elicitation'
+        ? { state: tracked.state }
+        : tracked.origin === 'subagent' && tracked.state === 'error'
+          ? { state: 'error' as const }
+          : {}),
       createdAtMs: tracked.createdAtMs,
       lastActivityMs: tracked.lastActivityMs,
       archived: tracked.archived,
@@ -13079,6 +13361,26 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
       ...(opts?.slimVersion ? { slimVersion: opts.slimVersion } : {}),
       ...(hasPriorUserMessage ? { hasPriorUserMessage: true } : {}),
+      ...(() => {
+        const serializedQueue = serializePersistedPromptQueue(tracked.promptQueue, tracked.workId)
+        return serializedQueue && serializedQueue.length > 0
+          ? {
+              promptQueue: serializedQueue,
+              ...(tracked.queuePaused
+                ? {
+                    queuePaused: true,
+                    ...(tracked.queuePausedReason
+                      ? { queuePausedReason: tracked.queuePausedReason }
+                      : {}),
+                  }
+                : {}),
+            }
+          : {}
+      })(),
+      ...(tracked.interruptedByRestartAtMs !== undefined
+        ? { interruptedByRestartAtMs: tracked.interruptedByRestartAtMs }
+        : {}),
+      ...(tracked.pendingRestartClosure ? { pendingRestartClosure: true } : {}),
       nextSeq: tracked.nextSeq,
     }
   }
@@ -13683,8 +13985,28 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       raw.subagentSource === 'metis-delegation'
         ? raw.subagentSource
         : undefined
+    const wasActiveBeforeRestart =
+      raw.state === 'running' ||
+      raw.state === 'requires_action' ||
+      raw.state === 'waiting_permission' ||
+      raw.state === 'waiting_elicitation'
+    const needsRestartClosure = wasActiveBeforeRestart || raw.pendingRestartClosure === true
     const restoredState: AcpTrackedSessionState =
       origin === 'subagent' && raw.state === 'error' ? 'error' : 'idle'
+    const restoredPromptQueue = deserializePersistedPromptQueue(sessionId, raw.promptQueue)
+    const restoredQueuePaused = restoredPromptQueue.length > 0
+    const restoredQueuePausedReason: 'host_restart' | 'recovery_failed' | undefined =
+      restoredQueuePaused
+        ? raw.queuePausedReason === 'recovery_failed'
+          ? 'recovery_failed'
+          : 'host_restart'
+        : undefined
+    const persistedInterruptedAtMs =
+      typeof raw.interruptedByRestartAtMs === 'number' &&
+      Number.isFinite(raw.interruptedByRestartAtMs) &&
+      raw.interruptedByRestartAtMs > 0
+        ? raw.interruptedByRestartAtMs
+        : undefined
     const subagentTiming = parsePersistedSubagentTiming(raw.subagentTiming, true)
     const subagentChildren = parsePersistedSubagentChildren(raw.subagentChildren)
     const forkedFromSessionId = optStr(raw.forkedFromSessionId)
@@ -13785,7 +14107,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       historyRevision,
       activePrompts: 0,
       applyingConfigCount: 0,
-      promptQueue: [],
+      promptQueue: restoredPromptQueue,
+      ...(restoredQueuePaused ? { queuePaused: true } : {}),
+      ...(restoredQueuePausedReason ? { queuePausedReason: restoredQueuePausedReason } : {}),
+      ...(needsRestartClosure
+        ? {
+            wasInterruptedByRestart: true,
+            pendingRestartClosure: true,
+          }
+        : {}),
+      ...(persistedInterruptedAtMs !== undefined
+        ? { interruptedByRestartAtMs: persistedInterruptedAtMs }
+        : {}),
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),
@@ -13916,8 +14249,248 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   }
 }
 
+const MAX_PERSISTED_PROMPT_QUEUE_ITEMS = 32
+const MAX_PERSISTED_PROMPT_QUEUE_TEXT_BYTES = 64 * 1024
+const RESTART_TOOL_INTERRUPTION_LINE = '[metis] Tool execution interrupted by host restart'
+
+function truncateUtf8Safe(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input
+  let out = ''
+  let used = 0
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (used + chBytes > maxBytes) break
+    out += ch
+    used += chBytes
+  }
+  return out
+}
+
+function serializePersistedPromptQueue(
+  entries: readonly QueuedAcpPromptEntry[],
+  workId?: string,
+): PersistedQueuedAcpPromptEntry[] | undefined {
+  if (entries.length === 0) return undefined
+  const out: PersistedQueuedAcpPromptEntry[] = []
+  for (const entry of entries) {
+    if (out.length >= MAX_PERSISTED_PROMPT_QUEUE_ITEMS) break
+    if (entry.internalOpts?.promptOrigin && entry.internalOpts.promptOrigin !== 'user') continue
+    const rawText =
+      typeof entry.params.text === 'string' && entry.params.text.trim().length > 0
+        ? entry.params.text
+        : entry.params.blocks?.find((b) => b.type === 'text' && b.text.trim().length > 0)?.type ===
+            'text'
+          ? (
+              entry.params.blocks.find((b) => b.type === 'text' && b.text.trim().length > 0) as {
+                readonly type: 'text'
+                readonly text: string
+              }
+            ).text
+          : entry.previewText
+    const boundedText = truncateUtf8Safe(rawText, MAX_PERSISTED_PROMPT_QUEUE_TEXT_BYTES)
+    const boundedPreview = truncateUtf8Safe(
+      entry.previewText || boundedText,
+      Math.min(2_048, MAX_PERSISTED_PROMPT_QUEUE_TEXT_BYTES),
+    )
+    if (!boundedPreview.trim() && !boundedText.trim()) continue
+    out.push({
+      id: entry.id,
+      previewText: boundedPreview,
+      ...(boundedText ? { text: boundedText } : {}),
+      createdAt: entry.createdAtMs,
+      ...(entry.params.idempotencyKey ? { idempotencyKey: entry.params.idempotencyKey } : {}),
+      ...(workId ? { workId } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function deserializePersistedPromptQueue(
+  sessionId: string,
+  raw: unknown,
+): QueuedAcpPromptEntry[] {
+  if (!Array.isArray(raw)) return []
+  const out: QueuedAcpPromptEntry[] = []
+  const seenIds = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_PERSISTED_PROMPT_QUEUE_ITEMS) break
+    if (!isRec(item)) continue
+    const id = optStr(item.id)
+    const rawText = optStr(item.text) ?? optStr(item.previewText)
+    if (!id || !rawText || seenIds.has(id)) continue
+    seenIds.add(id)
+    const boundedText = truncateUtf8Safe(rawText, MAX_PERSISTED_PROMPT_QUEUE_TEXT_BYTES)
+    const boundedPreview = truncateUtf8Safe(
+      optStr(item.previewText) ?? boundedText,
+      Math.min(2_048, MAX_PERSISTED_PROMPT_QUEUE_TEXT_BYTES),
+    )
+    const createdAtMs =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
+        ? item.createdAt
+        : Date.now()
+    const idempotencyKey = optStr(item.idempotencyKey)
+    out.push({
+      id,
+      createdAtMs,
+      previewText: boundedPreview,
+      params: {
+        sessionId,
+        text: boundedText,
+        blocks: [{ type: 'text', text: boundedText }],
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      },
+    })
+  }
+  return out
+}
+
+function closeDanglingToolCallsForRestart(events: AcpSessionEventEnvelope[]): number {
+  const lastIndexByToolCallId = new Map<string, number>()
+  for (let i = 0; i < events.length; i += 1) {
+    const env = events[i]!
+    if (env.event.kind === 'tool_call') {
+      lastIndexByToolCallId.set(env.event.tool.toolCallId, i)
+    }
+  }
+  let closed = 0
+  for (const idx of lastIndexByToolCallId.values()) {
+    const env = events[idx]!
+    if (env.event.kind !== 'tool_call') continue
+    const tool = env.event.tool
+    const isDangling =
+      tool.status === undefined ||
+      tool.status === 'pending' ||
+      tool.status === 'in_progress' ||
+      tool.streaming === true
+    if (!isDangling) continue
+    const alreadyHasLine =
+      (typeof tool.textContent === 'string' &&
+        tool.textContent.includes(RESTART_TOOL_INTERRUPTION_LINE)) ||
+      (typeof tool.outputTail === 'string' &&
+        tool.outputTail.includes(RESTART_TOOL_INTERRUPTION_LINE))
+    const nextTextContent = alreadyHasLine
+      ? tool.textContent
+      : tool.textContent
+        ? `${tool.textContent}\n${RESTART_TOOL_INTERRUPTION_LINE}`
+        : RESTART_TOOL_INTERRUPTION_LINE
+    const nextOutputTail = alreadyHasLine
+      ? tool.outputTail
+      : tool.outputTail
+        ? `${tool.outputTail}\n${RESTART_TOOL_INTERRUPTION_LINE}`
+        : RESTART_TOOL_INTERRUPTION_LINE
+    events[idx] = {
+      ...env,
+      event: {
+        ...env.event,
+        tool: {
+          ...tool,
+          status: 'failed',
+          streaming: false,
+          ...(nextTextContent !== undefined ? { textContent: nextTextContent } : {}),
+          ...(nextOutputTail !== undefined ? { outputTail: nextOutputTail } : {}),
+        },
+      },
+    }
+    closed += 1
+  }
+  return closed
+}
+
+/**
+ * Compile a bounded (`<= maxBytes`, default 6 KiB) transcript recovery digest when an
+ * ACP engine falls back from `session/resume` to `session/new` (`resumed: false`) on a
+ * session that already had prior turns (Invariant I6).
+ */
+export function buildCompactTranscriptRecoveryDigest(
+  events: readonly AcpSessionEventEnvelope[],
+  maxBytes: number = 6_144,
+): string {
+  const effectiveMaxBytes = Math.max(256, Math.trunc(maxBytes))
+  const turns: Array<{ readonly role: 'user' | 'assistant'; text: string }> = []
+  const latestToolById = new Map<string, AcpEnrichedToolCallSnapshot>()
+  const toolOrder: string[] = []
+
+  for (const env of events) {
+    const ev = env.event
+    if (ev.kind === 'message_chunk' && (ev.role === 'user' || ev.role === 'assistant')) {
+      const piece = ev.text
+      if (!piece) continue
+      const last = turns[turns.length - 1]
+      if (last && last.role === ev.role) {
+        last.text += piece
+      } else {
+        turns.push({ role: ev.role, text: piece })
+      }
+    } else if (ev.kind === 'session_message') {
+      const piece = ev.text?.trim()
+      if (!piece) continue
+      if (ev.role === 'delegated_task') {
+        turns.push({ role: 'user', text: piece })
+      } else if (ev.role === 'child_reply') {
+        turns.push({ role: 'assistant', text: piece })
+      }
+    } else if (ev.kind === 'tool_call') {
+      const id = ev.tool.toolCallId
+      if (!latestToolById.has(id)) {
+        toolOrder.push(id)
+      }
+      latestToolById.set(id, ev.tool)
+    }
+  }
+
+  const recentTurns = turns
+    .map((t) => ({ role: t.role, text: t.text.replace(/\s+/g, ' ').trim() }))
+    .filter((t) => t.text.length > 0)
+    .slice(-6)
+  const recentTools = toolOrder
+    .slice(-8)
+    .map((id) => latestToolById.get(id)!)
+    .filter(Boolean)
+
+  if (recentTurns.length === 0 && recentTools.length === 0) {
+    return ''
+  }
+
+  const openTag = '<METIS_SESSION_RECOVERY_DIGEST>\n'
+  const intro =
+    'Note: Engine session/resume fell back to a fresh engine session; below is a compact digest of recent prior conversation & tool outcomes from Metis persistence.\n'
+  const closeTag = '\n</METIS_SESSION_RECOVERY_DIGEST>'
+  const overheadBytes = Buffer.byteLength(openTag + intro + closeTag, 'utf8')
+  const bodyBudget = Math.max(64, effectiveMaxBytes - overheadBytes)
+
+  const lines: string[] = []
+  if (recentTurns.length > 0) {
+    lines.push('[RECENT_TURNS]')
+    for (const turn of recentTurns) {
+      const label = turn.role === 'user' ? 'User' : 'Assistant'
+      lines.push(`- ${label}: ${truncateUtf8Safe(turn.text, 480)}`)
+    }
+  }
+  if (recentTools.length > 0) {
+    lines.push('[RECENT_TOOL_OUTCOMES]')
+    for (const tool of recentTools) {
+      const name = tool.title ?? tool.name ?? tool.toolCallId
+      const status = tool.status ?? 'unknown'
+      const rawExcerpt = (tool.outputTail ?? tool.textContent ?? '').replace(/\s+/g, ' ').trim()
+      const excerpt = rawExcerpt ? ` — ${truncateUtf8Safe(rawExcerpt, 160)}` : ''
+      lines.push(`- ${truncateUtf8Safe(name, 80)} [${status}]${excerpt}`)
+    }
+  }
+
+  const body = truncateUtf8Safe(lines.join('\n'), bodyBudget)
+  return `${openTag}${intro}${body}${closeTag}`
+}
+
+export interface AcpFetchHandlerOptions {
+  readonly getLifecycleCoordinator?: () =>
+    | { readonly assertNotDrainingForIntake: () => Response | null }
+    | undefined
+}
+
 export function createAcpFetchHandler(
   service: MetisAcpService,
+  options?: AcpFetchHandlerOptions,
 ): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url, 'http://127.0.0.1')
@@ -14065,6 +14638,10 @@ export function createAcpFetchHandler(
       }
 
       if (pathname === ACP_ROUTES.sessionPrompt && method === 'POST') {
+        const drainingRes = options?.getLifecycleCoordinator?.()?.assertNotDrainingForIntake()
+        if (drainingRes) {
+          return drainingRes
+        }
         const body = await readJsonBody(request)
         const sessionId = optStr(body.sessionId)
         if (!sessionId) return jsonResponse({ error: 'missing_session_id' }, 400)

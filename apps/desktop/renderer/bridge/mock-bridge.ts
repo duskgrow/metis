@@ -1011,7 +1011,21 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const next = prev.filter((item) => item.id !== itemId);
       state.queuedMessagesBySession[sessionId] = next;
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (target) target.queuedCount = next.length;
+      if (target) {
+        target.queuedCount = next.length;
+        if (next.length === 0) {
+          target.queuePaused = false;
+          target.queuePausedReason = undefined;
+        }
+      }
+      emit();
+    },
+    async resumeQueuedMessages(sessionId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (target) {
+        target.queuePaused = false;
+        target.queuePausedReason = undefined;
+      }
       emit();
     },
     async sendPrompt(sessionId, text, mode) {

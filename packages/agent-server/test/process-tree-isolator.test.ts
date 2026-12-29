@@ -913,4 +913,257 @@ describe('SystemdUserScopeIsolator probe, fallback, wrapping, kill, and OOM diag
       { pid: 9999, signal: 'SIGTERM' },
     ])
   })
+
+  it('reapOrphanScopesOnStartup reaps only pre-boot units in our slice and skips test slices & newer/tracked scopes', async () => {
+    const helperCalls: RecordedHelperCall[] = []
+    const bootedAtMonotonicUs = 500_000_000 // 500s
+
+    const execFileHelper: ExecFileHelperFn = (file, args, options) => {
+      helperCalls.push({
+        file,
+        args,
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+        unref: options.unref,
+      })
+      if (args.includes('list-units')) {
+        return {
+          promise: Promise.resolve({
+            exitCode: 0,
+            stdout: [
+              'metis-term-old-active.scope loaded active running [systemd-run] sleep 999',
+              'metis-term-old-failed.scope loaded failed failed [systemd-run] oom-job',
+              'metis-term-test-slice.scope loaded active running [systemd-run] test-job',
+              'metis-term-newer.scope loaded active running [systemd-run] new-job',
+              'metis-term-tracked.scope loaded active running [systemd-run] my-job',
+              'metis-term-probe-abc.scope loaded active running [systemd-run] true',
+            ].join('\n'),
+            stderr: '',
+          }),
+        }
+      }
+      if (args.includes('show')) {
+        const unitName = args[args.length - 1]
+        if (unitName === 'metis-term-old-active.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal.slice\nActiveEnterTimestampMonotonic=100000000\nActiveState=active\n',
+              stderr: '',
+            }),
+          }
+        }
+        if (unitName === 'metis-term-old-failed.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal.slice\nActiveEnterTimestampMonotonic=0\nActiveState=failed\n',
+              stderr: '',
+            }),
+          }
+        }
+        if (unitName === 'metis-term-test-slice.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal-test-9999.slice\nActiveEnterTimestampMonotonic=100000000\nActiveState=active\n',
+              stderr: '',
+            }),
+          }
+        }
+        if (unitName === 'metis-term-newer.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal.slice\nActiveEnterTimestampMonotonic=600000000\nActiveState=active\n',
+              stderr: '',
+            }),
+          }
+        }
+      }
+      return {
+        promise: Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
+      }
+    }
+
+    const isolator = new SystemdUserScopeIsolator({
+      platform: 'linux',
+      baseHostEnv: { PATH: '/usr/bin' },
+      bootedAtMonotonicUs,
+      readFileSyncImpl: (p) => {
+        if (p === '/proc/self/cgroup') {
+          return '0::/user.slice/user-1000.slice/user@1000.service/app.slice/metis-server.service\n'
+        }
+        if (p.endsWith('cgroup.controllers') || p.endsWith('cgroup.subtree_control')) {
+          return 'cpu memory pids\n'
+        }
+        return ''
+      },
+      existsSyncImpl: () => true,
+      isExecutableFileImpl: () => true,
+      getuidImpl: () => 1000,
+      execFileHelper,
+    })
+
+    // Register a tracked task belonging to THIS running instance so it is skipped.
+    const ownPlan = await isolator.prepareSpawn({
+      taskId: 'tracked',
+      executable: '/bin/sh',
+      argv: ['-c', 'echo own'],
+      cwd: '/tmp',
+      childEnv: {},
+    })
+    assert.equal(ownPlan.unitName, 'metis-term-tracked.scope')
+
+    const reaped = await isolator.reapOrphanScopesOnStartup()
+    assert.equal(reaped, 2)
+
+    const stoppedUnits = helperCalls
+      .filter((c) => c.args.includes('stop'))
+      .map((c) => c.args[c.args.length - 1])
+    const resetUnits = helperCalls
+      .filter((c) => c.args.includes('reset-failed'))
+      .map((c) => c.args[c.args.length - 1])
+
+    assert.deepEqual(stoppedUnits, ['metis-term-old-active.scope'])
+    assert.deepEqual(resetUnits, ['metis-term-old-active.scope', 'metis-term-old-failed.scope'])
+    assert.equal(
+      helperCalls.some((c) => c.args.includes('metis-term-test-slice.scope') && c.args.includes('stop')),
+      false,
+      'must never stop scopes from parallel test slices',
+    )
+    assert.equal(
+      helperCalls.some((c) => c.args.includes('metis-term-newer.scope') && c.args.includes('stop')),
+      false,
+      'must never stop scopes started after current boot',
+    )
+    assert.equal(
+      helperCalls.some((c) => c.args.includes('metis-term-tracked.scope') && c.args.includes('show')),
+      false,
+      'must never inspect or stop own tracked scopes',
+    )
+    await isolator.dispose()
+  })
+
+  it('reapOrphanScopesOnStartup isolates METIS_HOME instances and never kills own ancestor cgroup scope', async () => {
+    const helperCalls: RecordedHelperCall[] = []
+    const bootedAtMonotonicUs = 500_000_000
+    const isolatedHome = '/tmp/metis-smoke-isolated-home'
+    const defaultHome = '/home/alice/.metis'
+
+    // First create isolator to capture the exact owner tag embedded in prepareSpawn --description
+    let ownTag = ''
+    const execFileHelper: ExecFileHelperFn = (file, args, options) => {
+      helperCalls.push({
+        file,
+        args,
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+        unref: options.unref,
+      })
+      if (args.includes('list-units')) {
+        return {
+          promise: Promise.resolve({
+            exitCode: 0,
+            stdout: [
+              'metis-term-self-ancestor.scope loaded active running [systemd-run] smoke',
+              'metis-term-own-orphan.scope loaded active running [systemd-run] old-smoke',
+              'metis-term-other-home.scope loaded active running [systemd-run] prod-task',
+              'metis-term-legacy-untagged.scope loaded active running [systemd-run] legacy-prod',
+            ].join('\n'),
+            stderr: '',
+          }),
+        }
+      }
+      if (args.includes('show')) {
+        const unitName = args[args.length - 1]
+        if (unitName === 'metis-term-own-orphan.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout: `Slice=metis-terminal.slice\nDescription=Metis terminal task own-orphan [metis-home:${ownTag}]\nActiveEnterTimestampMonotonic=100000000\nActiveState=active\n`,
+              stderr: '',
+            }),
+          }
+        }
+        if (unitName === 'metis-term-other-home.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal.slice\nDescription=Metis terminal task prod [metis-home:deadbeef0000]\nActiveEnterTimestampMonotonic=100000000\nActiveState=active\n',
+              stderr: '',
+            }),
+          }
+        }
+        if (unitName === 'metis-term-legacy-untagged.scope') {
+          return {
+            promise: Promise.resolve({
+              exitCode: 0,
+              stdout:
+                'Slice=metis-terminal.slice\nDescription=[systemd-run] sleep 999\nActiveEnterTimestampMonotonic=100000000\nActiveState=active\n',
+              stderr: '',
+            }),
+          }
+        }
+      }
+      return {
+        promise: Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
+      }
+    }
+
+    const isolator = new SystemdUserScopeIsolator({
+      platform: 'linux',
+      baseHostEnv: { PATH: '/usr/bin' },
+      bootedAtMonotonicUs,
+      metisHome: isolatedHome,
+      defaultMetisHome: defaultHome,
+      readFileSyncImpl: (p) => {
+        if (p === '/proc/self/cgroup') {
+          return '0::/user.slice/user-1000.slice/user@1000.service/metis-terminal.slice/metis-term-self-ancestor.scope\n'
+        }
+        if (p.endsWith('cgroup.controllers') || p.endsWith('cgroup.subtree_control')) {
+          return 'cpu memory pids\n'
+        }
+        return ''
+      },
+      existsSyncImpl: () => true,
+      isExecutableFileImpl: () => true,
+      getuidImpl: () => 1000,
+      execFileHelper,
+    })
+
+    const plan = await isolator.prepareSpawn({
+      taskId: 'tag-check',
+      executable: '/bin/sh',
+      argv: ['-c', 'true'],
+      cwd: '/tmp',
+      childEnv: {},
+    })
+    const descArg = plan.argv.find((a) => a.startsWith('--description='))
+    assert.ok(descArg)
+    const match = /\[metis-home:([0-9a-f]{12})\]/.exec(descArg)
+    assert.ok(match)
+    ownTag = match[1]!
+
+    const reaped = await isolator.reapOrphanScopesOnStartup()
+    assert.equal(reaped, 1)
+
+    const stoppedUnits = helperCalls
+      .filter((c) => c.args.includes('stop'))
+      .map((c) => c.args[c.args.length - 1])
+    assert.deepEqual(stoppedUnits, ['metis-term-own-orphan.scope'])
+    assert.equal(
+      helperCalls.some(
+        (c) => c.args.includes('metis-term-self-ancestor.scope') && c.args.includes('show'),
+      ),
+      false,
+      'must never inspect or kill own ancestor scope from /proc/self/cgroup',
+    )
+    await isolator.dispose()
+  })
 })

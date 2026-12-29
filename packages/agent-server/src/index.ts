@@ -84,6 +84,19 @@ import {
   type ValidatedEndpointUrl,
 } from "./fast-decision-service.ts";
 import {
+  DEFAULT_HOST_DISPOSE_GRACE_MS,
+  DEFAULT_HOST_DRAIN_TIMEOUT_MS,
+  HostLifecycleCoordinator,
+  MAX_HOST_DRAIN_TIMEOUT_MS,
+  MIN_HOST_DRAIN_TIMEOUT_MS,
+  parseHostDrainTimeoutMs,
+  type DrainAndParkOptions,
+  type HostDrainExecutionCounts,
+  type HostDrainState,
+  type HostDrainStateChangeEvent,
+  type HostLifecycleCoordinatorOptions,
+} from "./host-lifecycle-coordinator.ts";
+import {
   ProjectEnvResolver,
   decodeDirenvWatches,
   type DirenvBinaryProbeResult,
@@ -652,9 +665,33 @@ import {
   type WorkLifecycleReactorOptions,
 } from "./work-reactor.ts";
 export {
+  DEFAULT_HOST_DISPOSE_GRACE_MS,
+  DEFAULT_HOST_DRAIN_TIMEOUT_MS,
+  HostLifecycleCoordinator,
+  MAX_HOST_DRAIN_TIMEOUT_MS,
+  MIN_HOST_DRAIN_TIMEOUT_MS,
+  parseHostDrainTimeoutMs,
+  type DrainAndParkOptions,
+  type HostDrainExecutionCounts,
+  type HostDrainState,
+  type HostDrainStateChangeEvent,
+  type HostLifecycleCoordinatorOptions,
+};
+export {
+  buildCompactTranscriptRecoveryDigest,
+  type PersistedQueuedAcpPromptEntry,
+} from "./acp-service.ts";
+export {
+  CRASH_RECOVERY_WINDOW_MS,
+  MAX_CONSECUTIVE_CRASH_RECOVERIES,
   hasUnresolvedConflictMarkersInDiff,
   runDeterministicReviewPreGate,
+  type BootRecoveryCandidate,
+  type BootRecoveryDelegationOutcome,
+  type BootRecoveryResult,
   type DeterministicReviewPreGateResult,
+  type PersistedWorkRuntimeState,
+  type WorkHostRestartRecoveryTrait,
 } from "./work-reactor.ts";
 export {
   parseWorkToolPolicyEnv,
@@ -2182,7 +2219,10 @@ export function apply(
 
   const store = new AuthorizedDeviceStore(devicesFile);
 
+  let lifecycleCoordinatorRef: HostLifecycleCoordinator | undefined;
+
   const healthHandler = (_req: IncomingMessage, res: ServerResponse): void => {
+    const drainStartedAt = lifecycleCoordinatorRef?.getDrainStartedAt();
     const payload: NodeHealthSnapshot = {
       ok: true,
       nodeId,
@@ -2191,6 +2231,12 @@ export function apply(
       metisVersion,
       dshVersion: DSH_TARGET_VERSION,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      ...(lifecycleCoordinatorRef?.isDraining()
+        ? {
+            draining: true,
+            ...(drainStartedAt ? { drainStartedAt } : {}),
+          }
+        : {}),
     };
     res.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
@@ -2360,7 +2406,9 @@ export function apply(
     delegationBackend: "metis-mcp",
   });
   acpServiceRef = acpService;
-  const acpFetchHandler = createAcpFetchHandler(acpService);
+  const acpFetchHandler = createAcpFetchHandler(acpService, {
+    getLifecycleCoordinator: () => lifecycleCoordinatorRef,
+  });
 
   const acpRouteDefs: ReadonlyArray<{
     readonly path: string;
@@ -2433,22 +2481,61 @@ export function apply(
 
   let metisDelegationServiceRef: MetisDelegationService | undefined;
   let skillPackageManagerRef: MetisSkillPackageManager | undefined;
+  let workServiceRef: MetisWorkService | undefined;
+  let detachDelegationWorkLifecycleSyncRef: (() => void) | undefined;
+
+  let disposeAllPromise: Promise<void> | undefined;
+  const disposeAllHostServicesAsync = (): Promise<void> => {
+    if (disposeAllPromise) return disposeAllPromise;
+    disposeAllPromise = (async () => {
+      // 1. Stop ingress / delegation / skill watchers
+      try {
+        skillPackageManagerRef?.dispose();
+      } catch {
+        // Best-effort shutdown.
+      }
+      try {
+        metisDelegationServiceRef?.dispose();
+      } catch {
+        // Best-effort shutdown.
+      }
+      // 2. Flush dirty ACP sessions (preserving promptQueue) and stop external engines
+      await acpService.dispose().catch(() => {});
+      // 3. Stop managed terminals and clean up systemd scopes
+      await metisTerminalService.dispose().catch(() => {});
+      // 4. Close Work OS SQLite WAL cleanly
+      if (workServiceRef) {
+        await workServiceRef.dispose().catch(() => {});
+      }
+      // 5. Tear down internal capability bridge, event bus, env resolver & delegation sync
+      await internalCapabilityBridge.dispose().catch(() => {});
+      try {
+        sessionEventBus.dispose();
+      } catch {
+        // Best-effort shutdown.
+      }
+      try {
+        projectEnvResolver.dispose();
+      } catch {
+        // Best-effort shutdown.
+      }
+      try {
+        detachDelegationWorkLifecycleSyncRef?.();
+      } catch {
+        // Best-effort shutdown.
+      }
+    })();
+    return disposeAllPromise;
+  };
+
   const disposeHostResources = (): void => {
-    skillPackageManagerRef?.dispose();
-    metisDelegationServiceRef?.dispose();
-    sessionEventBus.dispose();
-    projectEnvResolver.dispose();
-    void acpService.dispose();
-    void metisTerminalService.dispose();
-    void internalCapabilityBridge.dispose();
+    void disposeAllHostServicesAsync();
   };
   if (typeof ctx.effect === "function") {
     ctx.effect(() => disposeHostResources);
   } else if (typeof ctx.on === "function") {
     ctx.on("dispose", disposeHostResources);
   }
-
-  let workServiceRef: MetisWorkService | undefined;
 
   // Lazy Default Model & Fast Model stores: ZERO disk writes or network/listener
   // side effects during `apply()` (preserves `route-registration.test.ts` invariant).
@@ -2671,7 +2758,61 @@ export function apply(
       });
     },
   });
-  const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
+  const lifecycleCoordinator = new HostLifecycleCoordinator({
+    defaultDrainTimeoutMs: parseHostDrainTimeoutMs(process.env.METIS_DRAIN_TIMEOUT_MS),
+    pauseAutopilotForDrain: () => {
+      acpService.pauseQueuesForDrain();
+      metisDelegationServiceRef?.pauseForDrain();
+      workServiceRef?.pauseAutopilotForDrain();
+    },
+    pauseIntegrationQueueNewEnqueues: () => {
+      workServiceRef?.pauseIntegrationQueueNewEnqueues();
+    },
+    countActiveExecutionUnits: async () => {
+      let activeSessions = acpService.countActiveSessions();
+      try {
+        const listed = await hostRuntime.listSessions();
+        const counted = listed.sessions.filter(
+          (sess) =>
+            !sess.archived &&
+            (sess.state === "running" ||
+              sess.state === "approval" ||
+              sess.state === "question"),
+        ).length;
+        activeSessions = Math.max(activeSessions, counted);
+      } catch {
+        // Fall back to ACP in-memory active session count.
+      }
+      const pendingWorkUnits = workServiceRef?.getPendingWorkSettlementCount() ?? 0;
+      activeSessions = Math.max(activeSessions, pendingWorkUnits);
+      const activeIntegrations = workServiceRef?.getActiveIntegrationCount() ?? 0;
+      return { activeSessions, activeIntegrations };
+    },
+    waitForIntegrationIdle: (timeoutMs) =>
+      workServiceRef?.waitForIntegrationIdle(timeoutMs) ?? Promise.resolve(true),
+    subscribeActivityChange: (listener) => {
+      const unsubSession = sessionEventBus.subscribe(() => listener());
+      const unsubWork = workServiceRef?.subscribeSettlementChange(() => listener());
+      return () => {
+        unsubSession();
+        unsubWork?.();
+      };
+    },
+    hasUnsettledWorkRuns: () => workServiceRef?.hasUnsettledRunningRuns() ?? false,
+    parkActiveRunsForDrain: (reason) =>
+      workServiceRef?.parkActiveRunsForDrain(
+        reason === "host_restart_interrupted"
+          ? "host_restart_interrupted"
+          : "host_draining_parked",
+      ) ?? Promise.resolve(0),
+    disposeAllServicesAsync: disposeAllHostServicesAsync,
+  });
+  lifecycleCoordinatorRef = lifecycleCoordinator;
+  provideHostService(ctx, "metisLifecycleCoordinator", lifecycleCoordinator);
+
+  const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime, {
+    lifecycleCoordinator,
+  });
   const hostRuntimeRouteDefs: ReadonlyArray<{
     readonly path: string;
     readonly methods: readonly string[];
@@ -2719,6 +2860,7 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.defaultModel, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.fastModel, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.fastSlots, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.runtimeDrain, methods: ["GET", "POST"] },
   ];
 
   if (typeof ctx.connection?.fetch?.register === "function") {
@@ -2797,16 +2939,14 @@ export function apply(
     },
   });
   workServiceRef = workService;
+  detachDelegationWorkLifecycleSyncRef = detachDelegationWorkLifecycleSync;
   hostRuntime.setWorkSessionBridge(workService.asWorkSessionExecutionBridge());
   internalCapabilityBridge.setWorkHandler(
     createInternalWorkCapabilityHandler(workService),
   );
   provideHostService(ctx, "metisWorkService", workService);
-  const workFetchHandler = createWorkFetchHandler(workService);
-
-  ctx.effect?.(() => () => {
-    detachDelegationWorkLifecycleSync();
-    void workService.dispose();
+  const workFetchHandler = createWorkFetchHandler(workService, {
+    lifecycleCoordinator,
   });
 
   if (typeof ctx.connection?.fetch?.register === "function") {
@@ -3093,6 +3233,40 @@ export function apply(
       );
     } else {
       announceListening();
+    }
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Post-boot startup self-healing (orphan terminal scopes + Work OS R0–R3 boot recovery).
+  // Strictly gated on Cordis `loader.await()` so synchronous unit tests calling `apply()`
+  // preserve the zero-eager-IO invariant (`route-registration.test.ts`).
+  ctx.effect?.(() => {
+    let cancelled = false;
+    const runPostBootStartupTasks = async (): Promise<void> => {
+      if (cancelled) return;
+      await Promise.allSettled([
+        metisTerminalService.reapOrphanScopesOnStartup().catch(() => 0),
+        workService.runBootRecovery().catch((error: unknown) => {
+          console.warn(
+            `[metis-work] boot recovery failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }),
+      ]);
+    };
+    const settled = ctx.get?.("loader")?.await?.() as
+      | Promise<unknown>
+      | undefined;
+    if (settled && typeof settled.then === "function") {
+      void settled.then(
+        () => {
+          void runPostBootStartupTasks();
+        },
+        () => {},
+      );
     }
     return () => {
       cancelled = true;

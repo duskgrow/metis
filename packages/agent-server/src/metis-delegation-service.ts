@@ -713,6 +713,7 @@ export class MetisDelegationService {
   private readonly childLifecycleListeners = new Set<(event: DelegationChildLifecycleEvent) => void>()
   private readonly detachEventBus?: () => void
   private disposed = false
+  private drainPaused = false
 
   constructor(options: MetisDelegationServiceOptions) {
     this.hostRuntime = options.hostRuntime
@@ -797,6 +798,20 @@ export class MetisDelegationService {
       this.detachEventBus = this.eventBus.subscribe((sid) => {
         this.onSessionBusNotify(sid)
       })
+    }
+  }
+
+  /**
+   * Freeze parent auto-wakeup delivery, new subagent spawning, and post-drain
+   * child lifecycle overrides in memory during host graceful shutdown (F15).
+   * In-flight delegation Runs stay intact for `parkActiveRunsForDrain` and
+   * post-restart `reconcileOrphanDelegationRunsDetailed` parent wakeup.
+   */
+  pauseForDrain(): void {
+    if (this.drainPaused) return
+    this.drainPaused = true
+    for (const state of this.parentWakeupStates.values()) {
+      this.clearParentWakeupTimers(state)
     }
   }
 
@@ -1337,7 +1352,7 @@ export class MetisDelegationService {
   }
 
   private onSessionBusNotify(sessionId: string): void {
-    if (this.disposed) return
+    if (this.disposed || this.drainPaused) return
     if (this.trackedChildren.has(sessionId)) {
       void this.syncChildLifecycleFromSummary(sessionId)
       void this.inspectChildForWakeup(sessionId)
@@ -1577,7 +1592,7 @@ export class MetisDelegationService {
   }
 
   private async syncChildLifecycleFromSummary(childSessionId: string): Promise<void> {
-    if (this.disposed) {
+    if (this.disposed || this.drainPaused) {
       return
     }
     if (this.childLifecycleSyncInFlight.has(childSessionId)) {
@@ -1586,7 +1601,7 @@ export class MetisDelegationService {
     }
     this.childLifecycleSyncInFlight.add(childSessionId)
     try {
-      while (!this.disposed) {
+      while (!this.disposed && !this.drainPaused) {
         this.childLifecycleSyncDirty.delete(childSessionId)
         const record = this.trackedChildren.get(childSessionId)
         if (!record) break
@@ -1600,7 +1615,7 @@ export class MetisDelegationService {
         } catch {
           summary = null
         }
-        if (!summary || this.disposed) break
+        if (!summary || this.disposed || this.drainPaused) break
 
         const latestRecord = this.trackedChildren.get(childSessionId)
         if (
@@ -1694,14 +1709,14 @@ export class MetisDelegationService {
   }
 
   private async inspectChildForWakeup(childSessionId: string): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed || this.drainPaused) return
     if (this.childInspectInFlight.has(childSessionId)) {
       this.childInspectDirty.add(childSessionId)
       return
     }
     this.childInspectInFlight.add(childSessionId)
     try {
-      while (!this.disposed) {
+      while (!this.disposed && !this.drainPaused) {
         this.childInspectDirty.delete(childSessionId)
         const record = this.trackedChildren.get(childSessionId)
         if (!record) break
@@ -1729,7 +1744,7 @@ export class MetisDelegationService {
         } catch {
           summary = null
         }
-        if (!summary || this.disposed) break
+        if (!summary || this.disposed || this.drainPaused) break
 
         // Re-check after await in case child was consumed, cancelled, or advanced to a new turn.
         const latestRecord = this.trackedChildren.get(childSessionId)
@@ -1778,6 +1793,7 @@ export class MetisDelegationService {
           const finalParentSessionId = afterMirrorRecord?.meta.parentSessionId
           if (
             !this.disposed &&
+            !this.drainPaused &&
             afterMirrorRecord === record &&
             finalParentSessionId &&
             afterMirrorRecord.turnEpoch === observedTurnEpoch &&
@@ -1851,7 +1867,7 @@ export class MetisDelegationService {
   }
 
   private scheduleParentWakeupFlush(parentSessionId: string, delayMs: number): void {
-    if (this.disposed) return
+    if (this.disposed || this.drainPaused) return
     const state = this.parentWakeupStates.get(parentSessionId)
     if (!state || state.autoWakeupPaused || state.pending.size === 0) return
     if (state.coalesceTimer !== undefined) return
@@ -1866,7 +1882,7 @@ export class MetisDelegationService {
   }
 
   private scheduleParentWakeupRetry(parentSessionId: string): void {
-    if (this.disposed) return
+    if (this.disposed || this.drainPaused) return
     const state = this.parentWakeupStates.get(parentSessionId)
     if (!state || state.autoWakeupPaused || state.pending.size === 0) return
     if (state.retryTimer !== undefined) return
@@ -2075,7 +2091,7 @@ export class MetisDelegationService {
   }
 
   private async flushParentWakeup(parentSessionId: string): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed || this.drainPaused) return
     const state = this.parentWakeupStates.get(parentSessionId)
     if (!state || state.flushInFlight || state.autoWakeupPaused) return
     state.flushInFlight = true
@@ -2110,7 +2126,7 @@ export class MetisDelegationService {
       const payload = await this.buildWakeupNotificationPayload(parentSessionId, entries, 'wakeup')
 
       // Re-verify exact pending snapshot (including status upgrades and prunes) after async reads.
-      if (this.disposed || state.autoWakeupPaused) return
+      if (this.disposed || this.drainPaused || state.autoWakeupPaused) return
       const latestPending = this.pruneAndSnapshotPendingEntries(parentSessionId, state)
       const stillValid = latestPending.filter((cur) =>
         entries.some(
@@ -2143,7 +2159,7 @@ export class MetisDelegationService {
 
       let rolledBack = false
       const rollbackDelivery = (): void => {
-        if (rolledBack || this.disposed) return
+        if (rolledBack || this.disposed || this.drainPaused) return
         rolledBack = true
         const parentsToRetry = new Set<string>()
         for (const entry of stillValid) {
@@ -2165,7 +2181,7 @@ export class MetisDelegationService {
             }
           }
         }
-        if (!this.disposed) {
+        if (!this.disposed && !this.drainPaused) {
           for (const retryParentId of parentsToRetry) {
             this.scheduleParentWakeupRetry(retryParentId)
           }
@@ -2189,6 +2205,7 @@ export class MetisDelegationService {
       // If more children arrived or snapshot changed while flushing, schedule the next pass.
       if (
         !this.disposed &&
+        !this.drainPaused &&
         !state.autoWakeupPaused &&
         state.pending.size > 0 &&
         !state.coalesceTimer &&
@@ -4844,8 +4861,28 @@ export class MetisDelegationService {
 
     switch (tool) {
       case 'agent_spawn':
+        if (this.drainPaused) {
+          return {
+            isError: true,
+            result: {
+              code: 'SERVER_DRAINING',
+              error:
+                'Host is draining for graceful restart; spawning new subagents is temporarily paused',
+            },
+          }
+        }
         return this.handleSpawn(ctx, args)
       case 'agent_send':
+        if (this.drainPaused) {
+          return {
+            isError: true,
+            result: {
+              code: 'SERVER_DRAINING',
+              error:
+                'Host is draining for graceful restart; sending new subagent turns is temporarily paused',
+            },
+          }
+        }
         return this.handleSend(ctx, args)
       case 'agent_status':
         return this.handleStatus(ctx, args)

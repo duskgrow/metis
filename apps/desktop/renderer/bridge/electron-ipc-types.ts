@@ -457,7 +457,8 @@ export interface ElectronDesktopApi {
               readonly type: "text";
               readonly text: string;
             }[];
-          };
+          }
+        | { readonly kind: "resume_queue" };
     }): RpcRes;
     setPermission?(req: {
       nodeId: string;

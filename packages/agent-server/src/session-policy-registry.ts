@@ -74,6 +74,7 @@ export interface PersistedSessionMetaEntry {
   readonly lastDeliveryUpdatedAtMs?: number
   readonly workAllowedMcpVerbs?: readonly string[]
   readonly allowWorkspaceWrite?: boolean
+  readonly grants?: readonly MetisSessionGrant[]
   readonly deletedAtMs?: number
   readonly updatedAtMs?: number
 }
@@ -629,11 +630,12 @@ function synthesizeWorkFallbackRole(
 
 /**
  * Server-owned registry for per-session role bindings, passive metadata persistence
- * (`<METIS_HOME>/sessions-meta.json`), in-memory Session Grants, Work OS DSH policies,
- * and the structural `@metis/agent-base` policy provider bridge.
+ * (`<METIS_HOME>/sessions-meta.json`), persisted Session Grants (subject to global baseline
+ * `deny`/`ask_strict` redlines), Work OS DSH policies, and the structural `@metis/agent-base`
+ * policy provider bridge.
  *
  * Strictly lazy: construction performs zero filesystem writes (ADR 0006 / ADR 0008 §4).
- * Zero secrets: never persists MCP credentials, `DIRENV_DIFF`, or ephemeral grants (ADR 0011).
+ * Zero secrets: never persists MCP credentials, `DIRENV_DIFF`, or prompt context (ADR 0011).
  */
 export class MetisSessionPolicyRegistry {
   readonly metisHome: string
@@ -799,6 +801,36 @@ export class MetisSessionPolicyRegistry {
           rawEntry.deletedAtMs > 0
             ? rawEntry.deletedAtMs
             : undefined
+        const parsedGrants: MetisSessionGrant[] = []
+        if (deletedAtMs === undefined && Array.isArray(rawEntry.grants)) {
+          const seenKeys = new Map<string, number>()
+          for (const rawGrant of rawEntry.grants) {
+            try {
+              const grant = parseMetisSessionGrant(rawGrant)
+              const dedupeKey = `${grant.capability}::${grant.scopeKey}`
+              const prevIdx = seenKeys.get(dedupeKey)
+              if (prevIdx !== undefined) {
+                parsedGrants[prevIdx] = grant
+              } else {
+                seenKeys.set(dedupeKey, parsedGrants.length)
+                parsedGrants.push(grant)
+              }
+            } catch {
+              // Fail-closed: silently drop malformed persisted grants.
+            }
+          }
+          if (parsedGrants.length > MAX_GRANTS_PER_SESSION) {
+            parsedGrants.splice(0, parsedGrants.length - MAX_GRANTS_PER_SESSION)
+          }
+        }
+        if (parsedGrants.length > 0 && !this.grants.has(sessionId)) {
+          this.grants.set(sessionId, parsedGrants)
+          while (this.grants.size > MAX_GRANT_SESSIONS) {
+            const oldestSessionId = this.grants.keys().next().value
+            if (oldestSessionId === undefined) break
+            this.grants.delete(oldestSessionId)
+          }
+        }
         if (
           !roleId &&
           !onAsk &&
@@ -846,48 +878,58 @@ export class MetisSessionPolicyRegistry {
   private persist(): void {
     const sessions: Record<string, PersistedSessionMetaEntry> = {}
     const ts = this.now()
-    for (const [sessionId, binding] of this.bindings.entries()) {
+    const allSessionIds = new Set<string>([
+      ...this.bindings.keys(),
+      ...this.grants.keys(),
+    ])
+    for (const sessionId of allSessionIds) {
+      const binding = this.bindings.get(sessionId)
+      const sessionGrants =
+        binding?.deletedAtMs === undefined ? this.grants.get(sessionId) : undefined
+      const hasGrants = Boolean(sessionGrants && sessionGrants.length > 0)
+      if (!binding && !hasGrants) continue
       const entry: PersistedSessionMetaEntry = {
-        ...(binding.roleId ? { roleId: binding.roleId } : {}),
-        ...(binding.onAsk ? { onAsk: binding.onAsk } : {}),
-        ...(binding.cwd ? { cwd: binding.cwd } : {}),
-        ...(binding.engine ? { engine: binding.engine } : {}),
-        ...(binding.origin ? { origin: binding.origin } : {}),
-        ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
-        ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
-        ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
-        ...(binding.subagentName ? { subagentName: binding.subagentName } : {}),
-        ...(binding.delegationDepth !== undefined
+        ...(binding?.roleId ? { roleId: binding.roleId } : {}),
+        ...(binding?.onAsk ? { onAsk: binding.onAsk } : {}),
+        ...(binding?.cwd ? { cwd: binding.cwd } : {}),
+        ...(binding?.engine ? { engine: binding.engine } : {}),
+        ...(binding?.origin ? { origin: binding.origin } : {}),
+        ...(binding?.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+        ...(binding?.subagentMode ? { subagentMode: binding.subagentMode } : {}),
+        ...(binding?.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
+        ...(binding?.subagentName ? { subagentName: binding.subagentName } : {}),
+        ...(binding?.delegationDepth !== undefined
           ? { delegationDepth: binding.delegationDepth }
           : {}),
-        ...(binding.delegatedRoleId ? { delegatedRoleId: binding.delegatedRoleId } : {}),
-        ...(binding.delegatedFromEngine
+        ...(binding?.delegatedRoleId ? { delegatedRoleId: binding.delegatedRoleId } : {}),
+        ...(binding?.delegatedFromEngine
           ? { delegatedFromEngine: binding.delegatedFromEngine }
           : {}),
-        ...(binding.workId ? { workId: binding.workId } : {}),
-        ...(binding.lastDeliveredWorkRevision !== undefined
+        ...(binding?.workId ? { workId: binding.workId } : {}),
+        ...(binding?.lastDeliveredWorkRevision !== undefined
           ? { lastDeliveredWorkRevision: binding.lastDeliveredWorkRevision }
           : {}),
-        ...(binding.lastDeliveredWorkHash
+        ...(binding?.lastDeliveredWorkHash
           ? { lastDeliveredWorkHash: binding.lastDeliveredWorkHash }
           : {}),
-        ...(binding.lastDeliveredWorkStage
+        ...(binding?.lastDeliveredWorkStage
           ? { lastDeliveredWorkStage: binding.lastDeliveredWorkStage }
           : {}),
-        ...(binding.lastDeliveryKind ? { lastDeliveryKind: binding.lastDeliveryKind } : {}),
-        ...(binding.lastDeliveryByteLength !== undefined
+        ...(binding?.lastDeliveryKind ? { lastDeliveryKind: binding.lastDeliveryKind } : {}),
+        ...(binding?.lastDeliveryByteLength !== undefined
           ? { lastDeliveryByteLength: binding.lastDeliveryByteLength }
           : {}),
-        ...(binding.lastDeliveryUpdatedAtMs !== undefined
+        ...(binding?.lastDeliveryUpdatedAtMs !== undefined
           ? { lastDeliveryUpdatedAtMs: binding.lastDeliveryUpdatedAtMs }
           : {}),
-        ...(binding.dshWorkPolicy
+        ...(binding?.dshWorkPolicy
           ? {
               workAllowedMcpVerbs: [...binding.dshWorkPolicy.allowedMcpVerbs],
               allowWorkspaceWrite: binding.dshWorkPolicy.allowWorkspaceWrite,
             }
           : {}),
-        ...(binding.deletedAtMs !== undefined ? { deletedAtMs: binding.deletedAtMs } : {}),
+        ...(hasGrants ? { grants: [...sessionGrants!] } : {}),
+        ...(binding?.deletedAtMs !== undefined ? { deletedAtMs: binding.deletedAtMs } : {}),
         updatedAtMs: ts,
       }
       sessions[sessionId] = entry
@@ -1345,12 +1387,15 @@ export class MetisSessionPolicyRegistry {
     this.ensureLoaded()
     const hadBinding = this.bindings.delete(sessionId)
     const hadGrants = this.grants.delete(sessionId)
-    if (hadBinding) {
-      this.persist()
-    }
     if (hadBinding || hadGrants) {
+      this.persist()
       this.emitPolicyChanged(sessionId)
     }
+  }
+
+  /** Clear persisted session grants when a session is archived (Invariant I8). */
+  onSessionArchived(sessionId: string): boolean {
+    return this.clearGrants(sessionId)
   }
 
   /**
@@ -1425,6 +1470,7 @@ export class MetisSessionPolicyRegistry {
   }
 
   listGrants(sessionId: string): readonly MetisSessionGrant[] {
+    this.ensureLoaded()
     const list = this.grants.get(sessionId)
     if (!list) return []
     // Refresh LRU position on active read.
@@ -1437,6 +1483,7 @@ export class MetisSessionPolicyRegistry {
     sessionId: string,
     input: AddSessionGrantInput,
   ): { readonly grant: MetisSessionGrant; readonly grants: readonly MetisSessionGrant[] } {
+    this.ensureLoaded()
     const candidate = {
       ...input,
       id: optStr(input.id) ?? this.idGen(),
@@ -1459,6 +1506,7 @@ export class MetisSessionPolicyRegistry {
       if (oldestSessionId === undefined) break
       this.grants.delete(oldestSessionId)
     }
+    this.persist()
     this.emitPolicyChanged(sessionId)
     return {
       grant,
@@ -1470,6 +1518,7 @@ export class MetisSessionPolicyRegistry {
     sessionId: string,
     grantId?: string,
   ): { readonly revoked: boolean; readonly grants: readonly MetisSessionGrant[] } {
+    this.ensureLoaded()
     const existing = this.grants.get(sessionId)
     if (!existing || existing.length === 0) {
       return { revoked: false, grants: [] }
@@ -1477,6 +1526,7 @@ export class MetisSessionPolicyRegistry {
     const trimmedGrantId = optStr(grantId)
     if (!trimmedGrantId) {
       this.grants.delete(sessionId)
+      this.persist()
       this.emitPolicyChanged(sessionId)
       return { revoked: true, grants: [] }
     }
@@ -1488,6 +1538,7 @@ export class MetisSessionPolicyRegistry {
       this.grants.set(sessionId, next)
     }
     if (revoked) {
+      this.persist()
       this.emitPolicyChanged(sessionId)
     }
     return {
@@ -1497,8 +1548,10 @@ export class MetisSessionPolicyRegistry {
   }
 
   clearGrants(sessionId: string): boolean {
+    this.ensureLoaded()
     const cleared = this.grants.delete(sessionId)
     if (cleared) {
+      this.persist()
       this.emitPolicyChanged(sessionId)
     }
     return cleared

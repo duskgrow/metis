@@ -195,7 +195,10 @@ interface FloatingComposerProps {
     value: string | boolean,
   ) => Promise<{ ok: boolean; error?: string } | void> | void;
   queuedMessages?: readonly QueuedMessageItem[];
+  queuePaused?: boolean;
+  queuePausedReason?: "host_restart" | "recovery_failed";
   onRemoveQueued?: (itemId: string) => void;
+  onResumeQueued?: () => void;
   gitStatus?: WorkspaceGitStatus;
   canAttachDirectories?: boolean;
   onAddAdditionalDirectory?: (dirPath: string) => void;
@@ -567,7 +570,10 @@ export function FloatingComposer({
   onRevokeSessionGrant,
   onSetConfigOption,
   queuedMessages = [],
+  queuePaused = false,
+  queuePausedReason,
   onRemoveQueued,
+  onResumeQueued,
   gitStatus,
   canAttachDirectories,
   onAddAdditionalDirectory,
@@ -2190,7 +2196,23 @@ export function FloatingComposer({
           data-testid="composer-queue-bar"
         >
           <div className="composer-queue-head">
-            <span>已排队 {queuedMessages.length} 条（本轮结束后自动发送）</span>
+            <span>
+              {queuePaused
+                ? queuePausedReason === "recovery_failed"
+                  ? `已排队 ${queuedMessages.length} 条（自动续跑失败后已暂停）`
+                  : `已排队 ${queuedMessages.length} 条（服务重启后已暂停）`
+                : `已排队 ${queuedMessages.length} 条（本轮结束后自动发送）`}
+            </span>
+            {queuePaused && onResumeQueued && (
+              <button
+                type="button"
+                className="composer-queue-resume"
+                data-testid="composer-queue-resume"
+                onClick={onResumeQueued}
+              >
+                继续发送
+              </button>
+            )}
           </div>
           <div className="composer-queue-list">
             {queuedMessages.map((item) => (

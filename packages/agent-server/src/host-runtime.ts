@@ -172,12 +172,17 @@ import {
 import type {
   SessionWorkInPlaceAttributionInput,
   SessionWorkIntegrationRebaseInput,
+  SessionWorkRestartRecoveryInput,
   SessionWorkReviewFeedbackInput,
 } from '@metis/work-core'
 import { DefaultModelStore, DefaultModelValidationError } from './default-model-store.ts'
 import type { EnvSettingsStore } from './env-settings.ts'
 import { FastDecisionError, type FastDecisionPort } from './fast-decision-service.ts'
 import type { FastModelStore } from './fast-model-store.ts'
+import {
+  parseHostDrainTimeoutMs,
+  type HostLifecycleCoordinator,
+} from './host-lifecycle-coordinator.ts'
 import type { InternalCapabilityBridge } from './internal-capability-bridge.ts'
 import type {
   DelegationHostRuntimeLike,
@@ -347,6 +352,7 @@ export interface HostSystemExecutionTurnInput {
   readonly reviewFeedback?: SessionWorkReviewFeedbackInput
   readonly integrationRebase?: SessionWorkIntegrationRebaseInput
   readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
+  readonly restartRecovery?: SessionWorkRestartRecoveryInput
   readonly missingOutputs?: readonly string[]
   readonly shapingViolations?: readonly string[]
   readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
@@ -387,6 +393,7 @@ export interface WorkSessionExecutionBridge {
     readonly reviewFeedback?: SessionWorkReviewFeedbackInput
     readonly integrationRebase?: SessionWorkIntegrationRebaseInput
     readonly inPlaceAttribution?: SessionWorkInPlaceAttributionInput
+    readonly restartRecovery?: SessionWorkRestartRecoveryInput
     readonly missingOutputs?: readonly string[]
     readonly shapingViolations?: readonly string[]
     readonly shapingNudgeMode?: 'pre_gate' | 'mermaid_repair'
@@ -434,6 +441,13 @@ export interface HostEngineRuntime {
     internalOpts?: HostPromptInternalOptions,
   ): Promise<HostSessionPromptResponse>
   updateSessionQueue?(req: HostSessionQueueUpdateRequest): Promise<HostSessionQueueUpdateResponse>
+  setPromptQueuePaused?(
+    sessionId: string,
+    paused: boolean,
+    reason?: 'host_restart' | 'recovery_failed',
+  ): boolean | Promise<boolean>
+  resumePromptQueueIfIdle?(sessionId: string): boolean | Promise<boolean>
+  cancelSessionForDrain?(sessionId: string): Promise<HostSessionCancelResponse>
   sendWakeupNotification?(
     sessionId: string,
     input: DelegationWakeupNotificationInput,
@@ -1092,6 +1106,8 @@ export interface AcpSessionViewLike {
   readonly lastSeq?: number
   readonly queuedCount?: number
   readonly queuedMessages?: readonly HostQueuedMessageItem[]
+  readonly queuePaused?: boolean
+  readonly queuePausedReason?: 'host_restart' | 'recovery_failed'
   readonly forkedFromSessionId?: string
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
@@ -1282,8 +1298,14 @@ export interface AcpEngineServiceLike {
     readonly itemId: string
     readonly action: HostSessionQueueAction
   }): HostSessionQueueUpdateResponse | Promise<HostSessionQueueUpdateResponse>
+  setPromptQueuePaused?(
+    sessionId: string,
+    paused: boolean,
+    reason?: 'host_restart' | 'recovery_failed',
+  ): boolean
+  resumePromptQueueIfIdle?(sessionId: string): boolean
   appendSystemNotice?(sessionId: string, input: DelegationSystemNoticeInput): void
-  cancelSession?(sessionId: string): void | Promise<void>
+  cancelSession?(sessionId: string, opts?: { readonly preserveQueue?: boolean }): void | Promise<void>
   reparentChildren?(fromParentSessionId: string, toParentSessionId: string): number | Promise<number>
   archiveSession?(sessionId: string, opts?: { readonly force?: boolean }): Promise<unknown>
   restoreSession?(sessionId: string): Promise<unknown>
@@ -6078,6 +6100,14 @@ export function toAcpHostSessionSummary(
     ...(session.queuedMessages !== undefined
       ? { queuedMessages: [...session.queuedMessages] }
       : {}),
+    ...(session.queuePaused === true
+      ? {
+          queuePaused: true,
+          ...(session.queuePausedReason ? { queuePausedReason: session.queuePausedReason } : {}),
+        }
+      : session.queuePaused === false
+        ? { queuePaused: false }
+        : {}),
     ...(tier ? { tier } : {}),
     ...(configOptions.length > 0 ? { configOptions } : {}),
     ...(availableCommands ? { availableCommands } : {}),
@@ -6865,6 +6895,33 @@ export function createAcpEngineRuntime(
       })
     },
 
+    async setPromptQueuePaused(
+      sessionId: string,
+      paused: boolean,
+      reason?: 'host_restart' | 'recovery_failed',
+    ): Promise<boolean> {
+      await ensureLoaded()
+      return acpService.setPromptQueuePaused?.(sessionId, paused, reason) ?? false
+    },
+
+    async resumePromptQueueIfIdle(sessionId: string): Promise<boolean> {
+      await ensureLoaded()
+      return acpService.resumePromptQueueIfIdle?.(sessionId) ?? false
+    },
+
+    async cancelSessionForDrain(sessionId: string): Promise<HostSessionCancelResponse> {
+      await ensureLoaded()
+      if (typeof acpService.cancelSession !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 取消服务不可用')
+      }
+      await acpService.cancelSession(sessionId, { preserveQueue: true })
+      return {
+        ok: true,
+        sessionId,
+        cancelled: true,
+      }
+    },
+
     async sendWakeupNotification(
       sessionId: string,
       input: DelegationWakeupNotificationInput,
@@ -7256,6 +7313,14 @@ export function createAcpEngineRuntime(
         ...(summary.artifacts ? { artifacts: summary.artifacts } : {}),
         queuedCount: summary.queuedCount ?? summary.queuedMessages?.length ?? 0,
         queuedMessages: summary.queuedMessages ?? [],
+        ...(summary.queuePaused === true
+          ? {
+              queuePaused: true,
+              ...(summary.queuePausedReason ? { queuePausedReason: summary.queuePausedReason } : {}),
+            }
+          : summary.queuePaused === false
+            ? { queuePaused: false }
+            : {}),
         capabilities: summary.capabilities,
         session: summary,
         ...(engine ? { engine } : {}),
@@ -9778,6 +9843,7 @@ export class MetisHostRuntime {
         ...(input.reviewFeedback ? { reviewFeedback: input.reviewFeedback } : {}),
         ...(input.integrationRebase ? { integrationRebase: input.integrationRebase } : {}),
         ...(input.inPlaceAttribution ? { inPlaceAttribution: input.inPlaceAttribution } : {}),
+        ...(input.restartRecovery ? { restartRecovery: input.restartRecovery } : {}),
         ...(input.missingOutputs ? { missingOutputs: input.missingOutputs } : {}),
         ...(input.shapingViolations ? { shapingViolations: input.shapingViolations } : {}),
         ...(input.shapingNudgeMode ? { shapingNudgeMode: input.shapingNudgeMode } : {}),
@@ -9896,6 +9962,33 @@ export class MetisHostRuntime {
     return runtime.cancelSession({ sessionId })
   }
 
+  /**
+   * Cancel an active turn during planned host drain WITHOUT dropping persisted `promptQueue`.
+   */
+  async cancelSessionForDrain(sessionId: string): Promise<HostSessionCancelResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    if (typeof runtime.cancelSessionForDrain === 'function') {
+      return runtime.cancelSessionForDrain(sessionId)
+    }
+    return runtime.cancelSession({ sessionId })
+  }
+
+  /**
+   * Unpause & drain `promptQueue` after an automatic restart-recovery turn succeeds,
+   * or keep the queue paused with `recovery_failed` if recovery failed / tripped circuit breaker.
+   */
+  async resumeSessionQueueAfterRecovery(
+    sessionId: string,
+    recoveredOk: boolean,
+  ): Promise<boolean> {
+    const runtime = this.runtimes.find((candidate) => candidate.ownsSession(sessionId))
+    if (!runtime) return false
+    if (recoveredOk) {
+      return (await runtime.resumePromptQueueIfIdle?.(sessionId)) ?? false
+    }
+    return (await runtime.setPromptQueuePaused?.(sessionId, true, 'recovery_failed')) ?? false
+  }
+
   async setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     return runtime.setConfig(req)
@@ -9915,9 +10008,9 @@ export class MetisHostRuntime {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     const res = await runtime.archiveSession(req)
     if (this.sessionPolicyRegistry) {
-      this.sessionPolicyRegistry.clearGrants(req.sessionId)
+      this.sessionPolicyRegistry.onSessionArchived(req.sessionId)
       for (const affectedId of res.affectedSessionIds ?? []) {
-        this.sessionPolicyRegistry.clearGrants(affectedId)
+        this.sessionPolicyRegistry.onSessionArchived(affectedId)
       }
     }
     this.delegationService?.forgetSession?.(req.sessionId)
@@ -11220,6 +11313,9 @@ function mapErrorToResponse(err: unknown): Response {
 
 export function createHostRuntimeFetchHandler(
   hostRuntime: MetisHostRuntime,
+  options?: {
+    readonly lifecycleCoordinator?: HostLifecycleCoordinator
+  },
 ): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url, 'http://127.0.0.1')
@@ -11227,6 +11323,49 @@ export function createHostRuntimeFetchHandler(
     const method = request.method.toUpperCase()
 
     try {
+      if (pathname === METIS_RUNTIME_ROUTES.runtimeDrain && method === 'GET') {
+        if (!options?.lifecycleCoordinator) {
+          return jsonResponse({
+            ok: true,
+            state: 'idle',
+            activeSessions: 0,
+            activeIntegrations: 0,
+            parkedRuns: 0,
+          })
+        }
+        const status = await options.lifecycleCoordinator.getLiveStatus()
+        return jsonResponse(status)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.runtimeDrain && method === 'POST') {
+        if (!options?.lifecycleCoordinator) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'DRAIN_UNAVAILABLE',
+              error: 'Host lifecycle coordinator is not configured on this runtime',
+            },
+            503,
+          )
+        }
+        const body = await readJsonObject(request, { allowEmpty: true })
+        const rawTimeoutMs =
+          typeof body.timeoutMs === 'number' || typeof body.timeoutMs === 'string'
+            ? body.timeoutMs
+            : undefined
+        const timeoutMs =
+          rawTimeoutMs !== undefined ? parseHostDrainTimeoutMs(rawTimeoutMs) : undefined
+        const rawReason = optStr(body.reason)
+        const reason = rawReason ? rawReason.slice(0, 200) : undefined
+        const exitAfterDrain = body.exitAfterDrain === true
+        const status = await options.lifecycleCoordinator.drainAndPark({
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(reason ? { reason } : {}),
+          ...(exitAfterDrain ? { exitAfterDrain } : {}),
+        })
+        return jsonResponse(status)
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.engines && method === 'GET') {
         const result = await hostRuntime.listEngines()
         return jsonResponse(result)
@@ -12126,6 +12265,10 @@ export function createHostRuntimeFetchHandler(
       }
 
       if (pathname === METIS_RUNTIME_ROUTES.sessionPrompt && method === 'POST') {
+        const drainingRes = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+        if (drainingRes) {
+          return drainingRes
+        }
         const body = await readJsonObject(request)
         const sessionId = optStr(body.sessionId)
         const rawText = typeof body.text === 'string' ? body.text : ''
@@ -12188,23 +12331,34 @@ export function createHostRuntimeFetchHandler(
       if (pathname === METIS_RUNTIME_ROUTES.sessionQueue && method === 'POST') {
         const body = await readJsonObject(request)
         const sessionId = optStr(body.sessionId)
-        const itemId = optStr(body.itemId)
+        const itemId = optStr(body.itemId) ?? ''
         const rawAction = isRecord(body.action) ? body.action : undefined
         const actionKind = rawAction ? optStr(rawAction.kind) : undefined
+        const isResumeQueue = actionKind === 'resume_queue'
         if (
           !sessionId ||
-          !itemId ||
+          (!isResumeQueue && !itemId) ||
           !rawAction ||
-          (actionKind !== 'remove' && actionKind !== 'steer' && actionKind !== 'edit')
+          (actionKind !== 'remove' &&
+            actionKind !== 'steer' &&
+            actionKind !== 'edit' &&
+            actionKind !== 'resume_queue')
         ) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Missing required fields: sessionId, itemId, and action (remove | steer | edit)',
+              error:
+                'Missing required fields: sessionId, itemId, and action (remove | steer | edit | resume_queue)',
             },
             400,
           )
+        }
+        if (isResumeQueue || actionKind === 'steer') {
+          const drainingRes = options?.lifecycleCoordinator?.assertNotDrainingForIntake()
+          if (drainingRes) {
+            return drainingRes
+          }
         }
         const action: HostSessionQueueAction =
           actionKind === 'edit'

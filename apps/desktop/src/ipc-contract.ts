@@ -846,7 +846,8 @@ export type SessionQueueAction =
         readonly type: "text";
         readonly text: string;
       }[];
-    };
+    }
+  | { readonly kind: "resume_queue" };
 export interface SessionUpdateQueueRequest extends SessionScopedRequest {
   readonly itemId: string;
   readonly action: SessionQueueAction;

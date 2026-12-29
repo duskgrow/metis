@@ -3392,6 +3392,25 @@
   user-select: none;
   -webkit-user-select: none;
 }
+.composer-queue-resume {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-canvas);
+  color: var(--metis-text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color 90ms ease,
+    background-color 90ms ease,
+    color 90ms ease;
+}
+.composer-queue-resume:hover {
+  border-color: var(--metis-accent);
+  color: var(--metis-accent);
+}
 .composer-queue-list {
   display: flex;
   flex-direction: column;

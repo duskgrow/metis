@@ -71,7 +71,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 38)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 39)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
@@ -114,6 +114,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.defaultModel), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastModel), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastSlots), ['POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.runtimeDrain), ['GET', 'POST'])
 
     // Verify all 32 exact static Metis Work OS routes are registered (and zero Chief v1 routes)
     for (const path of Object.values(METIS_WORK_ROUTES)) {
@@ -191,6 +192,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.equal(typeof (ctx as Record<string, unknown>).metisTerminalService, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisDelegationService, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisConfigService, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisLifecycleCoordinator, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisWorkService, 'object')
     assert.equal((ctx as Record<string, unknown>).metisChiefService, undefined)
   } finally {
@@ -238,6 +240,7 @@ test('apply registers metisEnvResolver, metisTerminalService, metisDelegationSer
     assert.equal(typeof provided.get('metisTerminalService'), 'object')
     assert.equal(typeof provided.get('metisDelegationService'), 'object')
     assert.equal(typeof provided.get('metisConfigService'), 'object')
+    assert.equal(typeof provided.get('metisLifecycleCoordinator'), 'object')
     assert.equal(typeof provided.get('metisWorkService'), 'object')
     assert.equal(provided.get('metisChiefService'), undefined)
     assert.equal(

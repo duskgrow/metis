@@ -452,6 +452,16 @@ export function mergeNodeSessions(
       state.queuedMessagesBySession?.[s.id]?.length ??
       s.queuedCount ??
       prev.queuedCount;
+    const nextQueuePaused =
+      s.queuePaused !== undefined
+        ? s.queuePaused
+        : s.queuedCount !== undefined
+          ? false
+          : prev.queuePaused;
+    const nextQueuePausedReason =
+      nextQueuePaused === true
+        ? (s.queuePausedReason ?? prev.queuePausedReason)
+        : undefined;
     const nextTitle =
       s.title === DEFAULT_SESSION_TITLE &&
       prev.title &&
@@ -674,6 +684,10 @@ export function mergeNodeSessions(
         : {}),
       ...(nextTurnChanges !== undefined ? { turnChanges: nextTurnChanges } : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
+      ...(nextQueuePaused !== undefined ? { queuePaused: nextQueuePaused } : {}),
+      ...(nextQueuePausedReason !== undefined
+        ? { queuePausedReason: nextQueuePausedReason }
+        : {}),
       ...(nextImageLimits !== undefined ? { imageLimits: nextImageLimits } : {}),
       ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
       ...(nextActiveCompaction !== undefined
@@ -1371,6 +1385,12 @@ export function normalizeHostSessionSummaries(
       ...(summary.blank !== undefined ? { blank: summary.blank } : {}),
       ...(summary.queuedCount !== undefined
         ? { queuedCount: summary.queuedCount }
+        : {}),
+      ...(summary.queuePaused !== undefined
+        ? { queuePaused: summary.queuePaused }
+        : {}),
+      ...(summary.queuePausedReason !== undefined
+        ? { queuePausedReason: summary.queuePausedReason }
         : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),

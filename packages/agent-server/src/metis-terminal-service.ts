@@ -599,6 +599,7 @@ export class MetisTerminalService {
       new SystemdUserScopeIsolator({
         platform: this.platform,
         baseHostEnv: this.baseHostEnv,
+        ...(options.metisHome ? { metisHome: options.metisHome } : {}),
         ...(options.envSettingsStore ? { envSettingsStore: options.envSettingsStore } : {}),
         ...(options.resourceOverrides ? { resourceOverrides: options.resourceOverrides } : {}),
         ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
@@ -1712,6 +1713,24 @@ export class MetisTerminalService {
         await this.removeTaskLogFile(task)
       }),
     )
+  }
+
+  /** Reap orphan systemd scope units left behind by a prior crashed server instance. */
+  async reapOrphanScopesOnStartup(): Promise<number> {
+    if (this.disposed || typeof this.isolator.reapOrphanScopesOnStartup !== 'function') {
+      return 0
+    }
+    try {
+      const reaped = await this.isolator.reapOrphanScopesOnStartup()
+      if (reaped > 0) {
+        console.log(
+          `[metis-terminal] reaped ${reaped} orphan metis-term-*.scope unit(s) on startup`,
+        )
+      }
+      return reaped
+    } catch {
+      return 0
+    }
   }
 
   /** Clean up all sessions, kill all active processes, and remove managed log files. */

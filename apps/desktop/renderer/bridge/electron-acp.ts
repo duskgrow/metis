@@ -930,6 +930,13 @@ export function normalizeAcpSessionSummary(
       : Array.isArray(raw.queuedMessages)
         ? { queuedCount: raw.queuedMessages.length }
         : {}),
+    ...(typeof raw.queuePaused === "boolean"
+      ? { queuePaused: raw.queuePaused }
+      : {}),
+    ...(raw.queuePausedReason === "host_restart" ||
+    raw.queuePausedReason === "recovery_failed"
+      ? { queuePausedReason: raw.queuePausedReason }
+      : {}),
     ...(archived && archivedAtMs !== undefined ? { archivedAtMs } : {}),
     ...(cwdExists !== undefined ? { cwdExists } : {}),
     engineLabel,

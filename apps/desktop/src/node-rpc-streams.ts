@@ -4,7 +4,9 @@ import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.
 
 export const DEFAULT_FOLLOW_MAX_MESSAGES = 2000
 export const DEFAULT_FIRST_STREAM_FRAME_TIMEOUT_MS = 15_000
-export const DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS: readonly number[] = [500, 1_500, 3_000, 5_000]
+export const DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS: readonly number[] = [
+  500, 1_500, 3_000, 5_000, 8_000, 12_000, 15_000, 15_000,
+]
 export const MAX_ACTIVE_JOB_FOLLOWS_PER_SESSION = 12
 
 export interface ReadFirstStreamFrameOptions {

@@ -1341,6 +1341,7 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       )
 
       // 3. When session/resume fails on next lazy respawn, falls back cleanly to session/new
+      //    and injects <METIS_SESSION_RECOVERY_DIGEST> before the continuation prompt (Invariant I6)
       await service.archiveSession(sA.sessionId)
       await service.restoreSession(sA.sessionId)
       failNextResume = true
@@ -1352,7 +1353,9 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
           (e) =>
             e.event.kind === 'message_chunk' &&
             e.event.role === 'assistant' &&
-            e.event.text.includes('echo:native-sess-3:after fallback'),
+            e.event.text.includes('echo:native-sess-3:') &&
+            e.event.text.includes('<METIS_SESSION_RECOVERY_DIGEST>') &&
+            e.event.text.includes('after fallback'),
         ),
         true,
       )

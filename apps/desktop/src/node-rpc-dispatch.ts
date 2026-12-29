@@ -3151,14 +3151,18 @@ export async function dispatchNodeRpc(
         );
       }
       case "sessions:updateQueue": {
-        const itemId = strTrim(p, "itemId");
+        const itemId = strTrim(p, "itemId") ?? "";
         const action = isRecord(p.action) ? p.action : null;
         const kind = action ? strTrim(action, "kind") : undefined;
+        const isResumeQueue = kind === "resume_queue";
         if (
           !sessionId ||
-          !itemId ||
+          (!isResumeQueue && !itemId) ||
           !action ||
-          (kind !== "remove" && kind !== "steer" && kind !== "edit")
+          (kind !== "remove" &&
+            kind !== "steer" &&
+            kind !== "edit" &&
+            kind !== "resume_queue")
         ) {
           return invalid("missing_update_queue_fields");
         }

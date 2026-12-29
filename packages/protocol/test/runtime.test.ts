@@ -175,7 +175,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
     assert.equal(parseHostSessionOrigin('sidecar'), 'sidecar')
     assert.equal(parseHostSessionOrigin(' SUBAGENT '), 'subagent')
     assert.equal(parseHostSessionOrigin('chief'), undefined)
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 38)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 39)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -192,6 +192,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       defaultModel: '/api/metis/runtime/default-model',
       fastModel: '/api/metis/runtime/fast-model',
       fastSlots: '/api/metis/runtime/fast-slots',
+      runtimeDrain: '/api/metis/runtime/drain',
       engineAuthStatus: '/api/metis/runtime/auth/status',
       engineAuthenticate: '/api/metis/runtime/auth/login',
       engineLogout: '/api/metis/runtime/auth/logout',
@@ -2551,6 +2552,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'shaping_contract_nudge',
       'integration_rebase',
       'in_place_attribution',
+      'host_restart_recovery',
     ])
     assert.deepEqual(HOST_WORK_CONTEXT_DELIVERY_MODES, [
       'pending_first_turn',
@@ -2561,6 +2563,7 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(parseWorkExecutionContextKind('REVIEW_FEEDBACK'), 'review_feedback')
     assert.equal(parseWorkExecutionContextKind('SHAPING_CONTRACT_NUDGE'), 'shaping_contract_nudge')
     assert.equal(parseWorkExecutionContextKind('IN_PLACE_ATTRIBUTION'), 'in_place_attribution')
+    assert.equal(parseWorkExecutionContextKind('HOST_RESTART_RECOVERY'), 'host_restart_recovery')
     assert.equal(parseWorkExecutionContextKind('invalid'), undefined)
     assert.equal(parseHostWorkContextDeliveryMode('pending_first_turn'), 'pending_first_turn')
     assert.equal(parseHostWorkContextDeliveryMode('invalid'), undefined)

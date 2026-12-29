@@ -1915,6 +1915,11 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const asOfSeq = nonNegativeInt(value.asOfSeq)
   const queuedMessages = normalizeQueuedMessagesList(value.queuedMessages)
   const queuedCount = nonNegativeInt(value.queuedCount) ?? queuedMessages?.length
+  const queuePaused = typeof value.queuePaused === 'boolean' ? value.queuePaused : undefined
+  const queuePausedReason =
+    value.queuePausedReason === 'host_restart' || value.queuePausedReason === 'recovery_failed'
+      ? value.queuePausedReason
+      : undefined
   const tier = nonEmptyString(value.tier)
   const configOptions = normalizeConfigOptionsList(value.configOptions)
   const availableCommands = Array.isArray(value.availableCommands)
@@ -1987,6 +1992,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(asOfSeq !== undefined ? { asOfSeq } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
     ...(queuedMessages !== undefined ? { queuedMessages } : {}),
+    ...(queuePaused !== undefined ? { queuePaused } : {}),
+    ...(queuePausedReason !== undefined ? { queuePausedReason } : {}),
     ...(tier !== undefined ? { tier } : {}),
     ...(configOptions !== undefined ? { configOptions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
@@ -2869,6 +2876,11 @@ function normalizeSessionEventsResponse(
   const artifactCount = nonNegativeInt(raw.artifactCount)
   const queuedMessages = normalizeQueuedMessagesList(raw.queuedMessages)
   const queuedCount = nonNegativeInt(raw.queuedCount) ?? queuedMessages?.length
+  const queuePaused = typeof raw.queuePaused === 'boolean' ? raw.queuePaused : undefined
+  const queuePausedReason =
+    raw.queuePausedReason === 'host_restart' || raw.queuePausedReason === 'recovery_failed'
+      ? raw.queuePausedReason
+      : undefined
   const capabilities = isRecord(raw.capabilities)
     ? normalizeCapabilities(raw.capabilities)
     : undefined
@@ -2910,6 +2922,8 @@ function normalizeSessionEventsResponse(
     ...(artifacts !== undefined ? { artifacts } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
     ...(queuedMessages !== undefined ? { queuedMessages } : {}),
+    ...(queuePaused !== undefined ? { queuePaused } : {}),
+    ...(queuePausedReason !== undefined ? { queuePausedReason } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(session !== undefined ? { session } : {}),
     ...(engine !== undefined ? { engine } : {}),
@@ -3946,8 +3960,8 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       req: HostSessionQueueUpdateRequest,
     ): Promise<HostSessionQueueUpdateResponse> {
       const sessionId = requireSessionId(req.sessionId, 'updateSessionQueue')
-      const itemId = nonEmptyString(req.itemId)
-      if (!itemId) {
+      const itemId = nonEmptyString(req.itemId) ?? ''
+      if (!itemId && req.action.kind !== 'resume_queue') {
         throw new Error('metis-client: updateSessionQueue requires a non-empty itemId')
       }
       const raw = await transport.fetchJson(
@@ -3966,12 +3980,21 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         : undefined
       const queuedCount =
         (isRecord(raw) ? nonNegativeInt(raw.queuedCount) : undefined) ?? queuedMessages?.length
+      const queuePaused =
+        isRecord(raw) && typeof raw.queuePaused === 'boolean' ? raw.queuePaused : undefined
+      const queuePausedReason =
+        isRecord(raw) &&
+        (raw.queuePausedReason === 'host_restart' || raw.queuePausedReason === 'recovery_failed')
+          ? raw.queuePausedReason
+          : undefined
       return {
         ok: true,
         sessionId: resolvedSessionId,
         ...(removed !== undefined ? { removed } : {}),
         ...(queuedCount !== undefined ? { queuedCount } : {}),
         ...(queuedMessages !== undefined ? { queuedMessages } : {}),
+        ...(queuePaused !== undefined ? { queuePaused } : {}),
+        ...(queuePausedReason !== undefined ? { queuePausedReason } : {}),
       }
     },
 

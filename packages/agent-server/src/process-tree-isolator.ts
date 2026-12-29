@@ -4,7 +4,7 @@ import {
   type ChildProcess,
   type ExecFileOptions,
 } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   accessSync,
   constants as fsConstants,
@@ -13,8 +13,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { totalmem as osTotalmem } from 'node:os'
-import { posix } from 'node:path'
+import { homedir as osHomedir, totalmem as osTotalmem, uptime as osUptime } from 'node:os'
+import { posix, resolve as resolvePath } from 'node:path'
 import {
   MAX_TERMINAL_TASKS_MAX,
   MIN_TERMINAL_MEMORY_LIMIT_BYTES,
@@ -115,6 +115,7 @@ export interface ProcessTreeIsolator {
   }): Promise<IsolatedTaskTerminationDiagnosis>
 
   cleanupTaskResources(plan: ProcessTreeSpawnPlan): Promise<void>
+  reapOrphanScopesOnStartup?(): Promise<number>
   dispose(): Promise<void>
 }
 
@@ -175,7 +176,14 @@ export interface SystemdUserScopeIsolatorOptions {
   readonly randomIdImpl?: () => string
   readonly cgroupRoot?: string
   readonly procSelfCgroupPath?: string
+  readonly procUptimePath?: string
+  readonly uptimeImpl?: () => number
+  readonly bootedAtMonotonicUs?: number
   readonly helperTimeoutMs?: number
+  /** Owning METIS_HOME state root used to tag transient scopes and isolate orphan reaping across parallel instances. */
+  readonly metisHome?: string
+  /** Optional override for the canonical default `~/.metis` path (for deterministic unit tests). */
+  readonly defaultMetisHome?: string
 }
 
 interface ProbeSuccessState {
@@ -826,9 +834,15 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
   private readonly randomIdImpl: () => string
   private readonly cgroupRoot: string
   private readonly procSelfCgroupPath: string
+  private readonly procUptimePath: string
+  private readonly uptimeImpl: () => number
+  private readonly bootedAtMonotonicUs: number
   private readonly helperTimeoutMs: number
+  private readonly ownerTag?: string
+  private readonly allowLegacyUntaggedReap: boolean
 
   private readonly activeHelperProcs = new Set<ChildProcess>()
+  private readonly trackedUnitNames = new Set<string>()
   private probePromise?: Promise<ProbeState>
   private cachedProbe?: ProbeState
   private sliceSyncPromise?: Promise<void>
@@ -862,7 +876,44 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
     this.cgroupRoot =
       posix.normalize(options.cgroupRoot ?? '/sys/fs/cgroup').replace(/\/+$/, '') || '/'
     this.procSelfCgroupPath = options.procSelfCgroupPath ?? '/proc/self/cgroup'
+    this.procUptimePath = options.procUptimePath ?? '/proc/uptime'
+    this.uptimeImpl = options.uptimeImpl ?? osUptime
+    this.bootedAtMonotonicUs =
+      options.bootedAtMonotonicUs !== undefined && Number.isFinite(options.bootedAtMonotonicUs)
+        ? Math.max(0, Math.trunc(options.bootedAtMonotonicUs))
+        : this.readCurrentMonotonicUs()
     this.helperTimeoutMs = Math.max(100, options.helperTimeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS)
+    const trimmedMetisHome = options.metisHome?.trim()
+    if (trimmedMetisHome) {
+      const resolvedHome = resolvePath(trimmedMetisHome)
+      this.ownerTag = createHash('sha256').update(resolvedHome).digest('hex').slice(0, 12)
+      const canonicalDefaultHome = resolvePath(
+        options.defaultMetisHome?.trim() || posix.join(osHomedir(), '.metis'),
+      )
+      this.allowLegacyUntaggedReap = resolvedHome === canonicalDefaultHome
+    } else {
+      this.ownerTag = undefined
+      this.allowLegacyUntaggedReap = true
+    }
+  }
+
+  private readCurrentMonotonicUs(): number {
+    if (this.platform === 'linux') {
+      try {
+        const raw = this.readFileSyncImpl(this.procUptimePath, 'utf8')
+        const firstToken = raw.trim().split(/\s+/)[0]
+        const uptimeSec = firstToken ? Number(firstToken) : Number.NaN
+        if (Number.isFinite(uptimeSec) && uptimeSec >= 0) {
+          return Math.round(uptimeSec * 1_000_000)
+        }
+      } catch {
+        // Fall back to os.uptime().
+      }
+    }
+    const fallbackSec = this.uptimeImpl()
+    return Number.isFinite(fallbackSec) && fallbackSec >= 0
+      ? Math.round(fallbackSec * 1_000_000)
+      : 0
   }
 
   private resolveEffectiveOverrides(): {
@@ -1290,6 +1341,7 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
     const safeTaskId = input.taskId.replace(/[^A-Za-z0-9_-]/g, '')
     const unitName = `metis-term-${safeTaskId}.scope`
     const scopeCgroupPath = posix.join(probe.sliceCgroupDir, unitName)
+    this.trackedUnitNames.add(unitName)
 
     // Intentionally omit `--collect` (default CollectMode=inactive): normal exits unload automatically,
     // while `Result=oom-kill` stays pinned as a failed unit stub until diagnosed & reset-failed.
@@ -1299,6 +1351,9 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
       '--quiet',
       `--unit=${unitName}`,
       `--slice=${quotas.sliceName}`,
+      ...(this.ownerTag
+        ? [`--description=Metis terminal task ${safeTaskId} [metis-home:${this.ownerTag}]`]
+        : []),
       '-p',
       `MemoryHigh=${quotas.taskMemoryHighBytes}`,
       '-p',
@@ -1479,6 +1534,7 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
         // Best-effort failed stub cleanup.
       }
     }
+    this.trackedUnitNames.delete(plan.unitName)
 
     if (!oomKilled) {
       return { oomKilled: false }
@@ -1560,7 +1616,178 @@ export class SystemdUserScopeIsolator implements ProcessTreeIsolator {
       await this.runHelper(probe.systemctlPath, ['--user', 'reset-failed', plan.unitName])
     } catch {
       // Best-effort failed stub cleanup.
+    } finally {
+      this.trackedUnitNames.delete(plan.unitName)
     }
+  }
+
+  private readOwnAncestorScopeUnits(): Set<string> {
+    const owned = new Set<string>()
+    try {
+      const content = this.readFileSyncImpl(this.procSelfCgroupPath, 'utf8')
+      const rel = parseCgroupV2SelfRelPath(content)
+      if (!rel) return owned
+      for (const seg of rel.split('/')) {
+        if (/^metis-term-[A-Za-z0-9_-]+\.scope$/.test(seg)) {
+          owned.add(seg)
+        }
+      }
+    } catch {
+      // Best-effort self-cgroup inspection.
+    }
+    return owned
+  }
+
+  /**
+   * Reap orphan `metis-term-*.scope` units left over from a previous crashed server run.
+   * Strictly scoped to this instance's resolved slice, owning `METIS_HOME` tag, and units
+   * started before this isolator booted — never touches own ancestor scopes, parallel
+   * `METIS_HOME` instances, parallel test slices, or newer/tracked units (Invariant I7).
+   */
+  async reapOrphanScopesOnStartup(): Promise<number> {
+    if (this.disposed || this.platform !== 'linux') {
+      return 0
+    }
+    const { isolationMode, overrides } = this.resolveEffectiveOverrides()
+    if (isolationMode === 'off') {
+      return 0
+    }
+    const probe = await this.ensureCapabilityProbe(overrides)
+    if (!probe.supported) {
+      return 0
+    }
+
+    const listRes = await this.runHelper(
+      probe.systemctlPath,
+      [
+        '--user',
+        'list-units',
+        '--all',
+        '--type=scope',
+        '--plain',
+        '--no-legend',
+        'metis-term-*.scope',
+      ],
+      { timeoutMs: DEFAULT_HELPER_TIMEOUT_MS },
+    )
+    if (listRes.exitCode !== 0 || !listRes.stdout.trim()) {
+      return 0
+    }
+
+    const selfScopeUnits = this.readOwnAncestorScopeUnits()
+    const unitRe = /^metis-term-[A-Za-z0-9_-]+\.scope$/
+    const candidates = new Set<string>()
+    for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+      const unitName = rawLine.trim().split(/\s+/)[0]
+      if (!unitName || !unitRe.test(unitName)) continue
+      if (unitName.startsWith('metis-term-probe-')) continue
+      if (this.trackedUnitNames.has(unitName)) continue
+      if (selfScopeUnits.has(unitName)) continue
+      candidates.add(unitName)
+    }
+
+    const ownerTagRe = /\[metis-home:([0-9a-f]{12})\]/
+    let reaped = 0
+    for (const unitName of candidates) {
+      if (this.disposed || this.trackedUnitNames.has(unitName) || selfScopeUnits.has(unitName)) {
+        continue
+      }
+      const showRes = await this.runHelper(
+        probe.systemctlPath,
+        [
+          '--user',
+          'show',
+          '-p',
+          'Slice',
+          '-p',
+          'Description',
+          '-p',
+          'ActiveEnterTimestampMonotonic',
+          '-p',
+          'ActiveState',
+          unitName,
+        ],
+        { timeoutMs: DEFAULT_HELPER_TIMEOUT_MS },
+      )
+      if (showRes.exitCode !== 0) {
+        continue
+      }
+
+      let slice = ''
+      let description = ''
+      let activeState = ''
+      let enterMonotonicUs = Number.NaN
+      for (const line of showRes.stdout.split(/\r?\n/)) {
+        const eqIdx = line.indexOf('=')
+        if (eqIdx <= 0) continue
+        const key = line.slice(0, eqIdx).trim()
+        const val = line.slice(eqIdx + 1).trim()
+        if (key === 'Slice') slice = val
+        else if (key === 'Description') description = val
+        else if (key === 'ActiveState') activeState = val
+        else if (key === 'ActiveEnterTimestampMonotonic') {
+          enterMonotonicUs = Number(val)
+        }
+      }
+
+      // Strict slice isolation (Invariant I7).
+      if (slice !== probe.sliceName) {
+        continue
+      }
+      // Strict METIS_HOME instance ownership isolation (prevents dev/smoke/parallel instances
+      // from reaping another server's live scopes or nested ancestor scopes).
+      const tagMatch = ownerTagRe.exec(description)
+      if (tagMatch) {
+        if (this.ownerTag && tagMatch[1] !== this.ownerTag) {
+          continue
+        }
+      } else if (!this.allowLegacyUntaggedReap) {
+        continue
+      }
+      if (this.trackedUnitNames.has(unitName)) {
+        continue
+      }
+
+      const isFailed = activeState === 'failed'
+      const isLive =
+        activeState === 'active' ||
+        activeState === 'activating' ||
+        activeState === 'deactivating' ||
+        activeState === 'reloading'
+      if (!isFailed && !isLive) {
+        continue
+      }
+
+      const startedBeforeBoot = isFailed
+        ? enterMonotonicUs === 0 ||
+          (Number.isFinite(enterMonotonicUs) && enterMonotonicUs < this.bootedAtMonotonicUs)
+        : Number.isFinite(enterMonotonicUs) &&
+          enterMonotonicUs > 0 &&
+          enterMonotonicUs < this.bootedAtMonotonicUs
+      if (!startedBeforeBoot) {
+        continue
+      }
+
+      if (isLive) {
+        try {
+          await this.runHelper(probe.systemctlPath, ['--user', 'stop', unitName], {
+            timeoutMs: DEFAULT_HELPER_TIMEOUT_MS,
+          })
+        } catch {
+          // Best-effort stop.
+        }
+      }
+      try {
+        await this.runHelper(probe.systemctlPath, ['--user', 'reset-failed', unitName], {
+          timeoutMs: DEFAULT_HELPER_TIMEOUT_MS,
+        })
+      } catch {
+        // Best-effort failed stub cleanup.
+      }
+      reaped += 1
+    }
+
+    return reaped
   }
 
   async dispose(): Promise<void> {

@@ -1076,6 +1076,8 @@ export interface SessionItem {
   configOptions?: readonly HostSessionConfigOption[];
   capabilities?: HostRuntimeCapabilities;
   queuedCount?: number;
+  queuePaused?: boolean;
+  queuePausedReason?: "host_restart" | "recovery_failed";
   turnChanges?: TurnChangeAnnouncement[];
   imageLimits?: SessionImageLimits;
   artifacts?: readonly MetisSessionArtifact[];
@@ -1304,6 +1306,7 @@ export interface RendererBridge {
   stopRun(sessionId: string): Promise<void>;
   stopSession(sessionId: string): Promise<void>;
   removeQueuedMessage(sessionId: string, itemId: string): Promise<void>;
+  resumeQueuedMessages?(sessionId: string): Promise<void>;
   sendPrompt(
     sessionId: string,
     text: string,

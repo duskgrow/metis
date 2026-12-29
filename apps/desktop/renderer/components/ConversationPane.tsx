@@ -5229,9 +5229,14 @@ export function ConversationPane({
             onSend={handleSend}
             onStop={() => onStopRun(session.id)}
             queuedMessages={queuedMessages}
+            queuePaused={session.queuePaused === true}
+            queuePausedReason={session.queuePausedReason}
             onRemoveQueued={(itemId) => {
               if (onRemoveQueued) onRemoveQueued(session.id, itemId);
               else void bridge.removeQueuedMessage(session.id, itemId);
+            }}
+            onResumeQueued={() => {
+              void bridge.resumeQueuedMessages?.(session.id);
             }}
             draftOverride={draftOverride ?? localDraft}
             onDraftConsumed={() => {

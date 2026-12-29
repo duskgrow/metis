@@ -24,8 +24,22 @@ import { NodeRegistry } from './registry.js'
 export { TUNNEL_CHALLENGE_PATH, TUNNEL_PATH }
 
 const CHALLENGE_TTL_MS = 60_000
-const DEFAULT_OFFLINE_GRACE_MS = 8_000
-const DEFAULT_RECONNECT_HOLD_MS = 4_000
+const DEFAULT_OFFLINE_GRACE_MS = 15_000
+const DEFAULT_RECONNECT_HOLD_MS = 10_000
+const MIN_RECONNECT_HOLD_MS = 1_000
+const MAX_RECONNECT_HOLD_MS = 40_000
+
+function resolveDefaultReconnectHoldMs(): number {
+  const raw = process.env.METIS_HUB_RECONNECT_HOLD_MS
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return DEFAULT_RECONNECT_HOLD_MS
+  }
+  const parsed = Number(raw.trim())
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_RECONNECT_HOLD_MS
+  }
+  return Math.max(MIN_RECONNECT_HOLD_MS, Math.min(MAX_RECONNECT_HOLD_MS, Math.trunc(parsed)))
+}
 
 function rejectUpgrade(socket: Duplex, status: string): void {
   socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`)
@@ -55,9 +69,9 @@ export interface TunnelRegistryOptions {
   /** Persistent TOFU store; omit only for an explicitly in-memory registry. */
   readonly nodePinsFile?: string
   readonly registry: NodeRegistry
-  /** Delay between tunnel close and marking the node offline (reconnect grace). Default: 8s. */
+  /** Delay between tunnel close and marking the node offline (reconnect grace). Default: 15s. */
   readonly offlineGraceMs?: number
-  /** Default time `waitForTunnel` holds a request during a reconnect grace window. Default: 4s. */
+  /** Default time `waitForTunnel` holds a request during a reconnect grace window. Default: 10s (override via METIS_HUB_RECONNECT_HOLD_MS). */
   readonly reconnectHoldMs?: number
   /** Optional WS keepalive interval override (for deterministic tests). */
   readonly keepaliveIntervalMs?: number
@@ -178,7 +192,7 @@ export class TunnelRegistry {
    */
   async waitForTunnel(
     nodeId: string,
-    holdMs = this.options.reconnectHoldMs ?? DEFAULT_RECONNECT_HOLD_MS,
+    holdMs = this.options.reconnectHoldMs ?? resolveDefaultReconnectHoldMs(),
     signal?: AbortSignal,
   ): Promise<HubTunnel | undefined> {
     const live = this.get(nodeId)

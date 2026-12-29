@@ -722,33 +722,54 @@ export function resolveWorkStagePrimaryAction(
         };
       }
 
+      const isRestartCircuitBroken =
+        work.liveExecution?.stopReason === "host_restart_interrupted" &&
+        liveState === "awaiting_human";
+      const isDrainingParked =
+        work.liveExecution?.stopReason === "host_draining_parked";
+      const effectiveStatusBadge = isRestartCircuitBroken
+        ? { label: "重启熔断待核实", tone: "warn" as const }
+        : isDrainingParked
+          ? { label: "服务重启已挂起", tone: "accent" as const }
+          : autoReworkBadge;
+
       if (!hasEffectiveExecutor) {
-        const isRetry = liveState === "failed" || liveState === "stalled";
+        const isRetry =
+          liveState === "failed" ||
+          liveState === "stalled" ||
+          isRestartCircuitBroken;
         return {
           kind: isRetry ? "retry_execute" : "handoff_execute",
-          label: isRetry ? "重试执行" : "移交编排执行 →",
+          label: isRestartCircuitBroken
+            ? "手动继续"
+            : isRetry
+              ? "重试执行"
+              : "移交编排执行 →",
           targetRoleId: isResearchOnly ? "explorer" : "orchestrator",
           targetStatus: "active",
           supportsIsolationToggle: !isResearchOnly && supportsIsolatedCheckout,
           showConcurrentInPlaceWarning:
             !isResearchOnly && hasConcurrentInPlaceWritePeer,
-          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          ...(effectiveStatusBadge ? { statusBadge: effectiveStatusBadge } : {}),
           secondaryKind: "submit_review",
           secondaryLabel: "提交验收",
         };
       }
 
       if (surface === "surface" && executorSession) {
-        const isRetry = liveState === "failed" || liveState === "stalled";
+        const isRetry =
+          liveState === "failed" ||
+          liveState === "stalled" ||
+          isRestartCircuitBroken;
         return {
           kind: "enter_session",
           label: "进入主对话 →",
           sessionId: executorSession.id,
-          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          ...(effectiveStatusBadge ? { statusBadge: effectiveStatusBadge } : {}),
           ...(isRetry
             ? {
                 secondaryKind: "retry_execute" as const,
-                secondaryLabel: "重试执行",
+                secondaryLabel: isRestartCircuitBroken ? "手动继续" : "重试执行",
                 secondaryTargetRoleId: (isResearchOnly
                   ? "explorer"
                   : "orchestrator") as "orchestrator" | "explorer",
@@ -757,12 +778,16 @@ export function resolveWorkStagePrimaryAction(
         };
       }
 
-      if (liveState === "failed" || liveState === "stalled") {
+      if (
+        liveState === "failed" ||
+        liveState === "stalled" ||
+        isRestartCircuitBroken
+      ) {
         return {
           kind: "retry_execute",
-          label: "重试执行",
+          label: isRestartCircuitBroken ? "手动继续" : "重试执行",
           targetRoleId: isResearchOnly ? "explorer" : "orchestrator",
-          ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+          ...(effectiveStatusBadge ? { statusBadge: effectiveStatusBadge } : {}),
           secondaryKind: "submit_review",
           secondaryLabel: "提交验收",
         };
@@ -772,7 +797,7 @@ export function resolveWorkStagePrimaryAction(
         kind: "submit_review",
         label: "提交验收",
         targetStatus: "review",
-        ...(autoReworkBadge ? { statusBadge: autoReworkBadge } : {}),
+        ...(effectiveStatusBadge ? { statusBadge: effectiveStatusBadge } : {}),
       };
     }
 
