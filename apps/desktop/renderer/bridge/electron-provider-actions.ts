@@ -6,6 +6,7 @@ import {
   type ElectronIpcResult,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
+import { resolveDefaultModelSelection } from "./role-preset-utils";
 import { getAttachedScopedErrorStore } from "./scoped-error-store";
 import {
   convertExternalEngineToProviderQuota,
@@ -434,66 +435,27 @@ export function createElectronProviderActions(
           store.clearActionErrors(state.activeSessionId ?? undefined);
         }
         state.lastError = null;
-        const active = state.sessions.find(
-          (s) => s.id === state.activeSessionId && s.hostId === nodeId,
-        );
         const pick =
           (matched
             ? ready.find((m) => m.provider === matched.provider)
             : undefined) ?? ready[0];
         if (
-          pick &&
-          (!state.activeProvider ||
-            !ready.some((m) => m.provider === state.activeProvider))
-        ) {
-          state.activeProvider = pick.provider;
-        }
-        if (
-          active &&
-          pick &&
-          (!active.model ||
-            !ready.some(
-              (m) =>
-                m.id === active.model &&
-                (!active.provider || m.provider === active.provider),
-            ))
-        ) {
-          const sel = await safeInvoke(() =>
-            api.models?.select({
-              nodeId,
-              sessionId: active.id,
-              provider: pick.provider,
-              model: pick.id,
-            }),
-          );
-          if (sel?.ok) {
-            active.provider = pick.provider;
-            active.model = pick.id;
-          }
-        }
-        if (
           state.draftSession &&
           state.draftSession.hostId === nodeId &&
-          pick &&
-          (!state.draftSession.model ||
-            (!ready.some(
-              (m) =>
-                m.id === state.draftSession?.model &&
-                (!state.draftSession?.provider ||
-                  m.provider === state.draftSession.provider),
-            ) &&
-              !(
-                state.draftSession.provider &&
-                ready.some((m) => m.provider === state.draftSession?.provider)
-              )))
+          !state.draftSession.model &&
+          !(
+            state.draftSession.provider &&
+            ready.some((m) => m.provider === state.draftSession?.provider)
+          )
         ) {
-          const modelChanged =
-            state.draftSession.provider !== pick.provider ||
-            state.draftSession.model !== pick.id;
-          state.draftSession.provider = pick.provider;
-          state.draftSession.model = pick.id;
-          if (modelChanged) {
-            state.draftSession.effort = undefined;
+          const fallbackDefault = resolveDefaultModelSelection(state, nodeId);
+          const nextProvider = fallbackDefault.provider ?? pick?.provider;
+          const nextModel = fallbackDefault.model ?? pick?.id;
+          const nextEffort = fallbackDefault.effort;
+          if (nextProvider && nextModel) {
+            state.draftSession.provider = nextProvider;
+            state.draftSession.model = nextModel;
+            state.draftSession.effort = nextEffort;
           }
         }
       }

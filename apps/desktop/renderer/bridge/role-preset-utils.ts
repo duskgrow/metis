@@ -60,6 +60,94 @@ function resolveCatalogEffort(
     : r.defaultLevel;
 }
 
+/**
+ * Validate and align a candidate reasoning effort against a catalog model's
+ * declared capabilities (case-insensitive). Returns the canonical effort ID,
+ * falls back to the model's default level when incompatible, or returns
+ * `undefined` when the model exposes no reasoning control.
+ */
+export function alignEffortForModelCatalogEntry(
+  model: ModelCatalogEntry | undefined,
+  candidateEffort: string | undefined,
+): string | undefined {
+  const trimmed = candidateEffort?.trim();
+  if (!model) return trimmed || undefined;
+  const r = model.reasoning;
+  if (r.kind === "none") return undefined;
+  if (r.kind === "toggle") {
+    if (!trimmed) return undefined;
+    return OFF_SET.has(trimmed.toLowerCase()) ? "off" : "on";
+  }
+  if (!trimmed) return undefined;
+  const matched = r.levels.find(
+    (l) => l.id.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (matched) return matched.id;
+  return r.defaultLevel ?? r.levels[0]?.id;
+}
+
+/**
+ * Resolve the host-level fallback default model selection for a node.
+ *
+ * Strict priority:
+ *   1. Host global default (`state.defaultModelByNode[nodeId]`) — matched against
+ *      the configured catalog (or preserved directly for `acp:*` during cold boot).
+ *   2. First configured model in `state.modelCatalogByNode[nodeId]`.
+ *
+ * Never reads ephemeral `state.activeProvider` so single-session model switches
+ * never pollute new drafts or defaults.
+ */
+export function resolveDefaultModelSelection(
+  state: DesktopSnapshot,
+  nodeId: string,
+): { provider?: string; model?: string; effort?: string } {
+  const catalog = state.modelCatalogByNode[nodeId] ?? [];
+  const configured = catalog.filter((m) => m.configured);
+  const configuredDefault = state.defaultModelByNode?.[nodeId] ?? null;
+
+  if (configuredDefault) {
+    const matched = configured.find(
+      (m) =>
+        m.provider.toLowerCase() === configuredDefault.provider.toLowerCase() &&
+        m.id.toLowerCase() === configuredDefault.model.toLowerCase(),
+    );
+    if (matched) {
+      const aligned = configuredDefault.effort
+        ? alignEffortForModelCatalogEntry(matched, configuredDefault.effort)
+        : undefined;
+      return {
+        provider: matched.provider,
+        model: matched.id,
+        effort: aligned ?? resolveCatalogEffort(matched, state.effortByModel),
+      };
+    }
+    if (isAcpProvider(configuredDefault.provider)) {
+      return {
+        provider: configuredDefault.provider,
+        model: configuredDefault.model,
+        ...(configuredDefault.effort ? { effort: configuredDefault.effort } : {}),
+      };
+    }
+  }
+
+  const pick = configured[0];
+  if (!pick) {
+    if (configuredDefault) {
+      return {
+        provider: configuredDefault.provider,
+        model: configuredDefault.model,
+        ...(configuredDefault.effort ? { effort: configuredDefault.effort } : {}),
+      };
+    }
+    return {};
+  }
+  return {
+    provider: pick.provider,
+    model: pick.id,
+    effort: resolveCatalogEffort(pick, state.effortByModel),
+  };
+}
+
 function resolveActiveModelFromCatalog(
   models: readonly ModelCatalogEntry[],
   activeProvider?: string,
@@ -481,14 +569,31 @@ export function syncDraftSessionWithRolePreset(
     changed = true;
   }
 
+  const fallbackDefaults = resolveDefaultModelSelection(state, nodeId);
   const preset = resolveRolePresetSyncTarget({
     role: matchedRole,
     models: state.modelCatalogByNode[nodeId] ?? [],
-    activeProvider: draft.provider ?? state.activeProvider,
-    activeModel: draft.model,
+    activeProvider: fallbackDefaults.provider,
+    activeModel: fallbackDefaults.model,
     effortByModel: state.effortByModel,
   });
-  if (!preset) return changed;
+  if (!preset) {
+    const configuredDefault = state.defaultModelByNode?.[nodeId] ?? null;
+    if (!configuredDefault) return changed;
+    if (
+      (fallbackDefaults.provider || fallbackDefaults.model) &&
+      (draft.provider !== fallbackDefaults.provider ||
+        draft.model !== fallbackDefaults.model ||
+        draft.effort !== fallbackDefaults.effort)
+    ) {
+      draft.provider = fallbackDefaults.provider;
+      draft.model = fallbackDefaults.model;
+      draft.effort = fallbackDefaults.effort;
+      draft.draftModelOverridden = false;
+      changed = true;
+    }
+    return changed;
+  }
 
   if (
     draft.provider !== preset.provider ||

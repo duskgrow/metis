@@ -640,17 +640,25 @@ function deriveModelsFromConfigOptions(
         ? effortOpt.currentValue
         : undefined;
 
+  const currentModelLower =
+    typeof modelOpt.currentValue === "string"
+      ? modelOpt.currentValue.trim().toLowerCase()
+      : undefined;
   const models: ExternalEngineModelInfo[] = [];
   const seen = new Set<string>();
   for (const choice of modelOpt.options) {
     const id = choice.value.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const attachEfforts =
+      currentModelLower !== undefined
+        ? id.toLowerCase() === currentModelLower
+        : modelOpt.options.length === 1;
     models.push({
       id,
       displayName: choice.name.trim() || id,
-      ...(efforts && efforts.length > 0 ? { efforts } : {}),
-      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(attachEfforts && efforts && efforts.length > 0 ? { efforts } : {}),
+      ...(attachEfforts && defaultEffort ? { defaultEffort } : {}),
     });
   }
   return models;
@@ -1091,10 +1099,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const existingForProvider = existingCatalog.filter(
       (e) => e.provider === provider,
     );
-    const hasRealExisting = existingForProvider.some(
+    const realExisting = existingForProvider.filter(
       (e) => e.id.trim().toLowerCase() !== "default",
     );
-    if (hasRealExisting) return false;
     const driverId = isAcpProvider(provider)
       ? acpDriverIdFromProvider(provider)
       : provider;
@@ -1103,7 +1110,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     );
     const providerName =
       engineMeta?.displayName ?? existingForProvider[0]?.providerName ?? driverId;
-    const nextEntries: ModelCatalogEntry[] = derived.map((m) => {
+
+    const toCatalogEntry = (m: ExternalEngineModelInfo): ModelCatalogEntry => {
       const efforts = m.efforts ?? [];
       return {
         id: m.id,
@@ -1123,10 +1131,60 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             : { kind: "none" },
         configured: true,
       };
-    });
+    };
+
+    if (realExisting.length === 0) {
+      const nextEntries = derived.map(toCatalogEntry);
+      state.modelCatalogByNode[nodeId] = [
+        ...existingCatalog.filter((e) => e.provider !== provider),
+        ...nextEntries,
+      ];
+      return true;
+    }
+
+    const derivedById = new Map(derived.map((m) => [m.id.toLowerCase(), m]));
+    const existingIds = new Set(realExisting.map((e) => e.id.toLowerCase()));
+    let changed = realExisting.length !== existingForProvider.length;
+
+    const mergedProviderEntries: ModelCatalogEntry[] = realExisting.map(
+      (entry) => {
+        if (entry.reasoning.kind !== "none") {
+          return entry;
+        }
+        const incoming = derivedById.get(entry.id.toLowerCase());
+        const incomingEfforts = incoming?.efforts ?? [];
+        if (incomingEfforts.length > 1) {
+          changed = true;
+          return {
+            ...entry,
+            reasoning: {
+              kind: "levels",
+              levels: incomingEfforts.map((e) => ({
+                id: e.id,
+                label: e.label,
+              })),
+              ...(incoming?.defaultEffort
+                ? { defaultLevel: incoming.defaultEffort }
+                : {}),
+            },
+          };
+        }
+        return entry;
+      },
+    );
+
+    for (const incoming of derived) {
+      const key = incoming.id.toLowerCase();
+      if (!key || key === "default" || existingIds.has(key)) continue;
+      existingIds.add(key);
+      mergedProviderEntries.push(toCatalogEntry(incoming));
+      changed = true;
+    }
+
+    if (!changed) return false;
     state.modelCatalogByNode[nodeId] = [
       ...existingCatalog.filter((e) => e.provider !== provider),
-      ...nextEntries,
+      ...mergedProviderEntries,
     ];
     return true;
   };

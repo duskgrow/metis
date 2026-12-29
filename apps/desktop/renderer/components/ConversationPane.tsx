@@ -5265,7 +5265,7 @@ export function ConversationPane({
             effortByModel={snapshot.effortByModel}
             activeProvider={session.provider ?? snapshot.activeProvider}
             onSelectModel={(p, m, eff) =>
-              void bridge.selectModel(session.hostId, p, m, eff, session.id)
+              bridge.selectModel(session.hostId, p, m, eff, session.id)
             }
             onPermissionModeChange={handlePermissionModeChange}
             roles={snapshot.rolesByNode?.[session.hostId]}

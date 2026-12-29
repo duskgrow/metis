@@ -36,6 +36,12 @@ import {
   type CompiledAgyRole,
 } from "./agy-role-compiler.ts";
 import {
+  DefaultModelStore,
+  DefaultModelValidationError,
+  type DefaultModelChangeListener,
+  type DefaultModelStoreOptions,
+} from "./default-model-store.ts";
+import {
   EnvSettingsStore,
   type EnvSettingsChangeListener,
   type EnvSettingsStoreOptions,
@@ -1083,6 +1089,12 @@ export {
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
   type CompiledAgyRole,
+};
+export {
+  DefaultModelStore,
+  DefaultModelValidationError,
+  type DefaultModelChangeListener,
+  type DefaultModelStoreOptions,
 };
 export {
   EnvSettingsStore,
@@ -2438,8 +2450,9 @@ export function apply(
 
   let workServiceRef: MetisWorkService | undefined;
 
-  // Lazy Fast Model store & Fast Decision service: ZERO disk writes or network/listener
+  // Lazy Default Model & Fast Model stores: ZERO disk writes or network/listener
   // side effects during `apply()` (preserves `route-registration.test.ts` invariant).
+  const defaultModelStore = new DefaultModelStore({ metisHome });
   const fastModelStore = new FastModelStore({ metisHome });
   const credentialResolver = createCordisCredentialResolver(ctx);
   const listAvailableCredentialRefs = createCordisCredentialRefLister(ctx);
@@ -2462,6 +2475,7 @@ export function apply(
         roleRegistry,
         sessionPolicyRegistry,
         metisHome,
+        getHostDefaultModel: () => defaultModelStore.getDefaultModel(),
       }),
     ],
     {
@@ -2473,6 +2487,7 @@ export function apply(
       projectEnvResolver,
       internalCapabilityBridge,
       fileArtifactStore,
+      defaultModelStore,
       fastModelStore,
       skillRegistry,
       terminalService: metisTerminalService,
@@ -2701,6 +2716,7 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.sessionEvents, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.sessionAttachment, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.sessionArtifacts, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.defaultModel, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.fastModel, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.fastSlots, methods: ["POST"] },
   ];
@@ -2759,6 +2775,7 @@ export function apply(
   const workService = new MetisWorkService({
     metisHome,
     hostRuntime,
+    defaultModelStore,
     workspaceGitService,
     envSettingsStore,
     projectEnvResolver,

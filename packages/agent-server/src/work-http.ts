@@ -75,6 +75,7 @@ import {
   type BridgePendingActionDto,
   type BridgePendingInteractionDto,
   type BridgePendingPayloadDto,
+  type HostDefaultModelResponse,
   type HostEnginesListResponse,
   type HostPendingPermissionSummary,
   type HostQuestionItem,
@@ -226,6 +227,7 @@ import {
   type WorkToolPolicySpec,
   type WorkspaceMount,
 } from '@metis/work-core'
+import type { DefaultModelStore } from './default-model-store.ts'
 import { EnvSettingsStore } from './env-settings.ts'
 import {
   FastDecisionError,
@@ -360,6 +362,7 @@ export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
   listEngines?(): Promise<HostEnginesListResponse>
   listSessions?(): Promise<HostSessionsListResponse>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | null>
+  getDefaultModelConfig?(): HostDefaultModelResponse
   deleteSession?(req: { readonly sessionId: string; readonly force?: boolean }): Promise<unknown>
   sendSystemExecutionTurn?(
     sessionId: string,
@@ -555,6 +558,7 @@ export interface MetisWorkServiceOptions {
   readonly metisHome: string
   readonly dataDir?: string
   readonly hostRuntime?: MetisWorkHostRuntimeLike
+  readonly defaultModelStore?: DefaultModelStore
   readonly workspaceGitService?: MetisWorkWorkspaceGitServiceLike
   readonly envSettingsStore?: Pick<EnvSettingsStore, 'getSettings'>
   readonly projectEnvResolver?: Pick<ProjectEnvResolver, 'resolveProjectEnv'>
@@ -1599,7 +1603,6 @@ export class MetisWorkService {
   private kernel: WorkKernel | null = null
   private dispatcher: WorkDispatcher | null = null
   private hostExecutorDriver: MetisHostExecutorDriver | null = null
-  private activeAskProvider: string | null = null
   private readonly qaOutputByRunId = new Map<string, QaOutputEntry>()
   private readonly trackedActiveRunIds = new Set<RunId>()
   private readonly dispatchedRoleBySessionId = new Map<string, string>()
@@ -2405,14 +2408,7 @@ export class MetisWorkService {
     return { kernel, dispatcher }
   }
 
-  private async resolveAskExecutor(
-    dispatcher: WorkDispatcher,
-    requestedExecutorId?: string,
-  ): Promise<string | null> {
-    if (this.options.executor) {
-      return requestedExecutorId ?? this.options.executor.id
-    }
-
+  private async resolveAskTargetProvider(): Promise<string | null> {
     if (!this.options.hostRuntime) {
       return null
     }
@@ -2424,19 +2420,46 @@ export class MetisWorkService {
       try {
         const listed = await this.options.hostRuntime.listEngines()
         const engines = listed.engines ?? []
-        const acpEngine = engines.find(
-          (engine) => engine.available && engine.protocol === 'acp',
-        )
-        if (acpEngine) {
-          provider = acpEngine.engineId.startsWith('acp:')
-            ? acpEngine.engineId
-            : `acp:${acpEngine.engineId}`
-        } else if (this.options.onDshSessionPolicy) {
-          const dshEngine = engines.find(
-            (engine) => engine.available && engine.protocol === 'dsh',
+        const hostDefault =
+          this.options.defaultModelStore?.getDefaultModel() ??
+          this.options.hostRuntime.getDefaultModelConfig?.()?.defaultModel ??
+          null
+        if (hostDefault) {
+          if (hostDefault.provider.toLowerCase().startsWith('acp:')) {
+            const matchedAcp = engines.find((engine) => {
+              if (!engine.available || engine.protocol !== 'acp') return false
+              const canonical = engine.engineId.startsWith('acp:')
+                ? engine.engineId
+                : `acp:${engine.engineId}`
+              return canonical.toLowerCase() === hostDefault.provider.toLowerCase()
+            })
+            if (matchedAcp) {
+              provider = hostDefault.provider
+            }
+          } else if (this.options.onDshSessionPolicy) {
+            const dshEngine = engines.find(
+              (engine) => engine.available && engine.protocol === 'dsh',
+            )
+            if (dshEngine) {
+              provider = 'dsh'
+            }
+          }
+        }
+        if (!provider) {
+          const acpEngine = engines.find(
+            (engine) => engine.available && engine.protocol === 'acp',
           )
-          if (dshEngine) {
-            provider = 'dsh'
+          if (acpEngine) {
+            provider = acpEngine.engineId.startsWith('acp:')
+              ? acpEngine.engineId
+              : `acp:${acpEngine.engineId}`
+          } else if (this.options.onDshSessionPolicy) {
+            const dshEngine = engines.find(
+              (engine) => engine.available && engine.protocol === 'dsh',
+            )
+            if (dshEngine) {
+              provider = 'dsh'
+            }
           }
         }
       } catch {
@@ -2456,15 +2479,33 @@ export class MetisWorkService {
     if (!provider.startsWith('acp:') && !this.options.onDshSessionPolicy) {
       return null
     }
+    return provider
+  }
 
-    this.activeAskProvider = provider
+  private async resolveAskExecutor(
+    dispatcher: WorkDispatcher,
+    requestedExecutorId?: string,
+  ): Promise<string | null> {
+    if (this.options.executor) {
+      return requestedExecutorId ?? this.options.executor.id
+    }
+
+    if (!this.options.hostRuntime) {
+      return null
+    }
+
+    const provider = await this.resolveAskTargetProvider()
+    if (!provider) {
+      return null
+    }
+
     if (!this.hostExecutorDriver) {
       this.hostExecutorDriver = createMetisHostExecutorDriver({
         id: 'metis-host',
         hostRuntime: this.options.hostRuntime,
         metisHome: this.metisHome,
-        resolveTarget: () => ({
-          provider: this.activeAskProvider ?? provider,
+        resolveTarget: async () => ({
+          provider: (await this.resolveAskTargetProvider()) ?? provider,
         }),
         ...(this.options.resolveRoleIdForWorkKind
           ? { resolveRoleId: this.options.resolveRoleIdForWorkKind }
@@ -2513,7 +2554,6 @@ export class MetisWorkService {
 
     this.hostExecutorDriver?.dispose()
     this.hostExecutorDriver = null
-    this.activeAskProvider = null
     this.ownedProjectEnvResolver?.dispose()
     this.ownedProjectEnvResolver = null
     this.ownedEnvSettingsStore = null

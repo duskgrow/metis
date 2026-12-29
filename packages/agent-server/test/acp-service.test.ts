@@ -4296,4 +4296,779 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       safeRemoveTree(dir)
     }
   })
+
+  it('ensureSessionLive restores persistedModel before thoughtLevel across idle-reap, restart, cold edit, and resume->new fallback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-model-sticky-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    let clock = 50_000
+
+    const setConfigCalls: Array<{ configId: string; value: unknown }> = []
+    let failResume = false
+    let rejectModelRestore = false
+    let sessionSeq = 0
+
+    const makeConfigForModel = (model: string, effort: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: effort,
+        options:
+          model === 'gemini-4-carbon'
+            ? [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+              ]
+            : [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+                { value: 'xhigh', name: 'XHigh' },
+              ],
+      },
+    ]
+
+    const createStickyChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const sessionState = new Map<string, { model: string; effort: string }>()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Sticky Agy', version: '1.6.2' },
+                agentCapabilities: {
+                  sessionCapabilities: { close: {}, resume: {}, list: {} },
+                },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            const drvId = `drv-sticky-${++sessionSeq}`
+            sessionState.set(drvId, { model: 'gemini-4-neon', effort: 'high' })
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: drvId,
+                configOptions: makeConfigForModel('gemini-4-neon', 'high'),
+              },
+            })
+          } else if (msg.method === 'session/resume') {
+            const p = msg.params as { sessionId: string }
+            if (failResume) {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32001, message: 'resume failed' },
+              })
+            } else {
+              // Simulate agy resetting both model -> neon and thought_level -> high on resume
+              sessionState.set(p.sessionId, { model: 'gemini-4-neon', effort: 'high' })
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessionId: p.sessionId,
+                  configOptions: makeConfigForModel('gemini-4-neon', 'high'),
+                },
+              })
+            }
+          } else if (msg.method === 'session/set_config_option') {
+            const p = msg.params as { sessionId: string; configId: string; value: string }
+            setConfigCalls.push({ configId: p.configId, value: p.value })
+            const cur = sessionState.get(p.sessionId) ?? {
+              model: 'gemini-4-neon',
+              effort: 'high',
+            }
+            if (p.configId === 'model') {
+              if (rejectModelRestore) {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: -32602, message: 'model quota exhausted' },
+                })
+                idx = buf.indexOf('\n')
+                continue
+              }
+              cur.model = p.value
+              // Switching model resets effort to engine default 'high'
+              cur.effort = 'high'
+            } else if (p.configId === 'thought_level') {
+              cur.effort = p.value
+            }
+            sessionState.set(p.sessionId, cur)
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                configOptions: makeConfigForModel(cur.model, cur.effort),
+              },
+            })
+          } else if (msg.method === 'session/prompt') {
+            const p = msg.params as { sessionId: string }
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: p.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-sticky',
+                  content: { type: 'text', text: 'OK' },
+                },
+              },
+            })
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service1 = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      idleTimeoutMs: 5_000,
+      spawnImpl: createStickyChild,
+    })
+
+    let sid = ''
+    try {
+      const created = await service1.createSession({ driverId: 'agy', cwd: workDir })
+      sid = created.sessionId
+      assert.equal(created.model, 'gemini-4-neon')
+
+      await service1.setConfigOption({
+        sessionId: sid,
+        configId: 'model',
+        value: 'gemini-4-carbon',
+      })
+      await service1.setConfigOption({
+        sessionId: sid,
+        configId: 'thought_level',
+        value: 'low',
+      })
+      assert.equal(service1.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+      assert.equal(service1.getSessionEvents(sid).session.thoughtLevel, 'low')
+
+      // 1. Idle-reap -> ensureSessionLive must restore model BEFORE thought_level
+      clock += 10_000
+      await service1.reapIdleSessions()
+      setConfigCalls.length = 0
+      await service1.sendPrompt({ sessionId: sid, text: 'after idle reap' })
+      assert.deepEqual(setConfigCalls, [
+        { configId: 'model', value: 'gemini-4-carbon' },
+        { configId: 'thought_level', value: 'low' },
+      ])
+      assert.equal(service1.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+      assert.equal(service1.getSessionEvents(sid).session.thoughtLevel, 'low')
+
+      // 2. session/resume fails -> falls back to session/new -> still restores carbon then low
+      clock += 10_000
+      await service1.reapIdleSessions()
+      failResume = true
+      setConfigCalls.length = 0
+      await service1.sendPrompt({ sessionId: sid, text: 'after resume fallback' })
+      assert.deepEqual(setConfigCalls, [
+        { configId: 'model', value: 'gemini-4-carbon' },
+        { configId: 'thought_level', value: 'low' },
+      ])
+      assert.equal(service1.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+      assert.equal(service1.getSessionEvents(sid).session.thoughtLevel, 'low')
+    } finally {
+      await service1.dispose()
+    }
+
+    // 3. Service restart + cold-state model edit before wake-up
+    failResume = false
+    const service2 = new MetisAcpService({
+      configFile,
+      now: () => (clock += 1_000),
+      idleTimeoutMs: 5_000,
+      spawnImpl: createStickyChild,
+    })
+    try {
+      await service2.ensurePersistedSessionsLoaded()
+      assert.equal(service2.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+
+      // Switch to neon then back to carbon while cold (!managed)
+      await service2.setConfigOption({ sessionId: sid, configId: 'model', value: 'gemini-4-neon' })
+      await service2.setConfigOption({ sessionId: sid, configId: 'model', value: 'gemini-4-carbon' })
+      setConfigCalls.length = 0
+      await service2.sendPrompt({ sessionId: sid, text: 'wake from cold edit' })
+      assert.deepEqual(setConfigCalls, [
+        { configId: 'model', value: 'gemini-4-carbon' },
+        { configId: 'thought_level', value: 'low' },
+      ])
+      assert.equal(service2.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+
+      // 4. Driver rejects model restore on resume -> appends explicit system notice (never silent)
+      clock += 10_000
+      await service2.reapIdleSessions()
+      rejectModelRestore = true
+      setConfigCalls.length = 0
+      await service2.sendPrompt({ sessionId: sid, text: 'reject restore' })
+      assert.equal(setConfigCalls[0]?.configId, 'model')
+      assert.equal(service2.getSessionEvents(sid).session.model, 'gemini-4-neon')
+      const notices = service2
+        .getSessionEvents(sid)
+        .events.filter(
+          (e) => e.event.kind === 'session_message' && e.event.role === 'system',
+        )
+      assert.ok(
+        notices.some(
+          (e) =>
+            e.event.kind === 'session_message' &&
+            e.event.text.includes('gemini-4-carbon') &&
+            e.event.text.includes('gemini-4-neon'),
+        ),
+      )
+    } finally {
+      await service2.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('detects unsolicited runtime config_option_update model drift with bounded 1x reassert and explicit system notice', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-model-drift-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    let clock = 100_000
+
+    const setConfigCalls: Array<{ configId: string; value: unknown }> = []
+    let rejectNextModelSet = false
+    let pushUpdate: ((frame: Record<string, unknown>) => void) | undefined
+    let activeDriverSessionId = ''
+
+    const makeOptions = (model: string, effort = 'high') => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: effort,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    const createDriftChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      pushUpdate = send
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Drift Agy', version: '1.6.2' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            activeDriverSessionId = 'drv-drift-1'
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: activeDriverSessionId,
+                configOptions: makeOptions('gemini-4-neon', 'high'),
+              },
+            })
+          } else if (msg.method === 'session/set_config_option') {
+            const p = msg.params as { sessionId: string; configId: string; value: string }
+            setConfigCalls.push({ configId: p.configId, value: p.value })
+            if (p.configId === 'model' && rejectNextModelSet) {
+              rejectNextModelSet = false
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32603, message: 'rate limited' },
+              })
+            } else {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  configOptions: makeOptions(
+                    p.configId === 'model' ? p.value : 'gemini-4-carbon',
+                    p.configId === 'thought_level' ? p.value : 'high',
+                  ),
+                },
+              })
+            }
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      spawnImpl: createDriftChild,
+    })
+
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: workDir })
+      const sid = created.sessionId
+      await service.setConfigOption({ sessionId: sid, configId: 'model', value: 'gemini-4-carbon' })
+      setConfigCalls.length = 0
+
+      // 1. First unsolicited drift carbon -> neon outside cooldown: automatically reasserts carbon once
+      pushUpdate?.({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: activeDriverSessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: makeOptions('gemini-4-neon', 'high'),
+          },
+        },
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.deepEqual(setConfigCalls, [{ configId: 'model', value: 'gemini-4-carbon' }])
+      assert.equal(service.getSessionEvents(sid).session.model, 'gemini-4-carbon')
+
+      // 2. Second unsolicited drift within 15s cooldown: does NOT retry again, accepts neon + emits system notice
+      clock += 5_000
+      setConfigCalls.length = 0
+      pushUpdate?.({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: activeDriverSessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: makeOptions('gemini-4-neon', 'high'),
+          },
+        },
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(setConfigCalls.length, 0)
+      assert.equal(service.getSessionEvents(sid).session.model, 'gemini-4-neon')
+      let notices = service
+        .getSessionEvents(sid)
+        .events.filter((e) => e.event.kind === 'session_message' && e.event.role === 'system')
+      assert.equal(notices.length, 1)
+
+      // 3. Explicit user switch back to carbon resets cooldown; if subsequent drift reassert fails -> stops + appends notice
+      await service.setConfigOption({ sessionId: sid, configId: 'model', value: 'gemini-4-carbon' })
+      setConfigCalls.length = 0
+      rejectNextModelSet = true
+      pushUpdate?.({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: activeDriverSessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: makeOptions('gemini-4-neon', 'high'),
+          },
+        },
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.deepEqual(setConfigCalls, [{ configId: 'model', value: 'gemini-4-carbon' }])
+      assert.equal(service.getSessionEvents(sid).session.model, 'gemini-4-neon')
+      notices = service
+        .getSessionEvents(sid)
+        .events.filter((e) => e.event.kind === 'session_message' && e.event.role === 'system')
+      assert.equal(notices.length, 2)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('backfillEngineCatalogFromConfigOptions preserves CLI-probed per-model efforts and avoids assigning xhigh to carbon', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-catalog-efforts-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+
+    const agyModelsOutput = [
+      'gemini-4-neon-low\tGemini 4 Neon (Low)',
+      'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+      'gemini-4-neon-high\tGemini 4 Neon (High)',
+      'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+      'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+      'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+      'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+    ].join('\n')
+
+    const createCatalogChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Agy Catalog', version: '1.6.2' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'drv-cat-1',
+                configOptions: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    type: 'select',
+                    currentValue: 'gemini-4-neon',
+                    options: [
+                      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                      { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+                      { value: 'gemini-4-extra', name: 'Gemini 4 Extra' },
+                    ],
+                  },
+                  {
+                    id: 'thought_level',
+                    name: 'Thinking Level',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'high',
+                    options: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'medium', name: 'Medium' },
+                      { value: 'high', name: 'High' },
+                      { value: 'xhigh', name: 'XHigh' },
+                    ],
+                  },
+                ],
+              },
+            })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile,
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/usr/bin/agy\n', stderr: '' }
+        }
+        if (args[0] === '--version') {
+          return { ok: true, stdout: '1.6.2\n', stderr: '' }
+        }
+        if (args[0] === 'models') {
+          return { ok: true, stdout: agyModelsOutput, stderr: '' }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+      probeClient: async () => ({
+        capabilities: {
+          protocolVersion: 1,
+          agentName: 'Agy Catalog',
+          agentVersion: '1.6.2',
+          supportsList: false,
+          supportsLoad: false,
+          supportsResume: false,
+          supportsFork: false,
+          supportsClose: true,
+          supportsDelete: false,
+          supportsSessionOptions: false,
+          supportsAdditionalDirectories: false,
+          supportsImagePrompt: true,
+          supportsAudioPrompt: false,
+          supportsEmbeddedContext: false,
+          supportsHttpMcp: false,
+          supportsStdioMcp: true,
+          supportsLogout: false,
+          supportsAuthStatus: false,
+          supportsQuotaStatus: false,
+          supportsSubagents: false,
+        },
+        authMethods: [],
+      }),
+      spawnImpl: createCatalogChild,
+    })
+
+    try {
+      await service.connectEngine('agy', { cwd: workDir })
+      await service.createSession({ driverId: 'agy', cwd: workDir })
+      const engines = await service.listEngines({ probe: false })
+      const agy = engines.find((e) => e.id === 'agy')
+      assert.ok(agy?.models)
+      const carbon = agy.models.find((m) => m.id === 'gemini-4-carbon')
+      const neon = agy.models.find((m) => m.id === 'gemini-4-neon')
+      const extra = agy.models.find((m) => m.id === 'gemini-4-extra')
+      assert.deepEqual(
+        carbon?.efforts?.map((e) => e.id),
+        ['low', 'medium', 'high'],
+        'carbon must retain CLI-probed efforts without neon xhigh',
+      )
+      assert.deepEqual(
+        neon?.efforts?.map((e) => e.id),
+        ['low', 'medium', 'high', 'xhigh'],
+      )
+      assert.ok(extra, 'newly discovered configOption model should be incrementally merged')
+      assert.equal(
+        extra.efforts,
+        undefined,
+        'non-active configOption model must not inherit active neon xhigh efforts',
+      )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('probeSessionOptionsForEngine attaches efforts only to the active model (currentModelEffortsOnly)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-session-opts-probe-'))
+    const configFile = join(dir, 'acp-engines.json')
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir, { recursive: true })
+
+    const createOptsProbeChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'OpenCode', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { options: {} } },
+              },
+            })
+          } else if (msg.method === 'session/options') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                configOptions: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    type: 'select',
+                    currentValue: 'model-neon',
+                    options: [
+                      { value: 'model-neon', name: 'Model Neon' },
+                      { value: 'model-carbon', name: 'Model Carbon' },
+                    ],
+                  },
+                  {
+                    id: 'thought_level',
+                    name: 'Thought Level',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'xhigh',
+                    options: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'xhigh', name: 'Extra High' },
+                    ],
+                  },
+                ],
+              },
+            })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile,
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'opencode') {
+          return { ok: true, stdout: '/usr/bin/opencode\n', stderr: '' }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+      probeClient: async () => ({
+        capabilities: {
+          protocolVersion: 1,
+          agentName: 'OpenCode',
+          agentVersion: '1.0.0',
+          supportsList: false,
+          supportsLoad: false,
+          supportsResume: false,
+          supportsFork: false,
+          supportsClose: false,
+          supportsDelete: false,
+          supportsSessionOptions: true,
+          supportsAdditionalDirectories: false,
+          supportsImagePrompt: false,
+          supportsAudioPrompt: false,
+          supportsEmbeddedContext: false,
+          supportsHttpMcp: false,
+          supportsStdioMcp: false,
+          supportsLogout: false,
+          supportsAuthStatus: false,
+          supportsQuotaStatus: false,
+          supportsSubagents: false,
+        },
+        authMethods: [],
+      }),
+      spawnImpl: createOptsProbeChild,
+    })
+
+    try {
+      await service.connectEngine('opencode', { cwd: workDir })
+      const engines = await service.listEngines({ probe: false })
+      const oc = engines.find((e) => e.id === 'opencode')
+      assert.ok(oc?.models && oc.models.length === 2)
+      const neon = oc.models.find((m) => m.id === 'model-neon')
+      const carbon = oc.models.find((m) => m.id === 'model-carbon')
+      assert.deepEqual(
+        neon?.efforts?.map((e) => e.id),
+        ['low', 'xhigh'],
+        'active model from session/options should receive probed efforts',
+      )
+      assert.equal(
+        carbon?.efforts,
+        undefined,
+        'non-active model from session/options must not inherit active model efforts',
+      )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })

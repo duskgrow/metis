@@ -52,6 +52,7 @@ import {
 } from '@metis/work-core'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
+  DefaultModelStore,
   MAX_WORK_HTTP_BODY_BYTES,
   MetisRoleRegistry,
   MetisSessionPolicyRegistry,
@@ -3014,6 +3015,107 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
       assert.ok(dispatchRes.body.work.workspaceMountId)
     } finally {
       await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('resolveAskTargetProvider honors defaultModelStore across ACP, DSH (with/without onDshSessionPolicy), and unavailable-engine fallback', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-default-model-'))
+    const defaultModelStore = new DefaultModelStore({ metisHome: tempDir })
+    let availableEngines: Array<{
+      readonly engineId: string
+      readonly displayName: string
+      readonly protocol: 'acp' | 'dsh'
+      readonly available: boolean
+      readonly capabilities: typeof DEFAULT_HOST_RUNTIME_CAPABILITIES
+    }> = [
+      {
+        engineId: 'acp:agy',
+        displayName: 'Agy',
+        protocol: 'acp',
+        available: true,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      },
+      {
+        engineId: 'dsh',
+        displayName: 'DSH',
+        protocol: 'dsh',
+        available: true,
+        capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      },
+    ]
+
+    const makeStubRuntime = (): MetisWorkHostRuntimeLike => ({
+      listEngines: async () => ({ engines: availableEngines }),
+      createSession: async (req) => ({
+        sessionId: `ses-${req.provider ?? 'dsh'}`,
+      }),
+      sendPrompt: async () => ({ ok: true as const }),
+      cancelSession: async () => ({ ok: true as const }),
+      archiveSession: async () => ({ ok: true as const }),
+      getSessionEvents: async (query) => ({
+        sessionId: query.sessionId,
+        events: [],
+        lastSeq: 0,
+        hasMore: false,
+        truncated: false,
+      }),
+      getDefaultModelConfig: () => defaultModelStore.getConfigResponse(),
+    })
+
+    const serviceWithDshPolicy = new MetisWorkService({
+      metisHome: join(tempDir, 'with-policy'),
+      hostRuntime: makeStubRuntime(),
+      defaultModelStore,
+      onDshSessionPolicy: () => {},
+    })
+    const serviceWithoutDshPolicy = new MetisWorkService({
+      metisHome: join(tempDir, 'without-policy'),
+      hostRuntime: makeStubRuntime(),
+      defaultModelStore,
+    })
+
+    const resolveProvider = (svc: MetisWorkService): Promise<string | null> =>
+      (
+        svc as unknown as {
+          resolveAskTargetProvider(): Promise<string | null>
+        }
+      ).resolveAskTargetProvider()
+
+    try {
+      // 1. ACP host default (available) -> selects acp:agy
+      defaultModelStore.saveDefaultModel({
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      })
+      assert.equal(await resolveProvider(serviceWithDshPolicy), 'acp:agy')
+      assert.equal(await resolveProvider(serviceWithoutDshPolicy), 'acp:agy')
+
+      // 2. DSH host default -> selects 'dsh' when onDshSessionPolicy is wired, falls back to available ACP without policy
+      defaultModelStore.saveDefaultModel({
+        provider: 'openai',
+        model: 'gpt-5',
+      })
+      assert.equal(await resolveProvider(serviceWithDshPolicy), 'dsh')
+      assert.equal(await resolveProvider(serviceWithoutDshPolicy), 'acp:agy')
+
+      // 3. Unavailable ACP host default (acp:codex) -> falls back to available ACP (acp:agy)
+      defaultModelStore.saveDefaultModel({
+        provider: 'acp:codex',
+        model: 'gpt-5-codex',
+      })
+      assert.equal(await resolveProvider(serviceWithDshPolicy), 'acp:agy')
+
+      // 4. When no ACP engine is available: falls back to 'dsh' with policy, or fails closed (null) without policy
+      availableEngines = availableEngines.map((e) =>
+        e.protocol === 'acp' ? { ...e, available: false } : e,
+      )
+      assert.equal(await resolveProvider(serviceWithDshPolicy), 'dsh')
+      assert.equal(await resolveProvider(serviceWithoutDshPolicy), null)
+    } finally {
+      await serviceWithDshPolicy.dispose()
+      await serviceWithoutDshPolicy.dispose()
       safeRemoveTree(tempDir)
     }
   })

@@ -17,6 +17,7 @@ import {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisArtifactsDir,
+  resolveMetisDefaultModelConfigPath,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
   resolveMetisFastModelConfigPath,
@@ -493,6 +494,43 @@ test("resolveMetisFastModelConfigPath and resolveMetisWorkSidecarDir resolve laz
   );
   assert.equal(resolveMetisWorkSidecarDir(), join(envHome, "work", "sidecar"));
   assert.equal(resolveMetisWorkSidecarDir("   "), join(envHome, "work", "sidecar"));
+  assert.equal(existsSync(envHome), false);
+});
+
+test("resolveMetisDefaultModelConfigPath resolves <METIS_HOME>/host/default-model.json lazily without creating directories", (t) => {
+  const scratchRoot = mkdtempSync(join(tmpdir(), "metis-default-model-path-test-"));
+  t.after(() => rmSync(scratchRoot, { recursive: true, force: true }));
+  const metisHome = join(scratchRoot, "nonexistent-home");
+  const unnormalized = `  ${join(metisHome, ".", "nested", "..")}  `;
+
+  const defaultModelPath = resolveMetisDefaultModelConfigPath(metisHome);
+  assert.equal(defaultModelPath, join(metisHome, "host", "default-model.json"));
+  assert.equal(
+    resolveMetisDefaultModelConfigPath(unnormalized),
+    join(metisHome, "host", "default-model.json"),
+  );
+  assert.equal(existsSync(metisHome), false);
+  assert.equal(existsSync(join(metisHome, "host")), false);
+
+  const previous = process.env.METIS_HOME;
+  const envHome = join(scratchRoot, "env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+
+  assert.equal(
+    resolveMetisDefaultModelConfigPath(),
+    join(envHome, "host", "default-model.json"),
+  );
+  assert.equal(
+    resolveMetisDefaultModelConfigPath("   "),
+    join(envHome, "host", "default-model.json"),
+  );
   assert.equal(existsSync(envHome), false);
 });
 

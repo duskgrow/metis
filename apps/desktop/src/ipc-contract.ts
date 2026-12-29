@@ -7,6 +7,9 @@ import type {
   FastSlotsResponse,
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
+  HostDefaultModelResponse,
+  HostDefaultModelSelection,
+  HostDefaultModelUpdateRequest,
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
   HostEngineLogoutResponse,
@@ -268,6 +271,8 @@ export const METIS_IPC_CHANNELS = {
   runtimePermissionsSave: "metis:runtime:permissionsSave",
   runtimeEnvSettingsGet: "metis:runtime:envSettingsGet",
   runtimeEnvSettingsSave: "metis:runtime:envSettingsSave",
+  runtimeGetDefaultModel: "metis:runtime:getDefaultModel",
+  runtimeSaveDefaultModel: "metis:runtime:saveDefaultModel",
   runtimeGetFastModel: "metis:runtime:getFastModel",
   runtimeSaveFastModel: "metis:runtime:saveFastModel",
   runtimeSuggestFastSlots: "metis:runtime:suggestFastSlots",
@@ -733,6 +738,10 @@ export interface RuntimeEnvSettingsSaveRequest
   readonly direnv?: { readonly enabled?: MetisDirenvMode };
   readonly cwd?: string;
 }
+export type RuntimeDefaultModelGetRequest = NodeScopedRequest;
+export interface RuntimeDefaultModelSaveRequest
+  extends NodeScopedRequest,
+    HostDefaultModelUpdateRequest {}
 export type RuntimeFastModelGetRequest = NodeScopedRequest;
 export interface RuntimeFastModelSaveRequest
   extends NodeScopedRequest,
@@ -1606,6 +1615,12 @@ export interface MetisDesktopBridge {
     envSettingsSave(
       req: RuntimeEnvSettingsSaveRequest,
     ): Promise<IpcResult<MetisEnvSettingsResponse>>;
+    getDefaultModel(
+      req: RuntimeDefaultModelGetRequest,
+    ): Promise<IpcResult<HostDefaultModelResponse & { readonly supported?: boolean }>>;
+    saveDefaultModel(
+      req: RuntimeDefaultModelSaveRequest,
+    ): Promise<IpcResult<HostDefaultModelResponse>>;
     getFastModel(
       req: RuntimeFastModelGetRequest,
     ): Promise<IpcResult<FastModelConfigResponse & { readonly supported?: boolean }>>;

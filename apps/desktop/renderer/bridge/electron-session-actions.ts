@@ -49,6 +49,8 @@ import {
 } from "./path-utils";
 import {
   findRoleSpecById,
+  isMatchingRolePresetSelection,
+  resolveDefaultModelSelection,
   resolveDefaultRoleId,
   resolveRolePresetSyncTarget,
 } from "./role-preset-utils";
@@ -247,6 +249,9 @@ function extractCreatedSessionId(data: unknown): string | undefined {
 function extractCreatedSessionSummary(
   data: unknown,
 ): {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
   readonly additionalDirectories?: readonly string[];
   readonly mcpServerNames?: readonly string[];
   readonly roleId?: string;
@@ -263,6 +268,52 @@ function extractCreatedSessionSummary(
     typeof rec.session === "object" && rec.session !== null
       ? (rec.session as Record<string, unknown>)
       : rec;
+  const provider =
+    typeof sessionRec.provider === "string" && sessionRec.provider.trim()
+      ? sessionRec.provider.trim()
+      : typeof sessionRec.engineId === "string" && sessionRec.engineId.trim()
+        ? sessionRec.engineId.trim()
+        : undefined;
+  const configOptions = Array.isArray(sessionRec.configOptions)
+    ? (sessionRec.configOptions as readonly Record<string, unknown>[])
+    : [];
+  const configModelOpt = configOptions.find((opt) => {
+    const cat = typeof opt?.category === "string" ? opt.category.toLowerCase() : "";
+    const id = typeof opt?.id === "string" ? opt.id.toLowerCase() : "";
+    return cat === "model" || id === "model";
+  });
+  const configEffortOpt = configOptions.find((opt) => {
+    const cat = typeof opt?.category === "string" ? opt.category.toLowerCase() : "";
+    const id = typeof opt?.id === "string" ? opt.id.toLowerCase() : "";
+    return (
+      cat === "thought_level" ||
+      cat === "reasoning_effort" ||
+      id === "thought_level" ||
+      id === "reasoning_effort" ||
+      id === "thinking_level"
+    );
+  });
+  const configModel =
+    typeof configModelOpt?.currentValue === "string" &&
+    configModelOpt.currentValue.trim()
+      ? configModelOpt.currentValue.trim()
+      : undefined;
+  const configEffort =
+    typeof configEffortOpt?.currentValue === "string" &&
+    configEffortOpt.currentValue.trim()
+      ? configEffortOpt.currentValue.trim()
+      : undefined;
+  const model =
+    typeof sessionRec.model === "string" && sessionRec.model.trim()
+      ? sessionRec.model.trim()
+      : configModel;
+  const effort =
+    typeof sessionRec.effort === "string" && sessionRec.effort.trim()
+      ? sessionRec.effort.trim()
+      : typeof sessionRec.reasoningEffort === "string" &&
+          sessionRec.reasoningEffort.trim()
+        ? sessionRec.reasoningEffort.trim()
+        : configEffort;
   const additionalDirectories = Array.isArray(sessionRec.additionalDirectories)
     ? sessionRec.additionalDirectories
         .filter(
@@ -330,6 +381,9 @@ function extractCreatedSessionSummary(
         }
       : undefined;
   return {
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
     ...(additionalDirectories && additionalDirectories.length > 0
       ? { additionalDirectories }
       : {}),
@@ -823,42 +877,21 @@ export async function prepareDshContentParts(params: {
   };
 }
 
-const OFF_EFFORT_SET = new Set(["off", "false", "none", "disabled"]);
+function sameCaseInsensitive(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
 
-function resolveDefaultModelSelection(
-  state: DesktopSnapshot,
-  nodeId: string,
-): { provider?: string; model?: string; effort?: string } {
-  const catalog = state.modelCatalogByNode[nodeId] ?? [];
-  const configured = catalog.filter((m) => m.configured);
-  const pick =
-    (state.activeProvider
-      ? configured.find((m) => m.provider === state.activeProvider)
-      : undefined) ?? configured[0];
-  if (!pick) {
-    return state.activeProvider ? { provider: state.activeProvider } : {};
-  }
-  const savedEffort = state.effortByModel[`${pick.provider}/${pick.id}`];
-  let effort: string | undefined;
-  if (pick.reasoning.kind === "levels") {
-    effort =
-      savedEffort && pick.reasoning.levels.some((l) => l.id === savedEffort)
-        ? savedEffort
-        : pick.reasoning.defaultLevel;
-  } else if (pick.reasoning.kind === "toggle") {
-    effort = !savedEffort
-      ? pick.reasoning.defaultEnabled
-        ? "on"
-        : "off"
-      : OFF_EFFORT_SET.has(savedEffort.toLowerCase())
-        ? "off"
-        : "on";
-  }
-  return {
-    provider: pick.provider,
-    model: pick.id,
-    effort,
-  };
+function needsPostCreateModelSelect(
+  createdMeta: { readonly model?: string; readonly effort?: string },
+  desiredModel?: string,
+  desiredEffort?: string,
+): boolean {
+  const modelAlreadyMatched =
+    !desiredModel || sameCaseInsensitive(createdMeta.model, desiredModel);
+  const effortAlreadyMatched =
+    !desiredEffort || sameCaseInsensitive(createdMeta.effort, desiredEffort);
+  return !(modelAlreadyMatched && effortAlreadyMatched);
 }
 
 export function createElectronSessionActions(
@@ -1397,28 +1430,11 @@ export function createElectronSessionActions(
             : undefined;
       const matchedRole = findRoleSpecById(hostRoles, initialRoleId);
       const resolvedRoleId = matchedRole?.id ?? initialRoleId;
-      const sameRoleAsPrevDraft =
-        !opts?.roleId?.trim() ||
-        !prevDraft?.roleId?.trim() ||
-        resolveCanonicalRoleId(opts.roleId.trim()) ===
-          resolveCanonicalRoleId(prevDraft.roleId.trim());
-      const keepPrevModel = Boolean(
-        prevDraft &&
-        prevDraft.hostId === host.id &&
-        sameRoleAsPrevDraft &&
-        (prevDraft.provider || prevDraft.model),
-      );
-      const fallbackDefaults = keepPrevModel
-        ? {
-            provider: prevDraft?.provider,
-            model: prevDraft?.model,
-            effort: prevDraft?.effort,
-          }
-        : resolveDefaultModelSelection(state, host.id);
+      const fallbackDefaults = resolveDefaultModelSelection(state, host.id);
       const rolePreset = resolveRolePresetSyncTarget({
         role: matchedRole,
         models: state.modelCatalogByNode[host.id] ?? [],
-        activeProvider: fallbackDefaults.provider ?? state.activeProvider,
+        activeProvider: fallbackDefaults.provider,
         activeModel: fallbackDefaults.model,
         effortByModel: state.effortByModel,
       });
@@ -1666,9 +1682,19 @@ export function createElectronSessionActions(
         return null;
       }
 
+      const createdMeta = extractCreatedSessionSummary(createdRes.data);
+      let appliedModel = isAcpTarget
+        ? (createdMeta.model ?? effectiveAcpModel)
+        : (createdMeta.model ?? (hasFullDshModel ? targetModel : undefined));
+      let appliedEffort = createdMeta.effort ?? targetEffort;
+      let appliedProvider = createdMeta.provider ?? targetProvider;
+
       if (isAcpTarget) {
-        if (effectiveAcpModel || targetEffort) {
-          await safeInvoke(() =>
+        if (
+          (effectiveAcpModel || targetEffort) &&
+          needsPostCreateModelSelect(createdMeta, effectiveAcpModel, targetEffort)
+        ) {
+          const selRes = await safeInvoke(() =>
             api.models?.select({
               nodeId: host.id,
               sessionId: realSessionId,
@@ -1677,9 +1703,28 @@ export function createElectronSessionActions(
               ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
             }),
           );
+          if (!selRes?.ok) {
+            setSessionActionError(
+              realSessionId,
+              host.id,
+              selRes?.error
+                ? formatUserError(selRes.error)
+                : "应用目标模型失败，已使用引擎当前模型",
+            );
+            appliedProvider = createdMeta.provider ?? targetProvider;
+            appliedModel = createdMeta.model;
+            appliedEffort = createdMeta.effort;
+          } else {
+            const selMeta = extractCreatedSessionSummary(selRes.data);
+            appliedModel = selMeta.model ?? effectiveAcpModel ?? createdMeta.model;
+            appliedEffort = selMeta.effort ?? targetEffort ?? createdMeta.effort;
+          }
         }
-      } else if (hasFullDshModel) {
-        await safeInvoke(() =>
+      } else if (
+        hasFullDshModel &&
+        needsPostCreateModelSelect(createdMeta, targetModel, targetEffort)
+      ) {
+        const selRes = await safeInvoke(() =>
           api.models?.select({
             nodeId: host.id,
             sessionId: realSessionId,
@@ -1688,9 +1733,25 @@ export function createElectronSessionActions(
             ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
           }),
         );
+        if (!selRes?.ok) {
+          setSessionActionError(
+            realSessionId,
+            host.id,
+            selRes?.error
+              ? formatUserError(selRes.error)
+              : "应用目标模型失败，已使用引擎当前模型",
+          );
+          appliedProvider = createdMeta.provider;
+          appliedModel = createdMeta.model;
+          appliedEffort = createdMeta.effort;
+        } else {
+          const selMeta = extractCreatedSessionSummary(selRes.data);
+          appliedProvider = selMeta.provider ?? targetProvider;
+          appliedModel = selMeta.model ?? targetModel;
+          appliedEffort = selMeta.effort ?? targetEffort ?? createdMeta.effort;
+        }
       }
 
-      const createdMeta = extractCreatedSessionSummary(createdRes.data);
       const realSession: SessionItem = {
         id: realSessionId,
         title: "Metis",
@@ -1746,16 +1807,16 @@ export function createElectronSessionActions(
         updatedAtMs: Date.now(),
         ...(isAcpTarget
           ? {
-              provider: targetProvider!,
-              ...(effectiveAcpModel ? { model: effectiveAcpModel } : {}),
-              ...(targetEffort ? { effort: targetEffort } : {}),
+              provider: appliedProvider ?? targetProvider!,
+              ...(appliedModel ? { model: appliedModel } : {}),
+              ...(appliedEffort ? { effort: appliedEffort } : {}),
               engineLabel: acpDriverIdFromProvider(targetProvider!),
             }
-          : hasFullDshModel
+          : appliedProvider && appliedModel
             ? {
-                provider: targetProvider!,
-                model: targetModel!,
-                ...(targetEffort ? { effort: targetEffort } : {}),
+                provider: appliedProvider,
+                model: appliedModel,
+                ...(appliedEffort ? { effort: appliedEffort } : {}),
               }
             : {}),
         permissionPreset: "default",
@@ -1844,23 +1905,25 @@ export function createElectronSessionActions(
       draft.roleId = matched?.id ?? canonical;
       draft.roleName = matched?.name ?? trimmed;
       draft.draftModelOverridden = false;
+      const fallbackDefaults = resolveDefaultModelSelection(state, draft.hostId);
       const rolePreset = resolveRolePresetSyncTarget({
         role: matched,
         models: state.modelCatalogByNode[draft.hostId] ?? [],
-        activeProvider: draft.provider ?? state.activeProvider,
-        activeModel: draft.model,
+        activeProvider: fallbackDefaults.provider,
+        activeModel: fallbackDefaults.model,
         effortByModel: state.effortByModel,
       });
+      const nextTarget = rolePreset ?? fallbackDefaults;
       let modelChanged = false;
       if (
-        rolePreset &&
-        (draft.provider !== rolePreset.provider ||
-          draft.model !== rolePreset.model ||
-          draft.effort !== rolePreset.effort)
+        (nextTarget.provider || nextTarget.model) &&
+        (draft.provider !== nextTarget.provider ||
+          draft.model !== nextTarget.model ||
+          draft.effort !== nextTarget.effort)
       ) {
-        draft.provider = rolePreset.provider;
-        draft.model = rolePreset.model;
-        draft.effort = rolePreset.effort;
+        draft.provider = nextTarget.provider;
+        draft.model = nextTarget.model;
+        draft.effort = nextTarget.effort;
         modelChanged = true;
         if (
           draft.draftAdditionalDirectories &&
@@ -3119,6 +3182,24 @@ export function createElectronSessionActions(
               ) {
                 draft.effort = undefined;
               }
+              const hostRoles = state.rolesByNode?.[nodeId] ?? [];
+              const draftRole = findRoleSpecById(
+                hostRoles,
+                draft.roleId ?? resolveDefaultRoleId(hostRoles),
+              );
+              const fallbackDefaults = resolveDefaultModelSelection(state, nodeId);
+              draft.draftModelOverridden = !isMatchingRolePresetSelection({
+                role: draftRole,
+                models: state.modelCatalogByNode[nodeId] ?? [],
+                activeProvider: fallbackDefaults.provider,
+                activeModel: fallbackDefaults.model,
+                effortByModel: state.effortByModel,
+                selection: {
+                  provider: draft.provider ?? "",
+                  model: draft.model ?? "",
+                  effort: draft.effort,
+                },
+              });
               const effectiveProvider = draft.provider ?? state.activeProvider;
               const modelLabel = draft.model
                 ? effectiveProvider && !isAcpProvider(effectiveProvider)
@@ -3149,8 +3230,25 @@ export function createElectronSessionActions(
             preparedSlashLine = prepared.line;
           }
 
+          let nextDraftProvider = draft.provider;
+          let nextDraftModel = draft.model;
+          if (opts?.provider && !nextDraftProvider) {
+            nextDraftProvider = opts.provider;
+          }
+          if (opts?.model && !nextDraftModel) {
+            const acpQual = /^acp:([^/\s]+)\/(.+)$/i.exec(opts.model.trim());
+            if (acpQual) {
+              const parsedProvider = `acp:${acpQual[1]!.toLowerCase()}`;
+              const parsedModel = acpQual[2]!.trim();
+              if (!nextDraftProvider) nextDraftProvider = parsedProvider;
+              nextDraftModel = parsedModel;
+            } else {
+              nextDraftModel = opts.model;
+            }
+          }
+
           const draftTargetProvider =
-            draft.provider ??
+            nextDraftProvider ??
             (isAcpProvider(state.activeProvider)
               ? state.activeProvider
               : undefined);
@@ -3169,7 +3267,12 @@ export function createElectronSessionActions(
             return { ok: false, error: draftAcpPrepared.error };
           }
 
-          if (opts?.model && !draft.model) draft.model = opts.model;
+          if (nextDraftProvider && !draft.provider) {
+            draft.provider = nextDraftProvider;
+          }
+          if (nextDraftModel && !draft.model) {
+            draft.model = nextDraftModel;
+          }
           if (opts?.effort && !draft.effort) draft.effort = opts.effort;
           if (opts?.permissionPreset)
             draft.permissionPreset = opts.permissionPreset as PermissionMode;
@@ -3432,8 +3535,18 @@ export function createElectronSessionActions(
               }
             }
 
-            if (effectiveDraftModel || draft.effort) {
-              await safeInvoke(() =>
+            const createdMeta = extractCreatedSessionSummary(created.data);
+            let resolvedAcpModel = createdMeta.model ?? effectiveDraftModel ?? draft.model;
+            let resolvedAcpEffort = createdMeta.effort ?? draft.effort;
+            if (
+              (effectiveDraftModel || draft.effort) &&
+              needsPostCreateModelSelect(
+                createdMeta,
+                effectiveDraftModel,
+                draft.effort,
+              )
+            ) {
+              const selRes = await safeInvoke(() =>
                 api.models?.select({
                   nodeId,
                   sessionId: newAcpId,
@@ -3442,9 +3555,24 @@ export function createElectronSessionActions(
                   ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
                 }),
               );
+              if (!selRes?.ok) {
+                setSessionActionError(
+                  newAcpId,
+                  nodeId,
+                  selRes?.error
+                    ? formatUserError(selRes.error)
+                    : "应用目标模型失败，已使用引擎当前模型",
+                );
+                resolvedAcpModel = createdMeta.model;
+                resolvedAcpEffort = createdMeta.effort;
+              } else {
+                const selMeta = extractCreatedSessionSummary(selRes.data);
+                resolvedAcpModel =
+                  selMeta.model ?? effectiveDraftModel ?? createdMeta.model;
+                resolvedAcpEffort =
+                  selMeta.effort ?? draft.effort ?? createdMeta.effort;
+              }
             }
-
-            const createdMeta = extractCreatedSessionSummary(created.data);
             const finalAdditionalDirs =
               createdMeta.additionalDirectories ??
               (effectiveAdditionalDirs.length > 0
@@ -3519,7 +3647,9 @@ export function createElectronSessionActions(
                   }),
               id: newAcpId,
               title: initialTitle,
-              provider: targetProvider,
+              provider: createdMeta.provider ?? targetProvider,
+              ...(resolvedAcpModel ? { model: resolvedAcpModel } : { model: undefined }),
+              ...(resolvedAcpEffort ? { effort: resolvedAcpEffort } : { effort: undefined }),
               engineLabel: driverId,
               cwdExists: true,
               ...(finalAdditionalDirs
@@ -3724,8 +3854,16 @@ export function createElectronSessionActions(
             return { ok: false, error: state.lastError ?? "创建会话失败" };
           }
 
-          if (draft.provider && draft.model) {
-            await safeInvoke(() =>
+          const createdDshMeta = extractCreatedSessionSummary(createdRes.data);
+          let resolvedDshProvider = createdDshMeta.provider ?? draft.provider;
+          let resolvedDshModel = createdDshMeta.model ?? draft.model;
+          let resolvedDshEffort = createdDshMeta.effort ?? draft.effort;
+          if (
+            draft.provider &&
+            draft.model &&
+            needsPostCreateModelSelect(createdDshMeta, draft.model, draft.effort)
+          ) {
+            const selRes = await safeInvoke(() =>
               api.models?.select({
                 nodeId,
                 sessionId: realSessionId,
@@ -3734,6 +3872,24 @@ export function createElectronSessionActions(
                 ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
               }),
             );
+            if (!selRes?.ok) {
+              setSessionActionError(
+                realSessionId,
+                nodeId,
+                selRes?.error
+                  ? formatUserError(selRes.error)
+                  : "应用目标模型失败，已使用引擎当前模型",
+              );
+              resolvedDshProvider = createdDshMeta.provider;
+              resolvedDshModel = createdDshMeta.model;
+              resolvedDshEffort = createdDshMeta.effort;
+            } else {
+              const selMeta = extractCreatedSessionSummary(selRes.data);
+              resolvedDshProvider = selMeta.provider ?? draft.provider;
+              resolvedDshModel = selMeta.model ?? draft.model;
+              resolvedDshEffort =
+                selMeta.effort ?? draft.effort ?? createdDshMeta.effort;
+            }
           }
 
           if (draftPermissionMode) {
@@ -3818,7 +3974,6 @@ export function createElectronSessionActions(
             }
           }
 
-          const createdDshMeta = extractCreatedSessionSummary(createdRes.data);
           const finalDshAdditionalDirs =
             createdDshMeta.additionalDirectories ??
             (dshAdditionalDirs.length > 0 ? dshAdditionalDirs : undefined);
@@ -3862,6 +4017,9 @@ export function createElectronSessionActions(
             : rest.project;
           const realSession: SessionItem = {
             ...rest,
+            ...(resolvedDshProvider ? { provider: resolvedDshProvider } : { provider: undefined }),
+            ...(resolvedDshModel ? { model: resolvedDshModel } : { model: undefined }),
+            ...(resolvedDshEffort ? { effort: resolvedDshEffort } : { effort: undefined }),
             ...(finalDshAdditionalDirs
               ? { additionalDirectories: finalDshAdditionalDirs }
               : {}),

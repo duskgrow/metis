@@ -173,15 +173,16 @@ export function cycleActiveEffort(
 ): void {
   if (!session || session.archived) return;
   const models = snapshot.modelCatalogByNode[session.hostId] ?? [];
-  const entry: ModelCatalogEntry | undefined =
-    models.find(
-      (m) =>
-        m.id === session.model &&
-        (!session.provider || m.provider === session.provider),
-    ) ??
-    models.find((m) => m.id === session.model) ??
-    models.find((m) => m.configured) ??
-    models[0];
+  const entry: ModelCatalogEntry | undefined = session.model
+    ? (models.find(
+        (m) =>
+          m.id === session.model &&
+          (!session.provider || m.provider === session.provider),
+      ) ??
+      (!session.provider
+        ? models.find((m) => m.id === session.model)
+        : undefined))
+    : (models.find((m) => m.configured) ?? models[0]);
   if (!entry || entry.reasoning.kind === "none") return;
   const raw = session.effort;
   if (entry.reasoning.kind === "toggle") {

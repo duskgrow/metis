@@ -44,6 +44,7 @@ import {
 } from "./path-utils";
 import {
   findRoleSpecById,
+  resolveDefaultModelSelection,
   resolveDefaultRoleId,
   resolveRolePresetSyncTarget,
   syncDraftSessionWithRolePreset,
@@ -386,27 +387,16 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const initialOnAsk =
         opts?.onAsk ??
         (prevDraft && prevDraft.hostId === host.id ? prevDraft.onAsk : undefined);
-      const sameRoleAsPrevDraft =
-        !opts?.roleId?.trim() ||
-        !prevDraft?.roleId?.trim() ||
-        resolveCanonicalRoleId(opts.roleId.trim()) ===
-          resolveCanonicalRoleId(prevDraft.roleId.trim());
-      const fallbackModel =
-        prevDraft && prevDraft.hostId === host.id && sameRoleAsPrevDraft
-          ? {
-              provider: prevDraft.provider ?? base.provider,
-              model: prevDraft.model ?? base.model,
-              effort: prevDraft.effort ?? base.effort,
-            }
-          : {
-              provider: base.provider,
-              model: base.model,
-              effort: base.effort,
-            };
+      const defaultModel = resolveDefaultModelSelection(state, host.id);
+      const fallbackModel = {
+        provider: defaultModel.provider ?? base.provider,
+        model: defaultModel.model ?? base.model,
+        effort: defaultModel.effort ?? base.effort,
+      };
       const rolePreset = resolveRolePresetSyncTarget({
         role: matchedRole,
         models: state.modelCatalogByNode[host.id] ?? [],
-        activeProvider: fallbackModel.provider ?? state.activeProvider,
+        activeProvider: fallbackModel.provider,
         activeModel: fallbackModel.model,
         effortByModel: state.effortByModel,
       });
@@ -553,17 +543,22 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       state.draftSession.roleId = matched?.id ?? canonical;
       state.draftSession.roleName = matched?.name ?? trimmed;
       state.draftSession.draftModelOverridden = false;
+      const fallbackDefaults = resolveDefaultModelSelection(
+        state,
+        state.draftSession.hostId,
+      );
       const rolePreset = resolveRolePresetSyncTarget({
         role: matched,
         models: state.modelCatalogByNode[state.draftSession.hostId] ?? [],
-        activeProvider: state.draftSession.provider ?? state.activeProvider,
-        activeModel: state.draftSession.model,
+        activeProvider: fallbackDefaults.provider,
+        activeModel: fallbackDefaults.model,
         effortByModel: state.effortByModel,
       });
-      if (rolePreset) {
-        state.draftSession.provider = rolePreset.provider;
-        state.draftSession.model = rolePreset.model;
-        state.draftSession.effort = rolePreset.effort;
+      const nextTarget = rolePreset ?? fallbackDefaults;
+      if (nextTarget.provider || nextTarget.model) {
+        state.draftSession.provider = nextTarget.provider;
+        state.draftSession.model = nextTarget.model;
+        state.draftSession.effort = nextTarget.effort;
       }
       emit();
     },

@@ -71,7 +71,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 37)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 38)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
@@ -111,6 +111,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionEvents), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArtifacts), ['GET'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.defaultModel), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastModel), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.fastSlots), ['POST'])
 

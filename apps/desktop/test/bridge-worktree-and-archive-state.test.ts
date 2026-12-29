@@ -3992,6 +3992,18 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
     models: {
       select: async () => ({ ok: true, data: {} }),
     },
+    runtime: {
+      saveDefaultModel: async (req: {
+        defaultModel: { provider: string; model: string } | null;
+      }) => ({
+        ok: true,
+        data: {
+          schemaVersion: 1,
+          defaultModel: req.defaultModel,
+          updatedAtMs: 1_700_000_000_000,
+        },
+      }),
+    },
     config: {
       update: async () => ({ ok: true, data: {} }),
     },
@@ -4007,10 +4019,25 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
     refreshLiveState: async () => {},
   });
 
-  // 1. Selecting an ACP default model in settings (no explicit sessionId) updates activeProvider without mutating cold DSH session
-  const defaultOk = await extra.selectModel("local", "acp:agy", "gemini-2.5-pro");
+  // 1a. Saving an ACP global default model in settings updates defaultModelByNode without mutating the cold DSH session
+  const defaultOk = await extra.setDefaultModel("local", {
+    provider: "acp:agy",
+    model: "gemini-2.5-pro",
+  });
   assert.equal(defaultOk, true);
-  assert.equal(state.activeProvider, "acp:agy");
+  assert.deepEqual(state.defaultModelByNode?.["local"], {
+    provider: "acp:agy",
+    model: "gemini-2.5-pro",
+  });
+  assert.equal(dshSession.provider, undefined);
+
+  // 1b. Calling selectModel without an explicit sessionId targets activeSessionId ("s-cold-dsh") and refuses cross-engine hijack
+  const implicitMismatch = await extra.selectModel(
+    "local",
+    "acp:agy",
+    "gemini-2.5-pro",
+  );
+  assert.equal(implicitMismatch, false);
   assert.equal(dshSession.provider, undefined);
 
   // 2. Explicitly attempting to switch an existing DSH session to ACP is refused cleanly

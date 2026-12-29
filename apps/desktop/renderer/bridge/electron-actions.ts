@@ -39,9 +39,12 @@ import {
   type ScopedErrorScope,
 } from "./scoped-error-store";
 import {
+  alignEffortForModelCatalogEntry,
   findRoleSpecById,
   isMatchingRolePresetSelection,
+  resolveDefaultModelSelection,
   resolveDefaultRoleId,
+  syncDraftSessionWithRolePreset,
 } from "./role-preset-utils";
 import {
   emitInfoToast,
@@ -585,6 +588,7 @@ export type ElectronExtraActions = Pick<
   | "removeWorkspaceWorktree"
   | "acknowledgeBranchDrift"
   | "selectModel"
+  | "setDefaultModel"
   | "saveProviderConfig"
   | "saveCustomProvider"
   | "deleteCustomProvider"
@@ -2052,31 +2056,90 @@ export function createElectronExtraActions(
       mutable.branchDrift = null;
       emit();
     },
+    async setDefaultModel(nodeId, selection) {
+      if (!api.runtime?.saveDefaultModel) {
+        recordScopedErrorOnState(state, {
+          scope: "action",
+          hostId: nodeId,
+          message: "当前客户端暂不支持保存宿主全局默认模型",
+        });
+        emit();
+        return false;
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.saveDefaultModel?.({
+          nodeId,
+          defaultModel: selection,
+        }),
+      );
+      if (!res?.ok) {
+        recordError(res, "保存全局默认模型失败", {
+          scope: "action",
+          hostId: nodeId,
+        });
+        emit();
+        return false;
+      }
+      const saved =
+        res.data?.defaultModel !== undefined
+          ? res.data.defaultModel
+          : selection;
+      if (!state.defaultModelByNode) state.defaultModelByNode = {};
+      state.defaultModelByNode[nodeId] = saved;
+      if (!state.defaultModelSupportedByNode) {
+        state.defaultModelSupportedByNode = {};
+      }
+      state.defaultModelSupportedByNode[nodeId] = true;
+      if (
+        state.draftSession &&
+        state.draftSession.hostId === nodeId &&
+        !state.draftSession.draftModelOverridden
+      ) {
+        const draftChanged = syncDraftSessionWithRolePreset(state, nodeId);
+        if (draftChanged) {
+          deps.onRefreshCommands?.(state.draftSession);
+        }
+      }
+      emit();
+      return true;
+    },
     async selectModel(nodeId, provider, model, reasoningEffort, sessionId) {
       const sid =
         sessionId ??
         state.activeSessionId ??
         state.draftSession?.id ??
         undefined;
-      if (sid && state.draftSession?.id === sid) {
-        state.activeProvider = provider;
+      if (!sid) {
+        return false;
+      }
+      const catalogEntry = (state.modelCatalogByNode[nodeId] ?? []).find(
+        (m) =>
+          m.provider.toLowerCase() === provider.toLowerCase() &&
+          m.id.toLowerCase() === model.toLowerCase(),
+      );
+      const effectiveEffort = reasoningEffort
+        ? alignEffortForModelCatalogEntry(catalogEntry, reasoningEffort)
+        : undefined;
+
+      if (state.draftSession?.id === sid) {
         const modelChanged =
           state.draftSession.provider !== provider ||
           state.draftSession.model !== model;
         state.draftSession.provider = provider;
         state.draftSession.model = model;
-        if (reasoningEffort) state.draftSession.effort = reasoningEffort;
+        if (effectiveEffort) state.draftSession.effort = effectiveEffort;
         else if (modelChanged) state.draftSession.effort = undefined;
         const hostRoles = state.rolesByNode?.[nodeId] ?? [];
         const draftRole = findRoleSpecById(
           hostRoles,
           state.draftSession.roleId ?? resolveDefaultRoleId(hostRoles),
         );
+        const fallbackDefaults = resolveDefaultModelSelection(state, nodeId);
         state.draftSession.draftModelOverridden = !isMatchingRolePresetSelection({
           role: draftRole,
           models: state.modelCatalogByNode[nodeId] ?? [],
-          activeProvider: provider,
-          activeModel: model,
+          activeProvider: fallbackDefaults.provider,
+          activeModel: fallbackDefaults.model,
           effortByModel: state.effortByModel,
           selection: {
             provider,
@@ -2098,8 +2161,8 @@ export function createElectronExtraActions(
             emitInfoToast("当前引擎不支持附加参考目录，已自动清空");
           }
         }
-        if (reasoningEffort) {
-          state.effortByModel[`${provider}/${model}`] = reasoningEffort;
+        if (effectiveEffort) {
+          state.effortByModel[`${provider}/${model}`] = effectiveEffort;
           void safeInvoke(() =>
             api.config?.update({ effortByModel: state.effortByModel }),
           );
@@ -2108,9 +2171,7 @@ export function createElectronExtraActions(
         deps.onRefreshCommands?.(state.draftSession);
         return true;
       }
-      const existingTarget = sid
-        ? state.sessions.find((s) => s.id === sid)
-        : undefined;
+      const existingTarget = state.sessions.find((s) => s.id === sid);
       if (existingTarget?.archived) {
         return false;
       }
@@ -2125,7 +2186,7 @@ export function createElectronExtraActions(
           sessionAdapter.id !== providerAdapter.id,
       );
 
-      if (engineMismatch && sessionId !== undefined) {
+      if (engineMismatch) {
         recordScopedErrorOnState(state, {
           scope: "action",
           hostId: nodeId,
@@ -2137,13 +2198,12 @@ export function createElectronExtraActions(
         return false;
       }
 
-      const effectiveSid = engineMismatch ? undefined : sid;
       const res = await providerAdapter.selectModel({
         nodeId,
         provider,
         model,
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        ...(effectiveSid ? { sessionId: effectiveSid } : {}),
+        ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+        sessionId: sid,
       });
       if (!res?.ok) {
         recordError(
@@ -2152,17 +2212,46 @@ export function createElectronExtraActions(
         );
         return false;
       }
-      state.activeProvider = provider;
-      if (existingTarget && !engineMismatch) {
+      const resData =
+        res.data && typeof res.data === "object"
+          ? (res.data as Record<string, unknown>)
+          : undefined;
+      const resSession =
+        resData?.session && typeof resData.session === "object"
+          ? (resData.session as Record<string, unknown>)
+          : undefined;
+      const appliedProvider =
+        (typeof resSession?.provider === "string" && resSession.provider.trim()) ||
+        (typeof resData?.provider === "string" && resData.provider.trim()) ||
+        provider;
+      const appliedModel =
+        (typeof resSession?.model === "string" && resSession.model.trim()) ||
+        (typeof resData?.model === "string" && resData.model.trim()) ||
+        model;
+      const appliedEffort =
+        (typeof resSession?.effort === "string" && resSession.effort.trim()) ||
+        (typeof resData?.reasoningEffort === "string" &&
+          resData.reasoningEffort.trim()) ||
+        effectiveEffort;
+      if (existingTarget) {
         const modelChanged =
-          existingTarget.provider !== provider || existingTarget.model !== model;
-        existingTarget.provider = provider;
-        existingTarget.model = model;
-        if (reasoningEffort) existingTarget.effort = reasoningEffort;
+          existingTarget.provider !== appliedProvider ||
+          existingTarget.model !== appliedModel;
+        existingTarget.provider = appliedProvider;
+        existingTarget.model = appliedModel;
+        if (appliedEffort) existingTarget.effort = appliedEffort;
         else if (modelChanged) existingTarget.effort = undefined;
+        if (Array.isArray(resSession?.configOptions)) {
+          existingTarget.configOptions =
+            resSession.configOptions as SessionItem["configOptions"];
+        } else if (Array.isArray(resData?.configOptions)) {
+          existingTarget.configOptions =
+            resData.configOptions as SessionItem["configOptions"];
+        }
       }
-      if (reasoningEffort) {
-        state.effortByModel[`${provider}/${model}`] = reasoningEffort;
+      if (appliedEffort) {
+        state.effortByModel[`${appliedProvider}/${appliedModel}`] =
+          appliedEffort;
         void safeInvoke(() =>
           api.config?.update({ effortByModel: state.effortByModel }),
         );

@@ -139,6 +139,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     hiddenHostIds: [],
     effortByModel: {},
     modelCatalogByNode: {},
+    defaultModelByNode: {},
+    defaultModelSupportedByNode: {},
     providersByNode: {},
     mcpServersByNode: {},
     mcpCatalogByNode: {},
@@ -816,16 +818,32 @@ export async function hydrateNodeModelsAndSettings(
   state: DesktopSnapshot,
   nodeId: string,
 ): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes, rolesRes] =
-    await Promise.all([
-      safeInvoke(() => api.models?.list({ nodeId })),
-      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
-      safeInvoke(() => api.settings?.describe({ nodeId })),
-      safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
-      typeof api.runtime?.rolesList === "function"
-        ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
-        : Promise.resolve(undefined),
-    ]);
+  const [
+    modelsRes,
+    cfgProvRes,
+    settingsRes,
+    acpEnginesRes,
+    rolesRes,
+    defaultModelRes,
+  ] = await Promise.all([
+    safeInvoke(() => api.models?.list({ nodeId })),
+    safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+    safeInvoke(() => api.settings?.describe({ nodeId })),
+    safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
+    typeof api.runtime?.rolesList === "function"
+      ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
+      : Promise.resolve(undefined),
+    typeof api.runtime?.getDefaultModel === "function"
+      ? safeInvoke(() => api.runtime?.getDefaultModel?.({ nodeId }))
+      : Promise.resolve(undefined),
+  ]);
+  if (defaultModelRes?.ok && defaultModelRes.data !== undefined) {
+    if (!state.defaultModelByNode) state.defaultModelByNode = {};
+    if (!state.defaultModelSupportedByNode) state.defaultModelSupportedByNode = {};
+    state.defaultModelByNode[nodeId] = defaultModelRes.data.defaultModel ?? null;
+    state.defaultModelSupportedByNode[nodeId] =
+      defaultModelRes.data.supported !== false;
+  }
   const routableProviders = new Set<string>();
   let failuresByProvider: Record<string, string> = {};
   const externalModelEntries = await applyAcpEnginesAndQuotas(
@@ -1863,6 +1881,7 @@ export async function hydrateNodeTier2(
     runtimeEnginesRes,
     mcpCatalogRes,
     rolesRes,
+    defaultModelRes,
   ] = await Promise.all([
     safeInvoke(() => api.mcp?.status({ nodeId })),
     safeInvoke(() => api.models?.listConfigurable({ nodeId })),
@@ -1879,7 +1898,18 @@ export async function hydrateNodeTier2(
     typeof api.runtime?.rolesList === "function"
       ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
       : Promise.resolve(undefined),
+    typeof api.runtime?.getDefaultModel === "function"
+      ? safeInvoke(() => api.runtime?.getDefaultModel?.({ nodeId }))
+      : Promise.resolve(undefined),
   ]);
+
+  if (defaultModelRes?.ok && defaultModelRes.data !== undefined) {
+    if (!state.defaultModelByNode) state.defaultModelByNode = {};
+    if (!state.defaultModelSupportedByNode) state.defaultModelSupportedByNode = {};
+    state.defaultModelByNode[nodeId] = defaultModelRes.data.defaultModel ?? null;
+    state.defaultModelSupportedByNode[nodeId] =
+      defaultModelRes.data.supported !== false;
+  }
 
   if (mcpCatalogRes?.ok && mcpCatalogRes.data) {
     if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};

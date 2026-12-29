@@ -419,6 +419,7 @@ export interface SendMessageOptions {
   permissionPreset?: string;
   roleId?: string;
   onAsk?: MetisOnAskPolicy;
+  provider?: string;
   model?: string;
   effort?: string;
 }

@@ -35,6 +35,9 @@ import type {
 import type {
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
+  HostDefaultModelResponse,
+  HostDefaultModelSelection,
+  HostDefaultModelUpdateRequest,
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
   HostEngineLogoutResponse,
@@ -716,6 +719,12 @@ export interface ElectronDesktopApi {
       direnv?: { readonly enabled?: MetisDirenvMode };
       cwd?: string;
     }): RpcRes<MetisEnvSettingsResponse>;
+    getDefaultModel?(req: {
+      nodeId: string;
+    }): RpcRes<HostDefaultModelResponse & { readonly supported?: boolean }>;
+    saveDefaultModel?(
+      req: { readonly nodeId: string } & HostDefaultModelUpdateRequest,
+    ): RpcRes<HostDefaultModelResponse>;
     getFastModel?(req: {
       nodeId: string;
     }): RpcRes<FastModelConfigResponse & { readonly supported?: boolean }>;

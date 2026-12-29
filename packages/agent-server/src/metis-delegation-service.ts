@@ -8,6 +8,8 @@ import {
   isValidRoleId,
   resolveCanonicalRoleId,
   type HostCreateSessionRequest,
+  type HostDefaultModelResponse,
+  type HostEnginesListResponse,
   type HostSessionArtifactReadResponse,
   type HostSessionArtifactsResponse,
   type HostSessionEventsResponse,
@@ -115,6 +117,8 @@ export interface DelegationHostRuntimeLike {
   resolveRoleModelTarget?(
     roleId: string,
   ): Promise<{ readonly provider?: string; readonly model?: string } | undefined>
+  getDefaultModelConfig?(): HostDefaultModelResponse
+  listEngines?(): Promise<HostEnginesListResponse>
   sendPrompt(sessionId: string, text: string): Promise<void>
   sendWakeupNotification?(
     sessionId: string,
@@ -3608,8 +3612,10 @@ export class MetisDelegationService {
         }
       }
 
-      const rawTargetModel =
-        requestedModel ?? optTrimmedStr(targetRole.runtime?.preferredModel ?? undefined)
+      const rolePreferredModel = optTrimmedStr(targetRole.runtime?.preferredModel ?? undefined)
+      const roleEngineAffinity = optTrimmedStr(targetRole.runtime?.engineAffinity ?? undefined)
+      const roleEffort = optTrimmedStr(targetRole.runtime?.effort ?? undefined)
+      const rawTargetModel = requestedModel ?? rolePreferredModel
       let qualifiedAcpEngine: string | undefined
       let targetModel = rawTargetModel
       if (rawTargetModel && rawTargetModel.toLowerCase().startsWith('acp:')) {
@@ -3620,10 +3626,10 @@ export class MetisDelegationService {
           targetModel = stripped && stripped.toLowerCase() !== 'default' ? stripped : undefined
         }
       }
-      let targetEngine =
-        qualifiedAcpEngine ??
-        optTrimmedStr(targetRole.runtime?.engineAffinity ?? undefined) ??
-        optTrimmedStr(callerMeta.engine)
+      let targetEngine = qualifiedAcpEngine ?? roleEngineAffinity
+      let targetEffort: string | undefined =
+        requestedModel !== undefined ? undefined : roleEffort
+
       // Legacy bare ACP model IDs (e.g. `gemini-4-neon`) carry no provider prefix.
       // Ask the host runtime to resolve them against enabled ACP engine catalogs so
       // a DSH parent does not route the child onto DSH's fallback DeepSeek model.
@@ -3636,10 +3642,49 @@ export class MetisDelegationService {
           if (resolvedTarget.model !== undefined) targetModel = resolvedTarget.model
         }
       }
-      const targetEffort =
-        requestedModel !== undefined
-          ? undefined
-          : optTrimmedStr(targetRole.runtime?.effort ?? undefined)
+
+      // 3-tier priority: explicit > role preset > host default > caller engine fallback
+      if (
+        requestedModel === undefined &&
+        !rolePreferredModel &&
+        !roleEngineAffinity &&
+        !targetEngine
+      ) {
+        const hostDefault = this.hostRuntime.getDefaultModelConfig?.()?.defaultModel ?? null
+        if (hostDefault) {
+          let hostDefaultAvailable = true
+          if (typeof this.hostRuntime.listEngines === 'function') {
+            try {
+              const listed = await this.hostRuntime.listEngines()
+              const engines = listed.engines ?? []
+              if (hostDefault.provider.toLowerCase().startsWith('acp:')) {
+                hostDefaultAvailable = engines.some((engine) => {
+                  if (!engine.available || engine.protocol !== 'acp') return false
+                  const canonical = engine.engineId.startsWith('acp:')
+                    ? engine.engineId
+                    : `acp:${engine.engineId}`
+                  return canonical.toLowerCase() === hostDefault.provider.toLowerCase()
+                })
+              } else {
+                hostDefaultAvailable = engines.some(
+                  (engine) => engine.available && engine.protocol === 'dsh',
+                )
+              }
+            } catch {
+              hostDefaultAvailable = false
+            }
+          }
+          if (hostDefaultAvailable) {
+            targetEngine = hostDefault.provider
+            targetModel = hostDefault.model
+            targetEffort = roleEffort ?? optTrimmedStr(hostDefault.effort)
+          }
+        }
+      }
+
+      if (!targetEngine) {
+        targetEngine = optTrimmedStr(callerMeta.engine)
+      }
       const targetOnAsk: MetisOnAskPolicy = targetRole.permissions.onAsk ?? 'deny'
       const subagentMode: HostSessionSubagentMode =
         mode === 'continuable' ? 'continuable' : 'one-shot'

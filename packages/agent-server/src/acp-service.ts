@@ -657,6 +657,7 @@ export interface PersistedAcpSessionFile {
   readonly archivedAtMs?: number
   readonly driverSessionId?: string
   readonly model?: string
+  readonly desiredModel?: string
   readonly mode?: string
   readonly permissionMode?: HostPermissionMode
   readonly permissionGrants?: readonly string[]
@@ -842,6 +843,7 @@ interface EngineRuntimeCache {
   authMethods?: readonly AcpAuthMethod[]
   authStatus?: HostEngineAuthStatus
   models?: readonly AcpModelCatalogItem[]
+  modelsFromCliProbe?: boolean
   defaultConfigOptions?: readonly AcpConfigOption[]
   sessionOptionsProbed?: boolean
   tier?: AcpTierInfo
@@ -940,6 +942,7 @@ interface TrackedSession {
   archivedAtMs?: number
   driverSessionId?: string
   model?: string
+  desiredModel?: string
   mode?: string
   permissionMode?: HostPermissionMode
   permissionGrants?: Set<string>
@@ -1007,6 +1010,12 @@ interface TrackedSession {
   compactedUpToSeq: number
   historyRevision: number
   activePrompts: number
+  /** In-memory only: count of Metis-initiated `setConfigOption` calls currently in flight. */
+  applyingConfigCount: number
+  /** In-memory only: guards against concurrent unsolicited-drift reassertion loops. */
+  reassertingModel?: boolean
+  /** In-memory only: timestamp of last unsolicited-drift model reassertion (cooldown window). */
+  lastModelReassertAtMs?: number
   promptDispatchInFlight?: boolean
   activeLaunchAbort?: AbortController
   readonly promptQueue: QueuedAcpPromptEntry[]
@@ -1043,6 +1052,7 @@ const DEFAULT_BACKGROUND_SLIMMING_INITIAL_DELAY_MS = 15_000
 const DEFAULT_BACKGROUND_SLIMMING_INTERVAL_MS = 1_000
 const STARTUP_INDEX_STAT_CONCURRENCY = 16
 const STARTUP_INDEX_JSON_CONCURRENCY = 4
+const MODEL_DRIFT_REASSERT_COOLDOWN_MS = 15_000
 const STARTUP_INDEX_UPSERT_BATCH_SIZE = 32
 const BACKGROUND_SLIMMING_CANDIDATE_LIMIT = 16
 const BACKGROUND_SLIMMING_MAX_RENAME_RETRIES = 2
@@ -2612,6 +2622,7 @@ const STANDARD_EFFORT_CONFIG_IDS: readonly string[] = [
 export function deriveModelCatalogFromConfigOptions(
   configOptions: readonly AcpConfigOption[],
   effortConfigIds?: readonly string[],
+  options?: { readonly currentModelEffortsOnly?: boolean },
 ): AcpModelCatalogItem[] {
   if (!Array.isArray(configOptions) || configOptions.length === 0) return []
 
@@ -2657,18 +2668,42 @@ export function deriveModelCatalogFromConfigOptions(
     ? (optStr(effortOption.currentValue) ?? optStr(effortOption.defaultValue) ?? efforts?.[0]?.id)
     : undefined
 
+  const currentModelLower = optStr(modelOption.currentValue)?.toLowerCase()
+  const onlyCurrentEfforts = options?.currentModelEffortsOnly === true
+
   const seen = new Set<string>()
   const out: AcpModelCatalogItem[] = []
   for (const choice of modelOption.options) {
     const id = optStr(choice.value)
     if (!id || seen.has(id)) continue
     seen.add(id)
+    const attachEfforts =
+      !onlyCurrentEfforts ||
+      (currentModelLower !== undefined
+        ? id.toLowerCase() === currentModelLower
+        : modelOption.options.length === 1)
     out.push({
       id,
       displayName: optStr(choice.name) ?? id,
-      ...(efforts && efforts.length > 0 ? { efforts } : {}),
-      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(attachEfforts && efforts && efforts.length > 0 ? { efforts } : {}),
+      ...(attachEfforts && defaultEffort ? { defaultEffort } : {}),
     })
+  }
+  return out
+}
+
+function mergeCliProbedModelCatalog(
+  probed: readonly AcpModelCatalogItem[],
+  existing: readonly AcpModelCatalogItem[] | undefined,
+): AcpModelCatalogItem[] {
+  const out: AcpModelCatalogItem[] = [...probed]
+  if (!existing || existing.length === 0) return out
+  const seen = new Set(probed.map((item) => item.id.toLowerCase()))
+  for (const item of existing) {
+    const key = item.id.toLowerCase()
+    if (!key || key === 'default' || seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
   }
   return out
 }
@@ -2894,6 +2929,20 @@ function findEffortConfigOption(
   if (options.length === 0) return undefined
   const resolvedId = resolveHostConfigOptionId(options, 'effort', preferredIds)
   return options.find((opt) => opt.id === resolvedId)
+}
+
+function findModelConfigOption(options: readonly AcpConfigOption[]): AcpConfigOption | undefined {
+  if (options.length === 0) return undefined
+  return (
+    options.find((opt) => opt.category?.toLowerCase() === 'model') ??
+    options.find((opt) => opt.id.toLowerCase() === 'model')
+  )
+}
+
+function isModelConfigOption(targetConfigId: string, existingOpt?: AcpConfigOption): boolean {
+  return (
+    targetConfigId.toLowerCase() === 'model' || existingOpt?.category?.toLowerCase() === 'model'
+  )
 }
 
 export function permissionGrantKeyForRequest(
@@ -4948,9 +4997,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       enabledDrivers.map(async (driver) => {
         const cache = this.ensureCache(driver.id)
         const override = this.config.engines[driver.id]?.commandOverride
-        if (!cache.models && driver.modelsProbeCommand && driver.parseModelsProbeOutput) {
+        if (!cache.modelsFromCliProbe && driver.modelsProbeCommand && driver.parseModelsProbeOutput) {
           const models = await this.runCliModelsProbe(driver, override)
-          if (models.length > 0) cache.models = models
+          if (models.length > 0) {
+            cache.models = mergeCliProbedModelCatalog(models, cache.models)
+            cache.modelsFromCliProbe = true
+          }
         }
         if (cache.status !== 'ready' && cache.status !== 'ineligible' && cache.status !== 'auth_required') {
           const binOk = await this.probeBinary(driver, override)
@@ -5076,7 +5128,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     if (driver.modelsProbeCommand && driver.parseModelsProbeOutput) {
       const models = await this.runCliModelsProbe(driver, commandOverride)
-      if (models.length > 0) cache.models = models
+      if (models.length > 0) {
+        cache.models = mergeCliProbedModelCatalog(models, cache.models)
+        cache.modelsFromCliProbe = true
+      }
     } else {
       await this.probeSessionOptionsForEngine(
         driver,
@@ -6122,7 +6177,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ? { parentRoleName: delegationContext.parentRoleName }
           : {}),
         ...(pendingInitialRolePrompt ? { pendingInitialRolePrompt } : {}),
-        ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.model ? { model: meta.model, desiredModel: meta.model } : {}),
         ...(meta.mode ? { mode: meta.mode } : {}),
         ...(meta.thoughtLevel ? { thoughtLevel: meta.thoughtLevel } : {}),
         protocolVersion: session.capabilities.protocolVersion,
@@ -6162,6 +6217,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         compactedUpToSeq: 0,
         historyRevision: 0,
         activePrompts: 0,
+        applyingConfigCount: 0,
         promptQueue: [],
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
@@ -7418,6 +7474,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (current === baseline.toLowerCase()) return
     const managed = this.supervisor.getSession(tracked.sessionId)
     if (!managed) return
+    tracked.applyingConfigCount += 1
     try {
       const updated = await managed.client.setConfigOption(
         managed.sessionId,
@@ -7434,6 +7491,218 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.flushSessionMetadataOnly(tracked)
     } catch {
       // Best effort: Metis still owns any permission requests the engine emits.
+    } finally {
+      tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
+    }
+  }
+
+  /**
+   * Re-apply a session's persisted model after an ACP resume or session/new fallback
+   * if the engine reset the model option back to its driver default (e.g. `gemini-4-neon`).
+   * Must run BEFORE `restorePersistedThoughtLevel` so effort choices are validated against
+   * the restored model's fresh `configOptions`.
+   */
+  private async restorePersistedModel(
+    tracked: TrackedSession,
+    persistedModel: string | undefined,
+    driver: AcpEngineDriver,
+  ): Promise<void> {
+    const desired = optStr(persistedModel)
+    if (!desired || desired.toLowerCase() === 'default') return
+    const modelOption = findModelConfigOption(tracked.configOptions)
+    if (!modelOption) return
+
+    const current = optStr(modelOption.currentValue)
+    if (current && current.toLowerCase() === desired.toLowerCase()) {
+      tracked.model = current
+      tracked.desiredModel = current
+      return
+    }
+
+    let valueToApply = desired
+    const choices = Array.isArray(modelOption.options) ? modelOption.options : []
+    if (choices.length > 0) {
+      const matched = choices.find(
+        (entry) =>
+          typeof entry.value === 'string' &&
+          entry.value.trim().toLowerCase() === desired.toLowerCase(),
+      )
+      if (!matched || typeof matched.value !== 'string') {
+        console.warn(
+          `[metis-acp] cannot restore persisted model "${desired}" for session ${tracked.sessionId} (driver=${driver.id}): not in engine options; keeping "${current ?? tracked.model ?? 'default'}"`,
+        )
+        tracked.desiredModel = current ?? tracked.model
+        this.appendSystemNotice(tracked.sessionId, {
+          detail: `恢复会话时未能还原模型 ${desired}，当前已由引擎切换为 ${current ?? tracked.model ?? '默认模型'}`,
+        })
+        return
+      }
+      valueToApply = matched.value
+    }
+
+    const managed = this.supervisor.getSession(tracked.sessionId)
+    if (!managed) return
+    tracked.applyingConfigCount += 1
+    try {
+      const updated = await managed.client.setConfigOption(
+        managed.sessionId,
+        modelOption.id,
+        valueToApply,
+        modelOption.type,
+      )
+      tracked.configOptions =
+        updated.length > 0
+          ? updated
+          : tracked.configOptions.map((option) =>
+              option.id === modelOption.id ? { ...option, currentValue: valueToApply } : option,
+            )
+      this.syncDerivedConfigMeta(tracked)
+      if (!tracked.model) {
+        tracked.model = valueToApply
+      }
+      if (tracked.model.toLowerCase() === valueToApply.toLowerCase()) {
+        tracked.desiredModel = tracked.model
+      } else {
+        console.warn(
+          `[metis-acp] persisted model "${desired}" did not stick on resume for session ${tracked.sessionId} (driver=${driver.id}): engine kept "${tracked.model}"`,
+        )
+        tracked.desiredModel = tracked.model
+        this.appendSystemNotice(tracked.sessionId, {
+          detail: `恢复会话时未能还原模型 ${desired}，当前已由引擎切换为 ${tracked.model}`,
+        })
+      }
+    } catch (err) {
+      console.warn(
+        `[metis-acp] failed to restore persisted model "${desired}" for session ${tracked.sessionId} (driver=${driver.id}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+      tracked.desiredModel = tracked.model
+      this.appendSystemNotice(tracked.sessionId, {
+        detail: `恢复会话时未能还原模型 ${desired}，当前已由引擎切换为 ${tracked.model ?? '默认模型'}`,
+      })
+    } finally {
+      tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
+    }
+  }
+
+  /**
+   * Bounded single-attempt reassertion when an active ACP engine pushes an unsolicited
+   * `config_option_update` that drifts away from the session's `desiredModel`.
+   */
+  private async reassertDesiredModel(
+    tracked: TrackedSession,
+    desiredModel: string,
+    driftedModel: string,
+    targetThoughtLevel: string | undefined,
+    driver: AcpEngineDriver,
+  ): Promise<void> {
+    try {
+      if (this.disposed || !this.trackedSessions.has(tracked.sessionId)) return
+      const managed = this.supervisor.getSession(tracked.sessionId)
+      const modelOption = findModelConfigOption(tracked.configOptions)
+      if (!managed || !modelOption) {
+        if (tracked.desiredModel?.toLowerCase() === desiredModel.toLowerCase()) {
+          tracked.desiredModel = tracked.model ?? driftedModel
+        }
+        this.appendSystemNotice(tracked.sessionId, {
+          detail: `引擎将当前会话模型从 ${desiredModel} 切换为 ${tracked.model ?? driftedModel}，未能自动恢复`,
+        })
+        this.flushSessionMetadataOnly(tracked)
+        this.eventBus.notify(tracked.sessionId)
+        this.eventBus.notifyCatalog(tracked.sessionId)
+        return
+      }
+
+      let valueToApply = desiredModel
+      const choices = Array.isArray(modelOption.options) ? modelOption.options : []
+      if (choices.length > 0) {
+        const matched = choices.find(
+          (entry) =>
+            typeof entry.value === 'string' &&
+            entry.value.trim().toLowerCase() === desiredModel.toLowerCase(),
+        )
+        if (!matched || typeof matched.value !== 'string') {
+          if (tracked.desiredModel?.toLowerCase() === desiredModel.toLowerCase()) {
+            tracked.desiredModel = tracked.model ?? driftedModel
+          }
+          this.appendSystemNotice(tracked.sessionId, {
+            detail: `引擎将当前会话模型从 ${desiredModel} 切换为 ${tracked.model ?? driftedModel}，未能自动恢复`,
+          })
+          this.flushSessionMetadataOnly(tracked)
+          this.eventBus.notify(tracked.sessionId)
+          this.eventBus.notifyCatalog(tracked.sessionId)
+          return
+        }
+        valueToApply = matched.value
+      }
+
+      tracked.applyingConfigCount += 1
+      try {
+        const updated = await managed.client.setConfigOption(
+          managed.sessionId,
+          modelOption.id,
+          valueToApply,
+          modelOption.type,
+        )
+        tracked.configOptions =
+          updated.length > 0
+            ? updated
+            : tracked.configOptions.map((option) =>
+                option.id === modelOption.id ? { ...option, currentValue: valueToApply } : option,
+              )
+        this.syncDerivedConfigMeta(tracked)
+        if (!tracked.model) {
+          tracked.model = valueToApply
+        }
+      } finally {
+        tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
+      }
+
+      if (tracked.model && tracked.model.toLowerCase() === valueToApply.toLowerCase()) {
+        if (tracked.desiredModel?.toLowerCase() === desiredModel.toLowerCase()) {
+          tracked.desiredModel = tracked.model
+        }
+        if (targetThoughtLevel) {
+          await this.restorePersistedThoughtLevel(tracked, targetThoughtLevel, driver)
+        }
+        this.flushSessionMetadataOnly(tracked)
+        this.eventBus.notify(tracked.sessionId)
+        this.eventBus.notifyCatalog(tracked.sessionId)
+        return
+      }
+
+      const actualModel = optStr(tracked.model) ?? driftedModel
+      console.warn(
+        `[metis-acp] unsolicited model reassert did not stick for ${tracked.sessionId}: desired=${desiredModel}, actual=${actualModel}`,
+      )
+      if (tracked.desiredModel?.toLowerCase() === desiredModel.toLowerCase()) {
+        tracked.desiredModel = actualModel
+      }
+      this.appendSystemNotice(tracked.sessionId, {
+        detail: `引擎将当前会话模型从 ${desiredModel} 切换为 ${actualModel}，自动恢复未生效`,
+      })
+      this.flushSessionMetadataOnly(tracked)
+      this.eventBus.notify(tracked.sessionId)
+      this.eventBus.notifyCatalog(tracked.sessionId)
+    } catch (err) {
+      const actualModel = optStr(tracked.model) ?? driftedModel
+      console.warn(
+        `[metis-acp] failed to reassert desired model "${desiredModel}" for ${tracked.sessionId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+      if (tracked.desiredModel?.toLowerCase() === desiredModel.toLowerCase()) {
+        tracked.desiredModel = actualModel
+      }
+      this.appendSystemNotice(tracked.sessionId, {
+        detail: `引擎将当前会话模型从 ${desiredModel} 切换为 ${actualModel}，自动恢复失败`,
+      })
+      this.flushSessionMetadataOnly(tracked)
+      this.eventBus.notify(tracked.sessionId)
+      this.eventBus.notifyCatalog(tracked.sessionId)
+    } finally {
+      tracked.reassertingModel = false
     }
   }
 
@@ -7480,6 +7749,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     const managed = this.supervisor.getSession(tracked.sessionId)
     if (!managed) return
+    tracked.applyingConfigCount += 1
     try {
       const updated = await managed.client.setConfigOption(
         managed.sessionId,
@@ -7502,6 +7772,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     } catch {
       // Best effort: keep resumed session functional if the driver rejects restoring effort.
+    } finally {
+      tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
     }
   }
 
@@ -7564,20 +7836,28 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const existingOpt = tracked.configOptions.find((o) => o.id === targetConfigId)
     const resolvedType =
       existingOpt?.type ?? (typeof params.value === 'boolean' ? 'boolean' : 'select')
+    const isModelChange = isModelConfigOption(targetConfigId, existingOpt)
+    const requestedModel =
+      isModelChange && typeof params.value === 'string' ? optStr(params.value) : undefined
     const managed = this.supervisor.getSession(params.sessionId)
     if (managed) {
-      const updated = await managed.client.setConfigOption(
-        managed.sessionId,
-        targetConfigId,
-        params.value,
-        resolvedType,
-      )
-      if (updated.length > 0) {
-        tracked.configOptions = updated
-      } else if (existingOpt) {
-        tracked.configOptions = tracked.configOptions.map((o) =>
-          o.id === targetConfigId ? { ...o, currentValue: params.value } : o,
+      tracked.applyingConfigCount += 1
+      try {
+        const updated = await managed.client.setConfigOption(
+          managed.sessionId,
+          targetConfigId,
+          params.value,
+          resolvedType,
         )
+        if (updated.length > 0) {
+          tracked.configOptions = updated
+        } else if (existingOpt) {
+          tracked.configOptions = tracked.configOptions.map((o) =>
+            o.id === targetConfigId ? { ...o, currentValue: params.value } : o,
+          )
+        }
+      } finally {
+        tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
       }
     } else {
       const hasExisting = existingOpt !== undefined
@@ -7590,6 +7870,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             {
               id: targetConfigId,
               name: targetConfigId,
+              ...(isModelChange ? { category: 'model' } : {}),
               type: resolvedType,
               currentValue: params.value,
               options:
@@ -7600,6 +7881,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ]
     }
     this.syncDerivedConfigMeta(tracked)
+    if (isModelChange && requestedModel && requestedModel.toLowerCase() !== 'default') {
+      if (!managed || !tracked.model) {
+        tracked.model = requestedModel
+      }
+      tracked.desiredModel =
+        tracked.model && tracked.model.toLowerCase() === requestedModel.toLowerCase()
+          ? tracked.model
+          : requestedModel
+      tracked.lastModelReassertAtMs = undefined
+    }
     tracked.lastActivityMs = this.now()
     this.flushSessionMetadataOnly(tracked)
     this.eventBus.notify(params.sessionId)
@@ -8327,7 +8618,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
       ...(tracked.systemPromptAppend ? { systemPromptAppend: tracked.systemPromptAppend } : {}),
       ...(forkWorkId ? { workId: forkWorkId } : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedModel ? { model: resolvedModel, desiredModel: resolvedModel } : {}),
       ...(resolvedMode ? { mode: resolvedMode } : {}),
       ...(resolvedThoughtLevel ? { thoughtLevel: resolvedThoughtLevel } : {}),
       ...(resolvedProtocolVersion ? { protocolVersion: resolvedProtocolVersion } : {}),
@@ -8369,6 +8660,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       compactedUpToSeq: 0,
       historyRevision: 0,
       activePrompts: 0,
+      applyingConfigCount: 0,
       promptQueue: [],
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
@@ -8855,6 +9147,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         cache.status = 'ready'
         this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
 
+        const prevModel = tracked.model
+        const prevThoughtLevel = tracked.thoughtLevel
+        const persistedModel = optStr(tracked.desiredModel) ?? optStr(tracked.model)
         const persistedThoughtLevel = optStr(tracked.thoughtLevel)
         tracked.driverName = driver.displayName
         tracked.driverSessionId = created.sessionId
@@ -8864,12 +9159,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           preparedResumeMcp.attachedBuiltinMcpServers.length > 0
             ? preparedResumeMcp.attachedBuiltinMcpServers
             : undefined
-        if (created.configOptions.length > 0) {
-          tracked.configOptions = created.configOptions
-          this.syncDerivedConfigMeta(tracked)
+        tracked.applyingConfigCount += 1
+        try {
+          if (created.configOptions.length > 0) {
+            tracked.configOptions = created.configOptions
+            this.syncDerivedConfigMeta(tracked)
+          }
+          await this.ensureEnginePermissionBaseline(tracked)
+          await this.restorePersistedModel(tracked, persistedModel, driver)
+          await this.restorePersistedThoughtLevel(tracked, persistedThoughtLevel, driver)
+        } finally {
+          tracked.applyingConfigCount = Math.max(0, tracked.applyingConfigCount - 1)
         }
-        await this.ensureEnginePermissionBaseline(tracked)
-        await this.restorePersistedThoughtLevel(tracked, persistedThoughtLevel, driver)
         if (created.availableCommands.length > 0) {
           tracked.availableCommands = created.availableCommands
         }
@@ -8877,6 +9178,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           tracked.tier = created.tier
         }
         this.flushSessionNow(tracked)
+        if (prevModel !== tracked.model || prevThoughtLevel !== tracked.thoughtLevel) {
+          this.eventBus.notifyCatalog(tracked.sessionId)
+        }
       } catch (err) {
         if (wroteNewPolicy && compiledAgyRole && created.sessionId !== previousDriverSessionId) {
           compiledAgyRole.cleanupSessionPolicy(created.sessionId)
@@ -9134,7 +9438,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         archived: parent.archived,
         ...(parent.archivedAtMs !== undefined ? { archivedAtMs: parent.archivedAtMs } : {}),
         driverSessionId: childDriverSessionId,
-        ...(initialModel ? { model: initialModel } : {}),
+        ...(initialModel ? { model: initialModel, desiredModel: initialModel } : {}),
         ...(initialThoughtLevel ? { thoughtLevel: initialThoughtLevel } : {}),
         ...(parent.protocolVersion ? { protocolVersion: parent.protocolVersion } : {}),
         ...(parent.capabilities ? { capabilities: parent.capabilities } : {}),
@@ -9167,6 +9471,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         compactedUpToSeq: 0,
         historyRevision: 0,
         activePrompts: 0,
+        applyingConfigCount: 0,
         promptQueue: [],
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
@@ -9379,7 +9684,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               ? { archivedAtMs: currentParent.archivedAtMs }
               : {}),
             driverSessionId: snap.childDriverSessionId,
-            ...(nextModel ? { model: nextModel } : {}),
+            ...(nextModel ? { model: nextModel, desiredModel: nextModel } : {}),
             ...(currentParent.protocolVersion
               ? { protocolVersion: currentParent.protocolVersion }
               : {}),
@@ -9418,6 +9723,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             compactedUpToSeq: 0,
             historyRevision: 0,
             activePrompts: 0,
+            applyingConfigCount: 0,
             promptQueue: [],
             pendingPermissions: new Map(),
             pendingElicitations: new Map(),
@@ -9850,6 +10156,41 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const driver = this.getDriver(tracked.driverId)
         if (driver) {
           this.backfillEngineCatalogFromConfigOptions(driver, event.options)
+        }
+        const desiredModel = optStr(tracked.desiredModel)
+        const observedModel = optStr(tracked.model)
+        if (
+          tracked.applyingConfigCount === 0 &&
+          !tracked.reassertingModel &&
+          desiredModel &&
+          desiredModel.toLowerCase() !== 'default' &&
+          observedModel &&
+          observedModel.toLowerCase() !== desiredModel.toLowerCase()
+        ) {
+          console.warn(
+            `[metis-acp] unsolicited model change detected for ${tracked.sessionId}: ${desiredModel} -> ${observedModel}`,
+          )
+          const nowMs = this.now()
+          const inCooldown =
+            tracked.lastModelReassertAtMs !== undefined &&
+            nowMs - tracked.lastModelReassertAtMs < MODEL_DRIFT_REASSERT_COOLDOWN_MS
+          if (!inCooldown && driver) {
+            tracked.reassertingModel = true
+            tracked.lastModelReassertAtMs = nowMs
+            const targetThoughtLevel = optStr(prevThoughtLevel) ?? optStr(tracked.thoughtLevel)
+            void this.reassertDesiredModel(
+              tracked,
+              desiredModel,
+              observedModel,
+              targetThoughtLevel,
+              driver,
+            )
+          } else {
+            tracked.desiredModel = observedModel
+            this.appendSystemNotice(tracked.sessionId, {
+              detail: `引擎将当前会话模型从 ${desiredModel} 切换为 ${observedModel}`,
+            })
+          }
         }
         if (
           prevModel !== tracked.model ||
@@ -11397,14 +11738,46 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!cache.defaultConfigOptions || cache.defaultConfigOptions.length === 0) {
       cache.defaultConfigOptions = configOptions
     }
+    const derived = deriveModelCatalogFromConfigOptions(
+      configOptions,
+      driver.vendorPlugin?.effortConfigIds,
+      { currentModelEffortsOnly: true },
+    )
+    if (derived.length === 0) return
+
     if (!cache.models || cache.models.length === 0) {
-      const derived = deriveModelCatalogFromConfigOptions(
-        configOptions,
-        driver.vendorPlugin?.effortConfigIds,
-      )
-      if (derived.length > 0) {
-        cache.models = derived
+      cache.models = derived
+      return
+    }
+
+    const existingById = new Map<string, AcpModelCatalogItem>()
+    for (const item of cache.models) {
+      existingById.set(item.id.toLowerCase(), item)
+    }
+    let changed = false
+    const nextModels = cache.models.map((item) => {
+      if (cache.modelsFromCliProbe) return item
+      if (item.efforts && item.efforts.length > 0) return item
+      const incoming = derived.find((d) => d.id.toLowerCase() === item.id.toLowerCase())
+      if (incoming && incoming.efforts && incoming.efforts.length > 0) {
+        changed = true
+        return {
+          ...item,
+          efforts: incoming.efforts,
+          ...(incoming.defaultEffort ? { defaultEffort: incoming.defaultEffort } : {}),
+        }
       }
+      return item
+    })
+    for (const incoming of derived) {
+      const key = incoming.id.toLowerCase()
+      if (!key || key === 'default' || existingById.has(key)) continue
+      existingById.set(key, incoming)
+      nextModels.push(incoming)
+      changed = true
+    }
+    if (changed) {
+      cache.models = nextModels
     }
   }
 
@@ -11430,9 +11803,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const derived = deriveModelCatalogFromConfigOptions(
           result.configOptions,
           driver.vendorPlugin?.effortConfigIds,
+          { currentModelEffortsOnly: true },
         )
         if (derived.length > 0) {
-          cache.models = derived
+          if (cache.modelsFromCliProbe && cache.models && cache.models.length > 0) {
+            this.backfillEngineCatalogFromConfigOptions(driver, result.configOptions)
+          } else {
+            cache.models = derived
+          }
         }
       }
     } catch {
@@ -11620,6 +11998,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.archivedAtMs !== undefined ? { archivedAtMs: tracked.archivedAtMs } : {}),
       cwdExists: isExistingDirSync(tracked.cwd),
       ...(tracked.model ? { model: tracked.model } : {}),
+      ...(tracked.desiredModel ? { desiredModel: tracked.desiredModel } : {}),
       ...(tracked.mode ? { mode: tracked.mode } : {}),
       permissionMode: this.resolvePermissionMode(tracked),
       ...(roleId ? { roleId } : {}),
@@ -12652,6 +13031,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.archivedAtMs !== undefined ? { archivedAtMs: tracked.archivedAtMs } : {}),
       ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
       ...(tracked.model ? { model: tracked.model } : {}),
+      ...(tracked.desiredModel ? { desiredModel: tracked.desiredModel } : {}),
       ...(tracked.mode ? { mode: tracked.mode } : {}),
       permissionMode: this.resolvePermissionMode(tracked),
       ...(tracked.permissionGrants && tracked.permissionGrants.size > 0
@@ -13267,6 +13647,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       : []
     const derived = deriveConfigMetadata(configOptions)
     const model = optStr(raw.model) ?? derived.model
+    const desiredModel = optStr(raw.desiredModel) ?? model
     const mode = optStr(raw.mode) ?? derived.mode
     const permissionMode =
       parseHostPermissionMode(raw.permissionMode) ??
@@ -13347,6 +13728,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : {}),
       ...(optStr(raw.driverSessionId) ? { driverSessionId: optStr(raw.driverSessionId) } : {}),
       ...(model ? { model } : {}),
+      ...(desiredModel ? { desiredModel } : {}),
       ...(mode ? { mode } : {}),
       permissionMode,
       ...(permissionGrants.size > 0 ? { permissionGrants } : {}),
@@ -13402,6 +13784,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       compactedUpToSeq: opts.compactedUpToSeq,
       historyRevision,
       activePrompts: 0,
+      applyingConfigCount: 0,
       promptQueue: [],
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),

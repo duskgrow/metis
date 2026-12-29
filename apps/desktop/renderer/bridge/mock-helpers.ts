@@ -30,7 +30,9 @@ import {
 import {
   findRoleSpecById,
   isMatchingRolePresetSelection,
+  resolveDefaultModelSelection,
   resolveDefaultRoleId,
+  syncDraftSessionWithRolePreset,
 } from "./role-preset-utils";
 import {
   formatSessionMarkdown,
@@ -184,6 +186,7 @@ export type MockExtraActions = Pick<
   | "removeWorkspaceWorktree"
   | "acknowledgeBranchDrift"
   | "selectModel"
+  | "setDefaultModel"
   | "saveProviderConfig"
   | "saveCustomProvider"
   | "deleteCustomProvider"
@@ -1390,7 +1393,6 @@ export function createMockExtraActions(
       if (target?.archived) {
         return false;
       }
-      state.activeProvider = provider;
       if (target) {
         const modelChanged =
           target.provider !== provider || target.model !== model;
@@ -1404,11 +1406,15 @@ export function createMockExtraActions(
             hostRoles,
             target.roleId ?? resolveDefaultRoleId(hostRoles),
           );
+          const fallbackDefaults = resolveDefaultModelSelection(
+            state,
+            target.hostId,
+          );
           target.draftModelOverridden = !isMatchingRolePresetSelection({
             role: draftRole,
             models: state.modelCatalogByNode[target.hostId] ?? [],
-            activeProvider: provider,
-            activeModel: model,
+            activeProvider: fallbackDefaults.provider,
+            activeModel: fallbackDefaults.model,
             effortByModel: state.effortByModel,
             selection: {
               provider,
@@ -1420,6 +1426,19 @@ export function createMockExtraActions(
       }
       if (reasoningEffort)
         state.effortByModel[`${provider}/${model}`] = reasoningEffort;
+      emit();
+      return true;
+    },
+    async setDefaultModel(nodeId, selection) {
+      if (!state.defaultModelByNode) state.defaultModelByNode = {};
+      state.defaultModelByNode[nodeId] = selection ? { ...selection } : null;
+      if (
+        state.draftSession &&
+        state.draftSession.hostId === nodeId &&
+        !state.draftSession.draftModelOverridden
+      ) {
+        syncDraftSessionWithRolePreset(state, nodeId);
+      }
       emit();
       return true;
     },

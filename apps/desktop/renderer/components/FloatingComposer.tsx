@@ -1048,31 +1048,16 @@ export function FloatingComposer({
     };
   }, [draftHostId, draftKey, session.draftPrefill, focusEditor, clearAutoCollapseBar]);
   useEffect(() => {
-    if (session.provider) {
-      committedModelRef.current = {
-        ...committedModelRef.current,
-        provider: session.provider,
-      };
-      setProvider(session.provider);
-    } else if (activeProvider && !provider) {
-      committedModelRef.current = {
-        ...committedModelRef.current,
-        provider: activeProvider,
-      };
-      setProvider(activeProvider);
-    }
-  }, [session.provider, activeProvider]);
-  useEffect(() => {
+    const nextProvider = session.provider ?? activeProvider;
     committedModelRef.current = {
-      ...committedModelRef.current,
-      ...(session.provider ? { provider: session.provider } : {}),
+      provider: nextProvider,
       model: session.model,
       effort: session.effort,
     };
-    if (session.provider) setProvider(session.provider);
+    setProvider(nextProvider);
     setModelName(session.model);
     setEffort(session.effort);
-  }, [session.provider, session.model, session.effort]);
+  }, [session.id, session.provider, session.model, session.effort, activeProvider]);
   useEffect(() => {
     const nextRoleId = resolveInitialRoleId(session.roleId, availableRolesRef.current);
     draftRoleIdRef.current = nextRoleId;

@@ -5,12 +5,14 @@ import {
   formatMetisInlineContextPart,
   isValidMetisCapabilityId,
   isValidRoleId,
+  normalizeHostDefaultModelSelection,
   parseFastModelConfig,
   parseFastModelConfigUpdateRequest,
   parseFastModelTier,
   parseFastSlotsRequest,
   parseFastSlotsResponse,
   parseHostAuthTerminalState,
+  parseHostDefaultModelUpdateRequest,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostMcpTransport,
@@ -63,6 +65,9 @@ import {
   type HostAuthTerminalWriteRequest,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
+  type HostDefaultModelResponse,
+  type HostDefaultModelSelection,
+  type HostDefaultModelUpdateRequest,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
   type HostEngineAuthAccount,
@@ -261,6 +266,8 @@ export interface MetisRuntimeClient {
     patch: MetisUpdateEnvSettingsRequest,
     options?: { readonly cwd?: string },
   ): Promise<MetisEnvSettingsResponse>
+  getDefaultModelConfig(): Promise<HostDefaultModelResponse>
+  saveDefaultModelConfig(req: HostDefaultModelUpdateRequest): Promise<HostDefaultModelResponse>
   getFastModelConfig(): Promise<FastModelConfigResponse>
   saveFastModelConfig(config: FastModelConfigUpdateRequest): Promise<FastModelConfigResponse>
   suggestFastSlots(
@@ -692,6 +699,37 @@ function normalizeFastModelSlotStatus(raw: unknown): FastModelSlotStatusDto | un
     configured,
     ...(effectiveLabel !== undefined ? { effectiveLabel } : {}),
     ...(warning !== undefined ? { warning } : {}),
+  }
+}
+
+function parseStrictHostDefaultModelResponse(
+  raw: unknown,
+  operation: string,
+): HostDefaultModelResponse {
+  assertNotErrorResponse(raw, operation)
+  if (!isRecord(raw)) {
+    throw new Error(`metis-client: ${operation} response must be an object`)
+  }
+  if (!Object.prototype.hasOwnProperty.call(raw, 'defaultModel')) {
+    throw new Error(`metis-client: ${operation} response missing defaultModel`)
+  }
+  let defaultModel: HostDefaultModelSelection | null
+  if (raw.defaultModel === null) {
+    defaultModel = null
+  } else {
+    const normalized = normalizeHostDefaultModelSelection(raw.defaultModel)
+    if (!normalized) {
+      throw new Error(`metis-client: ${operation} response has invalid defaultModel`)
+    }
+    defaultModel = normalized
+  }
+  const updatedAtMs = finiteNumber(raw.updatedAtMs)
+  const supported = typeof raw.supported === 'boolean' ? raw.supported : undefined
+  return {
+    ok: true,
+    defaultModel,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+    ...(supported !== undefined ? { supported } : {}),
   }
 }
 
@@ -3439,6 +3477,28 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         jsonPutInit(normalizedPatch),
       )
       return parseStrictEnvSettingsResponse(raw, 'saveEnvSettings')
+    },
+
+    async getDefaultModelConfig(): Promise<HostDefaultModelResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.defaultModel)
+      return parseStrictHostDefaultModelResponse(raw, 'getDefaultModelConfig')
+    },
+
+    async saveDefaultModelConfig(
+      req: HostDefaultModelUpdateRequest,
+    ): Promise<HostDefaultModelResponse> {
+      let normalized: HostDefaultModelUpdateRequest
+      try {
+        normalized = parseHostDefaultModelUpdateRequest(req)
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        throw new Error(`metis-client: saveDefaultModelConfig invalid request: ${detail}`)
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.defaultModel,
+        jsonPutInit(normalized),
+      )
+      return parseStrictHostDefaultModelResponse(raw, 'saveDefaultModelConfig')
     },
 
     async getFastModelConfig(): Promise<FastModelConfigResponse> {

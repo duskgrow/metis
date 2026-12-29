@@ -6857,3 +6857,141 @@ test("Stream C: work:get forwards includeContextPreview & previewRoleId and work
     await adapter.dispose();
   }
 });
+
+test("runtime:getDefaultModel and runtime:saveDefaultModel round-trip and degrade gracefully on legacy 404 hosts", async () => {
+  const fetchCalls: Array<{
+    path: string;
+    method: string;
+    body?: Record<string, unknown>;
+  }> = [];
+  let savedDefaultModel: {
+    provider: string;
+    model: string;
+    effort?: string;
+  } | null = {
+    provider: "acp:agy",
+    model: "gemini-4-carbon",
+    effort: "high",
+  };
+  let simulateLegacy404 = false;
+
+  const fakePool = createFakePool(() =>
+    createFakeHandle("local-private", {
+      fetchJson: (path, init) => {
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        fetchCalls.push({ path, method, body });
+        if (path === "/api/metis/runtime/default-model") {
+          if (simulateLegacy404) {
+            throw new Error("HTTP 404 Not Found");
+          }
+          if (method === "GET") {
+            return {
+              ok: true,
+              schemaVersion: 1,
+              defaultModel: savedDefaultModel,
+              updatedAtMs: 1_700_000_000_000,
+            };
+          }
+          if (method === "PUT") {
+            savedDefaultModel =
+              (body?.defaultModel as typeof savedDefaultModel) ?? null;
+            return {
+              ok: true,
+              schemaVersion: 1,
+              defaultModel: savedDefaultModel,
+              updatedAtMs: 1_700_000_000_123,
+            };
+          }
+        }
+        throw new Error(`unexpected fetchJson: ${method} ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-default-model",
+  });
+
+  try {
+    const getRes = await adapter.call<{
+      ok: true;
+      supported?: boolean;
+      defaultModel: { provider: string; model: string; effort?: string } | null;
+    }>("local-private", "runtime:getDefaultModel", { nodeId: "local-private" });
+    assert.equal(getRes.ok, true);
+    if (getRes.ok) {
+      assert.equal(getRes.data.supported, true);
+      assert.deepEqual(getRes.data.defaultModel, {
+        provider: "acp:agy",
+        model: "gemini-4-carbon",
+        effort: "high",
+      });
+    }
+
+    const saveRes = await adapter.call<{
+      ok: true;
+      defaultModel: { provider: string; model: string; effort?: string } | null;
+    }>("local-private", "runtime:saveDefaultModel", {
+      nodeId: "local-private",
+      defaultModel: {
+        provider: "deepseek",
+        model: "deepseek-chat",
+      },
+    });
+    assert.equal(saveRes.ok, true);
+    if (saveRes.ok) {
+      assert.deepEqual(saveRes.data.defaultModel, {
+        provider: "deepseek",
+        model: "deepseek-chat",
+      });
+    }
+
+    const missingFieldRes = await adapter.call(
+      "local-private",
+      "runtime:saveDefaultModel",
+      { nodeId: "local-private" },
+    );
+    assert.equal(missingFieldRes.ok, false);
+
+    // Legacy host returning 404 degrades GET to supported: false and fails PUT with UNSUPPORTED_OPERATION
+    simulateLegacy404 = true;
+    const legacyGet = await adapter.call<{
+      ok: true;
+      supported?: boolean;
+      defaultModel: unknown;
+    }>("local-private", "runtime:getDefaultModel", { nodeId: "local-private" });
+    assert.equal(legacyGet.ok, true);
+    if (legacyGet.ok) {
+      assert.equal(legacyGet.data.supported, false);
+      assert.equal(legacyGet.data.defaultModel, null);
+    }
+
+    const legacySave = await adapter.call(
+      "local-private",
+      "runtime:saveDefaultModel",
+      {
+        nodeId: "local-private",
+        defaultModel: { provider: "acp:agy", model: "gemini-4-carbon" },
+      },
+    );
+    assert.equal(legacySave.ok, false);
+    if (!legacySave.ok) {
+      assert.equal(legacySave.code, "UNSUPPORTED_OPERATION");
+    }
+    assert.equal(
+      fetchCalls.filter((c) => c.path === "/api/metis/runtime/default-model")
+        .length,
+      4,
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});

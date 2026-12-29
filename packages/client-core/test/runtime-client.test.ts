@@ -89,6 +89,7 @@ describe('client-core runtime re-exports', () => {
     assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
     assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
     assert.equal(METIS_RUNTIME_ROUTES.envSettings, '/api/metis/runtime/env-settings')
+    assert.equal(METIS_RUNTIME_ROUTES.defaultModel, '/api/metis/runtime/default-model')
     assert.equal(METIS_RUNTIME_ROUTES.fastModel, '/api/metis/runtime/fast-model')
     assert.equal(METIS_RUNTIME_ROUTES.fastSlots, '/api/metis/runtime/fast-slots')
     assert.deepEqual(FAST_MODEL_TIERS, ['off', 'local', 'fast_cloud', 'engine_reuse'])
@@ -4545,5 +4546,75 @@ describe('FastModel runtime client methods and sidecar origin support', () => {
       /waitMs must be a non-negative integer/,
     )
     assert.equal(calls.length, 3)
+  })
+})
+
+describe('Host default model runtime client methods', () => {
+  it('supports getDefaultModelConfig and saveDefaultModelConfig with strict validation', async () => {
+    let stored: { provider: string; model: string; effort?: string } | null = null
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.defaultModel) {
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body ?? '{}')) as {
+            defaultModel: { provider: string; model: string; effort?: string } | null
+          }
+          stored = body.defaultModel
+          return {
+            ok: true,
+            defaultModel: stored,
+            updatedAtMs: 1_700_000_000_500,
+          }
+        }
+        return {
+          ok: true,
+          defaultModel: stored,
+          ...(stored ? { updatedAtMs: 1_700_000_000_500 } : {}),
+        }
+      }
+      return { ok: true }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    const initial = await client.getDefaultModelConfig()
+    assert.deepEqual(initial, { ok: true, defaultModel: null })
+    assert.equal(calls[0]?.path, METIS_RUNTIME_ROUTES.defaultModel)
+
+    const saved = await client.saveDefaultModelConfig({
+      defaultModel: { provider: '', model: 'acp:agy/gemini-4-carbon', effort: 'high' },
+    })
+    assert.deepEqual(saved, {
+      ok: true,
+      defaultModel: {
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      updatedAtMs: 1_700_000_000_500,
+    })
+    assert.equal(calls[1]?.init?.method, 'PUT')
+
+    const reloaded = await client.getDefaultModelConfig()
+    assert.deepEqual(reloaded.defaultModel, {
+      provider: 'acp:agy',
+      model: 'gemini-4-carbon',
+      effort: 'high',
+    })
+
+    const cleared = await client.saveDefaultModelConfig({ defaultModel: null })
+    assert.deepEqual(cleared.defaultModel, null)
+
+    const countBeforeReject = calls.length
+    await assert.rejects(
+      () =>
+        client.saveDefaultModelConfig({
+          defaultModel: { provider: 'acp:agy', model: 'default' },
+        }),
+      /saveDefaultModelConfig invalid request/u,
+    )
+    assert.equal(calls.length, countBeforeReject)
+
+    const badTransport = makeMockTransport(() => ({ ok: true, defaultModel: { provider: '', model: 'default' } }))
+    const badClient = createMetisRuntimeClient(badTransport.transport)
+    await assert.rejects(() => badClient.getDefaultModelConfig(), /invalid defaultModel/u)
   })
 })

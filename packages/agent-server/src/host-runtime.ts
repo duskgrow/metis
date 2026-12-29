@@ -23,6 +23,7 @@ import {
   mapDshPermissionPreset,
   mergeMetisEnvSettings,
   parseFastSlotsRequest,
+  parseHostDefaultModelUpdateRequest,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -46,6 +47,9 @@ import {
   type HostAuthTerminalWriteRequest,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
+  type HostDefaultModelResponse,
+  type HostDefaultModelSelection,
+  type HostDefaultModelUpdateRequest,
   type HostElicitationFormSchema,
   type HostEngineAuthStatus,
   type HostEngineAuthStatusQuery,
@@ -170,6 +174,7 @@ import type {
   SessionWorkIntegrationRebaseInput,
   SessionWorkReviewFeedbackInput,
 } from '@metis/work-core'
+import { DefaultModelStore, DefaultModelValidationError } from './default-model-store.ts'
 import type { EnvSettingsStore } from './env-settings.ts'
 import { FastDecisionError, type FastDecisionPort } from './fast-decision-service.ts'
 import type { FastModelStore } from './fast-model-store.ts'
@@ -851,6 +856,8 @@ export interface CreateDshEngineRuntimeOptions {
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
   /** Optional Metis state root (`METIS_HOME`) used for internal control-path & chief root isolation. */
   readonly metisHome?: string
+  /** Optional lazy reader for host-level global default model SSOT (`<METIS_HOME>/host/default-model.json`). */
+  readonly getHostDefaultModel?: () => HostDefaultModelSelection | null
 }
 
 export interface CreateAcpEngineRuntimeOptions {
@@ -4136,17 +4143,32 @@ export function createDshEngineRuntime(
       if (!appliedModelOrEffort) {
         // Pin the newly created blank session's initial model/effort so it does
         // not silently drift if another session later calls `selectModel`.
+        // Prefer Metis host default model SSOT over upstream `agentDefaultModel`,
+        // which upstream `sessionController.selectModel` mutates on single-session switches.
+        const hostDefault = options.getHostDefaultModel?.() ?? null
+        const hostDefaultSelection: DshModelSelectionLike | undefined =
+          hostDefault &&
+          !hostDefault.provider.toLowerCase().startsWith('acp:') &&
+          (!explicitProvider ||
+            explicitProvider.toLowerCase() === hostDefault.provider.toLowerCase())
+            ? {
+                provider: hostDefault.provider,
+                model: hostDefault.model,
+                ...(hostDefault.effort ? { reasoningEffort: hostDefault.effort } : {}),
+              }
+            : undefined
         const liveSelection = liveAgent?.model?.current?.()
         const defaultSelection = readCtxService<DshAgentDefaultModelLike>(
           ctx,
           'agentDefaultModel',
         )?.currentSelection?.()
         const initialSelection =
-          liveSelection?.provider && liveSelection?.model
+          hostDefaultSelection ??
+          (liveSelection?.provider && liveSelection?.model
             ? liveSelection
             : defaultSelection?.provider && defaultSelection?.model
               ? defaultSelection
-              : undefined
+              : undefined)
         pinAgentModelSelection(liveAgent, initialSelection)
       }
       const effectivePermissionMode = isSidecar
@@ -6173,7 +6195,10 @@ export function createAcpEngineRuntime(
 
   async function applyAcpConfig(
     req: HostSessionConfigRequest,
-    opts?: { readonly allowInitialSubagentConfig?: boolean },
+    opts?: {
+      readonly allowInitialSubagentConfig?: boolean
+      readonly tolerateIncompatibleEffort?: boolean
+    },
   ): Promise<HostSessionConfigResponse> {
     await ensureLoaded()
     if (typeof acpService.setConfigOption !== 'function') {
@@ -6194,7 +6219,15 @@ export function createAcpEngineRuntime(
     const configId = optStr(req.configId)
     const configValue: string | boolean | undefined =
       typeof req.value === 'boolean' ? req.value : optStr(req.value)
-    const model = optStr(req.model)
+    const rawModel = optStr(req.model)
+    const acpDriverPrefix = `acp:${session.driverId}/`
+    const normalizedModel = rawModel
+      ? rawModel.toLowerCase().startsWith(acpDriverPrefix.toLowerCase())
+        ? rawModel.slice(acpDriverPrefix.length).trim() || undefined
+        : rawModel
+      : undefined
+    const model =
+      normalizedModel && normalizedModel.toLowerCase() !== 'default' ? normalizedModel : undefined
     const reasoningEffort = optStr(req.reasoningEffort)
 
     if (!model && !reasoningEffort && !(configId && configValue !== undefined)) {
@@ -6205,37 +6238,75 @@ export function createAcpEngineRuntime(
       )
     }
 
+    const extractReturnedOptions = (
+      raw: unknown,
+    ): readonly AcpConfigOptionLike[] | undefined => {
+      if (!Array.isArray(raw) || raw.length === 0) return undefined
+      return raw as readonly AcpConfigOptionLike[]
+    }
+
+    let latestConfigOptions: readonly AcpConfigOptionLike[] = configOptions
     let lastReturnedOptions: unknown
     if (configId && configValue !== undefined) {
-      const targetId = resolveHostConfigOptionId(configOptions, configId)
+      const targetId = resolveHostConfigOptionId(latestConfigOptions, configId)
       lastReturnedOptions = await acpService.setConfigOption({
         sessionId: req.sessionId,
         configId: targetId,
         value: configValue,
       })
+      latestConfigOptions =
+        extractReturnedOptions(lastReturnedOptions) ??
+        acpService.getSessionSummary(req.sessionId)?.configOptions ??
+        latestConfigOptions
     }
 
     if (model) {
-      const targetId = resolveHostConfigOptionId(configOptions, 'model')
+      const targetId = resolveHostConfigOptionId(latestConfigOptions, 'model')
       lastReturnedOptions = await acpService.setConfigOption({
         sessionId: req.sessionId,
         configId: targetId,
         value: model,
       })
+      latestConfigOptions =
+        extractReturnedOptions(lastReturnedOptions) ??
+        acpService.getSessionSummary(req.sessionId)?.configOptions ??
+        latestConfigOptions
     }
 
+    let effortApplied = false
     if (reasoningEffort) {
-      const targetId = resolveHostConfigOptionId(configOptions, 'effort')
-      lastReturnedOptions = await acpService.setConfigOption({
-        sessionId: req.sessionId,
-        configId: targetId,
-        value: reasoningEffort,
-      })
+      const targetId = resolveHostConfigOptionId(latestConfigOptions, 'effort')
+      const effortOption = latestConfigOptions.find((opt) => opt.id === targetId)
+      const choices = Array.isArray(effortOption?.options) ? effortOption.options : []
+      let effortValueToSend: string | undefined = reasoningEffort
+      if (effortOption && effortOption.type !== 'boolean' && choices.length > 0) {
+        const matchedChoice = choices.find(
+          (choice) =>
+            typeof choice.value === 'string' &&
+            choice.value.trim().toLowerCase() === reasoningEffort.toLowerCase(),
+        )
+        if (matchedChoice && typeof matchedChoice.value === 'string') {
+          effortValueToSend = matchedChoice.value
+        } else if (opts?.tolerateIncompatibleEffort === true || Boolean(model)) {
+          console.warn(
+            `[metis-host-runtime] skipping incompatible effort "${reasoningEffort}" for ACP session ${req.sessionId} (model=${model ?? session.model ?? 'unknown'}); keeping model default`,
+          )
+          effortValueToSend = undefined
+        }
+      }
+      if (effortValueToSend !== undefined) {
+        lastReturnedOptions = await acpService.setConfigOption({
+          sessionId: req.sessionId,
+          configId: targetId,
+          value: effortValueToSend,
+        })
+        effortApplied = true
+      }
     }
 
     const updated = acpService.getSessionSummary(req.sessionId) ?? session
     const finalModel = updated.model ?? model
-    const finalEffort = updated.thoughtLevel ?? reasoningEffort
+    const finalEffort = updated.thoughtLevel ?? (effortApplied ? reasoningEffort : undefined)
     const normalizedFromSession = toHostSessionConfigOptions(updated.configOptions)
     const resolvedConfigOptions =
       normalizedFromSession.length > 0
@@ -6496,19 +6567,28 @@ export function createAcpEngineRuntime(
           : req.subagentMode === 'external'
             ? 'unknown'
             : undefined
-      const explicitModel = optStr(req.model)
+      const rawExplicitModel = optStr(req.model)
       const explicitEffort = optStr(req.reasoningEffort)
+      const acpDriverPrefix = `acp:${driverId}/`
+      const normalizedExplicitModel = rawExplicitModel
+        ? rawExplicitModel.toLowerCase().startsWith(acpDriverPrefix.toLowerCase())
+          ? rawExplicitModel.slice(acpDriverPrefix.length).trim() || undefined
+          : rawExplicitModel
+        : undefined
+      const explicitModel =
+        normalizedExplicitModel && normalizedExplicitModel.toLowerCase() !== 'default'
+          ? normalizedExplicitModel
+          : undefined
       const rawPresetModel = !explicitModel
         ? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
         : undefined
-      const acpDriverPrefix = `acp:${driverId}/`
       const presetTargetsForeignAcp = Boolean(
         rawPresetModel &&
           rawPresetModel.toLowerCase().startsWith('acp:') &&
-          !rawPresetModel.startsWith(acpDriverPrefix),
+          !rawPresetModel.toLowerCase().startsWith(acpDriverPrefix.toLowerCase()),
       )
       const normalizedPresetModel = rawPresetModel
-        ? rawPresetModel.startsWith(acpDriverPrefix)
+        ? rawPresetModel.toLowerCase().startsWith(acpDriverPrefix.toLowerCase())
           ? rawPresetModel.slice(acpDriverPrefix.length).trim() || undefined
           : presetTargetsForeignAcp
             ? undefined
@@ -6595,7 +6675,10 @@ export function createAcpEngineRuntime(
               model: explicitModel,
               ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
             },
-            { allowInitialSubagentConfig: req.origin === 'subagent' },
+            {
+              allowInitialSubagentConfig: req.origin === 'subagent',
+              tolerateIncompatibleEffort: true,
+            },
           )
         } catch (err) {
           if (effortFromRolePreset) {
@@ -6623,7 +6706,10 @@ export function createAcpEngineRuntime(
               ...(presetModel ? { model: presetModel } : {}),
               ...(effectiveAcpEffort ? { reasoningEffort: effectiveAcpEffort } : {}),
             },
-            { allowInitialSubagentConfig: req.origin === 'subagent' },
+            {
+              allowInitialSubagentConfig: req.origin === 'subagent',
+              tolerateIncompatibleEffort: !explicitEffort,
+            },
           )
         } catch (err) {
           if (presetModel && effectiveAcpEffort && !explicitEffort) {
@@ -6640,8 +6726,14 @@ export function createAcpEngineRuntime(
                 `[metis-host-runtime] ignoring incompatible role preset model "${presetModel}" for ACP session ${created.sessionId}:`,
                 modelErr instanceof Error ? modelErr.message : String(modelErr),
               )
+              acpService.appendSystemNotice?.(created.sessionId, {
+                detail: `角色预设模型 ${presetModel} 当前在引擎中不可用，已回退至引擎默认模型`,
+              })
             }
           } else if (explicitEffort && presetModel) {
+            acpService.appendSystemNotice?.(created.sessionId, {
+              detail: `角色预设模型 ${presetModel} 当前在引擎中不可用，已回退至引擎默认模型`,
+            })
             await applyAcpConfig(
               {
                 sessionId: created.sessionId,
@@ -6656,6 +6748,11 @@ export function createAcpEngineRuntime(
               `[metis-host-runtime] ignoring incompatible role preset (${presetModel ?? ''}${presetEffort ? ` / ${presetEffort}` : ''}) for ACP session ${created.sessionId}:`,
               err instanceof Error ? err.message : String(err),
             )
+            if (presetModel) {
+              acpService.appendSystemNotice?.(created.sessionId, {
+                detail: `角色预设模型 ${presetModel} 当前在引擎中不可用，已回退至引擎默认模型`,
+              })
+            }
           }
         }
       }
@@ -7655,6 +7752,8 @@ export interface MetisHostRuntimeOptions {
   readonly fileArtifactStore?: MetisFileArtifactStore
   /** Optional Phase 2C delegation service notified to forget deleted sessions. */
   readonly delegationService?: HostDelegationServiceLike
+  /** Optional host-level global default model store (`$METIS_HOME/host/default-model.json`). */
+  readonly defaultModelStore?: DefaultModelStore
   /** Optional Phase 3 Fast Model configuration store (`$METIS_HOME/host/fast-model.json`). */
   readonly fastModelStore?: FastModelStore
   /** Optional Phase 3 Fast Decision service (L1-Decision & L1-Ask). */
@@ -8068,6 +8167,7 @@ export class MetisHostRuntime {
   private readonly projectEnvResolver?: ProjectEnvResolver
   private readonly internalCapabilityBridge?: InternalCapabilityBridge
   private readonly fileArtifactStore?: MetisFileArtifactStore
+  private readonly defaultModelStore?: DefaultModelStore
   private readonly fastModelStore?: FastModelStore
   private readonly listAvailableCredentialRefs?: () =>
     | Promise<readonly string[] | undefined>
@@ -8104,6 +8204,9 @@ export class MetisHostRuntime {
     this.fastModelStore = options.fastModelStore
     this.listAvailableCredentialRefs = options.listAvailableCredentialRefs
     this.metisHome = options.metisHome ?? options.sessionPolicyRegistry?.metisHome
+    this.defaultModelStore =
+      options.defaultModelStore ??
+      (this.metisHome ? new DefaultModelStore({ metisHome: this.metisHome }) : undefined)
     this.delegationService = options.delegationService
     this.fastDecisionService = options.fastDecisionService
     this.workSessionBridge = options.workSessionBridge
@@ -8291,6 +8394,53 @@ export class MetisHostRuntime {
       return out
     } catch {
       return undefined
+    }
+  }
+
+  getDefaultModelConfig(): HostDefaultModelResponse {
+    const config = this.defaultModelStore?.getConfig() ?? {
+      schemaVersion: 1 as const,
+      defaultModel: null,
+    }
+    return {
+      ok: true,
+      defaultModel: config.defaultModel,
+      ...(config.updatedAtMs !== undefined ? { updatedAtMs: config.updatedAtMs } : {}),
+    }
+  }
+
+  saveDefaultModelConfig(
+    req: HostDefaultModelUpdateRequest | unknown,
+  ): HostDefaultModelResponse {
+    let parsed: HostDefaultModelUpdateRequest
+    try {
+      parsed = parseHostDefaultModelUpdateRequest(req)
+    } catch (err) {
+      throw new HostRuntimeError(
+        400,
+        'BAD_REQUEST',
+        err instanceof Error ? err.message : String(err),
+      )
+    }
+    if (!this.defaultModelStore) {
+      throw new HostRuntimeError(
+        503,
+        'RUNTIME_UNAVAILABLE',
+        'Default model configuration store is not configured on this host',
+      )
+    }
+    try {
+      const saved = this.defaultModelStore.saveDefaultModel(parsed.defaultModel)
+      return {
+        ok: true,
+        defaultModel: saved.defaultModel,
+        ...(saved.updatedAtMs !== undefined ? { updatedAtMs: saved.updatedAtMs } : {}),
+      }
+    } catch (err) {
+      if (err instanceof DefaultModelValidationError) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', err.message)
+      }
+      throw err
     }
   }
 
@@ -9105,26 +9255,132 @@ export class MetisHostRuntime {
       : roleId && roleId !== req.roleId
         ? { ...req, roleId }
         : req
-    // Role-aware provider routing: Work dispatch/executor and other internal
-    // callers omit provider/model, relying on the role preset. Without this,
-    // an ACP model (even a legacy bare ID) is sent to the DSH runtime, which
-    // cannot apply it and silently falls back to the default DeepSeek model.
+    // Strict 3-tier model resolution:
+    //   1. Explicit (`req.model`) — normalizes qualified `acp:<driver>/<model>` to `{ provider, model }`
+    //   2. Role preset (`RoleSpec.runtime.preferredModel` / `engineAffinity` / `effort`)
+    //   3. Host default model (`$METIS_HOME/host/default-model.json`) when no explicit/role model applies
+    //   4. Runtime / engine catalog fallback
     let effectiveReq: HostCreateSessionRequest = baseReq
-    if (!isSidecar && roleId) {
-      const explicitModel = optStr(baseReq.model)
+    if (!isSidecar) {
+      const rawExplicitModel = optStr(baseReq.model)
+      const explicitModel =
+        rawExplicitModel && rawExplicitModel.toLowerCase() !== 'default'
+          ? rawExplicitModel
+          : undefined
       const explicitProvider = optStr(baseReq.provider)
-      if (!explicitModel) {
-        const roleTarget = await this.resolveRoleModelTarget(roleId)
-        if (roleTarget?.provider) {
-          effectiveReq = { ...baseReq, provider: roleTarget.provider }
+      const explicitEffort = optStr(baseReq.reasoningEffort)
+      if (explicitModel) {
+        const isQualifiedAcpModel = explicitModel.toLowerCase().startsWith('acp:')
+        if (!explicitProvider || isQualifiedAcpModel) {
+          const modelTarget = await this.resolveAcpModelTarget(explicitModel)
+          if (
+            modelTarget &&
+            this.runtimes.some((runtime) => runtime.ownsProvider(modelTarget.provider)) &&
+            (!explicitProvider ||
+              explicitProvider.toLowerCase() === modelTarget.provider.toLowerCase())
+          ) {
+            effectiveReq = {
+              ...baseReq,
+              provider: modelTarget.provider,
+              model: modelTarget.model,
+            }
+          }
         }
-      } else if (!explicitProvider) {
-        const modelTarget = await this.resolveAcpModelTarget(explicitModel)
-        if (
-          modelTarget &&
-          this.runtimes.some((runtime) => runtime.ownsProvider(modelTarget.provider))
+      } else {
+        const role = roleId ? this.roleRegistry?.getRole(roleId) : undefined
+        const roleTarget = roleId ? await this.resolveRoleModelTarget(roleId) : undefined
+        const rolePreferredModel = optStr(role?.runtime?.preferredModel ?? undefined)
+        const roleAffinity = optStr(role?.runtime?.engineAffinity ?? undefined)
+        const hasRoleModelOrEnginePreset = Boolean(
+          roleTarget?.provider || rolePreferredModel || roleAffinity,
+        )
+        const roleTargetsDsh = (() => {
+          if (roleTarget?.provider) return false
+          if (roleAffinity?.toLowerCase() === 'dsh') return true
+          if (rolePreferredModel && !rolePreferredModel.toLowerCase().startsWith('acp:')) {
+            const slashIdx = rolePreferredModel.indexOf('/')
+            if (slashIdx > 0) {
+              const prefix = rolePreferredModel.slice(0, slashIdx).trim()
+              if (
+                prefix &&
+                this.runtimes.some(
+                  (runtime) => runtime.protocol === 'dsh' && runtime.ownsProvider(prefix),
+                )
+              ) {
+                return true
+              }
+            }
+          }
+          return false
+        })()
+        if (roleTarget?.provider) {
+          effectiveReq = {
+            ...baseReq,
+            provider: roleTarget.provider,
+            ...(rawExplicitModel ? { model: undefined } : {}),
+          }
+        } else if (
+          roleTargetsDsh &&
+          explicitProvider?.toLowerCase().startsWith('acp:') &&
+          this.runtimes.some((runtime) => runtime.protocol === 'dsh')
         ) {
-          effectiveReq = { ...baseReq, provider: modelTarget.provider }
+          effectiveReq = {
+            ...baseReq,
+            provider: 'dsh',
+            ...(rawExplicitModel ? { model: undefined } : {}),
+          }
+        } else if (!hasRoleModelOrEnginePreset) {
+          const hostDefault = this.defaultModelStore?.getDefaultModel() ?? null
+          if (hostDefault) {
+            const hostDefaultRuntime = this.runtimes.find((runtime) =>
+              runtime.ownsProvider(hostDefault.provider),
+            )
+            const providerMatchesDefault =
+              hostDefaultRuntime !== undefined &&
+              (!explicitProvider ||
+                explicitProvider.toLowerCase() === hostDefault.provider.toLowerCase() ||
+                (explicitProvider.toLowerCase() === 'dsh' &&
+                  hostDefaultRuntime.protocol === 'dsh'))
+            let hostDefaultAvailable = false
+            if (providerMatchesDefault && hostDefaultRuntime) {
+              try {
+                const descriptors = await hostDefaultRuntime.listEngineDescriptors()
+                if (hostDefaultRuntime.protocol === 'acp') {
+                  const targetLower = hostDefault.provider.toLowerCase()
+                  hostDefaultAvailable = descriptors.some((d) => {
+                    if (!d.available) return false
+                    const canonical = d.engineId.toLowerCase().startsWith('acp:')
+                      ? d.engineId.toLowerCase()
+                      : `acp:${d.engineId.toLowerCase()}`
+                    return canonical === targetLower
+                  })
+                } else {
+                  hostDefaultAvailable = descriptors.some(
+                    (d) => d.available && d.protocol === hostDefaultRuntime.protocol,
+                  )
+                }
+              } catch {
+                hostDefaultAvailable = false
+              }
+            }
+            if (hostDefaultAvailable) {
+              const roleEffort = optStr(role?.runtime?.effort ?? undefined)
+              const resolvedDefaultEffort = explicitEffort ?? roleEffort ?? hostDefault.effort
+              effectiveReq = {
+                ...baseReq,
+                provider: hostDefault.provider,
+                model: hostDefault.model,
+                ...(resolvedDefaultEffort ? { reasoningEffort: resolvedDefaultEffort } : {}),
+              }
+            }
+          }
+        }
+        if (
+          rawExplicitModel &&
+          !explicitModel &&
+          optStr(effectiveReq.model)?.toLowerCase() === 'default'
+        ) {
+          effectiveReq = { ...effectiveReq, model: undefined }
         }
       }
     }
@@ -11453,6 +11709,17 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.defaultModel && method === 'GET') {
+        const result = hostRuntime.getDefaultModelConfig()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.defaultModel && method === 'PUT') {
+        const body = await readJsonObject(request)
+        const result = hostRuntime.saveDefaultModelConfig(body)
+        return jsonResponse(result)
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.fastModel && method === 'GET') {
         const result = await hostRuntime.getFastModelConfig()
         return jsonResponse(result)
@@ -12396,6 +12663,8 @@ export function createDelegationHostRuntimeAdapter(
   return {
     createSession: (request) => hostRuntime.createSession(request),
     resolveRoleModelTarget: (roleId) => hostRuntime.resolveRoleModelTarget(roleId),
+    getDefaultModelConfig: () => hostRuntime.getDefaultModelConfig(),
+    listEngines: () => hostRuntime.listEngines(),
     sendPrompt: async (sessionId, text) => {
       await hostRuntime.sendDelegatedPrompt(sessionId, text)
     },

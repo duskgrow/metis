@@ -48,6 +48,7 @@ export const METIS_RUNTIME_ROUTES = {
   skillsAudit: '/api/metis/runtime/skills/audit',
   permissionsBaseline: '/api/metis/runtime/permissions',
   envSettings: '/api/metis/runtime/env-settings',
+  defaultModel: '/api/metis/runtime/default-model',
   fastModel: '/api/metis/runtime/fast-model',
   fastSlots: '/api/metis/runtime/fast-slots',
   engineAuthStatus: '/api/metis/runtime/auth/status',
@@ -4976,6 +4977,174 @@ export interface RuntimeSkillAuditResponse {
   readonly name: string
   readonly scope: MetisSkillScope
   readonly audit: MetisSkillSecurityAudit
+}
+
+// ---------------------------------------------------------------------------
+// Host Default Model SSOT Contracts (`/api/metis/runtime/default-model`)
+// ---------------------------------------------------------------------------
+
+export const HOST_DEFAULT_MODEL_SCHEMA_VERSION = 1 as const
+
+export interface HostDefaultModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly effort?: string
+}
+
+export interface HostDefaultModelConfig {
+  readonly schemaVersion: typeof HOST_DEFAULT_MODEL_SCHEMA_VERSION
+  readonly defaultModel: HostDefaultModelSelection | null
+  readonly updatedAtMs?: number
+}
+
+export interface HostDefaultModelResponse {
+  readonly ok: true
+  readonly defaultModel: HostDefaultModelSelection | null
+  readonly updatedAtMs?: number
+  readonly supported?: boolean
+}
+
+export interface HostDefaultModelUpdateRequest {
+  readonly defaultModel: HostDefaultModelSelection | null
+}
+
+const ACP_QUALIFIED_MODEL_RE = /^acp:([^/\s]+)\/(.+)$/i
+
+/**
+ * Normalize and validate a host default model selection.
+ *
+ * Rules:
+ * - Rejects non-objects, empty `provider`/`model`, and sentinel model id `"default"`.
+ * - If `model` is ACP-qualified (`acp:<driver>/<modelId>`):
+ *   - When `provider` is empty, splits into `{ provider: "acp:<driver>", model: "<modelId>" }`.
+ *   - When `provider` matches `acp:<driver>` (case-insensitive), strips the duplicate prefix.
+ *   - When `provider` specifies a conflicting `acp:*` engine, returns `null`.
+ * - Normalizes `acp:*` provider ids to lowercase driver names and rejects empty driver ids (`acp:`).
+ */
+export function normalizeHostDefaultModelSelection(raw: unknown): HostDefaultModelSelection | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  let provider = typeof rec.provider === 'string' ? rec.provider.trim() : ''
+  let model = typeof rec.model === 'string' ? rec.model.trim() : ''
+  const rawEffort = typeof rec.effort === 'string' ? rec.effort.trim() : ''
+
+  if (!model) {
+    return null
+  }
+
+  const acpMatch = ACP_QUALIFIED_MODEL_RE.exec(model)
+  if (acpMatch) {
+    const parsedDriver = acpMatch[1]!.trim().toLowerCase()
+    const parsedModel = acpMatch[2]!.trim()
+    if (!parsedDriver || !parsedModel) {
+      return null
+    }
+    const parsedProvider = `acp:${parsedDriver}`
+    if (!provider) {
+      provider = parsedProvider
+      model = parsedModel
+    } else if (provider.toLowerCase() === parsedProvider) {
+      provider = parsedProvider
+      model = parsedModel
+    } else if (provider.toLowerCase().startsWith('acp:')) {
+      return null
+    }
+  }
+
+  if (!provider || !model) {
+    return null
+  }
+
+  if (provider.toLowerCase().startsWith('acp:')) {
+    const driver = provider.slice(4).trim().toLowerCase()
+    if (!driver || /\s|\//.test(driver)) {
+      return null
+    }
+    provider = `acp:${driver}`
+  }
+
+  if (model.toLowerCase() === 'default') {
+    return null
+  }
+
+  if (
+    provider.length > 256 ||
+    model.length > 256 ||
+    rawEffort.length > 64 ||
+    /[\r\n\0]/.test(provider) ||
+    /[\r\n\0]/.test(model) ||
+    /[\r\n\0]/.test(rawEffort)
+  ) {
+    return null
+  }
+
+  return {
+    provider,
+    model,
+    ...(rawEffort.length > 0 ? { effort: rawEffort } : {}),
+  }
+}
+
+/**
+ * Strictly parse a persisted `HostDefaultModelConfig` object (`schemaVersion === 1`).
+ * Throws an `Error` if the payload does not match the schema.
+ */
+export function parseHostDefaultModelConfig(raw: unknown): HostDefaultModelConfig {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('HostDefaultModelConfig must be an object')
+  }
+  const rec = raw as Record<string, unknown>
+  if (rec.schemaVersion !== HOST_DEFAULT_MODEL_SCHEMA_VERSION) {
+    throw new Error(
+      `Unsupported HostDefaultModelConfig schemaVersion: ${String(rec.schemaVersion)}`,
+    )
+  }
+  let defaultModel: HostDefaultModelSelection | null
+  if (rec.defaultModel === null) {
+    defaultModel = null
+  } else {
+    const normalized = normalizeHostDefaultModelSelection(rec.defaultModel)
+    if (!normalized) {
+      throw new Error('Invalid HostDefaultModelConfig.defaultModel')
+    }
+    defaultModel = normalized
+  }
+  let updatedAtMs: number | undefined
+  if (rec.updatedAtMs !== undefined) {
+    if (typeof rec.updatedAtMs !== 'number' || !Number.isFinite(rec.updatedAtMs) || rec.updatedAtMs < 0) {
+      throw new Error('Invalid HostDefaultModelConfig.updatedAtMs')
+    }
+    updatedAtMs = rec.updatedAtMs
+  }
+  return {
+    schemaVersion: HOST_DEFAULT_MODEL_SCHEMA_VERSION,
+    defaultModel,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  }
+}
+
+/**
+ * Strictly parse a `PUT /api/metis/runtime/default-model` request body.
+ * Throws an `Error` if `defaultModel` is missing or invalid.
+ */
+export function parseHostDefaultModelUpdateRequest(raw: unknown): HostDefaultModelUpdateRequest {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('defaultModel update request must be an object')
+  }
+  const rec = raw as Record<string, unknown>
+  if (!Object.prototype.hasOwnProperty.call(rec, 'defaultModel')) {
+    throw new Error('defaultModel field is required (object or null)')
+  }
+  if (rec.defaultModel === null) {
+    return { defaultModel: null }
+  }
+  const normalized = normalizeHostDefaultModelSelection(rec.defaultModel)
+  if (!normalized) {
+    throw new Error('defaultModel must include non-empty provider and model (not "default")')
+  }
+  return { defaultModel: normalized }
 }
 
 export * from './transport-errors.js'

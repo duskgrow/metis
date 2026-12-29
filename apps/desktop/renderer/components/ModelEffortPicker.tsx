@@ -90,9 +90,25 @@ export function resolveActiveModelEntry(
   activeProvider?: string,
   activeModel?: string,
 ): ModelCatalogEntry | null {
+  const trimmedModel = activeModel?.trim()
+  if (trimmedModel && trimmedModel.toLowerCase() !== 'default') {
+    const matched =
+      models.find(
+        (m) =>
+          m.id.toLowerCase() === trimmedModel.toLowerCase() &&
+          (!activeProvider || m.provider.toLowerCase() === activeProvider.toLowerCase()),
+      ) ??
+      (!activeProvider
+        ? models.find((m) => m.id.toLowerCase() === trimmedModel.toLowerCase())
+        : undefined)
+    return matched ?? null
+  }
   return (
-    models.find((m) => m.id === activeModel && (!activeProvider || m.provider === activeProvider)) ??
-    models.find((m) => m.id === activeModel) ??
+    (activeProvider
+      ? models.find(
+          (m) => m.configured && m.provider.toLowerCase() === activeProvider.toLowerCase(),
+        )
+      : undefined) ??
     models.find((m) => m.configured) ??
     models[0] ??
     null

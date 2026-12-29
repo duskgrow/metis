@@ -75,7 +75,7 @@ export interface MetisHostExecutorDriverOptions {
     tier: ModelTier,
     role: ExecutorRole,
     runKind: RunKind,
-  ) => MetisHostExecutorTarget
+  ) => MetisHostExecutorTarget | Promise<MetisHostExecutorTarget>
   readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
   readonly supportedTiers?: readonly ModelTier[]
   readonly fallbackScratchDir?: string
@@ -244,7 +244,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
     tier: ModelTier,
     role: ExecutorRole,
     runKind: RunKind,
-  ) => MetisHostExecutorTarget
+  ) => MetisHostExecutorTarget | Promise<MetisHostExecutorTarget>
   private readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
   private readonly fallbackScratchDir: string
   private readonly ensureDir: (dir: string) => void
@@ -311,7 +311,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
   }
 
   async start(req: ExecutorStartRequest): Promise<ExecutorRunHandle> {
-    const target = this.resolveTarget(req.modelTier, req.role, req.bootContext.runKind)
+    const target = await this.resolveTarget(req.modelTier, req.role, req.bootContext.runKind)
     const provider = target.provider || this.defaultProvider
     const requestedIsDsh = !provider.startsWith('acp:')
 
@@ -362,17 +362,34 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
     })
     const sessionId = created.sessionId
-    // The host runtime may route a role-preset run onto an ACP engine even when
-    // the driver requested its default DSH provider.
+    // The host runtime may route a role-preset run onto a different engine (ACP <-> DSH)
+    // than the driver's default provider.
     const createdEngine = created.session?.engineId?.trim()
     const createdProvider = created.session?.provider?.trim()
+    const createdProtocol = created.session?.protocol?.trim()
     const effectiveProvider =
       createdEngine && createdEngine.startsWith('acp:')
         ? createdEngine
         : createdProvider && createdProvider.startsWith('acp:')
           ? createdProvider
-          : provider
+          : createdProtocol === 'dsh' || createdEngine === 'dsh'
+            ? createdProvider || 'dsh'
+            : provider
     const isDsh = !effectiveProvider.startsWith('acp:')
+    if (
+      isDsh &&
+      (mcpRole === 'ask' || !req.allowWorkspaceWrite) &&
+      !this.onDshSessionPolicy
+    ) {
+      try {
+        await this.hostRuntime.archiveSession({ sessionId, stopActivity: true })
+      } catch {
+        // Best-effort cleanup before failing closed
+      }
+      throw new Error(
+        `Cannot start read-only Work run '${req.bootContext.runKind}' on DSH provider '${effectiveProvider}' without onDshSessionPolicy configured`,
+      )
+    }
     this.completedTearDowns.delete(req.runId)
 
     const run: ActiveDriverRun = {

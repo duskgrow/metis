@@ -2873,13 +2873,24 @@ export function applySessionEvent(
     if (nextEffort && session.effort !== nextEffort) {
       session.effort = nextEffort;
       updated = true;
-    } else if (
-      !nextEffort &&
-      session.effort !== undefined &&
-      (kind === "model/selection" || modelChanged)
-    ) {
-      session.effort = undefined;
-      updated = true;
+    } else if (!nextEffort && session.effort !== undefined && modelChanged) {
+      const targetEntry = (state.modelCatalogByNode[session.hostId] ?? []).find(
+        (m) =>
+          m.id === session.model &&
+          (!session.provider || m.provider === session.provider),
+      );
+      const fallbackEffort =
+        targetEntry?.reasoning.kind === "levels"
+          ? targetEntry.reasoning.defaultLevel
+          : targetEntry?.reasoning.kind === "toggle"
+            ? targetEntry.reasoning.defaultEnabled
+              ? "on"
+              : "off"
+            : undefined;
+      if (session.effort !== fallbackEffort) {
+        session.effort = fallbackEffort;
+        updated = true;
+      }
     }
     if (
       kind === "request/header" &&

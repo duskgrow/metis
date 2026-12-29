@@ -151,7 +151,8 @@ export function evaluateProfilePresetDiff(params: {
   const differsFromSavedPreset = Boolean(
     activeEntry &&
       (!modelMatchesSaved ||
-        (activeEntry.reasoning.kind !== "none" && savedEffort !== currentEffortId)),
+        (activeEntry.reasoning.kind !== "none" &&
+          savedEffort.toLowerCase() !== currentEffortId.toLowerCase())),
   );
 
   const resetTarget = isOverridden

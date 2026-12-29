@@ -346,8 +346,8 @@ export function ModelSettingsTab({
   const [expandedKey, setExpandedKey] = useState<string | null>(
     () => initialProvider ?? null,
   );
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [selecting, setSelecting] = useState<string | null>(null);
+  const [defaultError, setDefaultError] = useState<string | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [editingCustom, setEditingCustom] =
     useState<ConfigurableProviderInfo | null>(null);
@@ -358,7 +358,7 @@ export function ModelSettingsTab({
     if (initialProvider) setExpandedKey(initialProvider);
   }, [initialProvider]);
   useEffect(() => {
-    setSelectedKey(null);
+    setDefaultError(null);
     setCustomOpen(false);
     setEditingCustom(null);
   }, [nodeId]);
@@ -410,32 +410,25 @@ export function ModelSettingsTab({
       : moreList;
   }, [moreList, moreQuery]);
 
-  const activeSession = snapshot.sessions.find(
-    (s) => s.id === snapshot.activeSessionId && s.hostId === nodeId,
-  );
-  const currentKey =
-    selectedKey ??
-    (activeSession?.provider && activeSession.model
-      ? `${activeSession.provider}/${activeSession.model}`
-      : null);
-  const defaultEntry =
-    readyModels.find((m) => `${m.provider}/${m.id}` === currentKey) ??
-    readyModels[0] ??
-    null;
+  const configuredDefault = snapshot.defaultModelByNode?.[nodeId] ?? null;
+  const defaultModelSupported =
+    snapshot.defaultModelSupportedByNode?.[nodeId] !== false;
 
   const handleSelectDefault = async (entry: ModelCatalogEntry) => {
+    if (!defaultModelSupported || !bridge.setDefaultModel) return;
     const key = `${entry.provider}/${entry.id}`;
+    const effort = defaultEffortFor(entry);
     setSelecting(key);
+    setDefaultError(null);
     try {
-      if (
-        await bridge.selectModel(
-          nodeId,
-          entry.provider,
-          entry.id,
-          defaultEffortFor(entry),
-        )
-      )
-        setSelectedKey(key);
+      const ok = await bridge.setDefaultModel(nodeId, {
+        provider: entry.provider,
+        model: entry.id,
+        ...(effort ? { effort } : {}),
+      });
+      if (!ok) {
+        setDefaultError("保存全局默认模型失败，请稍后重试。");
+      }
     } finally {
       setSelecting(null);
     }
@@ -499,6 +492,19 @@ export function ModelSettingsTab({
             <span>自定义 Provider</span>
           </button>
         </div>
+        <div className="st-muted" style={{ marginBottom: 8 }}>
+          仅在角色与会话均未显式指定模型时作为兜底使用；在对话中切换模型不会改动此项。
+        </div>
+        {!defaultModelSupported && (
+          <div className="st-hint-banner" role="status">
+            该宿主机版本暂不支持独立全局默认模型，请升级宿主机后再配置。
+          </div>
+        )}
+        {defaultError && (
+          <div className="st-inline-err" role="alert">
+            {defaultError}
+          </div>
+        )}
         {(customOpen || editingCustom) && (
           <CustomProviderForm
             key={
@@ -542,38 +548,57 @@ export function ModelSettingsTab({
             </div>
           )
         ) : (
-          <div className="st-list">
-            {readyModels.map((entry) => {
-              const key = `${entry.provider}/${entry.id}`,
-                ctx = fmtCtx(entry.contextWindow);
-              const isDef = defaultEntry
-                ? `${defaultEntry.provider}/${defaultEntry.id}` === key
-                : false;
-              return (
-                <div key={key} className="st-row st-model-row">
-                  <div className="st-row-ctrl">
-                    <span className="st-row-label">{entry.displayName}</span>
-                    <span className="st-pill">{entry.providerName}</span>
-                    {ctx && <span className="st-muted mono">{ctx}</span>}
+          <>
+            {defaultModelSupported && configuredDefault === null && (
+              <div
+                className="st-hint-banner"
+                role="status"
+                data-testid="default-model-unset-banner"
+              >
+                尚未指定全局默认模型，未配置角色模型时将自动回退至首个可用模型。
+              </div>
+            )}
+            <div className="st-list">
+              {readyModels.map((entry) => {
+                const key = `${entry.provider}/${entry.id}`,
+                  ctx = fmtCtx(entry.contextWindow);
+                const isDef = Boolean(
+                  configuredDefault &&
+                    configuredDefault.provider.toLowerCase() ===
+                      entry.provider.toLowerCase() &&
+                    configuredDefault.model.toLowerCase() ===
+                      entry.id.toLowerCase(),
+                );
+                return (
+                  <div key={key} className="st-row st-model-row">
+                    <div className="st-row-ctrl">
+                      <span className="st-row-label">{entry.displayName}</span>
+                      <span className="st-pill">{entry.providerName}</span>
+                      {ctx && <span className="st-muted mono">{ctx}</span>}
+                    </div>
+                    <div className="st-row-ctrl">
+                      {isDef ? (
+                        <span className="st-pill online">当前默认</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="st-ghost-btn"
+                          disabled={
+                            selecting === key ||
+                            !defaultModelSupported ||
+                            !bridge.setDefaultModel
+                          }
+                          onClick={() => void handleSelectDefault(entry)}
+                        >
+                          {selecting === key ? "保存中…" : "设为默认"}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="st-row-ctrl">
-                    {isDef ? (
-                      <span className="st-pill online">当前默认</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="st-ghost-btn"
-                        disabled={selecting === key}
-                        onClick={() => void handleSelectDefault(entry)}
-                      >
-                        {selecting === key ? "切换中…" : "设为默认"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </section>
       {configuredProviders.length > 0 && (

@@ -1590,6 +1590,14 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
       local: buildMockModelCatalog(),
       "nix-home": buildMockModelCatalog(),
     },
+    defaultModelByNode: {
+      local: null,
+      "nix-home": null,
+    },
+    defaultModelSupportedByNode: {
+      local: true,
+      "nix-home": true,
+    },
     providersByNode: {
       local: buildMockProviders(),
       "nix-home": buildMockProviders(),

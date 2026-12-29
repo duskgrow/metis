@@ -13,6 +13,9 @@ import type {
   FastSlotsResponse,
   FastSlotsSuggestionDto,
   FastSlotsWorkspaceCandidateDto,
+  HostDefaultModelResponse,
+  HostDefaultModelSelection,
+  HostDefaultModelUpdateRequest,
   MetisBuiltinCapabilityId,
   MetisCapabilityId,
   MetisDelegationInteraction,
@@ -421,6 +424,9 @@ export type {
   FastSlotsResponse,
   FastSlotsSuggestionDto,
   FastSlotsWorkspaceCandidateDto,
+  HostDefaultModelResponse,
+  HostDefaultModelSelection,
+  HostDefaultModelUpdateRequest,
   MetisBuiltinCapabilityId,
   MetisCapabilityId,
   MetisDelegationInteraction,
@@ -1096,6 +1102,8 @@ export interface DesktopSnapshot {
   hiddenHostIds: string[];
   effortByModel: Record<string, string>;
   modelCatalogByNode: Record<string, ModelCatalogEntry[]>;
+  defaultModelByNode?: Record<string, HostDefaultModelSelection | null>;
+  defaultModelSupportedByNode?: Record<string, boolean>;
   providersByNode: Record<string, ConfigurableProviderInfo[]>;
   mcpServersByNode: Record<string, McpServerSummary[]>;
   mcpCatalogByNode: Record<string, HostMcpCatalogResponse>;
@@ -1579,6 +1587,10 @@ export interface RendererBridge {
     model: string,
     reasoningEffort?: string,
     sessionId?: string,
+  ): Promise<boolean>;
+  setDefaultModel?(
+    nodeId: string,
+    selection: HostDefaultModelSelection | null,
   ): Promise<boolean>;
   saveProviderConfig(
     nodeId: string,

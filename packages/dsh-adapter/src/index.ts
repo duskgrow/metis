@@ -120,6 +120,7 @@ export {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisArtifactsDir,
+  resolveMetisDefaultModelConfigPath,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
   resolveMetisFastModelConfigPath,

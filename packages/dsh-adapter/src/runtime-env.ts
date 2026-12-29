@@ -97,6 +97,11 @@ export function resolveMetisFastModelConfigPath(metisHome?: string): string {
   return join(resolveMetisHostConfigDir(metisHome), "fast-model.json");
 }
 
+/** Resolve Metis host default-model configuration file under `METIS_HOME/host/default-model.json`. */
+export function resolveMetisDefaultModelConfigPath(metisHome?: string): string {
+  return join(resolveMetisHostConfigDir(metisHome), "default-model.json");
+}
+
 /** Resolve Metis managed terminal temp directory under `METIS_HOME/tmp/terminal`. */
 export function resolveMetisTerminalTmpDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "tmp", "terminal");

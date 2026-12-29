@@ -23,6 +23,7 @@ import {
 } from '@metis/protocol'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { MetisAcpService } from '../src/acp-service.ts'
+import { DefaultModelStore } from '../src/default-model-store.ts'
 import { EnvSettingsStore } from '../src/env-settings.ts'
 import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
@@ -4523,4 +4524,581 @@ test('GET /api/metis/sessions returns caller afterCatalogSeq (not bumped catalog
     catalogSeq: initialSeq,
     changed: false,
   })
+})
+
+test('GET/PUT /api/metis/runtime/default-model round-trips, rejects invalid input with 400, and enforces explicit > role > hostDefault > fallback', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'metis-host-default-model-'))
+  try {
+    const defaultModelStore = new DefaultModelStore({
+      metisHome: tempRoot,
+      now: () => 1_700_000_000_123,
+    })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(tempRoot, 'roles'),
+      hostConfigDir: join(tempRoot, 'host'),
+    })
+    const baseWorker = roleRegistry.getRole('worker')!
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'custom_no_preset',
+        name: 'No Preset Role',
+        description: 'Role with no model or engine preset',
+        builtin: false,
+        runtime: {},
+      },
+    })
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'custom_role_preset',
+        name: 'Preset Role',
+        description: 'Role with explicit ACP preset',
+        builtin: false,
+        runtime: {
+          preferredModel: 'acp:agy/gemini-4-neon',
+          effort: 'xhigh',
+        },
+      },
+    })
+
+    const acpCreateCalls: Array<{
+      driverId: string
+      cwd: string
+      model?: string
+    }> = []
+    const acpConfigCalls: Array<{ sessionId: string; configId: string; value: string | boolean }> = []
+    const acpNotices: Array<{ sessionId: string; detail: string }> = []
+    const acpSessions = new Map<string, AcpSessionViewLike>()
+    let acpSeq = 0
+
+    const fakeAcpService: AcpEngineServiceLike = {
+      hasSession: (id) => acpSessions.has(id),
+      hasDriver: (id) => id === 'agy',
+      listEngines: async () => [
+        {
+          id: 'agy',
+          displayName: 'Agy',
+          enabled: true,
+          status: 'ready',
+          models: [
+            { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+            { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
+          ],
+        },
+      ],
+      listSessions: () => [...acpSessions.values()],
+      getSessionSummary: (id) => acpSessions.get(id),
+      getSessionEvents: () => ({ session: [...acpSessions.values()][0]!, events: [], nextSeq: 1 }),
+      createSession: async (params) => {
+        acpCreateCalls.push({
+          driverId: params.driverId,
+          cwd: params.cwd,
+          ...(params.model ? { model: params.model } : {}),
+        })
+        const sessionId = `acp-agy-dm-${++acpSeq}`
+        const view: AcpSessionViewLike = {
+          sessionId,
+          driverId: params.driverId,
+          driverName: 'Agy',
+          cwd: params.cwd,
+          state: 'idle',
+          archived: false,
+          model: 'gemini-4-neon',
+          thoughtLevel: 'high',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'gemini-4-neon',
+              options: [
+                { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+              ],
+            },
+            {
+              id: 'thought_level',
+              name: 'Thinking Level',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+                { value: 'xhigh', name: 'XHigh' },
+              ],
+            },
+          ],
+        }
+        acpSessions.set(sessionId, view)
+        return view
+      },
+      setConfigOption: async (params) => {
+        acpConfigCalls.push({
+          sessionId: params.sessionId,
+          configId: params.configId,
+          value: params.value,
+        })
+        const cur = acpSessions.get(params.sessionId)!
+        if (params.configId === 'model' && params.value === 'unknown-model') {
+          throw new Error('unsupported model')
+        }
+        const nextModel = params.configId === 'model' ? String(params.value) : cur.model ?? 'gemini-4-neon'
+        const nextEffort =
+          params.configId === 'thought_level'
+            ? String(params.value)
+            : params.configId === 'model'
+              ? 'high'
+              : cur.thoughtLevel ?? 'high'
+        const nextOptions = [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: nextModel,
+            options: [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            name: 'Thinking Level',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: nextEffort,
+            options:
+              nextModel === 'gemini-4-carbon'
+                ? [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                  ]
+                : [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                    { value: 'xhigh', name: 'XHigh' },
+                  ],
+          },
+        ]
+        acpSessions.set(params.sessionId, {
+          ...cur,
+          model: nextModel,
+          thoughtLevel: nextEffort,
+          configOptions: nextOptions,
+        })
+        return nextOptions
+      },
+      sendPrompt: async () => ({ turnId: 't1' }),
+      cancelSession: () => {},
+      respondPermission: () => {},
+      appendSystemNotice: (sessionId, input) => {
+        acpNotices.push({ sessionId, detail: input.detail })
+      },
+    }
+
+    // DSH stub where single-session selectModel mutates global agentDefaultModel
+    let globalDshDefault: DshModelSelectionLike = {
+      provider: 'openai',
+      model: 'gpt-4.1',
+      reasoningEffort: 'medium',
+    }
+    const pinnedBySession = new Map<string, DshModelSelectionLike>()
+    const selectModelCalls: DshSessionSelectModelRequestLike[] = []
+    let dshSeq = 0
+    const dshCtx: DshHostContextLike = {
+      agentDefaultModel: {
+        currentSelection: () => globalDshDefault,
+      },
+      commands: {
+        list: () => [],
+        execute: async () => ({ commandId: 'cmd-perm', result: { kind: 'success', text: 'ok' } }),
+      },
+      agents: {
+        list: () => [],
+        get: (id) => ({
+          id,
+          model: {
+            current: () => pinnedBySession.get(id) ?? globalDshDefault,
+            select: (sel) => {
+              pinnedBySession.set(id, sel)
+            },
+          },
+        }),
+      },
+      sessionController: {
+        create: async () => ({ sessionId: `dsh-dm-${++dshSeq}` }),
+        selectModel: async (req) => {
+          selectModelCalls.push(req)
+          const sel: DshModelSelectionLike = {
+            provider: req.provider,
+            model: req.model,
+            ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+          }
+          // Upstream DSH mutates global agentDefaultModel on every single-session selectModel!
+          globalDshDefault = sel
+          if (req.sessionId) pinnedBySession.set(req.sessionId, sel)
+          return { selected: sel }
+        },
+        listSessions: async () => [],
+      },
+    }
+
+    const hostRuntime = new MetisHostRuntime(
+      [
+        createAcpEngineRuntime(fakeAcpService, { roleRegistry }),
+        createDshEngineRuntime(dshCtx, {
+          roleRegistry,
+          getHostDefaultModel: () => defaultModelStore.getDefaultModel(),
+        }),
+      ],
+      {
+        defaultModelStore,
+        roleRegistry,
+        metisHome: tempRoot,
+      },
+    )
+    const handler = createHostRuntimeFetchHandler(hostRuntime)
+
+    // 1. GET/PUT /api/metis/runtime/default-model round-trip & 400 validation
+    const getEmpty = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.defaultModel}`),
+    )
+    assert.equal(getEmpty.status, 200)
+    assert.deepEqual(await getEmpty.json(), { ok: true, defaultModel: null })
+
+    const putInvalid = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.defaultModel}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ defaultModel: { provider: 'acp:agy', model: 'default' } }),
+      }),
+    )
+    assert.equal(putInvalid.status, 400)
+
+    const putValid = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.defaultModel}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          defaultModel: { provider: '', model: 'acp:agy/gemini-4-carbon', effort: 'high' },
+        }),
+      }),
+    )
+    assert.equal(putValid.status, 200)
+    assert.deepEqual(await putValid.json(), {
+      ok: true,
+      defaultModel: {
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      updatedAtMs: 1_700_000_000_123,
+    })
+
+    // 2. Host default applies when no explicit model and role has no preset
+    acpConfigCalls.length = 0
+    const defaultCreated = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_no_preset',
+    })
+    assert.equal(defaultCreated.session?.provider, 'acp:agy')
+    assert.equal(defaultCreated.session?.model, 'gemini-4-carbon')
+    assert.equal(defaultCreated.session?.effort, 'high')
+    assert.equal(acpConfigCalls[0]?.configId, 'model')
+    assert.equal(acpConfigCalls[0]?.value, 'gemini-4-carbon')
+
+    // 3. Role preset overrides host default
+    acpConfigCalls.length = 0
+    const roleCreated = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_role_preset',
+    })
+    assert.equal(roleCreated.session?.model, 'gemini-4-neon')
+    assert.equal(roleCreated.session?.effort, 'xhigh')
+
+    // 4. Explicit qualified model `acp:agy/gemini-4-carbon` overrides role preset AND strips prefix cleanly
+    acpConfigCalls.length = 0
+    const explicitCreated = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_role_preset',
+      model: 'acp:agy/gemini-4-carbon',
+    })
+    assert.equal(explicitCreated.session?.provider, 'acp:agy')
+    assert.equal(explicitCreated.session?.model, 'gemini-4-carbon')
+    assert.equal(acpConfigCalls[0]?.configId, 'model')
+    assert.equal(acpConfigCalls[0]?.value, 'gemini-4-carbon')
+
+    // 5. applyAcpConfig refreshes configOptions after switching model and skips incompatible xhigh on carbon
+    acpConfigCalls.length = 0
+    const configRes = await hostRuntime.setSessionConfig({
+      sessionId: roleCreated.sessionId,
+      model: 'acp:agy/gemini-4-carbon',
+      reasoningEffort: 'xhigh',
+    })
+    assert.equal(configRes.ok, true)
+    assert.equal(configRes.model, 'gemini-4-carbon')
+    assert.equal(configRes.reasoningEffort, 'high')
+    assert.deepEqual(
+      acpConfigCalls.map((c) => ({ configId: c.configId, value: c.value })),
+      [{ configId: 'model', value: 'gemini-4-carbon' }],
+      'must not send incompatible xhigh to carbon after refreshing configOptions',
+    )
+
+    // 6. DSH isolation: single-session DSH selectModel never mutates DefaultModelStore,
+    //    and new DSH sessions lock to DefaultModelStore rather than polluted agentDefaultModel.
+    defaultModelStore.saveDefaultModel({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      effort: 'medium',
+    })
+    const dsh1 = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_no_preset',
+    })
+    assert.equal(pinnedBySession.get(dsh1.sessionId)?.model, 'gpt-4.1')
+
+    await hostRuntime.setSessionConfig({
+      sessionId: dsh1.sessionId,
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'low',
+    })
+    // Upstream agentDefaultModel was mutated by DSH, but DefaultModelStore MUST remain untouched!
+    assert.equal(globalDshDefault.model, 'deepseek-chat')
+    assert.deepEqual(defaultModelStore.getDefaultModel(), {
+      provider: 'openai',
+      model: 'gpt-4.1',
+      effort: 'medium',
+    })
+
+    const dsh2 = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_no_preset',
+    })
+    assert.equal(pinnedBySession.get(dsh2.sessionId)?.provider, 'openai')
+    assert.equal(pinnedBySession.get(dsh2.sessionId)?.model, 'gpt-4.1')
+
+    // 7. Unrecognized ACP role preset model emits passive system notice instead of failing silently
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'custom_bad_preset',
+        name: 'Bad Preset Role',
+        description: 'Role referencing unknown ACP model',
+        builtin: false,
+        runtime: {
+          preferredModel: 'acp:agy/unknown-model',
+        },
+      },
+    })
+    acpNotices.length = 0
+    await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'custom_bad_preset',
+    })
+    assert.ok(
+      acpNotices.some((n) => n.detail.includes('unknown-model')),
+      'expected passive system notice when role preset model is rejected by ACP engine',
+    )
+  } finally {
+    safeRemoveTree(tempRoot)
+  }
+})
+
+test('HostRuntime.createSession skips unavailable ACP hostDefault, strips sentinel model="default" on DSH, and routes DSH-preset roles away from fallback ACP', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'metis-host-default-fallback-'))
+  try {
+    const defaultModelStore = new DefaultModelStore({ metisHome: tempRoot })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(tempRoot, 'roles'),
+      hostConfigDir: join(tempRoot, 'host'),
+    })
+    const baseWorker = roleRegistry.getRole('worker')!
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'plain_role',
+        name: 'Plain Role',
+        description: 'Role without model preset',
+        builtin: false,
+        runtime: {},
+      },
+    })
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'dsh_preset_role',
+        name: 'DSH Preset Role',
+        description: 'Role pinned to DSH openai/gpt-5',
+        builtin: false,
+        runtime: {
+          preferredModel: 'openai/gpt-5',
+        },
+      },
+    })
+
+    let agyEnabled = false
+    let agyStatus: 'ready' | 'disabled' = 'disabled'
+    const acpCreateCalls: Array<{ driverId: string; model?: string }> = []
+    const dshSelectCalls: Array<{ sessionId: string; provider: string; model: string }> = []
+    let dshSeq = 0
+
+    const fakeAcpService: AcpEngineServiceLike = {
+      hasSession: () => false,
+      hasDriver: (id) => id === 'agy',
+      listEngines: async () => [
+        {
+          id: 'agy',
+          displayName: 'Agy',
+          enabled: agyEnabled,
+          status: agyStatus,
+          models: [{ id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' }],
+        },
+      ],
+      listSessions: () => [],
+      getSessionSummary: () => undefined,
+      getSessionEvents: () => ({
+        session: {
+          sessionId: 'unused',
+          driverId: 'agy',
+          driverName: 'Agy',
+          cwd: tempRoot,
+          state: 'idle',
+          archived: false,
+        },
+        events: [],
+        nextSeq: 1,
+      }),
+      createSession: async (params) => {
+        acpCreateCalls.push({ driverId: params.driverId, ...(params.model ? { model: params.model } : {}) })
+        if (!agyEnabled) {
+          throw new Error('ACP engine is disabled')
+        }
+        return {
+          sessionId: 'acp-agy-live-1',
+          driverId: params.driverId,
+          driverName: 'Agy',
+          cwd: params.cwd,
+          state: 'idle',
+          archived: false,
+          model: params.model ?? 'gemini-4-carbon',
+        }
+      },
+      setConfigOption: async () => [],
+      sendPrompt: async () => {},
+      cancelSession: async () => {},
+      respondPermission: async () => {},
+      archiveSession: async () => {},
+      restoreSession: async () => {},
+      deleteSession: async () => {},
+      renameSession: async () => {},
+    }
+
+    const dshAgents = new Map<string, Record<string, unknown>>()
+    const fakeDshCtx = {
+      sessionController: {
+        create: async (opts?: { cwd?: string }) => {
+          const sessionId = `dsh-fb-${++dshSeq}`
+          dshAgents.set(sessionId, {
+            id: sessionId,
+            cwd: opts?.cwd ?? tempRoot,
+            permissionMode: 'default',
+            setPermissionMode: () => {},
+            config: {},
+          })
+          return { sessionId }
+        },
+        selectModel: async (req: { sessionId: string; provider: string; model: string }) => {
+          dshSelectCalls.push(req)
+        },
+        list: async () => [],
+      },
+      agents: {
+        list: () => [...dshAgents.values()],
+        get: (id: string) => dshAgents.get(id),
+      },
+      commands: {
+        list: () => [],
+        execute: async () => ({ commandId: 'noop', result: { kind: 'success', text: 'ok' } }),
+      },
+    }
+
+    const dshRuntime = createDshEngineRuntime(fakeDshCtx, {
+      roleRegistry,
+      getHostDefaultModel: () => defaultModelStore.getDefaultModel(),
+    })
+    const acpRuntime = createAcpEngineRuntime(fakeAcpService, { roleRegistry })
+    const hostRuntime = new MetisHostRuntime([dshRuntime, acpRuntime], {
+      roleRegistry,
+      defaultModelStore,
+    })
+
+    // 1. Disabled ACP hostDefault -> skips unavailable ACP and falls back cleanly to DSH
+    defaultModelStore.saveDefaultModel({
+      provider: 'acp:agy',
+      model: 'gemini-4-carbon',
+      effort: 'high',
+    })
+    const fallbackRes1 = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'plain_role',
+    })
+    assert.ok(fallbackRes1.sessionId.startsWith('dsh-fb-'))
+    assert.equal(acpCreateCalls.length, 0)
+
+    // 2. Uninstalled ACP hostDefault (acp:codex) -> skips and falls back cleanly to DSH
+    defaultModelStore.saveDefaultModel({
+      provider: 'acp:codex',
+      model: 'gpt-5-codex',
+    })
+    const fallbackRes2 = await hostRuntime.createSession({
+      cwd: tempRoot,
+      roleId: 'plain_role',
+    })
+    assert.ok(fallbackRes2.sessionId.startsWith('dsh-fb-'))
+    assert.equal(acpCreateCalls.length, 0)
+
+    // 3. Explicit provider='dsh', model='default' with no hostDefault -> strips literal 'default'
+    defaultModelStore.saveDefaultModel(null)
+    dshSelectCalls.length = 0
+    const sentinelRes = await hostRuntime.createSession({
+      cwd: tempRoot,
+      provider: 'dsh',
+      model: 'default',
+      roleId: 'plain_role',
+    })
+    assert.ok(sentinelRes.sessionId.startsWith('dsh-fb-'))
+    assert.ok(
+      dshSelectCalls.every((c) => c.model !== 'default'),
+      'sentinel model="default" must never be forwarded to DSH selectModel',
+    )
+
+    // 4. Symmetric role preset routing: Work fallback provider='acp:agy' with a DSH-preset role routes to DSH
+    agyEnabled = true
+    agyStatus = 'ready'
+    dshSelectCalls.length = 0
+    acpCreateCalls.length = 0
+    const dshPresetRes = await hostRuntime.createSession({
+      cwd: tempRoot,
+      provider: 'acp:agy',
+      roleId: 'dsh_preset_role',
+    })
+    assert.ok(
+      dshPresetRes.sessionId.startsWith('dsh-fb-'),
+      'DSH-preset role must route to DSH even when caller passed fallback ACP provider',
+    )
+    assert.equal(acpCreateCalls.length, 0)
+    assert.ok(
+      dshSelectCalls.some((c) => c.provider === 'openai' && c.model === 'gpt-5'),
+      'DSH-preset role model openai/gpt-5 must be applied on DSH session',
+    )
+  } finally {
+    safeRemoveTree(tempRoot)
+  }
 })

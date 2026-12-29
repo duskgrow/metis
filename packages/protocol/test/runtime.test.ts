@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
   HOST_AUTH_TERMINAL_STATES,
+  HOST_DEFAULT_MODEL_SCHEMA_VERSION,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
   HOST_MCP_TRANSPORTS,
@@ -35,8 +36,11 @@ import {
   formatExecutionContextEnvelope,
   formatMetisInlineContextPart,
   mergeSubagentToolViewPayload,
+  normalizeHostDefaultModelSelection,
   parseExecutionContextEnvelope,
   parseExecutionContextEnvelopes,
+  parseHostDefaultModelConfig,
+  parseHostDefaultModelUpdateRequest,
   parseHostWorkContextDeliveryMode,
   parseWorkExecutionContextKind,
   sanitizeExecutionContextBody,
@@ -171,7 +175,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
     assert.equal(parseHostSessionOrigin('sidecar'), 'sidecar')
     assert.equal(parseHostSessionOrigin(' SUBAGENT '), 'subagent')
     assert.equal(parseHostSessionOrigin('chief'), undefined)
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 37)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 38)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -185,6 +189,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       skillsAudit: '/api/metis/runtime/skills/audit',
       permissionsBaseline: '/api/metis/runtime/permissions',
       envSettings: '/api/metis/runtime/env-settings',
+      defaultModel: '/api/metis/runtime/default-model',
       fastModel: '/api/metis/runtime/fast-model',
       fastSlots: '/api/metis/runtime/fast-slots',
       engineAuthStatus: '/api/metis/runtime/auth/status',
@@ -2617,6 +2622,115 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.deepEqual(
       parseExecutionContextEnvelopes(`${skillsCatEnv}\nstray user text\n${skillInvEnv}`),
       [],
+    )
+  })
+})
+
+describe('HostDefaultModel selection & config parsers', () => {
+  it('normalizes valid DSH and ACP selections including qualified acp:<driver>/<id> syntax', () => {
+    assert.equal(HOST_DEFAULT_MODEL_SCHEMA_VERSION, 1)
+    assert.deepEqual(
+      normalizeHostDefaultModelSelection({
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      }),
+      {
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      },
+    )
+    // Qualified model with omitted provider splits into provider + bare model id
+    assert.deepEqual(
+      normalizeHostDefaultModelSelection({
+        provider: '',
+        model: 'acp:AGY/gemini-4-carbon',
+        effort: '  medium ',
+      }),
+      {
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+        effort: 'medium',
+      },
+    )
+    // Duplicate acp:<driver>/ prefix matching provider is stripped cleanly
+    assert.deepEqual(
+      normalizeHostDefaultModelSelection({
+        provider: 'ACP:AGY',
+        model: 'acp:agy/gemini-4-carbon',
+      }),
+      {
+        provider: 'acp:agy',
+        model: 'gemini-4-carbon',
+      },
+    )
+    // DSH provider with slash in model id is preserved intact
+    assert.deepEqual(
+      normalizeHostDefaultModelSelection({
+        provider: 'openrouter',
+        model: 'anthropic/claude-3.5-sonnet',
+      }),
+      {
+        provider: 'openrouter',
+        model: 'anthropic/claude-3.5-sonnet',
+      },
+    )
+  })
+
+  it('rejects sentinel "default", empty values, conflicting ACP providers, and malformed configs', () => {
+    for (const invalid of [
+      null,
+      undefined,
+      'acp:agy/gemini-4-carbon',
+      [],
+      {},
+      { provider: 'acp:agy', model: '' },
+      { provider: 'acp:agy', model: 'default' },
+      { provider: 'acp:agy', model: 'DEFAULT' },
+      { provider: '', model: 'gemini-4-carbon' },
+      { provider: 'acp:', model: 'gemini-4-carbon' },
+      { provider: 'acp:codex', model: 'acp:agy/gemini-4-carbon' },
+      { provider: 'acp:agy', model: 'acp:agy/default' },
+    ]) {
+      assert.equal(normalizeHostDefaultModelSelection(invalid), null)
+    }
+
+    assert.deepEqual(
+      parseHostDefaultModelConfig({
+        schemaVersion: 1,
+        defaultModel: { provider: 'acp:agy', model: 'gemini-4-carbon' },
+        updatedAtMs: 1_700_000_000_000,
+      }),
+      {
+        schemaVersion: 1,
+        defaultModel: { provider: 'acp:agy', model: 'gemini-4-carbon' },
+        updatedAtMs: 1_700_000_000_000,
+      },
+    )
+    assert.deepEqual(parseHostDefaultModelConfig({ schemaVersion: 1, defaultModel: null }), {
+      schemaVersion: 1,
+      defaultModel: null,
+    })
+    assert.throws(() => parseHostDefaultModelConfig({ schemaVersion: 2, defaultModel: null }))
+    assert.throws(() =>
+      parseHostDefaultModelConfig({ schemaVersion: 1, defaultModel: { provider: '', model: 'x' } }),
+    )
+
+    assert.deepEqual(parseHostDefaultModelUpdateRequest({ defaultModel: null }), {
+      defaultModel: null,
+    })
+    assert.deepEqual(
+      parseHostDefaultModelUpdateRequest({
+        defaultModel: { provider: '', model: 'acp:agy/gemini-4-carbon', effort: 'high' },
+      }),
+      {
+        defaultModel: { provider: 'acp:agy', model: 'gemini-4-carbon', effort: 'high' },
+      },
+    )
+    assert.throws(() => parseHostDefaultModelUpdateRequest({}))
+    assert.throws(() =>
+      parseHostDefaultModelUpdateRequest({ defaultModel: { provider: 'acp:agy', model: 'default' } }),
     )
   })
 })

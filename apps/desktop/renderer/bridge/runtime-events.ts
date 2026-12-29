@@ -3022,7 +3022,7 @@ function applyStateChangeFields(
   const modelChanged =
     patch.model !== undefined &&
     session.model !== undefined &&
-    session.model !== patch.model;
+    session.model.toLowerCase() !== patch.model.toLowerCase();
   if (patch.model !== undefined && session.model !== patch.model) {
     session.model = patch.model;
     changed = true;

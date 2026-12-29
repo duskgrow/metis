@@ -45,6 +45,8 @@ import {
   parseWorkWorkspaceDriverKind,
   type FastModelConfigUpdateRequest,
   type FastSlotsRequest,
+  type HostDefaultModelSelection,
+  type HostDefaultModelUpdateRequest,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionQueueAction,
@@ -4353,6 +4355,46 @@ export async function dispatchNodeRpc(
               ok: false,
               code: "UNSUPPORTED_OPERATION",
               error: "远端节点版本过旧，暂不支持保存环境设置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:getDefaultModel": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.getDefaultModelConfig();
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: true as const,
+              defaultModel: null,
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:saveDefaultModel": {
+        if (!Object.prototype.hasOwnProperty.call(p, "defaultModel")) {
+          return invalid("missing_default_model");
+        }
+        const payload: HostDefaultModelUpdateRequest = {
+          defaultModel:
+            p.defaultModel === null
+              ? null
+              : (p.defaultModel as HostDefaultModelSelection),
+        };
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.saveDefaultModelConfig(payload));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持保存全局默认模型",
             };
           }
           return toAcpHttpError(error);

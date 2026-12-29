@@ -3312,4 +3312,109 @@ describe('MetisDelegationService', () => {
       safeRemoveTree(root)
     }
   })
+
+  it('routes delegated child with no role model preset to host defaultModel before falling back to caller engine', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'metis-delegation-default-model-'))
+    const workspace = join(root, 'repo')
+    mkdirSync(workspace, { recursive: true })
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: join(root, 'roles'),
+      hostConfigDir: join(root, 'host'),
+    })
+    const baseWorker = roleRegistry.getRole('worker')!
+    roleRegistry.saveRole({
+      spec: {
+        ...baseWorker,
+        id: 'unpinned_helper',
+        name: 'Unpinned Helper',
+        description: 'Role without preferredModel or engineAffinity',
+        builtin: false,
+        runtime: {},
+      },
+    })
+    const parentId = 'dsh-parent-default-model'
+    const sessionMeta = new Map<string, DelegationSessionMeta>([
+      [
+        parentId,
+        {
+          sessionId: parentId,
+          roleId: 'orchestrator',
+          cwd: workspace,
+          engine: 'dsh',
+        },
+      ],
+    ])
+    const createdRequests: HostCreateSessionRequest[] = []
+    const eventBus = new SessionEventBus({ coalesceMs: 0 })
+    const baseRuntime = new MockHostRuntime()
+    baseRuntime.eventBus = eventBus
+    const originalCreateSession = baseRuntime.createSession.bind(baseRuntime)
+    const runtimeWithDefault: DelegationHostRuntimeLike = {
+      createSession: async (req) => {
+        createdRequests.push(req)
+        return originalCreateSession(req)
+      },
+      sendPrompt: (sid, text) => baseRuntime.sendPrompt(sid, text),
+      cancelSession: (sid) => baseRuntime.cancelSession(sid),
+      getSessionSummary: (sid) => baseRuntime.getSessionSummary(sid),
+      getSessionEvents: (input) => baseRuntime.getSessionEvents(input),
+      getDefaultModelConfig: () => ({
+        ok: true,
+        defaultModel: {
+          provider: 'acp:agy',
+          model: 'gemini-4-carbon',
+          effort: 'high',
+        },
+      }),
+      listEngines: async () => ({
+        engines: [
+          {
+            engineId: 'acp:agy',
+            displayName: 'Agy',
+            protocol: 'acp',
+            available: true,
+            capabilities: {
+              supportsQueue: true,
+              supportsSteer: false,
+              supportsFork: false,
+              supportsDelete: true,
+              supportsResume: true,
+              supportsQuestions: false,
+              supportsPermissionModes: true,
+              supportsTurnDiff: false,
+              supportsSubagentCancel: true,
+              supportsCompact: false,
+            },
+          },
+        ],
+      }),
+    }
+    const service = new MetisDelegationService({
+      hostRuntime: runtimeWithDefault,
+      roleRegistry,
+      sessionMetaStore: {
+        getSessionMeta: (id) => sessionMeta.get(id),
+        listChildSessions: () => [],
+      },
+      fileArtifactStore: new MetisFileArtifactStore({ metisHome: root }),
+      eventBus,
+    })
+
+    try {
+      const res = await service.callTool(
+        { sessionId: parentId, cwd: workspace },
+        'agent_spawn',
+        { role: 'unpinned_helper', prompt: 'check default model routing' },
+      )
+      assert.equal(res.isError, undefined)
+      assert.equal(createdRequests.length, 1)
+      assert.equal(createdRequests[0]?.provider, 'acp:agy')
+      assert.equal(createdRequests[0]?.model, 'gemini-4-carbon')
+      assert.equal(createdRequests[0]?.reasoningEffort, 'high')
+    } finally {
+      service.dispose()
+      eventBus.dispose()
+      safeRemoveTree(root)
+    }
+  })
 })
